@@ -84,8 +84,8 @@ cmake --install build --prefix /usr/local # headers, libneuromz, a CMake package
 ```
 
 Options: `-DNMZ_CUDA=ON` (the GPU backend, [below](#on-an-nvidia-gpu-cuda)),
-`-DNMZ_OPENMP=ON` (multi-threaded matrix products and attention heads; same
-results), `-DNMZ_SANITIZE=ON`, `-DNMZ_WERROR=OFF`. With MSVC,
+`-DNMZ_OPENMP=ON` (multi-threaded matrix products, attention heads and
+convolutions; same results), `-DNMZ_SANITIZE=ON`, `-DNMZ_WERROR=OFF`. With MSVC,
 use `--config Release` for the build and `ctest -C Release`. Requirements:
 CMake ≥ 3.21 and a C11 compiler (GCC, Clang, or MSVC from Visual Studio
 2019 16.8 on); the data targets use `sh` with `curl`/`wget` on Unix-like
@@ -256,10 +256,10 @@ copies Aᵀ once.) A 4 × 8 register tile, the textbook choice, came out at
 4–6 GFLOP/s — GCC kept it on the stack — and the plain row loop at 11–12.
 
 `-DNMZ_OPENMP=ON` builds with OpenMP (off by default; the library stays
-dependency-free): the row blocks of each product and the (row, head) pairs
-of attention are shared among threads, each number is still computed by
-one thread in the same order, so results stay bit-identical (all tests
-pass in both builds). One training epoch of a 113 k-weight model: 16.2 s
+dependency-free): the row blocks of each product, the (row, head) pairs
+of attention and the work of each sample in a convolution are shared among
+threads, each number is still computed by one thread in the same order, so
+results stay bit-identical (all tests pass in both builds). One training epoch of a 113 k-weight model: 16.2 s
 on one thread, 11.2 s on 2 threads; 4 threads (hyper-threads) 14.6 s.
 
 ### On the GPU
@@ -290,9 +290,11 @@ device and one kernel launch per operation cost more than all of their
 arithmetic, which is one reason the CPU stays the default.
 **Small models are launch-bound**: of the LSTM's 0.70 s epoch, 0.12 s are
 the updates and the rest is evaluating the text step by step, at 10–15 µs
-per launch under Windows' display driver. OpenMP helps only the
-Transformers (their time is in the blocked product and the attention
-heads), not the CNN or the LSTM. The GPU pays off as models grow: 10× at
+per launch under Windows' display driver. OpenMP helps the Transformers
+(their time is in the blocked product and the attention heads) and larger
+CNNs (since decision 178: cifar10-vgg 4.3× on six threads), not the small
+MNIST CNN, whose layers are too small to share (this table predates 178),
+or the LSTM. The GPU pays off as models grow: 10× at
 30 k weights, ≈ 240× at 25 M, where one CPU core needs over half an hour
 per epoch.
 

@@ -28,6 +28,12 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 - **CIFAR-10** (`nmz_dataset_load_cifar10`, `scripts/get_cifar10.sh|.ps1`,
   `--target data-cifar10`) and the presets `cifar10-cnn`, `cifar10-vgg`
   (decision 177).
+- **The CPU convolution uses OpenMP's threads** (decision 178): one
+  sample's work is shared, each number still computed by one thread in the
+  same order — bit-identical, now 4.3× faster on cifar10-vgg with six
+  threads. **CUDA**: 32-bit index arithmetic in the convolution helpers
+  (cifar10-vgg 32.9 → 30.2 s per epoch, same results).
+- `new` says tokens, not characters, for BPE models.
 - Results of existing models are unchanged, bit for bit.
 
 ### Portability layer, protocol 1 — 2026-11-28

@@ -1969,6 +1969,30 @@ not have. Each is plain C11 on the existing layers.
     initialisation and Adam it trains without (≈ 70% test accuracy after
     two epochs), so batch normalisation stays deferred.
 
+178. **Convolutions use the threads too, and the GPU's index arithmetic is
+    32-bit.** The comparison with PyTorch on CIFAR-10 found two slow spots.
+    (1) The CPU convolution kernels were single-threaded loops, so an
+    OpenMP build trained a CNN no faster than one thread (decision 152
+    said so). They now share the work of one sample among the threads —
+    im2col by rows, the forward product and the weight gradient by filters,
+    dcol by rows, col2im by input channels — while the samples stay in
+    order; each number is still computed by one thread in the order of the
+    single-threaded loops, so results are bit-identical with any number of
+    threads (test `layers/conv_cpu_threads_bit_identical` compares against
+    the previous loops with `memcmp`; model files and training runs are
+    unchanged). cifar10-vgg on six threads: 43.3 samples/s instead of 10.2
+    (4.3×); the small cifar10-cnn gains less (26.3 s per epoch instead of
+    32.2 s), its layers being too small to share well. (2) On the GPU the
+    convolution's helper kernels (im2col, col2im, the transposes, the bias,
+    max-pooling) took a third of the time, decomposing 64-bit flat indices
+    with 64-bit divisions, which the GPU emulates. They are templates on the
+    index type now and run with 32-bit indices whenever every index fits in
+    31 bits: im2col 851 → 567 ms in 100 cifar10-vgg batches, an epoch
+    32.9 → 30.2 s, results bit-identical. The rest of the gap to cuDNN
+    (9.6–10.3 s per epoch in PyTorch) is the method: im2col + SGEMM against
+    cuDNN's Winograd and implicit-GEMM kernels, out of scope for a
+    library that explains its arithmetic.
+
 ### Versions, branches, pins and platforms
 
 The owner's decisions of 2026-11-28, in the same words in the DESIGN.md of

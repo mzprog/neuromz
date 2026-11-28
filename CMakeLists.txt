@@ -10,7 +10,7 @@
 #   cmake --build build --target data-cifar10  download CIFAR-10 (binary version) into data/, checksum-verified
 #   cmake --install build --prefix DIR     headers, library and a CMake package: find_package(neuromz)
 #
-# Options: NMZ_OPENMP (multi-threaded matmul/attention, off), NMZ_CUDA (the CUDA
+# Options: NMZ_OPENMP (multi-threaded matmul/attention/conv, off), NMZ_CUDA (the CUDA
 # backend, off; NMZ_CUDA_ARCHITECTURES = GPUs to compile for, default the local
 # one), NMZ_WERROR (on when top-level), NMZ_SANITIZE (ASan + UBSan, off),
 # NMZ_BUILD_TESTS / NMZ_BUILD_EXAMPLES (on when this is the top-level project).
@@ -32,7 +32,7 @@ if(NOT _nmz_h STREQUAL "#define NMZ_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#defi
 endif()
 
 set(NMZ_TOP ${PROJECT_IS_TOP_LEVEL})
-option(NMZ_OPENMP "Multi-threaded matrix products and attention heads (OpenMP)" OFF)
+option(NMZ_OPENMP "Multi-threaded matrix products, attention heads and convolutions (OpenMP)" OFF)
 option(NMZ_CUDA "CUDA backend: train on an NVIDIA GPU (needs the CUDA Toolkit; the library still runs without a GPU)" OFF)
 set(NMZ_CUDA_ARCHITECTURES "" CACHE STRING
     "GPU architectures for NMZ_CUDA, e.g. 75;86;89 (each: machine code + PTX); empty = the local GPU (else 75)")
