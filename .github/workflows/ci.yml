@@ -1,4 +1,5 @@
-# CI for the library: Linux (GCC, Clang; Release and sanitizers), Windows
+# CI for the library (the badge; testing is local, DESIGN decision 171):
+# Linux (GCC, Clang; Release and sanitizers), Windows
 # (MSVC), macOS (Apple Clang), and the CUDA backend compiled on Linux and
 # Windows. No dataset downloads and no benchmarks here: the MNIST regression
 # is skipped when data/ is absent (see data.yml). The runners have no GPU, so
@@ -114,7 +115,7 @@ jobs:
           curl -fsSL "$base/redistrib_${{ matrix.cuda }}.json" -o redist.json
           mkdir -p "$HOME/cuda"
           for pkg in cuda_nvcc cuda_cudart cuda_crt cccl libnvvm; do
-            rel=$(python3 -c "import json; print(json.load(open('redist.json'))['$pkg']['linux-x86_64']['relative_path'])")
+            rel=$(jq -r --arg p "$pkg" '.[$p]["linux-x86_64"].relative_path' redist.json)
             curl -fsSL "$base/$rel" -o pkg.tar.xz
             tar -xf pkg.tar.xz --strip-components=1 -C "$HOME/cuda"
           done
