@@ -11,6 +11,19 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Portability layer, protocol 1 — 2026-11-28
+
+- **`src/platform.c`**, the library's portability layer: the UTF-8 file
+  names (from `error.c`), the backend registry's lock (from `backend.c`)
+  and loading cuBLAS at run time (from the CUDA backend) moved there
+  unchanged; no other file has operating-system code (decision 173).
+  Results are unchanged, bit for bit.
+- The shared decisions in their new words (169–173): neuromz-protocol
+  versions the protocol (1.0.0-dev, protocol 1), testing is local, platform
+  code stays in the portability layers, nothing depends on Python.
+- The CI file (kept for the badge) reads NVIDIA's redistributable index
+  with `jq` instead of Python.
+
 ### Versions and branches — 2026-11-28
 
 - **Version `2.0.0-dev`** (`NMZ_VERSION_STRING`; `NMZ_VERSION_MAJOR/MINOR/PATCH`

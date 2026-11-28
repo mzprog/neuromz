@@ -45,7 +45,7 @@ results are in [its README](https://github.com/mzprog/neuromz-cli#readme).
 **Over the network:** [`neuromz-server`](https://github.com/mzprog/neuromz-server)
 hosts models and runs training and inference jobs on the CPU or a GPU, and
 [`neuromz-protocol`](https://github.com/mzprog/neuromz-protocol) is its
-protocol — protocol 2, a binary protocol of its own over TCP (frames, a
+protocol — protocol 1, a binary protocol of its own over TCP (frames, a
 MessagePack subset, an HMAC challenge, pushed progress; its C library
 `nmzp`, shared test vectors and a conformance suite). The program's remote
 mode speaks it; a pure-PHP client library (`neuromz-php`, planned) will
@@ -450,10 +450,10 @@ CI and the split into repositories; device backends with CUDA; threads and
 models described in words, with
 [`neuromz-protocol`](https://github.com/mzprog/neuromz-protocol) and
 [`neuromz-server`](https://github.com/mzprog/neuromz-server) in their own
-repositories and the program's remote mode — over HTTP at first, then over
-a binary protocol of its own (wire protocol 2). Nothing is released yet:
+repositories and the program's remote mode over a binary protocol of its
+own, the NeuroMZ protocol 1. Nothing is released yet:
 the first release will be 2.0.0 of every repository ([DESIGN](docs/DESIGN.md)
-decisions 169–172). Next: `neuromz-php` (a PHP client of
+decisions 169–173). Next: `neuromz-php` (a PHP client of
 the protocol, for web applications and a web viewer of the trace events);
 in this repository, more backends (HIP, Vulkan) on the same table of ops.
 

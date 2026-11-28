@@ -20,10 +20,12 @@ CPU and CUDA backends, devices in the program) added §11 and decisions
 127–157. Release 2.2 (threads, models described in words in the library,
 the program's remote mode; the server and the protocol have their own
 design documents) added §11.8 and decisions 158–165; the program's remote
-mode over protocol 2 added decisions 166–168. The release numbers in this
-document (2.0.0 to 2.3.0) name development snapshots: their tags and
+mode over the NeuroMZ protocol added decisions 166–168 (whose records call
+it "protocol 2": the HTTP stage of early development before it never
+counts as a protocol version, so it is protocol 1). The release numbers in
+this document (2.0.0 to 2.3.0) name development snapshots: their tags and
 releases were withdrawn, nothing is released until the owner says so, and
-development continues on the branch `2.0.0-dev` (decisions 169–172).
+development continues on the branch `2.0.0-dev` (decisions 169–173).
 
 ---
 
@@ -610,7 +612,7 @@ real numbers; `show attention` a heatmap and the head patterns over any
 text; `show params` the parameters per component; `generate --context N
 --no-cache`; `compare` accepts Transformers.
 
-Remote mode (decisions 161–165; over protocol 2, decisions 166–168):
+Remote mode (decisions 161–165; over the NeuroMZ protocol, decisions 166–168):
 profiles in `client.conf` (`--profile NAME`, `--host`, `--token`); the same
 commands against a
 [neuromz-server](https://github.com/mzprog/neuromz-server) over the
@@ -1896,9 +1898,9 @@ speaks only that. The program follows; the library does not change.
     untouched; their output and the model files they write are compared
     with 2.2.0's in the release checks (the same text, the same bytes).
 
-### Versions, branches and pins
+### Versions, branches, pins and platforms
 
-The owner's decision of 2026-11-28, in the same words in the DESIGN.md of
+The owner's decisions of 2026-11-28, in the same words in the DESIGN.md of
 every NeuroMZ repository (neuromz, neuromz-cli, neuromz-protocol,
 neuromz-server).
 
@@ -1912,50 +1914,77 @@ neuromz-server).
     No tag and no release is made in any repository until the owner says the
     project is ready.
 
-170. **Versions move in lockstep by MAJOR; the wire protocol has its own
-    number.** All repositories share the same MAJOR version: the first
-    release will be 2.0.0 for every repository, including repositories
-    created later that never had a 1.x. MINOR and PATCH are each
-    repository's own: several repositories may move together while others
-    stay on older numbers. Any 2.x repository works with any other 2.x
-    repository: newer features are negotiated through the capabilities of
-    the protocol's handshake, and a missing feature gives a clear error,
-    never a crash. A breaking change means 3.0.0 for all repositories. The
-    wire protocol's version (the number in the handshake, now 2) is separate
-    from the repositories' versions and changes only when the bytes on the
-    wire change incompatibly. Until the release the version string of every
-    repository is `2.0.0-dev`: CMake's `project(VERSION)` holds numbers
-    only, so it says 2.0.0, and the full string is carried in a variable
-    next to it and in a macro in the code. `neuromz --version` names the
-    program, the library and the wire protocol (`neuromz-cli 2.0.0-dev
-    (library 2.0.0-dev, wire protocol 2)`), and `neuromz-server --version`
-    the same way.
+170. **Versions move in lockstep by MAJOR; neuromz-protocol versions the
+    protocol.** neuromz, neuromz-cli and neuromz-server share the same MAJOR
+    version: their first release will be 2.0.0, and so will the first
+    release of every repository created later, even one that never had a
+    1.x. MINOR and PATCH are each repository's own: several repositories may
+    move together while others stay on older numbers. Any 2.x repository
+    works with any other 2.x repository: newer features are negotiated
+    through the capabilities of the protocol's handshake, and a missing
+    feature gives a clear error, never a crash. A breaking change, a new
+    protocol among them, means 3.0.0 for all three. neuromz-protocol is the
+    exception, because it versions the protocol itself: its first release
+    will be 1.0.0, for protocol 1, and its MAJOR is the protocol's number in
+    the handshake (1; the minor there stays 0), which changes only when the
+    bytes on the wire change incompatibly. The HTTP stage of early
+    development never counts as a protocol version. Until their first
+    release the version strings are `2.0.0-dev`, and `1.0.0-dev` for
+    neuromz-protocol: CMake's `project(VERSION)` holds numbers only, so it
+    says 2.0.0 (1.0.0), and the full string is carried in a variable next to
+    it and in a macro in the code. `neuromz --version` names the program,
+    the library and the protocol (`neuromz-cli 2.0.0-dev (library 2.0.0-dev,
+    protocol 1.0.0-dev)`), and `neuromz-server --version` the same way.
 
-171. **Development happens on `2.0.0-dev`; `master` waits for the release.**
-    Every repository has the branch `2.0.0-dev`, created from `master` on
-    2026-11-28 and its default branch on GitHub; all development continues
-    there. `master` stays where it was and is updated only at release time
-    (until then the program's and the server's `master` pin the withdrawn
-    tags, so they no longer build from a fresh clone). CI runs in full on
-    pushes to `2.0.0-dev` and to `master` and on pull requests.
+171. **Development happens on the `-dev` branches; `master` waits for the
+    release; testing is local.** Every repository has a development branch
+    named after its next release, created from `master` on 2026-11-28:
+    `2.0.0-dev`, and `1.0.0-dev` for neuromz-protocol. It is the default
+    branch on GitHub, and all development continues there. `master` stays
+    where it was and is updated only at release time (until then the
+    program's and the server's `master` pin the withdrawn tags, so they no
+    longer build from a fresh clone). All testing is local: Windows with
+    MSVC (plain, OpenMP, CUDA), and GCC, Clang and the sanitizers on Linux
+    through `linux-check.sh`, which builds the four repositories side by
+    side. The CI files stay in the repositories for the public badge; a
+    change is done when the local checks pass, not when CI does. Nothing
+    reaches GitHub (pushes, branches, tags, releases, settings) without the
+    owner's approval.
 
 172. **The repositories pin each other by full commit SHA.** Every
     FetchContent declaration between the repositories (the program and the
     server fetch the library and the protocol) and every ref that CI checks
     out by default (the program's and the protocol's CI build the server)
-    names the full 40-digit SHA of a commit on the dependency's `2.0.0-dev`,
-    never a tag or a branch, so a build is reproducible. The local-path
-    options (`-DNMZ_LOCAL_PATH`, `-DNMZP_LOCAL_PATH`) and the manual CI
-    inputs (`protocol_ref`, `server_ref`) stay, for working on several
-    repositories at once or trying another commit; one job of the program's
-    CI also builds against the library's `2.0.0-dev` as it is, to show
-    breakage before a pin moves. **When a dependency changes, the pinned
-    SHAs in the dependent repositories are updated in the same piece of
-    work**, and the dependents' CI passes with the new pins before the work
-    is done. A pin is a commit on `2.0.0-dev`, not necessarily the newest: a
-    commit that changes only a dependency's CI or documentation needs no new
-    pins, which also ends the one cycle (the protocol's CI builds the
-    server, which pins the protocol).
+    names the full 40-digit SHA of a commit on the dependency's development
+    branch, never a tag or a branch, so a build is reproducible. The
+    local-path options (`-DNMZ_LOCAL_PATH`, `-DNMZP_LOCAL_PATH`) and the
+    manual CI inputs (`protocol_ref`, `server_ref`) stay, for working on
+    several repositories at once or trying another commit; one job of the
+    program's CI also builds against the library's `2.0.0-dev` as it is, to
+    show breakage before a pin moves. **When a dependency changes, the
+    pinned SHAs in the dependent repositories are updated in the same piece
+    of work**, and the dependents are built and tested against those commits
+    (through the local-path options while the commits are not on GitHub yet)
+    before the work is done. A pin is a commit on the development branch,
+    not necessarily the newest: a commit that changes only a dependency's CI
+    or documentation needs no new pins, which also ends the one cycle (the
+    protocol's CI builds the server, which pins the protocol).
+
+173. **Platform code stays in the portability layers; nothing depends on
+    Python.** Code that differs between operating systems lives only in each
+    repository's portability layer: the library's `src/platform.c` (file
+    names, the process-wide lock, loading shared libraries such as cuBLAS),
+    the program's `src/platform.c`, the protocol's `src/sock.c` (sockets,
+    randomness, sleeping, clocks) and the server's `src/plat.c` (with
+    `src/service.c` for the Windows service); the tests keep theirs in one
+    helper each. Everything else is plain C11 on top of these layers, with
+    no `#if` on the operating system: the only other conditionals are
+    compiler attributes (`__attribute__((format))`), the feature macros a
+    layer needs for strict C11, and device backends such as CUDA behind the
+    library's table of ops. A new platform need is added to the layer, not
+    to the code that uses it. No repository needs Python to build, test or
+    run: Python is used only in the local experiments, inside their own
+    virtual environment.
 
 ---
 
