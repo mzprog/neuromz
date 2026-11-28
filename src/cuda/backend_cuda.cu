@@ -6,7 +6,7 @@
  *   - Nothing runs until the backend is selected or queried: init() asks
  *     the runtime for a device, checks its compute capability, launches a
  *     probe kernel (a GPU older than the compiled code fails here, not
- *     later), and loads cuBLAS with LoadLibrary / dlopen. A machine
+ *     later), and loads cuBLAS at run time (src/platform.c). A machine
  *     without a GPU, a driver or the cuBLAS library gets a reason string,
  *     and "auto" stays on the CPU. The CUDA runtime is linked statically
  *     (it loads the driver itself, and reports a missing one as an error).
@@ -37,16 +37,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include "neuromz_backend.h"
 
 extern "C" nmz_status nmz__op_failed(void);
+/* the portability layer (src/platform.c, decision 173) loads cuBLAS */
+extern "C" const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
+extern "C" void *nmz__cuda_lib_open(const char *file);
+extern "C" void *nmz__cuda_lib_symbol(void *lib, const char *name);
 
 /* The few cuBLAS declarations used here (stable ABI values from
  * cublas_api.h), so building needs only nvcc and the CUDA runtime: the
@@ -58,8 +55,8 @@ typedef int cublasOperation_t;
 #define CUBLAS_STATUS_SUCCESS 0
 #define CUBLAS_OP_N 0
 #define CUBLAS_OP_T 1
-#ifdef _WIN32
-#define CUBLASWINAPI __stdcall
+#if defined(_MSC_VER)
+#define CUBLASWINAPI __stdcall /* cuBLAS's calling convention with MSVC (no effect on x64) */
 #else
 #define CUBLASWINAPI
 #endif
@@ -2023,47 +2020,13 @@ static nmz_status cu_count_correct(const nmz_backend *be, int mode, size_t rows,
 
 __global__ void k_probe(int *p) { *p = 42; }
 
-static void *load_lib(const char *name) {
-#ifdef _WIN32
-    HMODULE h = LoadLibraryA(name);
-    if (!h) { /* next to the toolkit's DLLs, with their dependencies (cublasLt) */
-        char path[1024];
-        const char *cp = getenv("CUDA_PATH");
-        const char *subs[2] = {"\\bin\\x64\\", "\\bin\\"};
-        int i;
-        for (i = 0; !h && cp && i < 2; i++) {
-            snprintf(path, sizeof path, "%s%s%s", cp, subs[i], name);
-            h = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-        }
-    }
-    return (void *)h;
-#else
-    void *h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        char path[512];
-        snprintf(path, sizeof path, "/usr/local/cuda/lib64/%s", name);
-        h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    }
-    return h;
-#endif
-}
+static void *load_lib(const char *name) { return nmz__cuda_lib_open(name); }
 
-static void *symbol(void *lib, const char *name) {
-#ifdef _WIN32
-    return (void *)GetProcAddress((HMODULE)lib, name);
-#else
-    return dlsym(lib, name);
-#endif
-}
+static void *symbol(void *lib, const char *name) { return nmz__cuda_lib_symbol(lib, name); }
 
 static const char *cublas_lib(void) {
     static char name[32];
-#ifdef _WIN32
-    snprintf(name, sizeof name, "cublas64_%d.dll", CUBLAS_VER_MAJOR);
-#else
-    snprintf(name, sizeof name, "libcublas.so.%d", CUBLAS_VER_MAJOR);
-#endif
-    return name;
+    return nmz__cuda_lib_file("cublas", CUBLAS_VER_MAJOR, name, sizeof name);
 }
 #define CUBLAS_LIB cublas_lib()
 

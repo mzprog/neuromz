@@ -80,7 +80,7 @@ set(NMZ_LIB_SOURCES
     src/error.c src/tensor.c src/rng.c src/activation.c src/dense.c src/loss.c src/net.c src/train.c
     src/trace.c src/gradcheck.c src/io.c src/dataset.c src/defaults.c src/conv2d.c src/shape_layers.c
     src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
-    src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c)
+    src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 add_library(neuromz::neuromz ALIAS neuromz)
 set_target_properties(neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
@@ -136,12 +136,12 @@ if(NMZ_CUDA)
   target_compile_options(neuromz PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false $<$<BOOL:${NMZ_WERROR}>:-Werror=all-warnings>>)
   target_link_libraries(neuromz PUBLIC CUDA::cudart_static)
   if(NOT WIN32)
-    target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen for cuBLAS
+    target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen for cuBLAS (src/platform.c)
   endif()
   set(NMZ_CUDA_LINKED 1)
 endif()
 
-# the backend registry's lock: pthreads (Windows: SRW locks, no library)
+# the backend registry's lock (src/platform.c): pthreads (Windows: SRW locks, no library)
 if(NOT WIN32)
   set(THREADS_PREFER_PTHREAD_FLAG ON)
   find_package(Threads REQUIRED)

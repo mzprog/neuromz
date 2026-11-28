@@ -154,10 +154,20 @@ nmz_status nmz__cpu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows,
 /* status for an op that got NULL for data it needs (an acquire failed and
  * set the message), or a generic one */
 nmz_status nmz__op_failed(void);
-/* file names are UTF-8 on every system (error.c) */
+/* the portability layer (platform.c, decision 173): file names are UTF-8 on
+ * every system; the process-wide lock of the backend registry; with CUDA,
+ * CUDA libraries loaded at run time ("cublas", 13 → cublas64_13.dll or
+ * libcublas.so.13) */
 FILE *nmz__fopen(const char *path, const char *mode);
 int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);
+void nmz__lock(void);
+void nmz__unlock(void);
+#ifdef NMZ_HAVE_CUDA
+const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
+void *nmz__cuda_lib_open(const char *file);
+void *nmz__cuda_lib_symbol(void *lib, const char *name);
+#endif
 /* Product of dims with overflow/limit checks. */
 nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);

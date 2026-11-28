@@ -19,31 +19,13 @@
  * only when that copy is out of date (nmz__acquire), and a write makes the
  * other copy stale. Host code that keeps calling the accessors never sees
  * stale data, whichever backend ran last. */
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
-
 #include "internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ------------------------------------------------------------- the lock */
-
-#if defined(_WIN32)
-static SRWLOCK g_lock = SRWLOCK_INIT;
-static void lock(void) { AcquireSRWLockExclusive(&g_lock); }
-static void unlock(void) { ReleaseSRWLockExclusive(&g_lock); }
-#else
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static void lock(void) { pthread_mutex_lock(&g_lock); }
-static void unlock(void) { pthread_mutex_unlock(&g_lock); }
-#endif
+/* the lock (nmz__lock / nmz__unlock) is the portability layer's, platform.c */
 
 /* ------------------------------------------------------------- registry */
 
@@ -99,32 +81,32 @@ nmz_status nmz_backend_register(const nmz_backend *be) {
     nmz_status s = NMZ_OK;
     if (!be || !be->name || be->abi != NMZ_BACKEND_ABI)
         return nmz__fail(NMZ_ERR_ARG, "backend table is NULL or built for another ABI (expected %d)", NMZ_BACKEND_ABI);
-    lock();
+    nmz__lock();
     if (find(be->name))
         s = nmz__fail(NMZ_ERR_ARG, "a backend named '%s' is already registered", be->name);
     else if (g_n >= MAX_BACKENDS)
         s = nmz__fail(NMZ_ERR_NOMEM, "too many backends");
     else
         add_slot(be);
-    unlock();
+    nmz__unlock();
     return s;
 }
 
 int nmz_backend_count(void) {
     int n;
-    lock();
+    nmz__lock();
     builtins();
     n = g_n;
-    unlock();
+    nmz__unlock();
     return n;
 }
 
 const char *nmz_backend_name(int i) {
     const char *name;
-    lock();
+    nmz__lock();
     builtins();
     name = i >= 0 && i < g_n ? g_slots[i].be->name : NULL;
-    unlock();
+    nmz__unlock();
     return name;
 }
 
@@ -142,9 +124,9 @@ static int usable(slot *sl) {
 const nmz_backend *nmz_backend_current(void) {
     const nmz_backend *be;
     if (t_selected) return t_current ? t_current : &nmz__cpu_backend;
-    lock();
+    nmz__lock();
     be = g_current;
-    unlock();
+    nmz__unlock();
     return be ? be : &nmz__cpu_backend;
 }
 
@@ -185,13 +167,13 @@ nmz_status nmz_backend_select(const char *name) {
     char note[256];
     nmz_status s;
     if (!name) return nmz__fail(NMZ_ERR_ARG, "backend name is NULL");
-    lock();
+    nmz__lock();
     s = resolve(name, &be, note, sizeof note);
     if (s == NMZ_OK) {
         g_current = be;
         snprintf(g_note, sizeof g_note, "%s", note);
     }
-    unlock();
+    nmz__unlock();
     return s;
 }
 
@@ -204,9 +186,9 @@ nmz_status nmz_backend_select_thread(const char *name) {
         t_current = NULL;
         return NMZ_OK;
     }
-    lock();
+    nmz__lock();
     s = resolve(name, &be, note, sizeof note);
-    unlock();
+    nmz__unlock();
     if (s == NMZ_OK) {
         t_selected = 1;
         t_current = be;
@@ -236,11 +218,11 @@ nmz_status nmz_backend_info(nmz_device_info *out) {
     const nmz_backend *be = nmz_backend_current();
     slot *sl;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "out is NULL");
-    lock();
+    nmz__lock();
     sl = find(be->name);
     fill_info(sl, out);
     snprintf(out->note, sizeof out->note, "%s", t_selected ? t_note : g_note);
-    unlock();
+    nmz__unlock();
     return NMZ_OK;
 }
 
@@ -249,7 +231,7 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out) {
     nmz_status s = NMZ_OK;
     slot *sl;
     if (!name || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    lock();
+    nmz__lock();
     sl = find(name);
     if (!sl) {
         memset(out, 0, sizeof *out);
@@ -266,7 +248,7 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out) {
         fill_info(sl, out);
         snprintf(out->note, sizeof out->note, "%s", cur == sl->be ? (t_selected ? t_note : g_note) : "available");
     }
-    unlock();
+    nmz__unlock();
     return s;
 }
 
