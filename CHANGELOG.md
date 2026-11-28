@@ -11,6 +11,15 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### GCC 12 and Clang warnings, linux-check.sh — 2026-11-28
+
+- **Warnings fixed in `src/backend.c`** (GCC 12, no change in behaviour):
+  `resolve()` sets its backend on every path (`-Wmaybe-uninitialized` in
+  `nmz_backend_select` and `nmz_backend_select_thread`), and the "no usable
+  CUDA device" note keeps 180 bytes of the reason so it fits the thread's
+  240-byte note (`-Wformat-truncation`; with 200 the end of the note could
+  be cut).
+
 ### CIFAR-10, byte-level BPE, GPT-2 — 2026-11-28
 
 - **Byte-level BPE tokenizer** (`nmz_bpe_*`, decision 174): GPT-2's

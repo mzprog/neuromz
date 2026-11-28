@@ -130,12 +130,13 @@ const nmz_backend *nmz_backend_current(void) {
     return be ? be : &nmz__cpu_backend;
 }
 
-/* what `name` selects (NULL = the CPU) and the note for it; lock held */
+/* what `name` selects (NULL = the CPU; also on an error) and the note for
+ * it, which fits the thread's note (240 bytes) as well; lock held */
 static nmz_status resolve(const char *name, const nmz_backend **out, char *note, size_t n) {
     slot *sl;
+    *out = NULL;
     if (strcmp(name, "auto") == 0) {
         sl = find("cuda");
-        *out = NULL;
         if (!sl) {
             snprintf(note, n, "auto: this library was built without CUDA, using the CPU");
         } else if (usable(sl)) {
@@ -145,7 +146,7 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
             *out = sl->be;
             snprintf(note, n, "auto: CUDA device found (%s)", di.device);
         } else {
-            snprintf(note, n, "auto: no usable CUDA device (%.200s), using the CPU", sl->why);
+            snprintf(note, n, "auto: no usable CUDA device (%.180s), using the CPU", sl->why);
         }
         return NMZ_OK;
     }
