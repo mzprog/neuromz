@@ -163,6 +163,12 @@ int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);
 void nmz__lock(void);
 void nmz__unlock(void);
+/* seek and tell past 2 GiB (safetensors.c) */
+int nmz__fseek64(FILE *f, int64_t off, int whence);
+int64_t nmz__ftell64(FILE *f);
+/* half-precision values of safetensors files, widened exactly */
+float nmz__f16_to_f32(uint16_t h);
+float nmz__bf16_to_f32(uint16_t h);
 #ifdef NMZ_HAVE_CUDA
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
 void *nmz__cuda_lib_open(const char *file);

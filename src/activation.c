@@ -8,7 +8,7 @@
 #include <string.h>
 
 static const char *const k_act_names[NMZ_ACT_COUNT] = {
-    "linear", "sigmoid", "tanh", "relu", "leaky_relu", "softmax", "gelu"};
+    "linear", "sigmoid", "tanh", "relu", "leaky_relu", "softmax", "gelu", "gelu_tanh"};
 
 const char *nmz_act_name(nmz_act a) {
     if ((int)a < 0 || a >= NMZ_ACT_COUNT) return "?";
@@ -27,13 +27,23 @@ nmz_status nmz_act_parse(const char *s, nmz_act *out) {
     if (strcmp(s, "identity") == 0 || strcmp(s, "none") == 0) { *out = NMZ_ACT_LINEAR; return NMZ_OK; }
     return nmz__fail(NMZ_ERR_ARG,
                      "unknown activation '%s' (expected linear, sigmoid, tanh, relu, "
-                     "leaky_relu, softmax, gelu)", s);
+                     "leaky_relu, softmax, gelu, gelu_tanh)", s);
 }
 
 /* GELU (Hendrycks & Gimpel 2016), the exact form: x·Φ(x) with Φ the
  * standard normal CDF, Φ(x) = ½(1 + erf(x/√2)); derivative Φ(x) + x·φ(x).
  * (GPT-2 used a tanh approximation of the same curve.) */
 static double gelu_cdf(double z) { return 0.5 * (1.0 + erf(z * 0.70710678118654752440)); }
+
+/* GPT-2's tanh approximation (Hendrycks & Gimpel's eq. for fast GELU, the
+ * "gelu_new" of Hugging Face): ½z(1 + tanh(u)), u = √(2/π)(z + 0.044715z³);
+ * derivative ½(1 + tanh u) + ½z(1 − tanh²u)·√(2/π)(1 + 3·0.044715z²) */
+#define NMZ_SQRT_2_OVER_PI 0.79788456080286535588
+static double gelu_tanh_f(double z) { return 0.5 * z * (1.0 + tanh(NMZ_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z))); }
+static double gelu_tanh_d(double z) {
+    double t = tanh(NMZ_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z));
+    return 0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * NMZ_SQRT_2_OVER_PI * (1.0 + 3.0 * 0.044715 * z * z);
+}
 
 /* Numerically stable logistic function. */
 static double sigmoid_d(double z) {
@@ -52,6 +62,7 @@ float nmz_act_apply(nmz_act a, float z, float alpha) {
     case NMZ_ACT_RELU: return z > 0.0f ? z : 0.0f;
     case NMZ_ACT_LEAKY_RELU: return z > 0.0f ? z : alpha * z;
     case NMZ_ACT_GELU: return (float)(z * gelu_cdf(z));
+    case NMZ_ACT_GELU_TANH: return (float)gelu_tanh_f(z);
     case NMZ_ACT_SOFTMAX:
     case NMZ_ACT_COUNT: break;
     }
@@ -74,6 +85,7 @@ float nmz_act_derivative(nmz_act a, float z, float alpha) {
     case NMZ_ACT_RELU: return z > 0.0f ? 1.0f : 0.0f;
     case NMZ_ACT_LEAKY_RELU: return z > 0.0f ? 1.0f : alpha;
     case NMZ_ACT_GELU: return (float)(gelu_cdf(z) + z * 0.39894228040143267794 * exp(-0.5 * (double)z * z));
+    case NMZ_ACT_GELU_TANH: return (float)gelu_tanh_d(z);
     case NMZ_ACT_SOFTMAX:
     case NMZ_ACT_COUNT: break;
     }

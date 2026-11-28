@@ -1032,6 +1032,7 @@ nmz_layer *nmz__block_sub(const nmz_layer *l, int i) {
 
 typedef struct tied_layer {
     int V, D;
+    int no_bias; /* GPT-2's LM head: z = x·Eᵀ, no b (and no parameter) */
     nmz_tensor b, db;
     nmz_tensor *E, *dE; /* the embedding's W and its gradient (not owned) */
     int emb_index;
@@ -1089,7 +1090,7 @@ static nmz_status tied_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     py = nmz__w(be, y);
     if (!px || !pE || !pb || !py) return nmz__op_failed();
     if ((s = be->gemm(be, NMZ_MM_TRANS_B, rows, t->V, t->D, px, t->D, pE, t->D, py, t->V)) != NMZ_OK ||
-        (s = be->add_bias(be, (size_t)rows, t->V, py, pb)) != NMZ_OK)
+        (!t->no_bias && (s = be->add_bias(be, (size_t)rows, t->V, py, pb)) != NMZ_OK))
         return s;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_scalar sc[1] = {{"embedding_layer", t->emb_index}};
@@ -1119,7 +1120,7 @@ static nmz_status tied_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     /* ∂L/∂E += ∂L/∂zᵀ·x: ADDED to what the embedding itself contributes */
     if ((s = be->gemm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, t->V, t->D, rows, pdy, t->V, px, t->D, pdE, t->D)) !=
             NMZ_OK ||
-        (s = be->colsum_add(be, (size_t)rows, t->V, pdy, pdb)) != NMZ_OK)
+        (!t->no_bias && (s = be->colsum_add(be, (size_t)rows, t->V, pdy, pdb)) != NMZ_OK))
         return s;
     if (dx && (s = be->gemm(be, 0, rows, t->D, t->V, pdy, t->V, pE, t->D, pdx, t->D)) != NMZ_OK) return s;
     if (NMZ_TRACING(ctx)) {
@@ -1129,30 +1130,34 @@ static nmz_status tied_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     return NMZ_OK;
 }
 
-static int tied_param_count(const nmz_layer *l) {
-    (void)l;
-    return 1;
-}
+static int tied_param_count(const nmz_layer *l) { return ((const tied_layer *)l->self)->no_bias ? 0 : 1; }
 
 static nmz_param tied_param(nmz_layer *l, int i) {
     tied_layer *t = l->self;
     nmz_param none = {NULL, NULL, NULL};
-    return i == 0 ? mkparam("b", &t->b, &t->db) : none;
+    return i == 0 && !t->no_bias ? mkparam("b", &t->b, &t->db) : none;
 }
 
-static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) { return nmz_write_u32(w, (uint32_t)((const tied_layer *)l->self)->V); }
+/* the vocabulary size; its top bit says "no bias" (files of models with a
+ * bias are unchanged, decision 176) */
+static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) {
+    const tied_layer *t = l->self;
+    return nmz_write_u32(w, (uint32_t)t->V | (t->no_bias ? 0x80000000u : 0u));
+}
 
 static nmz_status tied_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t V = 0;
+    uint32_t V = 0, nb;
     if (nmz_read_u32(r, &V) != NMZ_OK) return r->err;
+    nb = V >> 31;
+    V &= 0x7FFFFFFFu;
     if (V == 0 || V > NMZ_MAX_VOCAB) return nmz__fail(NMZ_ERR_FORMAT, "corrupt tied_output config");
-    *out = nmz_layer_tied_output((int)V);
+    *out = nb ? nmz_layer_tied_output_nobias((int)V) : nmz_layer_tied_output((int)V);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
 static void tied_describe(const nmz_layer *l, char *buf, size_t n) {
     const tied_layer *t = l->self;
-    snprintf(buf, n, "tied output %d->%d (z = x*E^T + b, E = the embedding)", t->D, t->V);
+    snprintf(buf, n, "tied output %d->%d (z = x*E^T%s, E = the embedding)", t->D, t->V, t->no_bias ? ", no bias" : " + b");
 }
 
 static void tied_destroy(nmz_layer *l) {
@@ -1183,6 +1188,12 @@ nmz_layer *nmz_layer_tied_output(int vocab) {
     t->emb_index = -1;
     l = nmz_layer_alloc(&nmz__tied_output_ops, t);
     if (!l) free(t);
+    return l;
+}
+
+nmz_layer *nmz_layer_tied_output_nobias(int vocab) {
+    nmz_layer *l = nmz_layer_tied_output(vocab);
+    if (l) ((tied_layer *)l->self)->no_bias = 1;
     return l;
 }
 

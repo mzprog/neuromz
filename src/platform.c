@@ -8,7 +8,12 @@
  *   - with the CUDA backend, loading a CUDA library at run time (cuBLAS:
  *     LoadLibrary on Windows, dlopen elsewhere), so that a CUDA build
  *     starts on a machine without the library.
+ *   - seeking in files larger than 2 GiB (_fseeki64 / fseeko).
  * Everything else in the library is plain C11. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* fseeko, ftello under strict C11 */
+#define _FILE_OFFSET_BITS 64    /* 64-bit offsets on 32-bit systems too */
+#endif
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -85,6 +90,24 @@ int nmz__rename(const char *from, const char *to) {
     return r;
 #else
     return rename(from, to);
+#endif
+}
+
+/* ------------------------------------------------------ large file offsets */
+
+int nmz__fseek64(FILE *f, int64_t off, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(f, off, whence);
+#else
+    return fseeko(f, (off_t)off, whence);
+#endif
+}
+
+int64_t nmz__ftell64(FILE *f) {
+#if defined(_WIN32)
+    return _ftelli64(f);
+#else
+    return (int64_t)ftello(f);
 #endif
 }
 

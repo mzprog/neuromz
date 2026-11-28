@@ -184,6 +184,8 @@ typedef enum nmz_act {
     NMZ_ACT_LEAKY_RELU,
     NMZ_ACT_SOFTMAX,
     NMZ_ACT_GELU, /* x·Φ(x), Φ = standard normal CDF (exact, with erf) */
+    NMZ_ACT_GELU_TANH, /* GPT-2's approximation of it ("gelu_new"):
+                          ½x(1 + tanh(√(2/π)(x + 0.044715x³)))            */
     NMZ_ACT_COUNT
 } nmz_act;
 
@@ -294,7 +296,7 @@ nmz_layer *nmz_layer_layernorm(void);
  * head_dim 0 = D/heads. With carry on (generation) the keys and values of
  * earlier forward passes are kept (the KV cache, the layer's state). */
 nmz_layer *nmz_layer_attention(int heads, int head_dim);
-/* Position-wise feed-forward: y = act(x·W1 + b1)·W2 + b2, act gelu or relu. */
+/* Position-wise feed-forward: y = act(x·W1 + b1)·W2 + b2, act gelu, gelu_tanh or relu. */
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act);
 /* Pre-LayerNorm Transformer block (one composite layer):
  *   h = x + dropout(attention(LN1(x)))     y = h + dropout(ffn(LN2(h)))
@@ -305,6 +307,8 @@ nmz_layer *nmz_layer_block(int heads, int head_dim, int ff_hidden, nmz_act act, 
  * embedding is found when the net is built (the nearest embedding layer
  * before this one); `vocab` must match it. */
 nmz_layer *nmz_layer_tied_output(int vocab);
+/* The same without the bias (z = x·Eᵀ): GPT-2's LM head (`vocab:tied:nobias`). */
+nmz_layer *nmz_layer_tied_output_nobias(int vocab);
 /* 1 for attention layers and blocks (they hold a KV cache when carrying). */
 int nmz_layer_has_attention(const nmz_layer *l);
 /* Free a layer that was NOT added to a net. */
@@ -327,6 +331,23 @@ int nmz_layer_init_used(const nmz_layer *l);
 /* Output size per sample (product of the per-sample output shape). */
 int nmz_layer_output_size(const nmz_layer *l);
 int nmz_layer_input_size(const nmz_layer *l);
+
+/* ------------------------------------------------------------- safetensors */
+
+/* Hugging Face's .safetensors files (DESIGN decision 175): a JSON header of
+ * names, dtypes, shapes and offsets, then the raw little-endian tensors.
+ * Tensors are read one at a time; F32, F16 and BF16 become float32. */
+typedef struct nmz_safetensors nmz_safetensors;
+#define NMZ_HAVE_SAFETENSORS 1
+nmz_status nmz_safetensors_open(nmz_safetensors **out, const char *path);
+void nmz_safetensors_close(nmz_safetensors *st);
+int nmz_safetensors_count(const nmz_safetensors *st);
+const char *nmz_safetensors_name(const nmz_safetensors *st, int i);
+int nmz_safetensors_find(const nmz_safetensors *st, const char *name); /* index, -1 if absent */
+/* rank, shape (up to 8 dimensions) and dtype ("F32", "F16", "BF16", …) of tensor i */
+nmz_status nmz_safetensors_info(const nmz_safetensors *st, int i, int *rank, int64_t shape[8], const char **dtype);
+/* tensor i as float32 into out[0..count) (count must be its number of values) */
+nmz_status nmz_safetensors_read_f32(const nmz_safetensors *st, int i, float *out, size_t count);
 
 /* --------------------------------------------------------------- the net */
 
@@ -955,6 +976,13 @@ typedef struct nmz_model_env {
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **out);
 /* One explanation line: "  WHAT  VALUE  [TAG]  WHY" in the columns `new` uses. */
 void nmz_model_format(char *buf, size_t n, const char *what, const char *value, const char *tag, const char *why);
+/* A Hugging Face GPT-2 directory (config.json, model.safetensors, vocab.json,
+ * merges.txt, e.g. openai-community/gpt2) as a NeuroMZ net with the same
+ * arithmetic (DESIGN decision 176): embedding, learned positions, pre-LN
+ * blocks with gelu_tanh, a final LayerNorm, the tied LM head without bias,
+ * GPT-2's tokenizer. `print` (may be NULL) receives a few progress lines. */
+nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, void *user);
+#define NMZ_HAVE_GPT2_IMPORT 1
 /* The presets of nmz_model_new (--preset NAME). */
 int nmz_preset_count(void);
 const char *nmz_preset_name(int i);

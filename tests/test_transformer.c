@@ -7,6 +7,7 @@
 #include "test.h"
 #include "neuromz_layer.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -214,7 +215,8 @@ static void test_attention_by_hand(void) {
 
 /* ---------------------------------------------------------- gradchecks */
 
-typedef enum { L_LN, L_POS_LEARNED, L_POS_SIN, L_ATTN, L_ATTN_HD, L_FFN_GELU, L_FFN_RELU, L_BLOCK, L_BLOCK_DROP } lkind;
+typedef enum { L_LN, L_POS_LEARNED, L_POS_SIN, L_ATTN, L_ATTN_HD, L_FFN_GELU, L_FFN_RELU, L_BLOCK, L_BLOCK_DROP, L_FFN_GELU_TANH,
+               L_BLOCK_GELU_TANH } lkind;
 
 static nmz_layer *make_layer(lkind k) {
     switch (k) {
@@ -227,6 +229,8 @@ static nmz_layer *make_layer(lkind k) {
     case L_FFN_RELU: return nmz_layer_ffn(10, NMZ_ACT_RELU);
     case L_BLOCK: return nmz_layer_block(2, 0, 12, NMZ_ACT_GELU, 0.0f);
     case L_BLOCK_DROP: return nmz_layer_block(2, 3, 12, NMZ_ACT_GELU, 0.25f);
+    case L_FFN_GELU_TANH: return nmz_layer_ffn(10, NMZ_ACT_GELU_TANH);
+    case L_BLOCK_GELU_TANH: return nmz_layer_block(2, 0, 12, NMZ_ACT_GELU_TANH, 0.0f);
     }
     return NULL;
 }
@@ -270,10 +274,30 @@ static void test_gradcheck_blocks(void) {
     block_case("block (pre-LN, residuals)", L_BLOCK, 0, 8);
     block_case("block, dropout 0.25, evaluation mode", L_BLOCK_DROP, 0, 9);
     block_case("block, dropout 0.25, training mode", L_BLOCK_DROP, 1, 10);
+    block_case("ffn gelu_tanh (GPT-2's)", L_FFN_GELU_TANH, 0, 11);
+    block_case("block with gelu_tanh", L_BLOCK_GELU_TANH, 0, 12);
+}
+
+/* GPT-2's activation: the formula, its derivative, and how close it is to the exact GELU */
+static void test_gelu_tanh(void) {
+    static const float zs[] = {-6.0f, -3.0f, -1.0f, -0.25f, 0.0f, 0.5f, 1.0f, 2.0f, 5.0f};
+    size_t i;
+    for (i = 0; i < sizeof zs / sizeof zs[0]; i++) {
+        double z = zs[i], u = 0.7978845608028654 * (z + 0.044715 * z * z * z), want = 0.5 * z * (1.0 + tanh(u));
+        double h = 1e-3, num = (nmz_act_apply(NMZ_ACT_GELU_TANH, (float)(z + h), 0) - nmz_act_apply(NMZ_ACT_GELU_TANH, (float)(z - h), 0)) / (2 * h);
+        CHECK(fabs(nmz_act_apply(NMZ_ACT_GELU_TANH, (float)z, 0) - want) < 1e-6);
+        CHECK(fabs(nmz_act_derivative(NMZ_ACT_GELU_TANH, (float)z, 0) - num) < 2e-3);
+        CHECK(fabs(nmz_act_apply(NMZ_ACT_GELU_TANH, (float)z, 0) - nmz_act_apply(NMZ_ACT_GELU, (float)z, 0)) < 1e-3);
+    }
+    {
+        nmz_act a = NMZ_ACT_LINEAR;
+        CHECK_OK(nmz_act_parse("gelu_tanh", &a));
+        CHECK(a == NMZ_ACT_GELU_TANH && !strcmp(nmz_act_name(NMZ_ACT_GELU_TANH), "gelu_tanh"));
+    }
 }
 
 /* embed → posenc → block → block → layernorm → output (tied or dense) → softmax */
-static nmz_net *gpt_net(int V, int D, int ctx, int tied, nmz_posenc pk, int heads, uint64_t seed) {
+static nmz_net *gpt_net(int V, int D, int ctx, int tied, nmz_posenc pk, int heads, uint64_t seed) { /* tied 2: no bias */
     nmz_net *net = NULL;
     int in = NMZ_ANY_LENGTH;
     if (nmz_net_create(&net, 1, &in, seed) != NMZ_OK) return NULL;
@@ -282,7 +306,9 @@ static nmz_net *gpt_net(int V, int D, int ctx, int tied, nmz_posenc pk, int head
     nmz_net_add(net, nmz_layer_block(heads, 0, 2 * D, NMZ_ACT_GELU, 0.0f));
     nmz_net_add(net, nmz_layer_block(heads, 0, 2 * D, NMZ_ACT_RELU, 0.0f));
     nmz_net_add(net, nmz_layer_layernorm());
-    if (tied)
+    if (tied == 2)
+        nmz_net_add(net, nmz_layer_tied_output_nobias(V));
+    else if (tied)
         nmz_net_add(net, nmz_layer_tied_output(V));
     else
         nmz_net_add(net, nmz_layer_dense(V, NMZ_INIT_AUTO));
@@ -321,6 +347,37 @@ static void test_gradcheck_gpt(void) {
     gpt_case("2 blocks, learned pos, tied output, CE", 1, NMZ_POS_LEARNED, 0);
     gpt_case("2 blocks, sinusoidal, dense output, CE", 0, NMZ_POS_SINUSOIDAL, 0);
     gpt_case("2 blocks, tied, loss at the last step only", 1, NMZ_POS_LEARNED, 1);
+    gpt_case("2 blocks, tied without bias (GPT-2's head)", 2, NMZ_POS_LEARNED, 0);
+}
+
+/* the head without bias: no parameter, z = x*E^T exactly, and it survives a file */
+static void test_tied_nobias(void) {
+    nmz_net *a = gpt_net(7, 8, 16, 2, NMZ_POS_LEARNED, 2, 5), *b = NULL;
+    const char *p = test_path("tied-nobias.nmz");
+    char path[1024];
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *ya, *yb;
+    int xs[2] = {1, 4}, i;
+    if (!a) return;
+    snprintf(path, sizeof path, "%s", p);
+    CHECK(nmz_layer_param_count(nmz_net_layer(a, 5)) == 0);
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    for (i = 0; i < 4; i++) x.data[i] = (float)(i % 7);
+    CHECK_OK(nmz_net_save(a, path));
+    CHECK_OK(nmz_net_load(&b, path));
+    if (b) {
+        size_t k;
+        int same = 1;
+        CHECK(nmz_layer_param_count(nmz_net_layer(b, 5)) == 0);
+        CHECK_OK(nmz_net_forward(a, &x, &ya));
+        CHECK_OK(nmz_net_forward(b, &x, &yb));
+        for (k = 0; k < ya->size; k++) same &= ya->data[k] == yb->data[k];
+        CHECK(same);
+        nmz_net_free(b);
+    }
+    nmz_tensor_free(&x);
+    nmz_net_free(a);
+    remove(path);
 }
 
 /* the output at t (and so a loss there) never depends on x_j, j > t */
@@ -834,7 +891,8 @@ static void test_attention_trace(void) {
     nmz_net_free(net);
 }
 
-const test_case transformer_tests[] = {{"tf/matmul_blocked_equals_naive", test_matmul},
+const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
+                                       {"tf/tied_output_without_bias", test_tied_nobias},{"tf/matmul_blocked_equals_naive", test_matmul},
                                        {"tf/layernorm_by_hand", test_layernorm_by_hand},
                                        {"tf/posenc_by_hand", test_posenc_by_hand},
                                        {"tf/attention_by_hand", test_attention_by_hand},

@@ -508,6 +508,11 @@ __device__ __forceinline__ float act_f(int a, float z, float alpha) {
     case NMZ_ACT_RELU: return z > 0.0f ? z : 0.0f;
     case NMZ_ACT_LEAKY_RELU: return z > 0.0f ? z : alpha * z;
     case NMZ_ACT_GELU: return z * 0.5f * (1.0f + erff(z * 0.70710678118654752440f));
+    case NMZ_ACT_GELU_TANH: {
+        /* in double, like the CPU: the tanh of a large |u| must not lose the tail */
+        double zd = z, t = tanh(0.79788456080286535588 * (zd + 0.044715 * zd * zd * zd));
+        return (float)(0.5 * zd * (1.0 + t));
+    }
     default: return z;
     }
 }
@@ -526,6 +531,10 @@ __device__ __forceinline__ float act_d(int a, float z, float alpha) {
     case NMZ_ACT_LEAKY_RELU: return z > 0.0f ? 1.0f : alpha;
     case NMZ_ACT_GELU:
         return 0.5f * (1.0f + erff(z * 0.70710678118654752440f)) + z * 0.39894228040143267794f * expf(-0.5f * z * z);
+    case NMZ_ACT_GELU_TANH: {
+        double zd = z, t = tanh(0.79788456080286535588 * (zd + 0.044715 * zd * zd * zd));
+        return (float)(0.5 * (1.0 + t) + 0.5 * zd * (1.0 - t * t) * 0.79788456080286535588 * (1.0 + 3.0 * 0.044715 * zd * zd));
+    }
     default: return 1.0f;
     }
 }

@@ -1,11 +1,17 @@
-/* test_threads_util.c — run a function in several threads (Win32 or
- * pthreads), for the concurrency tests. The only file of the tests that
- * talks to the operating system's thread API. */
+/* test_threads_util.c — the tests' portability layer (DESIGN decision 173):
+ * run a function in several threads (Win32 or pthreads), for the
+ * concurrency tests, and make a scratch directory. The only file of the
+ * tests that talks to the operating system. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* mkdir under strict C11 */
+#endif
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <errno.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #endif
 
 #include <stdlib.h>
@@ -75,4 +81,13 @@ int test_run_threads(int n, test_thread_fn fn, void **args) {
 #endif
     free(st);
     return ok;
+}
+
+/* a directory for scratch files (1 = it exists now) */
+int test_mkdir(const char *path) {
+#if defined(_WIN32)
+    return CreateDirectoryA(path, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+    return mkdir(path, 0777) == 0 || errno == EEXIST;
+#endif
 }

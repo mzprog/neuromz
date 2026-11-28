@@ -77,11 +77,14 @@ extern const test_case backend_tests[];
 extern const test_case thread_tests[];
 extern const test_case model_tests[];
 extern const test_case bpe_tests[];
+extern const test_case gpt2_tests[];
 
 /* run fn(args[i]) for i < n, each in its own thread; wait for all (1 = ok) */
 typedef void (*test_thread_fn)(void *arg);
 int test_run_threads(int n, test_thread_fn fn, void **args);
 
+/* Create a scratch directory (test_threads_util.c); 1 = it exists now. */
+int test_mkdir(const char *path);
 /* Scratch file path inside the build directory. */
 const char *test_path(const char *name);
 /* Print an informational line (shown in the test log). */

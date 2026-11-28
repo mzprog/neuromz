@@ -17,9 +17,9 @@
  *            with dropout:RATE between them
  *   transformer (text input):
  *            pos:learned:CTX | pos:sin:CTX      position encoding, context CTX
- *            block[:heads=H][:head_dim=K][:ff=F][:gelu|relu][:dropout=R]
+ *            block[:heads=H][:head_dim=K][:ff=F][:gelu|gelu_tanh|relu][:dropout=R]
  *                                               pre-LN Transformer block
- *            attn[:heads=H][:head_dim=K]  ffn[:F][:gelu|relu]  ln
+ *            attn[:heads=H][:head_dim=K]  ffn[:F][:gelu|gelu_tanh|relu]  ln
  *                                               the block's parts on their own
  *            vocab:tied                         output = embedding matrix, transposed
  * A flatten is inserted automatically before a dense layer that follows
@@ -107,6 +107,7 @@ static const char *act_reason(nmz_act a) {
     case NMZ_ACT_LEAKY_RELU: return "like relu with a small slope for z < 0, so units cannot die";
     case NMZ_ACT_SOFTMAX: return "probabilities over classes that sum to 1";
     case NMZ_ACT_GELU: return "x*Phi(x): a smooth relu (lets small negative values through), used in Transformers";
+    case NMZ_ACT_GELU_TANH: return "GPT-2's tanh approximation of x*Phi(x) (within 0.001 of it)";
     case NMZ_ACT_COUNT: break;
     }
     return "";
@@ -462,16 +463,20 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
             return 1;
         }
         if (!eq && (sp->kind == LS_BLOCK || sp->kind == LS_FFN) && nmz_act_parse(buf, &a) == NMZ_OK &&
-            (a == NMZ_ACT_GELU || a == NMZ_ACT_RELU)) {
+            (a == NMZ_ACT_GELU || a == NMZ_ACT_GELU_TANH || a == NMZ_ACT_RELU)) {
             sp->act = a;
             sp->act_set = 1;
             return 1;
         }
-        return fail1("'%s': see `help new` (block:heads=H:head_dim=K:ff=F:gelu|relu:dropout=R, attn:heads=H, "
-                        "ffn:F:gelu|relu, pos:learned|sin:CTX, ln)", whole), 0;
+        return fail1("'%s': see `help new` (block:heads=H:head_dim=K:ff=F:gelu|gelu_tanh|relu:dropout=R, attn:heads=H, "
+                        "ffn:F:gelu|gelu_tanh|relu, pos:learned|sin:CTX, ln)", whole), 0;
     }
     if (sp->kind == LS_DENSE && sp->n == VOCAB_UNITS && !eq && !strcmp(buf, "tied")) {
         sp->tied = 1;
+        return 1;
+    }
+    if (sp->kind == LS_DENSE && sp->tied && !eq && !strcmp(buf, "nobias")) { /* GPT-2's head: z = x*E^T */
+        sp->tied = 2;
         return 1;
     }
     if (sp->kind == LS_EMBED || IS_RECURRENT(sp->kind)) {
@@ -1143,7 +1148,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             explain(env, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
         }
         switch (sp->kind) {
-        case LS_DENSE: l = sp->tied ? nmz_layer_tied_output(sp->n) : nmz_layer_dense(sp->n, sp->init); break;
+        case LS_DENSE:
+            l = sp->tied == 2 ? nmz_layer_tied_output_nobias(sp->n)
+                : sp->tied    ? nmz_layer_tied_output(sp->n)
+                              : nmz_layer_dense(sp->n, sp->init);
+            break;
         case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
         case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
         case LS_ATTN: l = nmz_layer_attention(sp->heads, sp->head_dim); break;
