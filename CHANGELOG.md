@@ -33,6 +33,10 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   same order — bit-identical, now 4.3× faster on cifar10-vgg with six
   threads. **CUDA**: 32-bit index arithmetic in the convolution helpers
   (cifar10-vgg 32.9 → 30.2 s per epoch, same results).
+- **Generation on the CPU 3–5× faster** (decision 179): a product of a
+  few rows is shared among threads by columns and reads a transposed B in
+  place instead of copying it (GPT-2: 5.2 → 15.0 tokens/s on one thread,
+  24.2 on six; the same text).
 - `new` says tokens, not characters, for BPE models.
 - Results of existing models are unchanged, bit for bit.
 

@@ -1993,6 +1993,22 @@ not have. Each is plain C11 on the existing layers.
     cuDNN's Winograd and implicit-GEMM kernels, out of scope for a
     library that explains its arithmetic.
 
+179. **A product of a few rows is shared by columns and reads Bᵀ in
+    place.** Generation computes one position at a time, so its products
+    have one row. `nmz_matmul` copied Bᵀ first whenever B was transposed —
+    for the tied output layer of GPT-2 a 154 MB copy of the 50257 × 768
+    embedding for every token — and OpenMP shared only row blocks, so one
+    row ran on one thread: GPT-2 generated 5.2 tokens/s on the CPU with one
+    thread and 5.1 with six (PyTorch: 24.4). For M ≤ 8 the product is now
+    shared by column blocks, and with `NMZ_MM_TRANS_B` B is read where it
+    is, eight columns at a time, each its own running float sum over
+    increasing k — the operations of the blocked path in the same order,
+    so the results (and the KV cache's equality with a full recomputation,
+    decision 98) are bit for bit the same; `tf/matmul` covers 1–9 rows.
+    GPT-2 now generates 15.0 tokens/s on one thread and 24.2 on six, the
+    same text. On the GPU nothing changed (cuBLAS): 83 tokens/s, against
+    66 for transformers' `generate`.
+
 ### Versions, branches, pins and platforms
 
 The owner's decisions of 2026-11-28, in the same words in the DESIGN.md of
