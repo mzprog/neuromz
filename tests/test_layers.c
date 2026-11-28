@@ -2,6 +2,7 @@
  * stride/padding/kernel combinations, hand-computed values, modes, errors. */
 #include "test.h"
 #include "neuromz_layer.h"
+#include "internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -399,8 +400,145 @@ static void test_conv_algos_agree(void) {
     nmz_net_free(b);
 }
 
+/* ---------------------------------------------- the CPU kernels with threads
+ * With OpenMP the im2col kernels share one sample's work among threads
+ * (DESIGN decision 178); every number must still come out of the loops of
+ * one thread bit for bit. The reference below is the single-threaded code
+ * as it was before (one sample at a time, the same sum orders). */
+
+static void ref_im2col(const nmz_conv_shape *c, const float *xs, float *col) {
+    int ch, ky, kx, oy, ox;
+    size_t P = (size_t)c->OH * c->OW, k = 0;
+    for (ch = 0; ch < c->C; ch++)
+        for (ky = 0; ky < c->kh; ky++)
+            for (kx = 0; kx < c->kw; kx++, k++) {
+                float *row = col + k * P;
+                const float *xc = xs + (size_t)ch * c->H * c->W;
+                for (oy = 0; oy < c->OH; oy++) {
+                    int iy = oy * c->stride + ky - c->pad;
+                    for (ox = 0; ox < c->OW; ox++) {
+                        int ix = ox * c->stride + kx - c->pad;
+                        row[oy * c->OW + ox] = (iy < 0 || iy >= c->H || ix < 0 || ix >= c->W) ? 0.0f : xc[iy * c->W + ix];
+                    }
+                }
+            }
+}
+
+static void ref_conv(const nmz_conv_shape *c, const float *x, const float *Wt, const float *bias, const float *dy,
+                     float *y, float *dW, float *db, float *dx) {
+    const size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW, in_sample = (size_t)c->C * c->H * c->W;
+    float *col = malloc(K * P * sizeof *col), *dcol = malloc(K * P * sizeof *dcol);
+    double *acc = calloc((size_t)c->F * K, sizeof *acc);
+    size_t k, p, i;
+    int bi, f, j;
+    if (!col || !dcol || !acc) {
+        free(col), free(dcol), free(acc);
+        return;
+    }
+    for (bi = 0; bi < c->B; bi++) { /* forward */
+        ref_im2col(c, x + bi * in_sample, col);
+        for (f = 0; f < c->F; f++) {
+            const float *wf = Wt + (size_t)f * K;
+            float *yf = y + ((size_t)bi * c->F + (size_t)f) * P;
+            for (p = 0; p < P; p++) yf[p] = bias[f];
+            for (k = 0; k < K; k++)
+                for (p = 0; p < P; p++) yf[p] += wf[k] * col[k * P + p];
+        }
+    }
+    memset(dx, 0, (size_t)c->B * in_sample * sizeof *dx);
+    for (bi = 0; bi < c->B; bi++) { /* backward */
+        const float *gs = dy + (size_t)bi * c->F * P;
+        ref_im2col(c, x + bi * in_sample, col);
+        memset(dcol, 0, K * P * sizeof *dcol);
+        for (f = 0; f < c->F; f++) {
+            const float *gf = gs + (size_t)f * P, *wf = Wt + (size_t)f * K;
+            double bsum = 0.0;
+            for (p = 0; p < P; p++) bsum += gf[p];
+            db[f] += (float)bsum;
+            for (k = 0; k < K; k++) {
+                const float *ck = col + k * P;
+                float part[8] = {0, 0, 0, 0, 0, 0, 0, 0}, sum;
+                for (p = 0; p + 8 <= P; p += 8)
+                    for (j = 0; j < 8; j++) part[j] += gf[p + (size_t)j] * ck[p + (size_t)j];
+                sum = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+                for (; p < P; p++) sum += gf[p] * ck[p];
+                acc[(size_t)f * K + k] += sum;
+                for (p = 0; p < P; p++) dcol[k * P + p] += wf[k] * gf[p];
+            }
+        }
+        { /* col2im */
+            int ch, ky, kx, oy, ox;
+            float *dxs = dx + bi * in_sample;
+            k = 0;
+            for (ch = 0; ch < c->C; ch++)
+                for (ky = 0; ky < c->kh; ky++)
+                    for (kx = 0; kx < c->kw; kx++, k++)
+                        for (oy = 0; oy < c->OH; oy++) {
+                            int iy = oy * c->stride + ky - c->pad;
+                            if (iy < 0 || iy >= c->H) continue;
+                            for (ox = 0; ox < c->OW; ox++) {
+                                int ix = ox * c->stride + kx - c->pad;
+                                if (ix >= 0 && ix < c->W)
+                                    dxs[(size_t)ch * c->H * c->W + (size_t)iy * c->W + ix] += dcol[k * P + (size_t)oy * c->OW + ox];
+                            }
+                        }
+        }
+    }
+    for (i = 0; i < (size_t)c->F * K; i++) dW[i] += (float)acc[i];
+    free(col), free(dcol), free(acc);
+}
+
+static void test_conv_cpu_threads(void) {
+    /* big enough for the threads (F·K·P above the kernel's threshold), odd sizes, both paddings */
+    static const int shapes[3][8] = {/* B, C, H, W, F, k, stride, pad */ {3, 5, 12, 11, 7, 3, 1, 1},
+                                     {2, 9, 15, 15, 13, 3, 2, 0},
+                                     {4, 3, 20, 18, 16, 5, 1, 2}};
+    int si, same = 0;
+    nmz_rng r;
+    nmz_rng_seed(&r, 178, 1);
+    for (si = 0; si < 3; si++) {
+        nmz_conv_shape c;
+        size_t nx, ny, nw, K, P, e;
+        float *x, *W, *b, *dy, *y1, *y2, *dW1, *dW2, *db1, *db2, *dx1, *dx2, *col, *dcol;
+        double *acc;
+        c.B = shapes[si][0], c.C = shapes[si][1], c.H = shapes[si][2], c.W = shapes[si][3], c.F = shapes[si][4];
+        c.kh = c.kw = shapes[si][5], c.stride = shapes[si][6], c.pad = shapes[si][7];
+        c.OH = (c.H + 2 * c.pad - c.kh) / c.stride + 1;
+        c.OW = (c.W + 2 * c.pad - c.kw) / c.stride + 1;
+        K = (size_t)c.C * c.kh * c.kw;
+        P = (size_t)c.OH * c.OW;
+        nx = (size_t)c.B * c.C * c.H * c.W, ny = (size_t)c.B * c.F * P, nw = (size_t)c.F * K;
+        x = malloc(nx * sizeof *x), dx1 = malloc(nx * sizeof *x), dx2 = malloc(nx * sizeof *x);
+        dy = malloc(ny * sizeof *x), y1 = malloc(ny * sizeof *x), y2 = malloc(ny * sizeof *x);
+        W = malloc(nw * sizeof *x), dW1 = calloc(nw, sizeof *x), dW2 = calloc(nw, sizeof *x);
+        b = malloc((size_t)c.F * sizeof *x), db1 = calloc((size_t)c.F, sizeof *x), db2 = calloc((size_t)c.F, sizeof *x);
+        col = malloc(K * P * sizeof *x), dcol = malloc(K * P * sizeof *x), acc = malloc(nw * sizeof *acc);
+        if (!x || !dx1 || !dx2 || !dy || !y1 || !y2 || !W || !dW1 || !dW2 || !b || !db1 || !db2 || !col || !dcol || !acc) {
+            CHECK(0);
+            return;
+        }
+        for (e = 0; e < nx; e++) x[e] = (float)(2 * nmz_rng_uniform(&r) - 1);
+        for (e = 0; e < ny; e++) dy[e] = (float)(2 * nmz_rng_uniform(&r) - 1);
+        for (e = 0; e < nw; e++) W[e] = (float)(nmz_rng_uniform(&r) - 0.5);
+        for (e = 0; e < (size_t)c.F; e++) b[e] = (float)(nmz_rng_uniform(&r) - 0.5);
+        ref_conv(&c, x, W, b, dy, y1, dW1, db1, dx1);
+        CHECK_OK(nmz__cpu_conv_forward(NULL, &c, 0, x, W, b, y2, col));
+        CHECK_OK(nmz__cpu_conv_backward(NULL, &c, 0, x, W, dy, dW2, db2, dx2, acc, col, dcol));
+        CHECK_MSG(memcmp(y1, y2, ny * sizeof *y1) == 0, "shape %d: forward differs from the one-thread loops", si);
+        CHECK_MSG(memcmp(dW1, dW2, nw * sizeof *dW1) == 0, "shape %d: dW differs", si);
+        CHECK_MSG(memcmp(db1, db2, (size_t)c.F * sizeof *db1) == 0, "shape %d: db differs", si);
+        CHECK_MSG(memcmp(dx1, dx2, nx * sizeof *dx1) == 0, "shape %d: dx differs", si);
+        same += !memcmp(y1, y2, ny * sizeof *y1) && !memcmp(dW1, dW2, nw * sizeof *dW1) &&
+                !memcmp(db1, db2, (size_t)c.F * sizeof *db1) && !memcmp(dx1, dx2, nx * sizeof *dx1);
+        free(x), free(dx1), free(dx2), free(dy), free(y1), free(y2), free(W), free(dW1), free(dW2);
+        free(b), free(db1), free(db2), free(col), free(dcol), free(acc);
+    }
+    test_note("%d/3 shapes: forward, dW, db, dx bit-identical to the one-thread loops; %d thread(s)", same, nmz_threads());
+}
+
 const test_case layer_tests[] = {
     {"layers/conv_im2col_equals_naive", test_conv_algos_agree},
+    {"layers/conv_cpu_threads_bit_identical", test_conv_cpu_threads},
     {"layers/gradcheck_skips_kinks", test_gradcheck_kink},
     {"layers/gradcheck_conv2d", test_gradcheck_conv},
     {"layers/gradcheck_pool_flatten_cnn", test_gradcheck_pool_flatten},

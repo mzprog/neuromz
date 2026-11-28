@@ -119,32 +119,47 @@ static void emit(const nmz_ctx *ctx, conv_layer *c, nmz_trace_phase ph, int n, c
  * backend without them gets the generic path further down: one im2col for
  * the whole batch and one matrix product per pass. */
 
+/* With OpenMP (DESIGN decision 178) the work of one sample is shared among
+ * threads, never the sum behind one number: every element is still computed
+ * by one thread, in the order of the loops of one thread. `big` decides
+ * whether a loop is worth the threads (as in matmul.c). */
+#define CONV_PAR_MIN 4e4
+
 static void im2col(const nmz_conv_shape *c, const float *xs, float *col) {
-    int ch, ky, kx, oy, ox;
-    size_t P = (size_t)c->OH * c->OW, k = 0;
-    for (ch = 0; ch < c->C; ch++)
-        for (ky = 0; ky < c->kh; ky++)
-            for (kx = 0; kx < c->kw; kx++, k++) {
-                float *row = col + k * P;
-                const float *xc = xs + (size_t)ch * c->H * c->W;
-                for (oy = 0; oy < c->OH; oy++) {
-                    int iy = oy * c->stride + ky - c->pad;
-                    for (ox = 0; ox < c->OW; ox++) {
-                        int ix = ox * c->stride + kx - c->pad;
-                        row[oy * c->OW + ox] = (iy < 0 || iy >= c->H || ix < 0 || ix >= c->W) ? 0.0f : xc[iy * c->W + ix];
-                    }
-                }
+    const int K = c->C * c->kh * c->kw;
+    const size_t P = (size_t)c->OH * c->OW;
+    int k;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if ((double)K * P > CONV_PAR_MIN)
+#endif
+    for (k = 0; k < K; k++) { /* row k = (channel, ky, kx) */
+        const int ch = k / (c->kh * c->kw), ky = (k / c->kw) % c->kh, kx = k % c->kw;
+        float *row = col + (size_t)k * P;
+        const float *xc = xs + (size_t)ch * c->H * c->W;
+        int oy, ox;
+        for (oy = 0; oy < c->OH; oy++) {
+            int iy = oy * c->stride + ky - c->pad;
+            for (ox = 0; ox < c->OW; ox++) {
+                int ix = ox * c->stride + kx - c->pad;
+                row[oy * c->OW + ox] = (iy < 0 || iy >= c->H || ix < 0 || ix >= c->W) ? 0.0f : xc[iy * c->W + ix];
             }
+        }
+    }
 }
 
 static void col2im_add(const nmz_conv_shape *c, const float *dcol, float *dxs) {
-    int ch, ky, kx, oy, ox;
-    size_t P = (size_t)c->OH * c->OW, k = 0;
-    for (ch = 0; ch < c->C; ch++)
+    const size_t P = (size_t)c->OH * c->OW;
+    int ch;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c->C > 1 && (double)c->C * c->kh * c->kw * P > CONV_PAR_MIN)
+#endif
+    for (ch = 0; ch < c->C; ch++) { /* a channel's pixels get only its own rows of dcol */
+        size_t k = (size_t)ch * c->kh * c->kw;
+        float *dxc = dxs + (size_t)ch * c->H * c->W;
+        int ky, kx, oy, ox;
         for (ky = 0; ky < c->kh; ky++)
             for (kx = 0; kx < c->kw; kx++, k++) {
                 const float *row = dcol + k * P;
-                float *dxc = dxs + (size_t)ch * c->H * c->W;
                 for (oy = 0; oy < c->OH; oy++) {
                     int iy = oy * c->stride + ky - c->pad;
                     if (iy < 0 || iy >= c->H) continue;
@@ -154,18 +169,23 @@ static void col2im_add(const nmz_conv_shape *c, const float *dcol, float *dxs) {
                     }
                 }
             }
+    }
 }
 
 static void forward_im2col(const nmz_conv_shape *c, const float *x, const float *Wt, const float *bias, float *y,
                            float *col) {
     int B = c->B, bi, f;
-    size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW, k, p;
-    size_t in_sample = (size_t)c->C * c->H * c->W;
+    const size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW;
+    const size_t in_sample = (size_t)c->C * c->H * c->W;
     for (bi = 0; bi < B; bi++) {
         im2col(c, x + bi * in_sample, col);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#endif
         for (f = 0; f < c->F; f++) {
             const float *wf = Wt + (size_t)f * K;
             float *yf = y + ((size_t)bi * c->F + (size_t)f) * P;
+            size_t k, p;
             for (p = 0; p < P; p++) yf[p] = bias[f];
             for (k = 0; k < K; k++) {
                 const float w = wf[k], *ck = col + k * P;
@@ -177,16 +197,20 @@ static void forward_im2col(const nmz_conv_shape *c, const float *x, const float 
 
 static void backward_im2col(const nmz_conv_shape *c, const float *x, const float *Wt, const float *dy, float *db,
                             float *dx, double *acc, float *col, float *dcol) {
-    int B = c->B, bi, f;
-    size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW, k, p;
-    size_t in_sample = (size_t)c->C * c->H * c->W;
+    int B = c->B, bi, f, kk;
+    const size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW;
+    const size_t in_sample = (size_t)c->C * c->H * c->W;
     for (bi = 0; bi < B; bi++) {
         const float *gs = dy + (size_t)bi * c->F * P;
         im2col(c, x + bi * in_sample, col);
-        if (dx) memset(dcol, 0, K * P * sizeof *dcol);
+        /* db and dW: filter f belongs to one thread */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#endif
         for (f = 0; f < c->F; f++) {
-            const float *gf = gs + (size_t)f * P, *wf = Wt + (size_t)f * K;
+            const float *gf = gs + (size_t)f * P;
             double bsum = 0.0;
+            size_t k, p;
             for (p = 0; p < P; p++) bsum += gf[p];
             db[f] += (float)bsum;
             for (k = 0; k < K; k++) {
@@ -200,13 +224,24 @@ static void backward_im2col(const nmz_conv_shape *c, const float *x, const float
                 s = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
                 for (; p < P; p++) s += gf[p] * ck[p];
                 acc[(size_t)f * K + k] += s; /* per-sample sums are short; the batch total is double */
-                if (dx) {
-                    float w = wf[k], *dk = dcol + k * P;
-                    for (p = 0; p < P; p++) dk[p] += w * gf[p];
-                }
             }
         }
-        if (dx) col2im_add(c, dcol, dx + bi * in_sample);
+        if (!dx) continue;
+        /* dcol = Wᵀ·dz: row k belongs to one thread, each element sums the filters in order from 0 */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if ((double)c->F * K * P > CONV_PAR_MIN)
+#endif
+        for (kk = 0; kk < (int)K; kk++) {
+            float *dk = dcol + (size_t)kk * P;
+            size_t p;
+            int g;
+            for (p = 0; p < P; p++) dk[p] = 0.0f;
+            for (g = 0; g < c->F; g++) {
+                const float w = Wt[(size_t)g * K + (size_t)kk], *gf = gs + (size_t)g * P;
+                for (p = 0; p < P; p++) dk[p] += w * gf[p];
+            }
+        }
+        col2im_add(c, dcol, dx + bi * in_sample);
     }
 }
 
