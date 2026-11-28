@@ -358,6 +358,10 @@ static unsigned warps_blocks(size_t warps) { /* 8 warps per block */
     return (unsigned)(b < 1 ? 1 : b > 65535 ? 65535 : b);
 }
 #define GRID_STRIDE(i, n) for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += (size_t)gridDim.x * blockDim.x)
+/* the same with an index type I: unsigned when every index of the kernel fits in 31 bits (see FITS32), so
+ * that the divisions decomposing it are 32-bit — 64-bit division is emulated, many times slower */
+#define GRID_STRIDE_T(I, i, n) for (I i = (I)blockIdx.x * blockDim.x + threadIdx.x; i < (I)(n); i += (I)gridDim.x * blockDim.x)
+#define FITS32(n) ((size_t)(n) < ((size_t)1 << 31))
 #define WARP_ID() (((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5)
 #define WARP_STRIDE() (((size_t)gridDim.x * blockDim.x) >> 5)
 #define NEED(p) \
@@ -445,13 +449,13 @@ __global__ void k_mul(size_t n, const float *a, const float *b, float *o) {
 __global__ void k_add_bias(size_t n, int cols, float *y, const float *b) {
     GRID_STRIDE(i, n) y[i] += b[i % (size_t)cols];
 }
-__global__ void k_add_bias3(size_t n, int B, int C, float *y, const float *bias) {
-    GRID_STRIDE(i, n) y[i] += bias[(i / (size_t)C) % (size_t)B];
+template <typename I> __global__ void k_add_bias3(I n, int B, int C, float *y, const float *bias) {
+    GRID_STRIDE_T(I, i, n) y[i] += bias[(i / (I)C) % (I)B];
 }
-__global__ void k_transpose3(int A, int B, int C, const float *in, float *out) {
-    size_t n = (size_t)A * B * C;
-    GRID_STRIDE(i, n) { /* i = (b·A + a)·C + c in the output */
-        size_t c = i % (size_t)C, ba = i / (size_t)C, a = ba % (size_t)A, b = ba / (size_t)A;
+template <typename I> __global__ void k_transpose3(int A, int B, int C, const float *in, float *out) {
+    I n = (I)A * B * C;
+    GRID_STRIDE_T(I, i, n) { /* i = (b·A + a)·C + c in the output */
+        I c = i % (I)C, ba = i / (I)C, a = ba % (I)A, b = ba / (I)A;
         out[i] = in[(a * B + b) * C + c];
     }
 }
@@ -642,22 +646,22 @@ __global__ void k_correct(int mode, size_t rows, int cols, const float *y, const
 
 /* ---------------------------------------------------------- convolution */
 
-__global__ void k_im2col(nmz_conv_shape s, const float *x, float *col) {
-    const size_t P = (size_t)s.OH * s.OW, N = (size_t)s.B * P, K = (size_t)s.C * s.kh * s.kw;
-    GRID_STRIDE(i, K * N) {
-        size_t k = i / N, n = i % N, b = n / P, p = n % P;
-        int kx = (int)(k % s.kw), ky = (int)((k / s.kw) % s.kh), ch = (int)(k / ((size_t)s.kw * s.kh));
+template <typename I> __global__ void k_im2col(nmz_conv_shape s, const float *x, float *col) {
+    const I P = (I)s.OH * s.OW, N = (I)s.B * P, K = (I)s.C * s.kh * s.kw;
+    GRID_STRIDE_T(I, i, K * N) {
+        I k = i / N, n = i % N, b = n / P, p = n % P;
+        int kx = (int)(k % (I)s.kw), ky = (int)((k / (I)s.kw) % (I)s.kh), ch = (int)(k / ((I)s.kw * s.kh));
         int oy = (int)(p / s.OW), ox = (int)(p % s.OW);
         int iy = oy * s.stride + ky - s.pad, ix = ox * s.stride + kx - s.pad;
         col[i] = (iy < 0 || iy >= s.H || ix < 0 || ix >= s.W) ? 0.0f : x[((b * s.C + ch) * s.H + iy) * s.W + ix];
     }
 }
 /* gather: each input pixel sums the column entries that copied it */
-__global__ void k_col2im(nmz_conv_shape s, const float *col, float *dx) {
-    const size_t P = (size_t)s.OH * s.OW, N = (size_t)s.B * P, n = (size_t)s.B * s.C * s.H * s.W;
-    GRID_STRIDE(i, n) {
-        int ix = (int)(i % s.W), iy = (int)((i / s.W) % s.H), ch = (int)((i / ((size_t)s.W * s.H)) % s.C);
-        size_t b = i / ((size_t)s.W * s.H * s.C);
+template <typename I> __global__ void k_col2im(nmz_conv_shape s, const float *col, float *dx) {
+    const I P = (I)s.OH * s.OW, N = (I)s.B * P, n = (I)s.B * s.C * s.H * s.W;
+    GRID_STRIDE_T(I, i, n) {
+        int ix = (int)(i % (I)s.W), iy = (int)((i / (I)s.W) % (I)s.H), ch = (int)((i / ((I)s.W * s.H)) % (I)s.C);
+        I b = i / ((I)s.W * s.H * s.C);
         float sum = 0.0f;
         for (int ky = 0; ky < s.kh; ky++) {
             int ty = iy + s.pad - ky, oy;
@@ -669,18 +673,19 @@ __global__ void k_col2im(nmz_conv_shape s, const float *col, float *dx) {
                 if (tx < 0 || tx % s.stride) continue;
                 ox = tx / s.stride;
                 if (ox >= s.OW) continue;
-                sum += col[((size_t)(ch * s.kh + ky) * s.kw + kx) * N + b * P + (size_t)oy * s.OW + ox];
+                sum += col[((I)(ch * s.kh + ky) * s.kw + kx) * N + b * P + (I)oy * s.OW + ox];
             }
         }
         dx[i] = sum;
     }
 }
+template <typename I>
 __global__ void k_pool_fwd(int planes, int H, int W, int size, int stride, int OH, int OW, const float *x, float *y,
                            float *am) {
-    const size_t n = (size_t)planes * OH * OW;
-    GRID_STRIDE(i, n) {
-        int ox = (int)(i % OW), oy = (int)((i / OW) % OH);
-        const float *xp = x + (i / ((size_t)OW * OH)) * (size_t)H * W;
+    const I n = (I)planes * OH * OW;
+    GRID_STRIDE_T(I, i, n) {
+        int ox = (int)(i % (I)OW), oy = (int)((i / (I)OW) % (I)OH);
+        const float *xp = x + (i / ((I)OW * OH)) * (I)H * W;
         int best = (oy * stride) * W + ox * stride;
         for (int ky = 0; ky < size; ky++)
             for (int kx = 0; kx < size; kx++) {
@@ -692,13 +697,14 @@ __global__ void k_pool_fwd(int planes, int H, int W, int size, int stride, int O
     }
 }
 /* gather: an input pixel adds the gradient of every window it won */
+template <typename I>
 __global__ void k_pool_bwd(int planes, int H, int W, int size, int stride, int OH, int OW, const float *dy,
                            const float *am, float *dx) {
-    const size_t n = (size_t)planes * H * W;
-    GRID_STRIDE(i, n) {
-        int ix = (int)(i % W), iy = (int)((i / W) % H), idx = iy * W + ix;
-        size_t pl = i / ((size_t)W * H);
-        const float *gp = dy + pl * (size_t)OH * OW, *ap = am + pl * (size_t)OH * OW;
+    const I n = (I)planes * H * W;
+    GRID_STRIDE_T(I, i, n) {
+        int ix = (int)(i % (I)W), iy = (int)((i / (I)W) % (I)H), idx = iy * W + ix;
+        I pl = i / ((I)W * H);
+        const float *gp = dy + pl * (I)OH * OW, *ap = am + pl * (I)OH * OW;
         int oy0 = iy - size + 1 > 0 ? (iy - size + stride) / stride : 0, oy1 = iy / stride;
         int ox0 = ix - size + 1 > 0 ? (ix - size + stride) / stride : 0, ox1 = ix / stride;
         float sum = 0.0f;
@@ -1372,7 +1378,10 @@ static nmz_status cu_add_bias3(const nmz_backend *be, int A, int B, int C, float
     (void)be;
     if (!n) return NMZ_OK;
     NEED(y && bias);
-    k_add_bias3<<<blocks_for(n), TPB, 0, TS->stream>>>(n, B, C, y, bias);
+    if (FITS32(n))
+        k_add_bias3<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>((unsigned)n, B, C, y, bias);
+    else
+        k_add_bias3<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(n, B, C, y, bias);
     return check("add_bias3");
 }
 
@@ -1408,7 +1417,10 @@ static nmz_status cu_transpose3(const nmz_backend *be, int A, int B, int C, cons
     (void)be;
     if (!n) return NMZ_OK;
     NEED(in && out);
-    k_transpose3<<<blocks_for(n), TPB, 0, TS->stream>>>(A, B, C, in, out);
+    if (FITS32(n))
+        k_transpose3<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(A, B, C, in, out);
+    else
+        k_transpose3<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(A, B, C, in, out);
     return check("transpose");
 }
 
@@ -1497,7 +1509,10 @@ static nmz_status cu_im2col(const nmz_backend *be, const nmz_conv_shape *s, cons
     (void)be;
     if (!n) return NMZ_OK;
     NEED(x && col);
-    k_im2col<<<blocks_for(n), TPB, 0, TS->stream>>>(*s, x, col);
+    if (FITS32(n) && FITS32((size_t)s->B * s->C * s->H * s->W))
+        k_im2col<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, x, col);
+    else
+        k_im2col<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, x, col);
     return check("im2col");
 }
 
@@ -1506,7 +1521,10 @@ static nmz_status cu_col2im(const nmz_backend *be, const nmz_conv_shape *s, cons
     (void)be;
     if (!n) return NMZ_OK;
     NEED(col && dx);
-    k_col2im<<<blocks_for(n), TPB, 0, TS->stream>>>(*s, col, dx);
+    if (FITS32(n) && FITS32((size_t)s->C * s->kh * s->kw * s->B * s->OH * s->OW))
+        k_col2im<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, col, dx);
+    else
+        k_col2im<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, col, dx);
     return check("col2im");
 }
 
@@ -1516,7 +1534,10 @@ static nmz_status cu_pool_fwd(const nmz_backend *be, int planes, int H, int W, i
     (void)be;
     if (!n) return NMZ_OK;
     NEED(x && y && am);
-    k_pool_fwd<<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, x, y, am);
+    if (FITS32(n) && FITS32((size_t)planes * H * W))
+        k_pool_fwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, x, y, am);
+    else
+        k_pool_fwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, x, y, am);
     return check("max-pool");
 }
 
@@ -1526,7 +1547,10 @@ static nmz_status cu_pool_bwd(const nmz_backend *be, int planes, int H, int W, i
     (void)be;
     if (!n) return NMZ_OK;
     NEED(dy && am && dx);
-    k_pool_bwd<<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, dy, am, dx);
+    if (FITS32(n) && FITS32((size_t)planes * OH * OW))
+        k_pool_bwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, dy, am, dx);
+    else
+        k_pool_bwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, dy, am, dx);
     return check("max-pool backward");
 }
 
@@ -1796,7 +1820,10 @@ static unsigned seq_threads(int n) { return (unsigned)((n + 31) / 32 * 32); }
 /* W [H, G] → WhT [G, H] (work buffer 0) */
 static float *transposed(const float *W, int H, int G) {
     float *t = work(0, (size_t)G * H);
-    if (t) k_transpose3<<<blocks_for((size_t)G * H), TPB, 0, TS->stream>>>(H, G, 1, W, t);
+    if (t && FITS32((size_t)G * H))
+        k_transpose3<unsigned><<<blocks_for((size_t)G * H), TPB, 0, TS->stream>>>(H, G, 1, W, t);
+    else if (t)
+        k_transpose3<size_t><<<blocks_for((size_t)G * H), TPB, 0, TS->stream>>>(H, G, 1, W, t);
     return t;
 }
 
