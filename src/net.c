@@ -181,6 +181,7 @@ void nmz_net_free(nmz_net *net) {
     nmz_tensor_free(&net->norm_t);
     nmz_tensor_free(&net->tgt);
     nmz_vocab_free(net->vocab);
+    nmz_bpe_free(net->bpe);
     free(net->data_path);
     free(net->item_hash);
     free(net);
@@ -1038,6 +1039,18 @@ nmz_status nmz_net_set_vocab(nmz_net *net, const nmz_vocab *v) {
 }
 
 const nmz_vocab *nmz_net_vocab(const nmz_net *net) { return net ? net->vocab : NULL; }
+
+nmz_status nmz_net_set_tokenizer(nmz_net *net, const nmz_bpe *b) {
+    nmz_bpe *copy = NULL;
+    nmz_status s;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (b && (s = nmz_bpe_copy(&copy, b)) != NMZ_OK) return s;
+    nmz_bpe_free(net->bpe);
+    net->bpe = copy;
+    return NMZ_OK;
+}
+
+const nmz_bpe *nmz_net_tokenizer(const nmz_net *net) { return net ? net->bpe : NULL; }
 
 /* ------------------------------------------------- training data source
  * The CLI's `generate --new-only` needs to know which items the model saw.

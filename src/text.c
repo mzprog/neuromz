@@ -199,6 +199,7 @@ nmz_text_opts nmz_text_defaults(void) {
     o.items = 0;
     o.vocab = NULL;
     o.normalize = 0;
+    o.bpe = NULL;
     return o;
 }
 
@@ -286,6 +287,34 @@ nmz_status nmz_dataset_load_text(nmz_dataset **out, const char *path, const nmz_
     *out = NULL;
     if (o.seq_len < 1 || o.seq_len > 100000) return nmz__fail(NMZ_ERR_ARG, "sequence length must be 1..100000");
     if ((s = read_file(path, &bytes, &nbytes)) != NMZ_OK) return s;
+    if (o.bpe) { /* byte-level BPE: the bytes (BOM dropped, CR LF -> LF), then the tokenizer */
+        size_t k = 0, n_ids = 0;
+        i = nbytes >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF
+                ? 3
+                : 0;
+        for (; i < nbytes; i++) {
+            if (bytes[i] == '\r') {
+                if (i + 1 < nbytes && bytes[i + 1] == '\n') continue;
+                bytes[k++] = '\n';
+            } else {
+                bytes[k++] = bytes[i];
+            }
+        }
+        s = nmz_bpe_encode(o.bpe, bytes, k, 1, &ids, &n_ids);
+        free(bytes);
+        if (s != NMZ_OK) return s;
+        if (n_ids < (size_t)o.seq_len + 1) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: %zu tokens are not enough for one sequence of %d (+1)", path, n_ids, o.seq_len);
+            goto done;
+        }
+        if (!(ds = calloc(1, sizeof *ds))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        ncp = n_ids;
+        ds->n_outputs = nmz_bpe_size(o.bpe);
+        goto windows;
+    }
     /* one extra slot: items mode prepends '\n' */
     s = nmz_utf8_decode(bytes, nbytes, &cps, &ncp, &bad);
     free(bytes);
@@ -346,6 +375,8 @@ nmz_status nmz_dataset_load_text(nmz_dataset **out, const char *path, const nmz_
         memset(ds->vocab->counts, 0, (size_t)ds->vocab->size * sizeof *ds->vocab->counts);
         for (i = 0; i < ncp; i++) ds->vocab->counts[ids[i]]++;
     }
+    ds->n_outputs = ds->vocab->size;
+windows:
     n_seq = (ncp - 1) / (size_t)o.seq_len;
     if (n_seq > 100000000u) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: too many sequences", path);
@@ -353,7 +384,6 @@ nmz_status nmz_dataset_load_text(nmz_dataset **out, const char *path, const nmz_
     }
     ds->n_samples = (int)n_seq;
     ds->n_inputs = o.seq_len;
-    ds->n_outputs = ds->vocab->size;
     ds->time_steps = o.seq_len;
     ds->y_index = 1;
     ds->sample_rank = 1;

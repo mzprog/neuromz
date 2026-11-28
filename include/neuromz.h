@@ -333,6 +333,7 @@ int nmz_layer_input_size(const nmz_layer *l);
 typedef struct nmz_net nmz_net;
 typedef struct nmz_dataset nmz_dataset; /* defined below */
 typedef struct nmz_vocab nmz_vocab;     /* defined below */
+typedef struct nmz_bpe nmz_bpe;         /* byte-level BPE, below */
 
 /* Training configuration (also stored inside each model). */
 typedef struct nmz_epoch_info {
@@ -555,6 +556,8 @@ typedef struct nmz_gen_opts {
     int no_cache;       /* Transformers: 1 = recompute the whole window at
                            every step instead of using the KV cache (the
                            reference; the text is bit-identical)         */
+    const char *stop;   /* NULL, or text that ends the output when it
+                           appears in it (not included), e.g. "\nUser:"    */
 } nmz_gen_opts;
 nmz_gen_opts nmz_gen_defaults(void);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
@@ -568,6 +571,12 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
 /* Text models: the character vocabulary, saved with the model (copied). */
 nmz_status nmz_net_set_vocab(nmz_net *net, const nmz_vocab *v);
 const nmz_vocab *nmz_net_vocab(const nmz_net *net);
+/* Text models with a byte-level BPE tokenizer instead (copied; saved in the
+ * model file's "bpe" section). A net has a vocabulary or a tokenizer. With
+ * one, generation counts `length` in tokens, primes with the end-of-text
+ * special token when the prime is empty, and stop_at_end stops at it. */
+nmz_status nmz_net_set_tokenizer(nmz_net *net, const nmz_bpe *b);
+const nmz_bpe *nmz_net_tokenizer(const nmz_net *net);
 /* Where the model was trained from, saved with it (DESIGN decision 111):
  * a path (may be NULL) and, for line-per-item data such as names, the set
  * of training items as 64-bit FNV-1a hashes (items may be NULL / n = 0).
@@ -628,6 +637,42 @@ nmz_status nmz_vocab_copy(nmz_vocab **out, const nmz_vocab *v);
 int nmz_vocab_index(const nmz_vocab *v, uint32_t cp); /* -1 if absent */
 void nmz_vocab_free(nmz_vocab *v);
 
+/* Byte-level BPE (GPT-2's scheme, DESIGN decision 174): text is cut into
+ * pre-tokens with GPT-2's pattern (contractions, letters, numbers, other
+ * symbols, white space; Unicode classes), each pre-token starts as its
+ * bytes (so every text, Arabic and invalid UTF-8 included, can be encoded)
+ * and merges are applied by rank. Special tokens such as "<|endoftext|>"
+ * are matched literally when allowed. GPT-2's own files (vocab.json +
+ * merges.txt) load and save, so a tokenizer trained here works with
+ * GPT-2 tools and GPT-2's tokenizer works here. */
+
+#define NMZ_HAVE_BPE 1
+/* Learn merges from UTF-8 text until vocab_size tokens (256 bytes + merges
+ * + the special tokens, which come last); fewer when no pair occurs twice.
+ * Special tokens in the text separate it (they are never merged across). */
+nmz_status nmz_bpe_train(nmz_bpe **out, const char *text, size_t n, int vocab_size, const char *const *specials,
+                         int n_specials);
+/* The same from a UTF-8 file (read as the text loader reads it: no BOM, CR LF -> LF); *n_bytes (may be NULL)
+ * receives the bytes trained on. */
+nmz_status nmz_bpe_train_file(nmz_bpe **out, const char *path, int vocab_size, const char *const *specials, int n_specials,
+                              size_t *n_bytes);
+nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *merges_txt);
+nmz_status nmz_bpe_save_gpt2(const nmz_bpe *b, const char *vocab_json, const char *merges_txt);
+nmz_status nmz_bpe_copy(nmz_bpe **out, const nmz_bpe *b);
+void nmz_bpe_free(nmz_bpe *b);
+int nmz_bpe_size(const nmz_bpe *b);        /* tokens */
+int nmz_bpe_merge_count(const nmz_bpe *b);
+/* UTF-8 text → token ids (*ids malloc'd, free with free()); with
+ * allow_special the special tokens' texts become their ids. */
+nmz_status nmz_bpe_encode(const nmz_bpe *b, const char *text, size_t n, int allow_special, int **ids, size_t *n_ids);
+/* token ids → their bytes (malloc'd, NUL-terminated; may be cut in the
+ * middle of a UTF-8 character when the ids are) */
+nmz_status nmz_bpe_decode(const nmz_bpe *b, const int *ids, size_t n, char **out, size_t *len);
+const unsigned char *nmz_bpe_token(const nmz_bpe *b, int id, size_t *len); /* its bytes, NULL if out of range */
+int nmz_bpe_special_count(const nmz_bpe *b);
+int nmz_bpe_special_id(const nmz_bpe *b, int i);
+int nmz_bpe_find(const nmz_bpe *b, const char *token); /* the id of a token's exact bytes, -1 if none */
+
 typedef struct nmz_dataset {
     int n_samples;
     int n_inputs;
@@ -659,6 +704,10 @@ typedef struct nmz_text_opts {
                                NULL builds one from the text */
     unsigned normalize;     /* NMZ_TEXT_* flags for a new vocabulary (with
                                `vocab` set, the vocabulary's flags apply) */
+    const nmz_bpe *bpe;     /* encode with this byte-level BPE instead of
+                               characters (its special tokens are allowed in
+                               the text); the dataset then has no vocabulary
+                               and n_outputs = the tokenizer's size */
 } nmz_text_opts;
 
 nmz_text_opts nmz_text_defaults(void);

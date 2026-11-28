@@ -168,6 +168,11 @@ const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n)
 void *nmz__cuda_lib_open(const char *file);
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
 #endif
+/* the "bpe" section of model files (bpe.c, read and written by io.c) */
+nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
+nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t));
+/* `new ... --tokenizer PATH`: GPT-2's files in a directory, or a model's tokenizer */
+nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out);
 /* Product of dims with overflow/limit checks. */
 nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
@@ -322,6 +327,7 @@ struct nmz_net {
 
     int carry;            /* recurrent layers continue from their state */
     nmz_vocab *vocab;     /* text models: the character vocabulary      */
+    nmz_bpe *bpe;         /* ... or a byte-level BPE tokenizer (bpe.c)  */
     char *data_path;      /* training data source (decision 111)        */
     uint64_t *item_hash;  /* sorted FNV-1a hashes of training items     */
     int n_item_hash;

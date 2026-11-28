@@ -772,7 +772,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     int has_attn = 0, tied = 0;
     const char *data = NULL;
     nmz_vocab *vocab = NULL;
-    size_t n_chars = 0, n_bad = 0, n_removed = 0;
+    nmz_bpe *bpe = NULL;
+    int bpe_size = 0;
+    const char *tok_path = NULL;
+    size_t n_chars = 0, n_bad = 0, n_removed = 0, bpe_bytes = 0;
     unsigned tnorm = 0;
     char data_file[1024];
 
@@ -804,6 +807,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 }
             } else if (!strcmp(a, "--data")) {
                 if (!(data = opt_value(argc, argv, &i))) goto out;
+            } else if (!strcmp(a, "--bpe")) { /* a byte-level BPE tokenizer of N tokens, trained on --data */
+                if (!(v = opt_value(argc, argv, &i))) goto out;
+                bpe_size = atoi(v);
+                if (bpe_size < 257 || bpe_size > 1000000) {
+                    fail1("--bpe N: a byte-level tokenizer has 257 .. 1000000 tokens (256 bytes, merges, <|endoftext|>), got '%s'",
+                          v);
+                    goto out;
+                }
+            } else if (!strcmp(a, "--tokenizer")) { /* GPT-2's vocab.json + merges.txt (a directory), or a model's */
+                if (!(tok_path = opt_value(argc, argv, &i))) goto out;
             } else if (!strcmp(a, "--strip-diacritics")) {
                 tnorm |= NMZ_TEXT_STRIP_DIACRITICS;
             } else if (!strcmp(a, "--unify-alef")) {
@@ -871,8 +884,42 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         shape[0] = NMZ_ANY_LENGTH;
         if (!data && pre) data = pre->data;
         if (!items_set && pre && pre->data && data == pre->data) items = pre->items;
+        if (tok_path || bpe_size) { /* byte-level BPE instead of characters (decision 174) */
+            if (tok_path && bpe_size) {
+                fail1("give --bpe N (train a tokenizer on --data) or --tokenizer PATH (use one), not both%s", NULL);
+                goto out;
+            }
+            if (bpe_size && !data) {
+                fail1("--bpe N trains the tokenizer on --data FILE%s", NULL);
+                goto out;
+            }
+            if (items_set && items) {
+                fail1("--items: a BPE model reads running text (separate items with <|endoftext|>)%s", NULL);
+                goto out;
+            }
+            if (tok_path) {
+                if (nmz__load_tokenizer(tok_path, &bpe) != NMZ_OK) goto out;
+            } else {
+                static const char *const specials[1] = {"<|endoftext|>"};
+                snprintf(data_file, sizeof data_file, "%s", data);
+                if (env && env->data_path) {
+                    char err[400] = "";
+                    if (env->data_path(data, data_file, sizeof data_file, err, sizeof err, env->user)) {
+                        nmz__fail(NMZ_ERR_IO, "%s", err[0] ? err : "the data set for the tokenizer is not available");
+                        goto out;
+                    }
+                }
+                if (nmz_bpe_train_file(&bpe, data_file, bpe_size, specials, 1, &bpe_bytes) != NMZ_OK) goto out;
+            }
+            V = nmz_bpe_size(bpe);
+            items_used = 0;
+            rank = 1;
+            shape[0] = NMZ_ANY_LENGTH;
+            goto text_ready;
+        }
         if (!data) {
-            fail1("a text model needs --data FILE to build its character vocabulary%s", NULL);
+            fail1("a text model needs --data FILE to build its character vocabulary (or --bpe N, --tokenizer PATH)%s",
+                  NULL);
             goto out;
         }
         snprintf(data_file, sizeof data_file, "%s", data);
@@ -894,6 +941,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             goto out;
         }
         V = vocab->size;
+    text_ready:;
     } else if (!parse_input(input_text, &rank, shape)) {
         fail1("the input must be a size like 784, a shape like 1x28x28, or `text`, got '%s'", input_text);
         goto out;
@@ -1245,6 +1293,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         goto libfail;
     *nmz_net_train_config(net) = o;
     if (vocab && nmz_net_set_vocab(net, vocab) != NMZ_OK) goto libfail;
+    if (bpe && nmz_net_set_tokenizer(net, bpe) != NMZ_OK) goto libfail;
     {
         /* report the inits that were actually used */
         int li;
@@ -1332,10 +1381,22 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE, 0),
             "visit samples in a new random order every epoch");
     if (is_text) {
-        snprintf(buf, sizeof buf, "%d chars", V);
-        snprintf(what, sizeof what, "from %s: %zu characters%s; stored in the model, so `generate` needs only the model",
-                 data, n_chars, n_bad ? " (some invalid UTF-8 read as U+FFFD)" : "");
-        explain(env, "vocabulary", buf, "[data]", what);
+        if (bpe) {
+            snprintf(buf, sizeof buf, "BPE, %d tokens", V);
+            if (tok_path)
+                snprintf(what, sizeof what, "byte-level BPE from %s: 256 bytes + %d merges + %d special; stored in the model",
+                         tok_path, nmz_bpe_merge_count(bpe), nmz_bpe_special_count(bpe));
+            else
+                snprintf(what, sizeof what,
+                         "byte-level BPE learned from %s (%zu bytes): 256 bytes + %d merges + <|endoftext|>; stored in the model",
+                         data, bpe_bytes, nmz_bpe_merge_count(bpe));
+            explain(env, "tokenizer", buf, tok_path ? "[yours]" : "[data]", what);
+        } else {
+            snprintf(buf, sizeof buf, "%d chars", V);
+            snprintf(what, sizeof what, "from %s: %zu characters%s; stored in the model, so `generate` needs only the model",
+                     data, n_chars, n_bad ? " (some invalid UTF-8 read as U+FFFD)" : "");
+            explain(env, "vocabulary", buf, "[data]", what);
+        }
         if (tnorm || n_removed) {
             snprintf(buf, sizeof buf, "%s%s", tnorm & NMZ_TEXT_STRIP_DIACRITICS ? "strip-marks" : "",
                      tnorm == NMZ_TEXT_NORMALIZE_ALL ? "+alef" : tnorm == NMZ_TEXT_UNIFY_ALEF ? "unify-alef" : "");
@@ -1353,7 +1414,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         snprintf(buf, sizeof buf, "%d", o.seq_len);
         explain(env, "sequence length", buf, tag_of(mask & NMZ_SET_SEQLEN, pre != NULL),
                 pre && !(mask & NMZ_SET_SEQLEN) && pre->why_seq ? pre->why_seq
-                : has_attn ? "characters per training sequence = the context window: every position is a prediction"
+                : has_attn ? (bpe ? "tokens per training sequence = the context window: every position is a prediction"
+                                  : "characters per training sequence = the context window: every position is a prediction")
                            : "characters per training sequence = steps of backpropagation through time");
         explain(env, "carry state", o.carry_state ? "on" : "off", tag_of(mask & NMZ_SET_CARRY, pre != NULL),
                 has_attn ? "attention sees the whole window of each sequence; sequences are shuffled"
@@ -1386,8 +1448,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 sscanf(d, "attention %*d->%*d (%d heads x %d", &heads, &hd) == 2)
                 break;
         }
-        say(env, "Transformer: context %d characters, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len, n_blocks,
-               heads, hd, nmz_net_param_count(net), tied ? " (the output shares the embedding)" : "");
+        say(env, "Transformer: context %d %s, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len,
+            bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
+            tied ? " (the output shares the embedding)" : "");
     }
     say(env, "Created a network with %zu parameters.\n", nmz_net_param_count(net));
     *result = net;
@@ -1399,6 +1462,7 @@ libfail:
 out:
     nmz_net_free(net);
     nmz_vocab_free(vocab);
+    nmz_bpe_free(bpe);
     free(specs);
     free(dense_sizes);
     if (rc == 0) return NMZ_OK;

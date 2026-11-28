@@ -254,6 +254,9 @@ static void sec_data_source(nmz_net *net, nmz_writer *w) {
     for (i = 0; i < net->n_item_hash; i++) write_u64(w, net->item_hash[i]);
 }
 
+/* byte-level BPE models: the tokenizer (decision 174) */
+static void sec_bpe(nmz_net *net, nmz_writer *w) { nmz__bpe_write(net->bpe, w, put_bytes); }
+
 static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*fn)(nmz_net *, nmz_writer *)) {
     writer_ext counter;
     memset(&counter, 0, sizeof counter);
@@ -321,7 +324,8 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_tnorm = with_vocab && net->vocab->normalize != 0;
         int with_ext2 = has_train_ext2(net);
         int with_src = net->data_path != NULL || net->n_item_hash > 0;
-        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src));
+        int with_bpe = net->bpe != NULL;
+        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src + with_bpe));
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
         if (with_vocab) write_section(net, w, "vocab", sec_vocab);
@@ -329,6 +333,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         write_section(net, w, "train_ext", sec_train_ext);
         if (with_ext2) write_section(net, w, "train_ext2", sec_train_ext2);
         if (with_src) write_section(net, w, "data_source", sec_data_source);
+        if (with_bpe) write_section(net, w, "bpe", sec_bpe);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -532,6 +537,12 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
         }
         else if (!strcmp(tag, "data_source"))
             read_data_source(r, net, len);
+        else if (!strcmp(tag, "bpe")) {
+            nmz_bpe *b = NULL;
+            if (nmz__bpe_read(&b, r, get_bytes) != NMZ_OK) r->err = nmz__last_status();
+            nmz_bpe_free(net->bpe);
+            net->bpe = b;
+        }
         else if (!strcmp(tag, "text_norm")) {
             uint32_t f = 0;
             if (nmz_read_u32(r, &f) == NMZ_OK) {

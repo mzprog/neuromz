@@ -55,6 +55,25 @@ static void test_presets_and_specs(void) {
     nmz_net_free(net);
     for (i = 0; i < nmz_preset_count(); i++) found += !strcmp(nmz_preset_name(i), "char-gpt");
     CHECK(found == 1 && nmz_preset_count() == 12);
+    { /* a text model with a byte-level BPE tokenizer learned from --data (decision 174) */
+        char *bp[11] = {"text", "embed:16", "pos:learned:32", "block:heads=2", "ln", "vocab:tied", "--data",
+                        "examples/names_en.txt", "--bpe", "300", "--seed"};
+        char *bp2[12];
+        memcpy(bp2, bp, sizeof bp);
+        bp2[11] = "4";
+        CHECK_OK(build(12, bp2, &l, &net));
+        CHECK(net && nmz_net_tokenizer(net) && !nmz_net_vocab(net) && nmz_bpe_size(nmz_net_tokenizer(net)) <= 300 &&
+              nmz_net_output_size(net) == nmz_bpe_size(nmz_net_tokenizer(net)));
+        nmz_net_free(net);
+        net = NULL;
+        bp2[8] = "--items";
+        bp2[9] = "--seed";
+        bp2[10] = "4";
+        CHECK_OK(build(11, bp2, &l, &net)); /* without --bpe: characters, as before */
+        CHECK(net && nmz_net_vocab(net) && !nmz_net_tokenizer(net));
+        nmz_net_free(net);
+        net = NULL;
+    }
     { /* the CIFAR-10 presets: the mnist-cnn layers on 3x32x32, and the VGG-style net */
         char *c1[2] = {"--preset", "cifar10-cnn"}, *c2[2] = {"--preset", "cifar10-vgg"};
         CHECK_OK(build(2, c1, &l, &net));

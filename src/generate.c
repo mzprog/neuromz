@@ -43,6 +43,7 @@ nmz_gen_opts nmz_gen_defaults(void) {
     o.stop_at_end = 0;
     o.context = 0;
     o.no_cache = 0;
+    o.stop = NULL;
     return o;
 }
 
@@ -125,30 +126,51 @@ typedef struct gen_row {
     nmz_rng rng;
 } gen_row;
 
+static nmz_status row_append_bytes(gen_row *g, const void *p, size_t nb) {
+    if (g->len + nb + 1 > g->cap) {
+        size_t cap = g->cap ? g->cap * 2 : 64;
+        char *q;
+        while (cap < g->len + nb + 1) cap *= 2;
+        if (!(q = realloc(g->buf, cap))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        g->buf = q;
+        g->cap = cap;
+    }
+    if (nb) memcpy(g->buf + g->len, p, nb);
+    g->len += nb;
+    g->buf[g->len] = '\0';
+    g->made++;
+    return NMZ_OK;
+}
+
 static nmz_status row_append(gen_row *g, uint32_t cp) {
     char u[5];
     int nb = nmz_utf8_encode(cp, u);
-    if (g->len + (size_t)nb + 1 > g->cap) {
-        size_t cap = g->cap ? g->cap * 2 : 64;
-        char *p = realloc(g->buf, cap);
-        if (!p) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-        g->buf = p;
-        g->cap = cap;
-    }
-    memcpy(g->buf + g->len, u, (size_t)nb + 1);
-    g->len += (size_t)nb;
-    g->made++;
-    return NMZ_OK;
+    return row_append_bytes(g, u, (size_t)nb);
+}
+
+/* the stop text (if any) in the newest bytes of a row: cut there, 1 = found */
+static int row_stop(gen_row *g, const char *stop, size_t added) {
+    size_t sl = stop ? strlen(stop) : 0, from, i;
+    if (!sl || g->len < sl) return 0;
+    from = g->len >= sl + added ? g->len - sl - added + 1 : 0;
+    for (i = from; i + sl <= g->len; i++)
+        if (!memcmp(g->buf + i, stop, sl)) {
+            g->len = i;
+            g->buf[i] = '\0';
+            return 1;
+        }
+    return 0;
 }
 
 nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars) {
     nmz_gen_opts o = opts ? *opts : nmz_gen_defaults();
     const nmz_vocab *v;
+    const nmz_bpe *bp;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     nmz_trace_fn saved = NULL;
     uint32_t *pcp = NULL;
     size_t np = 0, bad = 0, i;
-    int *ids = NULL, *act = NULL, *keep = NULL, V, id, end_id, r, n_act, k;
+    int *ids = NULL, *act = NULL, *keep = NULL, V, id, end_id, r, n_act, k, VS;
     int attn = 0, L = 0, K = 0, wlen = 0, full = 0;
     int *win = NULL; /* Transformers: the last ≤ L ids of every row (row r at win + r·(L+1)) */
     double *probs = NULL;
@@ -160,8 +182,11 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
     if (n_chars)
         for (r = 0; r < count; r++) n_chars[r] = 0;
     v = net->vocab;
-    if (!v || !nmz_net_is_sequence(net) || net->n_layers < 1 || !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
-        return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary)");
+    bp = net->bpe;
+    if ((!v && !bp) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
+        !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
+        return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary or tokenizer)");
+    VS = bp ? nmz_bpe_size(bp) : v->size;
     if (o.length < 0 || o.length > 10000000) return nmz__fail(NMZ_ERR_ARG, "length must be 0..10000000");
     if (!(o.temperature > 0.0f) || !isfinite(o.temperature)) return nmz__fail(NMZ_ERR_ARG, "temperature must be > 0");
     if (o.top_k < 0) return nmz__fail(NMZ_ERR_ARG, "top-k must be >= 0");
@@ -174,6 +199,27 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
             return nmz__fail(NMZ_ERR_ARG, "context %d is longer than the model's context window (%d positions)", o.context,
                              model);
         L = o.context > 0 ? o.context : model;
+    }
+    if (bp) { /* BPE: the prime's tokens; the end of a text is the first special token */
+        size_t nt = 0;
+        int *pt = NULL;
+        end_id = nmz_bpe_special_count(bp) > 0 ? nmz_bpe_special_id(bp, 0) : -1;
+        if (o.prime && *o.prime && (s = nmz_bpe_encode(bp, o.prime, strlen(o.prime), 1, &pt, &nt)) != NMZ_OK) return s;
+        if (nt == 0) {
+            free(pt);
+            if (!(pt = malloc(sizeof *pt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            pt[0] = end_id >= 0 ? end_id : nmz_bpe_find(bp, "\n");
+            nt = 1;
+        }
+        np = nt;
+        ids = malloc(np * (size_t)count * sizeof *ids);
+        if (!ids) {
+            free(pt);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
+        memcpy(ids, pt, np * sizeof *ids);
+        free(pt);
+        goto primed;
     }
     end_id = nmz_vocab_index(v, '\n');
     /* prime → ids (normalised like the training text, e.g. tashkeel stripped) */
@@ -193,7 +239,8 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
         np = 1;
     }
     ids = malloc(np * (size_t)count * sizeof *ids);
-    probs = malloc((size_t)v->size * sizeof *probs);
+primed:
+    probs = malloc((size_t)VS * sizeof *probs);
     rows = calloc((size_t)count, sizeof *rows);
     act = malloc((size_t)count * sizeof *act);
     keep = malloc((size_t)count * sizeof *keep);
@@ -201,7 +248,7 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
-    for (i = 0; i < np; i++) {
+    for (i = 0; !bp && i < np; i++) {
         ids[i] = nmz_vocab_index(v, pcp[i]);
         if (ids[i] < 0) {
             char u[5];
@@ -258,12 +305,31 @@ nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int co
         for (k = 0; k < n_act; k++) {
             gen_row *g = &rows[act[k]];
             const float *z = last_logits(net, k, &V);
-            if (V != v->size) {
-                s = nmz__fail(NMZ_ERR_STATE, "the model has %d outputs but the vocabulary has %d characters", V, v->size);
+            if (V != VS) {
+                s = nmz__fail(NMZ_ERR_STATE, "the model has %d outputs but the %s has %d", V, bp ? "tokenizer" : "vocabulary", VS);
                 goto done;
             }
             id = nmz__sample_next(z, V, o.temperature, o.top_k, &g->rng, probs);
-            if ((s = row_append(g, v->codepoints[id])) != NMZ_OK) goto done;
+            if (bp) {
+                size_t tl = 0;
+                const unsigned char *tb = nmz_bpe_token(bp, id, &tl);
+                if (o.stop_at_end && id == end_id) { /* the end of the text: not part of it */
+                    g->made++;
+                    g->done = 1;
+                    continue;
+                }
+                if ((s = row_append_bytes(g, tb, tl)) != NMZ_OK) goto done;
+                if (row_stop(g, o.stop, tl)) {
+                    g->done = 1;
+                    continue;
+                }
+            } else {
+                if ((s = row_append(g, v->codepoints[id])) != NMZ_OK) goto done;
+                if (row_stop(g, o.stop, 4)) {
+                    g->done = 1;
+                    continue;
+                }
+            }
             if (g->made >= (size_t)o.length || (o.stop_at_end && id == end_id)) {
                 g->done = 1;
                 continue;
