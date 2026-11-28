@@ -84,6 +84,9 @@ scripts/get_text.*     downloads Alice (Gutenberg #11) and Kalila wa-Dimna
                        (Arabic Wikisource, fixed revisions) into data/,
                        verifies SHA-256 of every download and of the result;
                        strip_wikitext.awk removes markup (ported in .ps1)
+scripts/linux-check.sh the local Linux check of the four repositories side
+                       by side: GCC and Clang, Release and ASan + UBSan,
+                       every suite (decision 171)
 cmake/                 neuromzConfig.cmake.in (find_package support)
 docs/DESIGN.md         this file
 legacy/                v1 sources (2017–2020), unchanged, tag `v1-legacy`

@@ -19,6 +19,12 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   CUDA device" note keeps 180 bytes of the reason so it fits the thread's
   240-byte note (`-Wformat-truncation`; with 200 the end of the note could
   be cut).
+- **`scripts/linux-check.sh`**: the local Linux check of the four
+  repositories side by side (decision 171): the protocol, the library
+  (plain and OpenMP), the server and the program, each with GCC and Clang,
+  Release and ASan + UBSan, warnings as errors, every test suite, the
+  smoke test's remote section against the server just built and the
+  conformance suite against it. It never reads the user's `client.conf`.
 
 ### CIFAR-10, byte-level BPE, GPT-2 — 2026-11-28
 
