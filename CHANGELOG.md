@@ -11,6 +11,25 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### CIFAR-10, byte-level BPE, GPT-2 — 2026-11-28
+
+- **Byte-level BPE tokenizer** (`nmz_bpe_*`, decision 174): GPT-2's
+  pre-tokenizer and merges, training on a corpus, encode/decode (Arabic and
+  invalid UTF-8 round-trip byte for byte), special tokens, GPT-2's
+  `vocab.json` + `merges.txt` both ways, stored in the model (`bpe`
+  section). Text models with a tokenizer: `nmz_text_opts.bpe`,
+  `nmz_net_set_tokenizer`, generation in tokens, `nmz_gen_opts.stop`;
+  `new text … --bpe N` or `--tokenizer DIR|FILE.nmz`.
+- **safetensors reader** (`nmz_safetensors_*`, decision 175): F32, F16 and
+  BF16 to float32, files past 2 GiB.
+- **GPT-2 import** (`nmz_import_gpt2`, decision 176), with the activation
+  `gelu_tanh` (CPU and CUDA) and the tied head without bias
+  (`nmz_layer_tied_output_nobias`, `vocab:tied:nobias`).
+- **CIFAR-10** (`nmz_dataset_load_cifar10`, `scripts/get_cifar10.sh|.ps1`,
+  `--target data-cifar10`) and the presets `cifar10-cnn`, `cifar10-vgg`
+  (decision 177).
+- Results of existing models are unchanged, bit for bit.
+
 ### Portability layer, protocol 1 — 2026-11-28
 
 - **`src/platform.c`**, the library's portability layer: the UTF-8 file

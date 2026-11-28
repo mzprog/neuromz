@@ -1898,6 +1898,77 @@ speaks only that. The program follows; the library does not change.
     untouched; their output and the model files they write are compared
     with 2.2.0's in the release checks (the same text, the same bytes).
 
+### Experiments: CIFAR-10, byte-level BPE, GPT-2 (2026-11-28)
+
+The owner's experiments (NeuroMZ against PyTorch on CIFAR-10, a GPT
+trained from scratch, GPT-2 imported) needed four things the library did
+not have. Each is plain C11 on the existing layers.
+
+174. **A byte-level BPE tokenizer, GPT-2's scheme exactly.** Characters
+    are the right unit for a teaching model of names, but a vocabulary of
+    words and pieces is what makes a GPT of a few million parameters write
+    stories, and what GPT-2 itself reads. `bpe.c` implements GPT-2's
+    byte-level BPE: the text is cut into pre-tokens with GPT-2's pattern
+    (`'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`,
+    written out by hand: the letter and number classes are tables generated
+    from Unicode 15.1, `unicode_tables.h`, white space is the White_Space
+    property); each pre-token starts as its bytes (256 base tokens: any
+    text, Arabic or invalid UTF-8 included, is encodable and decodes byte
+    for byte); the merge of lowest rank among adjacent pairs is applied
+    everywhere in the piece until none is left; special tokens
+    (`<|endoftext|>`) are matched literally first when the caller allows
+    them. Training counts the corpus's pre-tokens and merges the most
+    frequent pair (ties: the smaller pair of ids) with per-word count
+    updates and a lazy heap; it stops early when no pair occurs twice.
+    GPT-2's files (`vocab.json` through GPT-2's byte-to-character map,
+    `merges.txt` in rank order) load and save, so GPT-2's tokenizer works
+    here and ours works with GPT-2 tools; on GPT-2's own vocabulary the ids
+    equal Hugging Face's (English, code, Arabic, emoji, CJK, tabs). A model
+    stores its tokenizer in a new optional section `bpe` of the file (older
+    readers skip it). A net has a vocabulary or a tokenizer; with one, text
+    datasets are token ids, `generate` counts tokens and stops at
+    `<|endoftext|>` with `stop_at_end`, and a stop text (`nmz_gen_opts.stop`)
+    ends the output where it appears. `new text … --bpe N` learns a
+    tokenizer of N tokens from `--data`; `--tokenizer DIR|FILE.nmz` takes
+    GPT-2's files or a model's.
+
+175. **safetensors, read in C.** Hugging Face publishes weights as
+    `.safetensors`: a JSON header (names, dtypes, shapes, offsets) and the
+    raw little-endian tensors. `safetensors.c` parses the header (strings
+    with escapes, nested values skipped, every tensor checked to lie inside
+    the file with the size its shape says), reads one tensor at a time and
+    widens F16 (IEEE half, subnormals, infinities and NaN included) and
+    BF16 exactly to float32. Offsets past 2 GiB go through the portability
+    layer (`nmz__fseek64`, decision 173).
+
+176. **GPT-2 imported with its own arithmetic.** `nmz_import_gpt2` builds
+    the net GPT-2 is — embedding, learned positions, pre-LN blocks with
+    the fused `[q | k | v]` projection, a final LayerNorm, the head tied to
+    the embedding — and copies every tensor after checking its shape.
+    Three things were added for it: the activation `gelu_tanh` (GPT-2's
+    approximation of GELU, `gelu_new`; the exact `gelu` stays the default
+    of `block`), the tied output without bias (`vocab:tied:nobias`, flagged
+    in the top bit of the saved vocabulary size so files of models with a
+    bias are unchanged), and nothing else: GPT-2's Conv1D stores weights
+    `[in, out]` (the transpose of `torch.nn.Linear`), which is NeuroMZ's
+    dense layout, and its heads lie in the same columns, so the tensors are
+    copied as they are. LayerNorm's ε is 1e-5 in both. Measured on five
+    prompts: logits within 3–8·10⁻⁴ of PyTorch + transformers on the CPU
+    and 0.5–8·10⁻⁴ on the GPU (relative 10⁻⁵), the same arg-max at every
+    position, and the same greedy continuation.
+
+177. **CIFAR-10, and two presets for it.** `nmz_dataset_load_cifar10`
+    reads the binary batches (a label byte and the red, green and blue
+    32×32 planes: exactly a `[3, 32, 32]` sample), raw 0..255 like MNIST,
+    with the ten class names; `scripts/get_cifar10.sh|.ps1` download the
+    archive, check its published MD5 and each batch's SHA-256
+    (`--target data-cifar10`). `cifar10-cnn` is `mnist-cnn` on 3×32×32;
+    `cifar10-vgg` three stages of two padded 3×3 convolutions (64, 128,
+    256 channels), a dense layer of 256 and dropout 0.5 — 2.2 M weights,
+    minutes per epoch on a GPU. It has no batch normalisation: with He
+    initialisation and Adam it trains without (≈ 70% test accuracy after
+    two epochs), so batch normalisation stays deferred.
+
 ### Versions, branches, pins and platforms
 
 The owner's decisions of 2026-11-28, in the same words in the DESIGN.md of

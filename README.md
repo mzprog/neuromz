@@ -35,6 +35,17 @@ release of 2017 is the old NeuroMZ 1 ([`legacy/`](legacy/)).
   sequential runs — on the CPU and on the GPU; and models **described in
   words** (`nmz_model_new`: the layer grammar and presets of the program's
   `new`, with the explanation of every default)
+* **Byte-level BPE** (GPT-2's scheme: its pre-tokenizer pattern, merges by
+  rank, special tokens): trained on any UTF-8 text, Arabic included, saved in
+  the model, and compatible with GPT-2's `vocab.json` + `merges.txt` both ways;
+  text models then train and generate in tokens instead of characters
+* **GPT-2 imported**: a Hugging Face checkpoint (`model.safetensors`, read in
+  pure C with F16/BF16 widened to float32) becomes a NeuroMZ model with the
+  same arithmetic — `gelu_tanh`, the fused QKV, learned positions, pre-LN, the
+  tied head without bias, GPT-2's tokenizer; its logits match PyTorch +
+  transformers to ~1e-4 and its greedy text is the same
+* **CIFAR-10** (`nmz_dataset_load_cifar10`, `--target data-cifar10`) and the
+  presets `cifar10-cnn` and `cifar10-vgg`
 * Builds with GCC, Clang and MSVC (Windows natively), optional OpenMP;
   tested on Linux, Windows and macOS, under ASan + UBSan
 
@@ -67,6 +78,7 @@ cmake --build build --target test         # build, then run the tests (= ctest -
 cmake --build build --target sanitize     # GCC/Clang: the same under ASan + UBSan (in build-san/)
 cmake --build build --target data         # MNIST (~11 MB) into data/, checksums verified
 cmake --build build --target data-text    # Alice in Wonderland and Kalila wa-Dimna into data/
+cmake --build build --target data-cifar10 # CIFAR-10 (~163 MB, binary version) into data/, checksums verified
 cmake --build build --target bench        # slow: matrix-product and convolution benchmarks
 cmake --install build --prefix /usr/local # headers, libneuromz, a CMake package
 ```
