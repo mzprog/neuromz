@@ -25,6 +25,8 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   Release and ASan + UBSan, warnings as errors, every test suite, the
   smoke test's remote section against the server just built and the
   conformance suite against it. It never reads the user's `client.conf`.
+- **Docs: decision 180**, shared by every repository: before any push,
+  `linux-check.sh` passes on Linux.
 
 ### CIFAR-10, byte-level BPE, GPT-2 — 2026-11-28
 

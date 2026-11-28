@@ -25,7 +25,8 @@ it "protocol 2": the HTTP stage of early development before it never
 counts as a protocol version, so it is protocol 1). The release numbers in
 this document (2.0.0 to 2.3.0) name development snapshots: their tags and
 releases were withdrawn, nothing is released until the owner says so, and
-development continues on the branch `2.0.0-dev` (decisions 169–173).
+development continues on the branch `2.0.0-dev` (decisions 169–173 and
+180).
 
 ---
 
@@ -86,7 +87,7 @@ scripts/get_text.*     downloads Alice (Gutenberg #11) and Kalila wa-Dimna
                        strip_wikitext.awk removes markup (ported in .ps1)
 scripts/linux-check.sh the local Linux check of the four repositories side
                        by side: GCC and Clang, Release and ASan + UBSan,
-                       every suite (decision 171)
+                       every suite (decision 180)
 cmake/                 neuromzConfig.cmake.in (find_package support)
 docs/DESIGN.md         this file
 legacy/                v1 sources (2017–2020), unchanged, tag `v1-legacy`
@@ -2099,6 +2100,23 @@ neuromz-server).
     to the code that uses it. No repository needs Python to build, test or
     run: Python is used only in the local experiments, inside their own
     virtual environment.
+
+180. **Before any push, `linux-check.sh` passes on Linux.** Nothing is
+    pushed to any NeuroMZ repository until `scripts/linux-check.sh` (in the
+    library's repository; it builds the four repositories side by side)
+    has passed on Linux at the commits to be pushed: GCC and Clang, each in
+    Release and with ASan + UBSan, warnings as errors in every repository
+    (the library and the protocol included, which are lenient only as
+    another project's dependency), and every suite — the protocol's unit
+    tests, vectors and fuzzer, the library's tests plain and with OpenMP,
+    the server's unit, integration and conformance tests, and the
+    program's smoke test with its remote section against the server just
+    built. The server and the program are built on the local checkouts,
+    so a pin only ever moves to commits that passed with their dependents.
+    A GPU test that skips without a GPU is not a failure; the Windows
+    checks (MSVC plain, OpenMP and CUDA) are still run as the decision on
+    local testing says. The script never reads the user's `client.conf`,
+    so no check can reach a real server.
 
 ---
 
