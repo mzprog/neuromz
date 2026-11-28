@@ -31,7 +31,14 @@
  * attention scores) in double.
  *
  * With OpenMP (make OMP=1) the row blocks of C are shared among threads;
- * each c_ij is still computed by one thread in the same order. */
+ * each c_ij is still computed by one thread in the same order.
+ *
+ * A product of a few rows (M ≤ SMALL_M: generation computes one position
+ * at a time) is shared by columns instead, and with NMZ_MM_TRANS_B it reads
+ * B in place: copying Bᵀ first costs more than the product itself when
+ * there is one row (GPT-2's 50257 × 768 output embedding is 154 MB). Every
+ * c_ij is still one running float sum over increasing k (DESIGN decision
+ * 179). */
 #include "internal.h"
 
 #include <stdlib.h>
@@ -49,6 +56,9 @@
 #endif
 #ifndef NB
 #define NB 256 /* columns of C / B per block (1 KB per row)      */
+#endif
+#ifndef SMALL_M
+#define SMALL_M 8 /* up to this many rows: shared by columns, Bᵀ read in place */
 #endif
 
 int nmz_threads(void) {
@@ -107,14 +117,15 @@ nmz_status nmz_matmul_naive(int M, int N, int K, const float *A, const float *B,
 TILE(32)
 TILE(8)
 
-/* rows [i0, i1) of C; A is [M,K] (or [K,M] when ta) */
-static void block_rows(int i0, int i1, int M, int N, int K, const float *A, int ta, const float *B, float *C) {
+/* rows [i0, i1) and columns [jlo, jhi) of C; A is [M,K] (or [K,M] when ta) */
+static void block_rows(int i0, int i1, int jlo, int jhi, int M, int N, int K, const float *A, int ta, const float *B,
+                       float *C) {
     const size_t sa = ta ? 1 : (size_t)K, sk = ta ? (size_t)M : 1;
     int k0, j0, i, k, j;
     for (k0 = 0; k0 < K; k0 += KB) {
         int k1 = k0 + KB < K ? k0 + KB : K;
-        for (j0 = 0; j0 < N; j0 += NB) {
-            int j1 = j0 + NB < N ? j0 + NB : N;
+        for (j0 = jlo; j0 < jhi; j0 += NB) {
+            int j1 = j0 + NB < jhi ? j0 + NB : jhi;
             for (i = i0; i < i1; i++) {
                 const float *a = A + (size_t)i * sa;
                 float *c = C + (size_t)i * N;
@@ -130,6 +141,42 @@ static void block_rows(int i0, int i1, int M, int N, int K, const float *A, int 
     }
 }
 
+/* columns [jlo, jhi) of C = A·Bᵀ for the M (few) rows of A [M,K], B [N,K]
+ * read in place: 8 columns at a time, each its own running float sum over
+ * increasing k — the same operations as the blocked path, in the same order */
+static void rows_bt(int M, int jlo, int jhi, int N, int K, const float *A, const float *B, float *C) {
+    int i, j, k;
+    for (i = 0; i < M; i++) {
+        const float *a = A + (size_t)i * K;
+        float *c = C + (size_t)i * N;
+        for (j = jlo; j + 8 <= jhi; j += 8) {
+            const float *b0 = B + (size_t)j * K, *b1 = b0 + K, *b2 = b1 + K, *b3 = b2 + K, *b4 = b3 + K, *b5 = b4 + K,
+                        *b6 = b5 + K, *b7 = b6 + K;
+            float s0 = c[j], s1 = c[j + 1], s2 = c[j + 2], s3 = c[j + 3], s4 = c[j + 4], s5 = c[j + 5], s6 = c[j + 6],
+                  s7 = c[j + 7];
+            for (k = 0; k < K; k++) {
+                const float av = a[k];
+                s0 += av * b0[k];
+                s1 += av * b1[k];
+                s2 += av * b2[k];
+                s3 += av * b3[k];
+                s4 += av * b4[k];
+                s5 += av * b5[k];
+                s6 += av * b6[k];
+                s7 += av * b7[k];
+            }
+            c[j] = s0, c[j + 1] = s1, c[j + 2] = s2, c[j + 3] = s3;
+            c[j + 4] = s4, c[j + 5] = s5, c[j + 6] = s6, c[j + 7] = s7;
+        }
+        for (; j < jhi; j++) {
+            const float *b = B + (size_t)j * K;
+            float cj = c[j];
+            for (k = 0; k < K; k++) cj += a[k] * b[k];
+            c[j] = cj;
+        }
+    }
+}
+
 nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
     int ta = (flags & NMZ_MM_TRANS_A) != 0, nblocks, ib;
     float *Bt = NULL, *At = NULL;
@@ -140,6 +187,21 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
     if (!(flags & NMZ_MM_ACCUMULATE))
         memset(C, 0, (size_t)M * N * sizeof *C);
     if (K == 0) return NMZ_OK;
+    if (M <= SMALL_M) { /* a few rows: share the columns, read Bᵀ in place */
+        const int tb = (flags & NMZ_MM_TRANS_B) != 0, nch = (N + NB - 1) / NB;
+        int jc;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if ((double)M * N * K > 2e5 && nch > 1)
+#endif
+        for (jc = 0; jc < nch; jc++) {
+            const int jlo = jc * NB, jhi = jlo + NB < N ? jlo + NB : N;
+            if (tb)
+                rows_bt(M, jlo, jhi, N, K, A, B, C);
+            else
+                block_rows(0, M, jlo, jhi, M, N, K, A, ta, B, C);
+        }
+        return NMZ_OK;
+    }
     if (flags & NMZ_MM_TRANS_B) {
         /* C = A·Bᵀ: copy Bᵀ once ([N,K] → [K,N]) so the inner loop runs over
          * contiguous rows; the sums are the same as with B read strided */
@@ -170,7 +232,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
 #endif
     for (ib = 0; ib < nblocks; ib++) {
         int i0 = ib * MB, i1 = i0 + MB < M ? i0 + MB : M;
-        block_rows(i0, i1, M, N, K, A, ta, Bn, C);
+        block_rows(i0, i1, 0, N, M, N, K, A, ta, Bn, C);
     }
     free(Bt);
     free(At);

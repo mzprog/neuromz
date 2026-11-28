@@ -54,7 +54,10 @@ static void randomize_params(nmz_net *net, nmz_rng *r, double scale) {
 /* ------------------------------------------------------------- matmul */
 
 static void test_matmul(void) {
-    static const int sizes[][3] = {{1, 1, 1}, {3, 5, 7}, {33, 300, 129}, {70, 257, 300}, {128, 64, 513}, {2, 600, 3}};
+    /* the last ones are a few rows (generation: shared by columns, Bᵀ read in place; decision 179) */
+    static const int sizes[][3] = {{1, 1, 1},     {3, 5, 7},       {33, 300, 129}, {70, 257, 300}, {128, 64, 513},
+                                   {2, 600, 3},   {1, 1000, 77},   {1, 2304, 768}, {4, 513, 300},  {8, 300, 129},
+                                   {9, 300, 129}, {1, 7, 1}};
     static const unsigned flags[] = {0, NMZ_MM_TRANS_A, NMZ_MM_TRANS_B, NMZ_MM_ACCUMULATE,
                                      NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE};
     size_t si, fi;
