@@ -691,6 +691,15 @@ void nmz_dataset_free(nmz_dataset *ds);
  * limit > 0 reads only the first `limit` samples. sample shape [1,rows,cols]. */
 nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, const char *labels_path,
                                 int limit);
+/* CIFAR-10's binary batches (data_batch_1.bin … data_batch_5.bin for the
+ * 50 000 training images, test_batch.bin for the 10 000 test images; get
+ * them with `cmake --build build --target data-cifar10`). Records of a label
+ * byte and the red, green and blue 32×32 planes: samples [3, 32, 32] with raw
+ * 0..255 pixels (use normalization), labels one-hot with the class names
+ * airplane, automobile, … truck. The files are read in the order given;
+ * limit > 0 reads only the first `limit` images. */
+nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths, int n_paths, int limit);
+#define NMZ_HAVE_CIFAR10 1
 /* Keep only the first n samples (n >= 1). */
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n);
 

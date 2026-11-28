@@ -457,3 +457,91 @@ done:
         nmz_dataset_free(ds);
     return s;
 }
+
+/* CIFAR-10's binary format (Krizhevsky 2009, the "binary version"): records
+ * of 1 label byte (0..9) then 3072 pixel bytes, the red, green and blue
+ * planes of a 32x32 image one after another, each row-major — exactly a
+ * [3, 32, 32] sample. */
+static const char *const k_cifar10_names[10] = {"airplane", "automobile", "bird", "cat",  "deer",
+                                                "dog",      "frog",       "horse", "ship", "truck"};
+
+nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths, int n_paths, int limit) {
+    enum { PIX = 3 * 32 * 32, REC = 1 + PIX };
+    nmz_dataset *ds = NULL;
+    unsigned char *rec = NULL;
+    size_t total = 0, n, i = 0, k;
+    long long sizes[64];
+    int p;
+    nmz_status s = NMZ_OK;
+    if (!out || !paths || n_paths < 1 || n_paths > 64) return nmz__fail(NMZ_ERR_ARG, "need 1..64 CIFAR-10 batch files");
+    *out = NULL;
+    for (p = 0; p < n_paths; p++) { /* sizes first: every file is whole records */
+        FILE *f = paths[p] ? nmz__fopen(paths[p], "rb") : NULL;
+        long long sz;
+        if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", paths[p] ? paths[p] : "(null)", strerror(errno));
+        sz = fseek(f, 0, SEEK_END) == 0 ? (long long)ftell(f) : -1;
+        fclose(f);
+        if (sz <= 0 || sz % REC != 0)
+            return nmz__fail(NMZ_ERR_FORMAT, "%s: not a CIFAR-10 binary batch (%lld bytes, not a multiple of %d)", paths[p],
+                             sz, (int)REC);
+        sizes[p] = sz / REC;
+        total += (size_t)sizes[p];
+    }
+    n = limit > 0 && (size_t)limit < total ? (size_t)limit : total;
+    rec = malloc(REC);
+    ds = calloc(1, sizeof *ds);
+    if (!rec || !ds) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    ds->n_samples = (int)n;
+    ds->n_inputs = PIX;
+    ds->n_classes = 10;
+    ds->n_outputs = 10;
+    ds->sample_rank = 3;
+    ds->sample_shape[0] = 3;
+    ds->sample_shape[1] = 32;
+    ds->sample_shape[2] = 32;
+    ds->x = malloc(n * PIX * sizeof(float));
+    ds->y = calloc(n * 10, sizeof(float));
+    ds->class_names = calloc(10, sizeof *ds->class_names);
+    if (!ds->x || !ds->y || !ds->class_names) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (%zu images)", n);
+        goto done;
+    }
+    for (k = 0; k < 10; k++)
+        if (!(ds->class_names[k] = nmz__strdup(k_cifar10_names[k]))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+    for (p = 0; p < n_paths && i < n; p++) {
+        FILE *f = nmz__fopen(paths[p], "rb");
+        long long r;
+        if (!f) {
+            s = nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", paths[p], strerror(errno));
+            goto done;
+        }
+        for (r = 0; r < sizes[p] && i < n; r++, i++) {
+            if (fread(rec, 1, REC, f) != REC) {
+                fclose(f);
+                s = nmz__fail(NMZ_ERR_FORMAT, "%s: truncated at record %lld", paths[p], r);
+                goto done;
+            }
+            if (rec[0] > 9) {
+                fclose(f);
+                s = nmz__fail(NMZ_ERR_FORMAT, "%s: record %lld has label %d (CIFAR-10 has 0..9)", paths[p], r, rec[0]);
+                goto done;
+            }
+            for (k = 0; k < PIX; k++) ds->x[i * PIX + k] = (float)rec[1 + k]; /* raw 0..255, like MNIST */
+            ds->y[i * 10 + rec[0]] = 1.0f;
+        }
+        fclose(f);
+    }
+done:
+    free(rec);
+    if (s == NMZ_OK)
+        *out = ds;
+    else
+        nmz_dataset_free(ds);
+    return s;
+}

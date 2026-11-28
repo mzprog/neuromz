@@ -167,7 +167,7 @@ typedef struct lspec {
 
 typedef struct preset {
     const char *name, *summary, *input, *why_input;
-    const char *layers[12][2]; /* spec, why */
+    const char *layers[16][2]; /* spec, why */
     nmz_norm norm;
     const char *why_norm;
     nmz_optimizer opt;
@@ -213,6 +213,42 @@ static const preset k_presets[] = {
      0.001f, "Adam converges in a few epochs without tuning", "0.001 is Adam's standard step size", 32,
      "32 images per update", 5, "5 passes, ~20 s each on one laptop core", NMZ_SCHED_COSINE, "cosine decay to 0 over the 5 epochs",
      0.0, "0 = always run all epochs", NULL, 0, 0, 0, 0, 0.0f, 0.0f, NULL},
+    {"cifar10-cnn", "the mnist-cnn preset for CIFAR-10's colour images", "3x32x32",
+     "CIFAR-10 images: 3 channels (red, green, blue, 0..255), 32x32 pixels",
+     {{"conv:8:3:relu", "8 filters of 3x3 over the three colour planes: edges and colour blobs; relu + He init"},
+      {"pool:2", "2x2 max-pool keeps the strongest response and halves the map (30 -> 15)"},
+      {"conv:16:3:relu", "16 filters combine them into textures and parts (15 -> 13)"},
+      {"pool:2", "halves again (13 -> 6): 16x6x6 = 576 features"},
+      {"64:relu", "64 hidden units combine the 576 features (flatten is inserted automatically)"},
+      {"10:softmax", "10 classes (airplane ... truck) -> probabilities"},
+      {NULL, NULL}},
+     NMZ_NORM_ZSCORE, "pixels 0..255 -> mean 0, std 1 per colour channel (fitted on the training set)", NMZ_OPT_ADAM,
+     0.001f, "Adam adapts the step per weight, as for MNIST", "0.001 is Adam's standard step size", 32,
+     "32 images per update: ~1560 updates per epoch", 10,
+     "10 passes: colour photos are much harder than digits; this small net ends near 60%", NMZ_SCHED_COSINE,
+     "cosine: large steps first, a smooth decay to 0 by the last epoch", 0.0, "0 = always run all epochs", NULL, 0, 0,
+     0, 0, 0.0f, 0.0f, NULL},
+    {"cifar10-vgg", "a VGG-style network for CIFAR-10: three stages of two 3x3 convolutions", "3x32x32",
+     "CIFAR-10 images: 3 channels (red, green, blue, 0..255), 32x32 pixels",
+     {{"conv:64:3:relu:pad=same", "64 filters of 3x3, padded: the map stays 32x32 (VGG's rule: small kernels, deep)"},
+      {"conv:64:3:relu:pad=same", "a second 3x3 on top sees 5x5 of the image with fewer weights than one 5x5"},
+      {"pool:2", "halves the map (32 -> 16)"},
+      {"conv:128:3:relu:pad=same", "twice the channels once the map is halved: about the same work per stage"},
+      {"conv:128:3:relu:pad=same", "second 3x3 of the stage"},
+      {"pool:2", "16 -> 8"},
+      {"conv:256:3:relu:pad=same", "third stage: 256 channels at 8x8"},
+      {"conv:256:3:relu:pad=same", "second 3x3 of the stage"},
+      {"pool:2", "8 -> 4: 256x4x4 = 4096 features"},
+      {"256:relu", "256 hidden units"},
+      {"dropout:0.5", "drops half of them in training: a network this size overfits 50 000 images quickly"},
+      {"10:softmax", "10 classes -> probabilities"},
+      {NULL, NULL}},
+     NMZ_NORM_ZSCORE, "pixels 0..255 -> mean 0, std 1 per colour channel (fitted on the training set)", NMZ_OPT_ADAM,
+     0.001f, "Adam: no batch normalisation here, and Adam copes with the different scales of the stages",
+     "0.001 is Adam's standard step size", 64, "64 images per update: ~780 updates per epoch", 15,
+     "15 passes: minutes per pass on a GPU, much longer on a CPU", NMZ_SCHED_COSINE,
+     "cosine: large steps first, a smooth decay to 0 by the last epoch", 0.0, "0 = always run all epochs", NULL, 0, 0,
+     0, 0, 0.0f, 0.0f, NULL},
     {"names", "character RNN that invents names (one name per line)", "text",
      "characters (Unicode code points) of a list of names; one per line, newline = end of a name",
      {{"embed:16", "each of the V characters gets a learned 16-number vector (instead of a V-long one-hot)"},
@@ -762,8 +798,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             if (!strcmp(a, "--preset")) {
                 if (!(v = opt_value(argc, argv, &i))) goto out;
                 if (!(pre = find_preset(v))) {
-                    fail1("unknown preset '%s' (available: mnist-cnn, mnist-mlp, names, char-rnn, names-lstm, char-lstm, "
-                             "arabic-text, names-gpt, char-gpt, arabic-gpt)", v);
+                    fail1("unknown preset '%s' (available: mnist-cnn, mnist-mlp, cifar10-cnn, cifar10-vgg, names, char-rnn, "
+                             "names-lstm, char-lstm, arabic-text, names-gpt, char-gpt, arabic-gpt)", v);
                     goto out;
                 }
             } else if (!strcmp(a, "--data")) {

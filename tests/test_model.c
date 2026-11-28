@@ -54,7 +54,18 @@ static void test_presets_and_specs(void) {
     CHECK(net && nmz_net_vocab(net) && nmz_net_is_sequence(net));
     nmz_net_free(net);
     for (i = 0; i < nmz_preset_count(); i++) found += !strcmp(nmz_preset_name(i), "char-gpt");
-    CHECK(found == 1 && nmz_preset_count() == 10);
+    CHECK(found == 1 && nmz_preset_count() == 12);
+    { /* the CIFAR-10 presets: the mnist-cnn layers on 3x32x32, and the VGG-style net */
+        char *c1[2] = {"--preset", "cifar10-cnn"}, *c2[2] = {"--preset", "cifar10-vgg"};
+        CHECK_OK(build(2, c1, &l, &net));
+        CHECK(net && nmz_net_param_count(net) == 38970 && nmz_net_input_size(net) == 3072);
+        nmz_net_free(net);
+        net = NULL;
+        CHECK_OK(build(2, c2, &l, &net));
+        CHECK(net && nmz_net_param_count(net) == 2196810 && nmz_net_train_config(net)->batch_size == 64);
+        nmz_net_free(net);
+        net = NULL;
+    }
     CHECK(nmz_preset_name(nmz_preset_count()) == NULL);
 }
 

@@ -267,7 +267,66 @@ static void test_idx(void) {
     CHECK(ds == NULL);
 }
 
+/* CIFAR-10 binary batches: two small files of 2 and 1 records */
+static void put_cifar_record(FILE *f, int label, int seed) {
+    int k;
+    fputc(label, f);
+    for (k = 0; k < 3072; k++) fputc((k * 7 + seed) & 255, f);
+}
+
+static void test_cifar10(void) {
+    const char *p1 = test_path("c-batch1.bin"), *p2 = test_path("c-batch2.bin");
+    char a[1024], b[1024];
+    const char *paths[2];
+    nmz_dataset *ds = NULL;
+    FILE *f;
+    snprintf(a, sizeof a, "%s", p1);
+    snprintf(b, sizeof b, "%s", p2);
+    paths[0] = a;
+    paths[1] = b;
+    if (!(f = fopen(a, "wb"))) return;
+    put_cifar_record(f, 3, 0);
+    put_cifar_record(f, 9, 1);
+    fclose(f);
+    if (!(f = fopen(b, "wb"))) return;
+    put_cifar_record(f, 0, 2);
+    fclose(f);
+    CHECK_OK(nmz_dataset_load_cifar10(&ds, paths, 2, 0));
+    if (ds) {
+        CHECK(ds->n_samples == 3 && ds->n_inputs == 3072 && ds->n_outputs == 10 && ds->n_classes == 10);
+        CHECK(ds->sample_rank == 3 && ds->sample_shape[0] == 3 && ds->sample_shape[1] == 32 && ds->sample_shape[2] == 32);
+        /* sample 1, red plane pixel 0 = (0*7 + 1); green plane starts at 1024: (1024*7 + 1) & 255 */
+        CHECK(ds->x[3072] == 1.0f && ds->x[3072 + 1024] == (float)((1024 * 7 + 1) & 255) && ds->x[2 * 3072 + 5] == 37.0f);
+        CHECK(ds->y[3] == 1.0f && ds->y[10 + 9] == 1.0f && ds->y[20] == 1.0f && ds->y[0] == 0.0f);
+        CHECK(!strcmp(ds->class_names[0], "airplane") && !strcmp(ds->class_names[9], "truck"));
+        nmz_dataset_free(ds);
+        ds = NULL;
+    }
+    CHECK_OK(nmz_dataset_load_cifar10(&ds, paths, 2, 2)); /* limit */
+    CHECK(ds && ds->n_samples == 2 && ds->y[10 + 9] == 1.0f);
+    nmz_dataset_free(ds);
+    ds = NULL;
+    if ((f = fopen(b, "ab"))) { /* not whole records */
+        fputc(1, f);
+        fclose(f);
+    }
+    CHECK_STATUS(nmz_dataset_load_cifar10(&ds, paths, 2, 0), NMZ_ERR_FORMAT);
+    CHECK(strstr(nmz_last_error(), "not a CIFAR-10 binary batch") != NULL);
+    if ((f = fopen(b, "wb"))) { /* a label of 10 */
+        put_cifar_record(f, 10, 0);
+        fclose(f);
+    }
+    CHECK_STATUS(nmz_dataset_load_cifar10(&ds, paths, 2, 0), NMZ_ERR_FORMAT);
+    CHECK(strstr(nmz_last_error(), "label 10") != NULL);
+    paths[1] = test_path("nope.bin");
+    CHECK_STATUS(nmz_dataset_load_cifar10(&ds, paths, 2, 0), NMZ_ERR_IO);
+    CHECK(ds == NULL);
+    remove(a);
+    remove(b);
+}
+
 const test_case core_tests[] = {
+    {"core/cifar10_loader", test_cifar10},
     {"core/idx_loader", test_idx},
     {"core/tensor", test_tensor},
     {"core/rng_pcg32", test_rng},

@@ -7,6 +7,7 @@
 #   cmake --build build --target bench     matrix-product and convolution benchmarks (slow)
 #   cmake --build build --target data      download MNIST into data/, checksum-verified
 #   cmake --build build --target data-text download the texts (Alice; Kalila wa-Dimna) into data/
+#   cmake --build build --target data-cifar10  download CIFAR-10 (binary version) into data/, checksum-verified
 #   cmake --install build --prefix DIR     headers, library and a CMake package: find_package(neuromz)
 #
 # Options: NMZ_OPENMP (multi-threaded matmul/attention, off), NMZ_CUDA (the CUDA
@@ -231,15 +232,19 @@ if(WIN32)
   find_program(NMZ_POWERSHELL NAMES pwsh powershell) # PowerShell 7 if installed, else Windows PowerShell 5.1
   set(NMZ_DATA_MNIST ${NMZ_POWERSHELL} -NoProfile -ExecutionPolicy Bypass -File scripts/get_mnist.ps1 data)
   set(NMZ_DATA_TEXT ${NMZ_POWERSHELL} -NoProfile -ExecutionPolicy Bypass -File scripts/get_text.ps1 data)
+  set(NMZ_DATA_CIFAR10 ${NMZ_POWERSHELL} -NoProfile -ExecutionPolicy Bypass -File scripts/get_cifar10.ps1 data)
 else()
   set(NMZ_DATA_MNIST sh scripts/get_mnist.sh data)
   set(NMZ_DATA_TEXT sh scripts/get_text.sh data)
+  set(NMZ_DATA_CIFAR10 sh scripts/get_cifar10.sh data)
 endif()
 if(NMZ_TOP)
   add_custom_target(data COMMAND ${NMZ_DATA_MNIST} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} USES_TERMINAL
                     COMMENT "Downloading MNIST into data/")
   add_custom_target(data-text COMMAND ${NMZ_DATA_TEXT} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} USES_TERMINAL
                     COMMENT "Downloading the texts into data/")
+  add_custom_target(data-cifar10 COMMAND ${NMZ_DATA_CIFAR10} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} USES_TERMINAL
+                    COMMENT "Downloading CIFAR-10 (~163 MB) into data/cifar-10-batches-bin/")
   if(NOT MSVC AND NOT NMZ_SANITIZE)
     # a second build tree with ASan + UBSan, then its tests
     add_custom_target(sanitize
