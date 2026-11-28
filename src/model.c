@@ -226,7 +226,7 @@ static const preset k_presets[] = {
      NMZ_NORM_ZSCORE, "pixels 0..255 -> mean 0, std 1 per colour channel (fitted on the training set)", NMZ_OPT_ADAM,
      0.001f, "Adam adapts the step per weight, as for MNIST", "0.001 is Adam's standard step size", 32,
      "32 images per update: ~1560 updates per epoch", 10,
-     "10 passes: colour photos are much harder than digits; this small net ends near 60%", NMZ_SCHED_COSINE,
+     "10 passes: colour photos are much harder than digits; this small net ends near 65%", NMZ_SCHED_COSINE,
      "cosine: large steps first, a smooth decay to 0 by the last epoch", 0.0, "0 = always run all epochs", NULL, 0, 0,
      0, 0, 0.0f, 0.0f, NULL},
     {"cifar10-vgg", "a VGG-style network for CIFAR-10: three stages of two 3x3 convolutions", "3x32x32",
@@ -1130,7 +1130,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (pre)
         say(env, "Input %s   %s\n", input_text, pre->why_input);
     else if (is_text)
-        say(env, "Input text   characters (Unicode code points) as ids 0..%d\n", V - 1);
+        say(env, "Input text   %s as ids 0..%d\n", bpe ? "byte-level BPE tokens" : "characters (Unicode code points)", V - 1);
     else if (rank == 3)
         say(env, "Input %s   %d channel(s) of %dx%d per sample\n", input_text, shape[0], shape[1], shape[2]);
     else
@@ -1183,9 +1183,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 snprintf(what, sizeof what, "%s %s->%s", is_out ? "output" : "dense", in, outs);
                 snprintf(val, sizeof val, "%s%s", sp->tied ? "tied " : "", nmz_act_name(sp->act));
                 if (!why && sp->tied)
-                    why = "z = h*E^T + b reuses the embedding matrix E: one table for characters in and out";
+                    why = sp->tied == 2 ? "z = h*E^T (no bias, GPT-2's head) reuses the embedding matrix E: one table in and out"
+                          : bpe         ? "z = h*E^T + b reuses the embedding matrix E: one table for tokens in and out"
+                                        : "z = h*E^T + b reuses the embedding matrix E: one table for characters in and out";
                 if (!why && is_out && is_text && sp->act == NMZ_ACT_SOFTMAX)
-                    why = "applied at every time step: probabilities for the next character";
+                    why = bpe ? "applied at every time step: probabilities for the next token"
+                              : "applied at every time step: probabilities for the next character";
                 if (!why) why = sp->act_set ? act_reason(sp->act)
                                             : (is_out ? q.why_output_act
                                                       : (has_conv ? "relu, like the conv layers (He init)" : q.why_hidden_act));
@@ -1212,9 +1215,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (!why) why = "randomly zero this fraction during training: discourages co-adapted units";
                 break;
             case LS_EMBED:
-                snprintf(what, sizeof what, "embed %d chars->%d", V, sp->n);
+                snprintf(what, sizeof what, "embed %d %s->%d", V, bpe ? "tokens" : "chars", sp->n);
                 val[0] = '\0';
-                if (!why) why = "a learned vector per character (row id of a V x D table)";
+                if (!why)
+                    why = bpe ? "a learned vector per token (row id of a V x D table)"
+                              : "a learned vector per character (row id of a V x D table)";
                 break;
             case LS_RNN:
                 snprintf(what, sizeof what, "rnn %s->%s", in, outs);
@@ -1380,7 +1385,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     explain(env, "max epochs", buf, tag_of(mask & NMZ_SET_EPOCHS, pre != NULL),
             pre && !(mask & NMZ_SET_EPOCHS) ? pre->why_epochs
             : has_conv ? "at most 10 passes; use --limit while experimenting"
-            : is_text  ? "at most 30 passes; early stopping usually ends sooner"
+            : is_text  ? (has_tf ? "at most 20 passes; early stopping usually ends sooner"
+                                 : "at most 30 passes; early stopping usually ends sooner")
                        : qt.why_epochs);
     snprintf(buf, sizeof buf, "%g", o.target_loss);
     explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET, pre != NULL),
