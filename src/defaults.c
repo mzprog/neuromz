@@ -44,9 +44,9 @@ static nmz_status forecast_train_defaults(nmz_loss loss, nmz_quick *q) {
     q->train = nmz_train_defaults();
     q->train.optimizer = NMZ_OPT_ADAM;
     q->train.learning_rate = 0.001f;
-    q->why_learning_rate = "0.001 is Adam's standard step size";
+    q->why_learning_rate = "0.001 is Adam's standard step size (with --optimizer sgd, try --lr 0.01)";
     q->train.momentum = 0.9f;
-    q->why_momentum = "(not used by Adam)";
+    q->why_momentum = "0.9 averages recent gradients: smoother steps and faster progress across plateaus";
     q->train.batch_size = 32;
     q->why_batch = "mini-batches of 32 (full batch when the dataset is smaller): stable gradients, several updates per epoch";
     q->train.target_loss = 0.0;
