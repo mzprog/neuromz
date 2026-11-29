@@ -2695,6 +2695,72 @@ library's own count fell back each time, so its cap saw nothing).
      `gpu/ts_layers_and_losses` (GPU against CPU in both modes, the three
      exact layers alone, gradient checks on the GPU).
 
+### The remaining gaps of a study (2026-11-29, evening)
+
+A field report's follow-ups (a forecaster trained on 66 monthly files, its
+inputs ranked, its windows cut on the server) named what a study still
+could not say in one call. None of it changes a model file or a number of
+the existing paths: every addition is a field that is zero by default.
+
+205. **A curriculum before the shuffle; "early stop" means patience
+     stopped it.** `nmz_parts_opts.shuffle_from` keeps the listed order for
+     the epochs before it and shuffles from it on (0 or 1: every epoch, as
+     before), so a study's calendar-order pass and its shuffled epochs are
+     one run with one schedule and one early stopping. The first shuffled
+     epoch draws what epoch 1 would have drawn: the order's generator is
+     not touched before it, so `shuffle_from = 2` is "epoch 1 in order, then
+     the run `shuffle_from = 0` would have had from its first epoch".
+     `nmz_train_result.early_stopped` is 1 only when patience ended the run
+     before `max_epochs`; a run that reaches the limit is 0 even when it
+     kept an earlier epoch (`best_epoch < epochs`). Programs said "Early
+     stop" whenever the kept epoch was not the last, which read as if
+     patience had stopped a run that had simply used up its epochs.
+     Tested by `parts/shuffle_from` and `parts/shuffle_and_stop`.
+
+206. **Importance over groups that may overlap, a seed per repeat, a term
+     per target.** `nmz_importance_groups` gives each input one group
+     (`group_of[e]`), so a later group silently took an input from an
+     earlier one, and the earlier was reported with 0 inputs as having "no
+     measurable effect". A study's groups overlap on purpose (ages 26–500
+     and ages 51–500). `nmz_importance_set` holds each group's inputs (CSR:
+     `start`, `members`), parsed by `nmz_importance_set_parse` from the same
+     specs, the explicit form also one group per line (blank lines and `#`
+     comments skipped); a group without inputs is an error, and
+     `nmz_importance_groups` now refuses an overlap with a message instead of
+     emptying a group. `nmz_net_importance_set` permutes each group on its
+     own pass. Repeat r draws one row order from `seed + r` and permutes every
+     group with it: the groups are compared on the same draws (their
+     differences have less noise than independent draws give), and one
+     repeat is reproduced alone by its seed (`seeds`, `repeat_delta`). The
+     loss is computed here from the raw outputs as each target's own term
+     (MSE ½e², Huber, BCE, a softmax head's −t log p per class, a Gaussian
+     target's ½(s + e²e^−s); a head's weight included), so the terms add up
+     to the loss (`target_base`, `target_delta`): a user sees which output a
+     group matters for, where the loss alone mixes them. The sum equals
+     `nmz_net_evaluate`'s loss to rounding (summed in another order); it is
+     one forward pass per evaluation, as before. `on_pass` reports progress
+     (and stops when it returns nonzero). `nmz_net_importance` is unchanged,
+     bit for bit. Tested by `predict/importance_set` (overlap, seeds, a
+     repeat alone, the terms of a two-head loss, the errors).
+
+207. **Window scalings a study can state: a range, scale-only columns, a
+     mode per target, the rows that end a window.** A study's windows were
+     2(x − L)/(H − L) − 1 on the prices, the ATR divided by the window's
+     range without the shift, its two price targets scaled like differences
+     and its direction left as it was, and only every 8th bar of the
+     training split ended a window. `nmz_window_opts` gains, all optional:
+     `has_range`, `range_lo`, `range_hi` (minmax to [LO, HI]: x' = LO + (x −
+     min)·(HI − LO)/(max − min)); `scale_only` (input columns multiplied by
+     the window's `mul` with no shift: x·mul, as `scale_targets` 2 does for
+     targets; a column may not be in both sets); `target_modes` ("none",
+     "same" or "diff" per target column, or one for all; it overrides
+     `scale_targets`); `rows` (a column: only rows where it is nonzero and
+     not NaN end a window; the stride must stay 1, since the column chooses
+     strides, offsets and split boundaries). Every scaling stays x' = (x −
+     off)·mul, so without the new fields the arithmetic is the old one, and
+     a [0, 1] range gives plain minmax bit for bit. Tested by
+     `table/table_windows_study` against values computed by hand.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

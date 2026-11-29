@@ -11,6 +11,27 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The remaining gaps of a study — 2026-11-29
+
+- **Importance over overlapping groups** (decision 206):
+  `nmz_importance_set_parse` and `nmz_net_importance_set`. Each group is
+  permuted on its own pass, so groups may share inputs (a group with none is
+  an error); repeat r uses seed `seed + r` for every group (`seeds`,
+  `repeat_delta`); each target's own loss term is reported beside the loss
+  (`target_base`, `target_delta`, which add up to it); `on_pass` reports
+  progress. `nmz_importance_groups` refuses an overlap instead of emptying
+  a group. `nmz_net_importance` is unchanged.
+- **Window scalings for studies** (decision 207): `minmax` to a range
+  (`has_range`, `range_lo`, `range_hi`), scale-only input columns
+  (`scale_only`), a mode per target (`target_modes`), and a column of the
+  rows that end a window (`rows`). Without them nothing changes.
+- **A curriculum before the shuffle** (decision 205):
+  `nmz_parts_opts.shuffle_from`, the listed order before that epoch.
+- `nmz_train_result.early_stopped`: patience ended the run before
+  `max_epochs` (a run that reaches the limit is 0, even when it kept an
+  earlier epoch).
+- CPU results of every existing path are unchanged (the golden probe).
+
 ### The GPU across many threads (Windows) — 2026-11-29
 
 - **Fixed: GPU memory left behind by every thread that ended** (decision
