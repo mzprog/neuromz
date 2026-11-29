@@ -195,6 +195,8 @@ struct nmz_reader {
     nmz_status err;
 };
 uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
+/* batchnorm.c: running statistics kept outside the parameters (early stopping) */
+int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
 
 /* CSV reading, shared by dataset.c and table.c: the whole file (NUL bytes
  * refused), split into rows of trimmed fields that point into the buffer

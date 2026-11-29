@@ -385,6 +385,31 @@ nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *l
     return s;
 }
 
+/* the running statistics of every layer (batchnorm), to and from one host
+ * buffer: early stopping keeps them with the best weights (decision 198) */
+static nmz_status stats_copy(nmz_net *net, float **buf, size_t *len, int to_buf) {
+    nmz_tensor *t[64];
+    size_t off = 0;
+    int l, k;
+    for (l = 0; l < net->n_layers; l++) {
+        int n = nmz__layer_stat_tensors(net->layers[l], t, 64);
+        if (n > 64) return nmz__fail(NMZ_ERR_UNSUPPORTED, "too many running statistics in layer %d", l + 1);
+        for (k = 0; k < n; k++) {
+            if (to_buf) {
+                float *q = realloc(*buf, (off + t[k]->size + 1) * sizeof *q);
+                if (!q) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                *buf = q;
+                memcpy(q + off, nmz__hr(t[k]), t[k]->size * sizeof *q);
+            } else if (off + t[k]->size <= *len) {
+                memcpy(nmz__hw(t[k]), *buf + off, t[k]->size * sizeof **buf);
+            }
+            off += t[k]->size;
+        }
+    }
+    if (to_buf) *len = off;
+    return NMZ_OK;
+}
+
 /* copy all parameters to/from one flat buffer in be's memory (early stopping) */
 static nmz_status params_copy(nmz_net *net, nmz_tensor *buf, int to_buf) {
     const nmz_backend *be = net->be;
@@ -465,6 +490,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     int *perm = NULL, *order = NULL, *counts = NULL, epoch, i, k, max_n = 0, n_val_total = 0, n_total = 0;
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     double bl = 0.0, best_val = HUGE_VAL;
+    float *best_stats = NULL; /* batchnorm running statistics of the best epoch */
+    size_t best_stats_len = 0;
     resident rv;
     nmz_rng prng;
     nmz_status s;
@@ -664,7 +691,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if (info.improved) {
             best_val = res.val_loss;
             best_epoch = epoch;
-            if (keep_best && (s = params_copy(net, &best, 1)) != NMZ_OK) goto done;
+            if (keep_best && ((s = params_copy(net, &best, 1)) != NMZ_OK ||
+                              (s = stats_copy(net, &best_stats, &best_stats_len, 1)) != NMZ_OK))
+                goto done;
         }
         /* huber, gaussian_nll, heads: 0 = no target (a Gaussian NLL goes below 0; decision 195) */
         if (res.loss <= o.target_loss && !(NMZ__HOST_LOSS(net->loss) && o.target_loss == 0)) res.converged = 1;
@@ -674,6 +703,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     }
     if (keep_best && best_epoch > 0 && best_epoch != res.epochs) { /* go back to the best weights */
         if ((s = params_copy(net, &best, 0)) != NMZ_OK) goto done;
+        if ((s = stats_copy(net, &best_stats, &best_stats_len, 0)) != NMZ_OK) goto done;
         res.best_epoch = best_epoch;
         if ((s = evaluate_parts(net, pt, n_parts, 0, o.carry_state, &res.loss, &res.accuracy)) != NMZ_OK) goto done;
         if (val)
@@ -696,6 +726,7 @@ done:
     free(pt);
     free(order);
     free(counts);
+    free(best_stats);
     nmz_tensor_free(&best);
     nmz_tensor_free(&xb);
     nmz_tensor_free(&tb);

@@ -367,3 +367,22 @@ int nmz__batchnorm_running(nmz_layer *l, nmz_tensor **out, int max) {
     k++;
     return k;
 }
+
+/* the running statistics a layer keeps outside its parameters (batchnorm,
+ * and the batchnorms inside res(...)): early stopping keeps them with the
+ * best weights. Returns how many tensors were found (at most max stored). */
+int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max) {
+    int n = 0, i;
+    if (!l) return 0;
+    if (l->ops == &nmz__batchnorm_ops) {
+        bn_layer *b = l->self;
+        if (n < max) out[n] = &b->rmean;
+        n++;
+        if (n < max) out[n] = &b->rvar;
+        n++;
+        return n;
+    }
+    for (i = 0; i < nmz_layer_residual_count(l); i++)
+        n += nmz__layer_stat_tensors(nmz_layer_residual_part(l, i), out + (n < max ? n : max), n < max ? max - n : 0);
+    return n;
+}

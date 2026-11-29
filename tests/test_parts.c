@@ -288,7 +288,69 @@ out:
     nmz_dataset_free(c);
 }
 
+/* early stopping keeps the best epoch's batchnorm running statistics with its weights */
+static nmz_net *bn_net(void) {
+    nmz_net *net = NULL;
+    int in = 2;
+    if (nmz_net_create(&net, 1, &in, 5) != NMZ_OK) return NULL;
+    nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO));
+    nmz_net_add(net, nmz_layer_batchnorm(0.1f, 1e-5f));
+    nmz_net_add(net, nmz_layer_activation(NMZ_ACT_RELU, 0));
+    nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_AUTO));
+    nmz_net_set_loss(net, NMZ_LOSS_MSE);
+    return net;
+}
+
+static void test_patience_keeps_bn_stats(void) {
+    nmz_dataset *a = make_ds(64, 41, 0.0f), *v = make_ds(12, 42, 1.5f);
+    unsigned seed;
+    int found = 0;
+    for (seed = 0; seed < 20 && !found; seed++) {
+        nmz_net *n1 = bn_net(), *n2 = bn_net();
+        nmz_train_opts o = nmz_train_defaults();
+        nmz_train_result r1, r2;
+        nmz_dataset *vv = make_ds(12, 100u + seed, 1.5f);
+        o.max_epochs = 30;
+        o.learning_rate = 0.2f;
+        o.batch_size = 8;
+        o.target_loss = 0;
+        o.patience = 2;
+        if (!n1 || !n2 || !vv) {
+            nmz_net_free(n1);
+            nmz_net_free(n2);
+            nmz_dataset_free(vv);
+            break;
+        }
+        CHECK_OK(nmz_net_train_val(n1, a, vv, &o, &r1));
+        if (r1.best_epoch > 0 && r1.best_epoch < r1.epochs) { /* stopped early: compare with a run of best_epoch epochs */
+            found = 1;
+            o.patience = 0;
+            o.max_epochs = r1.best_epoch;
+            CHECK_OK(nmz_net_train_val(n2, a, vv, &o, &r2));
+            CHECK(same_params(n1, n2));
+            {
+                nmz_tensor *t1[4], *t2[4];
+                int k1 = 0, k2 = 0;
+                extern int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
+                k1 = nmz__layer_stat_tensors(nmz_net_layer(n1, 1), t1, 4);
+                k2 = nmz__layer_stat_tensors(nmz_net_layer(n2, 1), t2, 4);
+                CHECK(k1 == 2 && k2 == 2);
+                if (k1 == 2 && k2 == 2)
+                    CHECK(!memcmp(t1[0]->data, t2[0]->data, t1[0]->size * sizeof(float)) &&
+                          !memcmp(t1[1]->data, t2[1]->data, t1[1]->size * sizeof(float)));
+            }
+        }
+        nmz_net_free(n1);
+        nmz_net_free(n2);
+        nmz_dataset_free(vv);
+    }
+    CHECK_MSG(found, "no run stopped early: the test checked nothing");
+    nmz_dataset_free(a);
+    nmz_dataset_free(v);
+}
+
 const test_case parts_tests[] = {
+    {"patience_keeps_bn_stats", test_patience_keeps_bn_stats},
     {"parts_like_concat", test_parts_like_concat},
     {"parts_one_is_train_val", test_parts_one_is_train_val},
     {"parts_shuffle_and_stop", test_parts_shuffle_and_stop},
