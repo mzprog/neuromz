@@ -2625,6 +2625,47 @@ These decisions are the library's part of the answer.
      release), so the library does not decide when. Not compiled here (no
      nvcc): to verify on Windows with the GPU.
 
+### The GPU across many threads (2026-11-29, Windows)
+
+A server that runs a thread per request (the users phase) became 28 times
+slower per epoch on the GPU after a few thousand requests: the same MLP,
+the same data, the same losses, 1% GPU utilisation, 5.8 GB of the card's
+6 GB in use and 11 GB more paged out to system memory by Windows (WDDM).
+Every thread that computes on the GPU gets a stream, a cuBLAS handle and
+buffers (decision 158); they were freed by the thread's `thread_local`
+destructor. On Windows that destructor runs at the thread's end, under the
+loader lock, and the CUDA and cuBLAS calls it made there did not give the
+device memory back: 8.5 MiB stayed per thread (500 threads: 4.2 GB; the
+library's own count fell back each time, so its cap saw nothing).
+
+203. **Per-thread device states come from a pool; a thread's end makes no
+     CUDA call.** A thread takes a state on its first op (a started one
+     nobody holds, else one to start, else a new one) and its end gives
+     the state back as it is — a mutex and two flags, nothing of CUDA — for
+     the next thread to take. Streams, cuBLAS handles and pinned memory
+     belong to the context, not to a host thread, so another thread may use
+     them; the next holder's ops queue after the ended thread's on the same
+     stream, and the scalars still on their way to the ended thread are
+     dropped. The states are as many as threads compute at once, never one
+     per request; more than 4 started states that nobody holds are torn
+     down by the next thread that takes one (a live thread, never under the
+     loader lock), and `trim` (decision 202) tears every one down without
+     holding the pool's mutex, so a thread that ends meanwhile never waits
+     on CUDA. cuBLAS gets its workspace from the library
+     (`cublasSetWorkspace_v2`, 4 MiB, cuBLAS's own default below compute
+     9.0), so that memory is counted, capped and given back with the rest.
+     And the cap of decision 142 counted only the library's allocations,
+     while the card is shared with the context, the driver and other
+     programs: an allocation now also fails, with a message, when it would
+     leave less than 64 MiB free on the device (`cudaMemGetInfo`), so the
+     library never pushes the card into WDDM's paging, whatever the cap.
+     `nmz_device_info` says how many states there are (`thread_states`),
+     how many a thread holds now (`thread_states_busy`) and the device
+     memory they hold (`mem_thread_states`, part of `mem_used`). Tested by
+     `gpu/thread_state_released`: 500 short-lived threads, 4 at a time, a
+     prediction each; the device's free memory stays within 64 MiB (it was
+     4.2 GB less before, and is 0.0 MiB less now).
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer
@@ -2733,3 +2774,5 @@ registry, the process-wide selection (one lock) and the CUDA device
 a cuBLAS handle and buffers of its own, so nets on different threads run
 side by side, on the CPU and on the GPU, with the results of sequential
 runs. A net belongs to one thread at a time and may move between calls.
+Those per-thread states come from a pool and go back to it when their
+thread ends (decision 203): a program may start a thread per request.

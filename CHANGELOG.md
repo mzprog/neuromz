@@ -11,6 +11,25 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The GPU across many threads (Windows) — 2026-11-29
+
+- **Fixed: GPU memory left behind by every thread that ended** (decision
+  203). On Windows the CUDA backend's per-thread state (stream, cuBLAS
+  handle and buffers) was freed at the thread's end, where CUDA did not
+  give the memory back: 8.5 MiB per thread. A server's thread per request
+  filled the card until Windows paged it to the host, and an epoch took up
+  to 28 times longer. The states now come from a pool: a thread's end gives
+  its state back with no CUDA call, and the next thread takes it. 500
+  short-lived threads: the device's free memory 4.2 GB lower before, 0.0
+  MiB now (`gpu/thread_state_released`).
+- **The memory cap counts the device too**: an allocation that would leave
+  less than 64 MiB free on the device fails with a message (a smaller
+  batch) instead of the driver paging GPU memory to the host; cuBLAS's
+  workspace is the library's (counted, capped, given back).
+- `nmz_device_info`: `thread_states`, `thread_states_busy`,
+  `mem_thread_states`.
+- MSVC: `model.c` initializes the pool spec's locals (C4701 under `/WX`).
+
 ### Losses for forecasting — 2026-11-29
 
 - **Huber loss** (`NMZ_LOSS_HUBER`, `--loss huber[:delta=D]`, δ = 1 by
