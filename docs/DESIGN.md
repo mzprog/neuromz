@@ -349,7 +349,8 @@ step by step, x₀'s F values first, then the targets) and `--normalize`
 (per feature, over every step) work as for any fixed-size input; text
 models, generation and the KV cache are untouched.
 
-All five layers are host code (no `NMZ_LAYER_BACKEND`, decision 189): on a
+All five layers were host code at first (decision 189; decision 204 gave
+pool2d, batchnorm, last and tmean device kernels and `res` the device): on a
 device the engine brings their data to the host for each call (the path of
 §2.3 that every layer without the flag takes), so they run everywhere.
 
@@ -2665,6 +2666,34 @@ library's own count fell back each time, so its cap saw nothing).
      `gpu/thread_state_released`: 500 short-lived threads, 4 at a time, a
      prediction each; the device's free memory stays within 64 MiB (it was
      4.2 GB less before, and is 0.0 MiB less now).
+
+204. **Device kernels for pool2d, batchnorm, last and tmean; `res(...)` on
+     the device; the losses of decision 192 stay on the host.** Measured on
+     the GTX 1660 Ti, the host path of decision 189 cost what its activations
+     cost to move twice per pass: an epoch of `conv bn res(conv,bn,conv)
+     avgpool:2` took 19.6 s instead of 0.56 s (35×: `res` also ran its
+     convolutions on the CPU), non-square pooling 8.4×, `lstm bn last` 9.3×,
+     `lstm last` 1.75×, a Transformer with `tmean` 1.5×. So the backend table
+     (ABI 3) has optional `pool2d_forward/backward`, `batchnorm_forward/
+     backward` and `steps_forward/backward`; a layer calls them on a device
+     that has them and otherwise runs its host loops, data moved, as before
+     (NULL, or `NMZ_ERR_UNSUPPORTED` before touching anything, as fused ops
+     decline), so the CPU path is the same code. The four layers carry
+     `NMZ_LAYER_BACKEND` now. pool2d, last and tmean repeat the host's loops
+     in the host's order — the pooling backward gathers each input's
+     contributions in the order the host adds them, so windows that overlap
+     need no atomics — and give the CPU's outputs bit for bit; batchnorm sums
+     a feature's values in one block in a fixed order (deterministic, within
+     5e-7 of the host). `res` adds its shortcut with the backend's `add` (on
+     the CPU the same `a + b` loop), so its parts run where it runs. `proj:D`
+     is a dense layer and always ran on the device. Huber, Gaussian NLL and
+     the heads stay host code: an MLP of 2,000 inputs at batch 64 took 0.075
+     s (Huber) and 0.080 s (Gauss) per epoch against MSE's 0.065 s, at batch
+     512 the same 0.015–0.020 s; the price is one copy of the outputs and the
+     gradient per batch (a few KiB) and the sync it forces, which a loop that
+     reports every batch's loss (the server's jobs do) pays anyway. Tested by
+     `gpu/ts_layers_and_losses` (GPU against CPU in both modes, the three
+     exact layers alone, gradient checks on the GPU).
 
 ## 11. Device backends (release 2.1)
 

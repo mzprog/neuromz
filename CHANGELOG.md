@@ -28,7 +28,20 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   workspace is the library's (counted, capped, given back).
 - `nmz_device_info`: `thread_states`, `thread_states_busy`,
   `mem_thread_states`.
-- MSVC: `model.c` initializes the pool spec's locals (C4701 under `/WX`).
+- MSVC: `model.c` initializes the pool spec's locals (C4701 under `/WX`);
+  `test_parts.c` and `test_ts_layers.c` build under `/WX`.
+
+### Device kernels for the new layers — 2026-11-29
+
+- **CUDA kernels for `pool2d` (max and average, any window and stride),
+  `batchnorm` (training and evaluation, the running statistics), `last` and
+  `tmean`; `res(...)` and its parts compute on the device** (decision 204,
+  backend ABI 3: optional `pool2d_*`, `batchnorm_*`, `steps_*` ops). On the
+  GTX 1660 Ti an epoch of `conv bn res(conv,bn,conv) avgpool:2` went from
+  19.6 s to 0.56 s, `lstm bn last` from 1.68 s to 0.18 s. pool2d, last and
+  tmean give the CPU's outputs bit for bit; the CPU path is unchanged.
+- Huber, Gaussian NLL and the heads stay on the host (measured: 0.01–0.015
+  s per epoch at batch 64 on a 2,000-input MLP).
 
 ### Losses for forecasting — 2026-11-29
 
