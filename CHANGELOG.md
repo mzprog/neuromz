@@ -11,6 +11,41 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Layers for time series and convolutions — 2026-11-29
+
+- **`pool2d`** (`nmz_layer_pool2d`, decision 181): max or average pooling
+  over kh × kw windows with strides sh × sw, on `[C, H, W]`. Specs
+  `pool:KxL`, `maxpool:KxL`, `avgpool:K[xL]`, `pool:K[xL]:avg|max`,
+  `:stride=S` or `:stride=SxT`. `pool:K` (square max pooling, square
+  stride) still builds `maxpool2d`, so earlier specs and files are
+  unchanged.
+- **`batchnorm`** (`nmz_layer_batchnorm`, `nmz_layer_batchnorm_stats`,
+  decisions 182–183): per feature for `[F]`, per channel for `[C, H, W]`,
+  per last-dim feature for `[T, F]`; batch statistics in training (running
+  mean and variance updated with the momentum), running statistics in
+  evaluation; parameters `gamma` and `beta`; the running statistics are
+  stored in the layer's config and a training-mode gradient check leaves
+  them unchanged. Spec `bn` / `batchnorm[:momentum=M][:eps=E]`.
+- **`res(SPEC,SPEC,...)`** (`nmz_layer_residual`, decisions 184–185): the
+  residual connection y = x + f(x) for any net, a composite layer like the
+  Transformer block — parameters `f<i>.<name>`, its parts' trace events
+  with `detail` `f<i>[.theirs]` plus its own (x, f(x), y), saved and
+  loaded nested; f must keep x's shape (the error says what it became).
+- **Numbers in sequence** (decisions 186–188): the input `STEPSxFEATURES`
+  (`new 500x4 lstm:64 last 1`) is a `[T, F]` sequence of floats when the
+  net has a sequence layer and no conv/pool layer (otherwise `HxW` is the
+  one-channel image it was); rnn, lstm, gru and the Transformer layers
+  take it; `proj:D` (a dense layer on every step), and `last` / `tmean`
+  (`nmz_layer_last_step`, `nmz_layer_time_mean`: `[T, H]` → `[H]`) for a
+  dense head. Such nets default to Adam 0.001, 50 epochs, clipping, and a
+  linear output for one unit. Text models are unchanged.
+- The five layers are host code (decision 189): on a device the engine
+  brings their data to the host, so they run on every backend; device
+  kernels are not written yet.
+- Existing models are bit-identical: the same outputs, trained weights and
+  `.nmz` bytes (a probe of 43 seeded trainings, traces and
+  generations of every layer kind, before and after).
+
 ### Explanations of the values you set — 2026-11-29
 
 - **`nmz_model_new` explains a training setting you gave in your own
