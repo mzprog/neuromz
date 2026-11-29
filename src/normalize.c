@@ -13,7 +13,7 @@
 
 static const char *const k_norm_names[NMZ_NORM_COUNT] = {"none", "minmax", "zscore"};
 static const char *const k_opt_names[NMZ_OPT_COUNT] = {"sgd", "adam", "adamw"};
-static const char *const k_sched_names[NMZ_SCHED_COUNT] = {"constant", "step", "cosine", "warmup-cosine"};
+static const char *const k_sched_names[NMZ_SCHED_COUNT] = {"constant", "step", "cosine", "warmup-cosine", "steps"};
 
 static nmz_status parse_name(const char *s, const char *const *names, int n, int *out, const char *what) {
     int i;
@@ -49,7 +49,7 @@ nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out) {
 
 nmz_status nmz_schedule_parse(const char *s, nmz_schedule *out) {
     int v = 0;
-    nmz_status st = parse_name(s, k_sched_names, NMZ_SCHED_COUNT, &v, "schedule (expected constant, step, cosine or warmup-cosine)");
+    nmz_status st = parse_name(s, k_sched_names, NMZ_SCHED_COUNT, &v, "schedule (expected constant, step, cosine, warmup-cosine or steps)");
     if (st == NMZ_OK) *out = (nmz_schedule)v;
     return st;
 }
@@ -70,11 +70,62 @@ float nmz_schedule_lr(const nmz_train_opts *o, int epoch) {
         lr = o->min_lr + 0.5 * (lr - o->min_lr) * (1.0 + cos(pi * frac));
         break;
     }
+    case NMZ_SCHED_STEPS: {
+        int i, e = epoch;
+        if (o->n_lr_steps < 1) break;
+        lr = o->lr_steps[o->n_lr_steps - 1]; /* after the last run: its rate */
+        for (i = 0; i < o->n_lr_steps && i < NMZ_MAX_LR_STEPS; i++) {
+            if (o->lr_step_epochs[i] <= 0 || e <= o->lr_step_epochs[i]) {
+                lr = o->lr_steps[i];
+                break;
+            }
+            e -= o->lr_step_epochs[i];
+        }
+        break;
+    }
     case NMZ_SCHED_WARMUP_COSINE: /* per batch: see nmz_schedule_lr_step */
     case NMZ_SCHED_CONSTANT:
     case NMZ_SCHED_COUNT: break;
     }
     return (float)lr;
+}
+
+nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
+    const char *p = s;
+    int n = 0;
+    if (!s || !o) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    while (*p) {
+        const char *e = strchr(p, ','), *x;
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        char item[64], *end;
+        double lr;
+        long ep = 0;
+        if (len == 0 || len >= sizeof item) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: an empty or too long item in '%s'", s);
+        memcpy(item, p, len);
+        item[len] = '\0';
+        x = strrchr(item, 'x');
+        if (x) {
+            ep = strtol(x + 1, &end, 10);
+            if (end == x + 1 || *end || ep < 1 || ep > 1000000)
+                return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s': the epochs after x must be a whole number >= 1", item);
+            item[x - item] = '\0';
+        } else if (e) {
+            return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' needs xEPOCHS (only the last item may leave it out)", item);
+        }
+        lr = strtod(item, &end);
+        if (end == item || *end || !(lr > 0.0) || !isfinite(lr) || lr > 1e6)
+            return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' is not a learning rate > 0", item);
+        if (n == NMZ_MAX_LR_STEPS) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: at most %d steps", NMZ_MAX_LR_STEPS);
+        o->lr_steps[n] = (float)lr;
+        o->lr_step_epochs[n] = (int)ep;
+        n++;
+        p = e ? e + 1 : p + len;
+    }
+    if (n < 1) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: no steps in '%s'", s);
+    o->n_lr_steps = n;
+    o->schedule = NMZ_SCHED_STEPS;
+    o->learning_rate = o->lr_steps[0];
+    return NMZ_OK;
 }
 
 /* Warm-up + cosine, per batch (DESIGN decision 95): the first W updates ramp
@@ -100,14 +151,38 @@ float nmz_schedule_lr_step(const nmz_train_opts *o, long step, long total, long 
 
 /* ------------------------------------------------------------ normalization */
 
-int nmz__norm_group_count(const nmz_net *net) {
+static size_t sample_size(const nmz_net *net);
+
+int nmz__norm_channel_count(const nmz_net *net) {
     if (net->in_rank == 3) return net->in_shape[0];
     return net->in_shape[net->in_rank - 1];
 }
 
+int nmz__norm_group_count(const nmz_net *net) {
+    if (net->norm_per_element) return (int)sample_size(net);
+    return nmz__norm_channel_count(net);
+}
+
 int nmz__norm_group_of(const nmz_net *net, size_t e) {
+    if (net->norm_per_element) return (int)e;
     if (net->in_rank == 3) return (int)(e / ((size_t)net->in_shape[1] * net->in_shape[2]));
     return (int)(e % (size_t)net->in_shape[net->in_rank - 1]);
+}
+
+nmz_status nmz_net_set_normalization_groups(nmz_net *net, nmz_norm_groups g) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (g != NMZ_NORM_GROUPS_CHANNEL && g != NMZ_NORM_GROUPS_FEATURE)
+        return nmz__fail(NMZ_ERR_ARG, "normalization groups are channel or feature");
+    if ((g == NMZ_NORM_GROUPS_FEATURE) != (net->norm_per_element != 0)) {
+        nmz__norm_free(net);
+        net->norm_per_element = g == NMZ_NORM_GROUPS_FEATURE;
+        net->have_forward = net->have_grads = 0;
+    }
+    return NMZ_OK;
+}
+
+nmz_norm_groups nmz_net_normalization_groups(const nmz_net *net) {
+    return net && net->norm_per_element ? NMZ_NORM_GROUPS_FEATURE : NMZ_NORM_GROUPS_CHANNEL;
 }
 
 void nmz__norm_free(nmz_net *net) {
@@ -149,14 +224,23 @@ nmz_status nmz_net_set_normalization(nmz_net *net, nmz_norm kind) {
 }
 
 nmz_status nmz_net_fit_normalization(nmz_net *net, const nmz_dataset *ds) {
-    int groups, g;
+    return nmz_net_fit_normalization_parts(net, &ds, NULL, 1);
+}
+
+nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *const *parts, const int *counts, int n) {
+    int groups, g, k;
     size_t per, i, e;
     double *sum = NULL, *sq = NULL, *mn = NULL, *mx = NULL, *cnt = NULL;
     nmz_status s;
-    if (!net || !ds || !ds->x || ds->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
-    if (ds->n_inputs != nmz_net_input_size(net))
-        return nmz__fail(NMZ_ERR_SHAPE, "dataset has %d inputs, the network expects %d", ds->n_inputs,
-                         nmz_net_input_size(net));
+    if (!net || !parts || n < 1) return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
+    for (k = 0; k < n; k++) {
+        const nmz_dataset *ds = parts[k];
+        if (!ds || !ds->x || ds->n_samples < 1 || (counts && (counts[k] < 1 || counts[k] > ds->n_samples)))
+            return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
+        if (ds->n_inputs != nmz_net_input_size(net))
+            return nmz__fail(NMZ_ERR_SHAPE, "dataset has %d inputs, the network expects %d", ds->n_inputs,
+                             nmz_net_input_size(net));
+    }
     if (net->norm == NMZ_NORM_NONE) return NMZ_OK;
     groups = nmz__norm_group_count(net);
     per = sample_size(net);
@@ -173,16 +257,20 @@ nmz_status nmz_net_fit_normalization(nmz_net *net, const nmz_dataset *ds) {
         mn[g] = HUGE_VAL;
         mx[g] = -HUGE_VAL;
     }
-    for (i = 0; i < (size_t)ds->n_samples; i++)
-        for (e = 0; e < per; e++) {
-            double v = ds->x[i * per + e];
-            g = nmz__norm_group_of(net, e);
-            sum[g] += v;
-            sq[g] += v * v;
-            cnt[g] += 1.0;
-            if (v < mn[g]) mn[g] = v;
-            if (v > mx[g]) mx[g] = v;
-        }
+    for (k = 0; k < n; k++) { /* the parts in turn: one part sums exactly as before */
+        const nmz_dataset *ds = parts[k];
+        size_t rows = counts ? (size_t)counts[k] : (size_t)ds->n_samples;
+        for (i = 0; i < rows; i++)
+            for (e = 0; e < per; e++) {
+                double v = ds->x[i * per + e];
+                g = nmz__norm_group_of(net, e);
+                sum[g] += v;
+                sq[g] += v * v;
+                cnt[g] += 1.0;
+                if (v < mn[g]) mn[g] = v;
+                if (v > mx[g]) mx[g] = v;
+            }
+    }
     if ((s = nmz__norm_alloc(net, groups)) != NMZ_OK) goto out;
     for (g = 0; g < groups; g++) {
         if (net->norm == NMZ_NORM_MINMAX) {

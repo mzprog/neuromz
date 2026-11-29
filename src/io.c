@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -254,6 +255,20 @@ static void sec_data_source(nmz_net *net, nmz_writer *w) {
     for (i = 0; i < net->n_item_hash; i++) write_u64(w, net->item_hash[i]);
 }
 
+/* NMZ_NORM_GROUPS_FEATURE (decision 197; written only then, before
+ * "normalize", so other models stay byte-identical) */
+static void sec_norm_groups(nmz_net *net, nmz_writer *w) { nmz_write_u32(w, (uint32_t)(net->norm_per_element != 0)); }
+
+/* NMZ_SCHED_STEPS (decision 196): u32 n, n × (f32 rate, u32 epochs) */
+static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
+    int i;
+    nmz_write_u32(w, (uint32_t)net->train.n_lr_steps);
+    for (i = 0; i < net->train.n_lr_steps && i < NMZ_MAX_LR_STEPS; i++) {
+        nmz_write_f32(w, net->train.lr_steps[i]);
+        nmz_write_u32(w, (uint32_t)net->train.lr_step_epochs[i]);
+    }
+}
+
 /* byte-level BPE models: the tokenizer (decision 174) */
 static void sec_bpe(nmz_net *net, nmz_writer *w) { nmz__bpe_write(net->bpe, w, put_bytes); }
 
@@ -325,7 +340,11 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_ext2 = has_train_ext2(net);
         int with_src = net->data_path != NULL || net->n_item_hash > 0;
         int with_bpe = net->bpe != NULL;
-        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src + with_bpe));
+        int with_groups = with_norm && net->norm_per_element;
+        int with_steps = o->schedule == NMZ_SCHED_STEPS;
+        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src + with_bpe +
+                                    with_groups + with_steps));
+        if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
         if (with_vocab) write_section(net, w, "vocab", sec_vocab);
@@ -334,6 +353,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_ext2) write_section(net, w, "train_ext2", sec_train_ext2);
         if (with_src) write_section(net, w, "data_source", sec_data_source);
         if (with_bpe) write_section(net, w, "bpe", sec_bpe);
+        if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -378,6 +398,11 @@ static nmz_status read_normalize(nmz_reader *r, nmz_net *net) {
     nmz_read_u32(r, &kind);
     nmz_read_u32(r, &fitted);
     if (nmz_read_u32(r, &groups) != NMZ_OK) return r->err;
+    if (fitted && !net->norm_per_element && (int)groups != nmz__norm_channel_count(net)) {
+        /* one group per input value (NMZ_NORM_GROUPS_FEATURE): its count says so */
+        int per = nmz_net_input_size(net);
+        if ((int)groups == per) net->norm_per_element = 1;
+    }
     if (kind >= NMZ_NORM_COUNT || fitted > 1 || (fitted && (int)groups != nmz__norm_group_count(net)) ||
         (!fitted && groups != 0))
         return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt normalize section");
@@ -537,6 +562,30 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
         }
         else if (!strcmp(tag, "data_source"))
             read_data_source(r, net, len);
+        else if (!strcmp(tag, "norm_groups")) {
+            uint32_t g = 0;
+            if (nmz_read_u32(r, &g) == NMZ_OK) {
+                if (g > 1) r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt norm_groups section");
+                net->norm_per_element = (int)g;
+            }
+        }
+        else if (!strcmp(tag, "lr_steps")) {
+            uint32_t ns = 0, k, ep = 0;
+            float lr = 0;
+            if (nmz_read_u32(r, &ns) == NMZ_OK && (ns < 1 || ns > NMZ_MAX_LR_STEPS))
+                r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt lr_steps section");
+            for (k = 0; k < ns && r->err == NMZ_OK; k++) {
+                nmz_read_f32(r, &lr);
+                if (nmz_read_u32(r, &ep) != NMZ_OK) break;
+                if (!(lr > 0.0f) || !isfinite(lr) || ep > 1000000u) {
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt lr_steps section");
+                    break;
+                }
+                net->train.lr_steps[k] = lr;
+                net->train.lr_step_epochs[k] = (int)ep;
+            }
+            if (r->err == NMZ_OK) net->train.n_lr_steps = (int)ns;
+        }
         else if (!strcmp(tag, "bpe")) {
             nmz_bpe *b = NULL;
             if (nmz__bpe_read(&b, r, get_bytes) != NMZ_OK) r->err = nmz__last_status();
@@ -633,11 +682,17 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
     if (loss >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss id %u", loss);
     if ((inc & 1u) == 0 || u > 1 || o.max_epochs < 0 || o.batch_size < 0 || step > (uint64_t)0x7fffffff)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt header");
+    if (o.schedule == NMZ_SCHED_STEPS) { /* its steps come in the "lr_steps" section, checked after the sections */
+        o.n_lr_steps = 1;
+        o.lr_steps[0] = o.learning_rate;
+        o.lr_step_epochs[0] = 0;
+    }
     if (nmz__train_opts_validate(&o) != NMZ_OK) {
         char why[256];
         snprintf(why, sizeof why, "%s", nmz_last_error()); /* never format the buffer into itself */
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: %s", why);
     }
+    if (o.schedule == NMZ_SCHED_STEPS) o.n_lr_steps = 0; /* until its section is read */
 
     if ((s = nmz_net_create(&net, (int)in_rank, in_shape, 0)) != NMZ_OK) return s;
     net->rng.state = st;
@@ -734,6 +789,10 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
         goto fail;
     }
     if (version >= 3 && read_sections(r, net) != NMZ_OK) goto fail;
+    if (net->train.schedule == NMZ_SCHED_STEPS && nmz__train_opts_validate(&net->train) != NMZ_OK) {
+        nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: the steps schedule without its lr_steps section");
+        goto fail;
+    }
     {
         uint32_t expect = r->crc, stored = 0;
         unsigned char b[4];

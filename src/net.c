@@ -560,7 +560,7 @@ static nmz_status norm_apply(nmz_net *net, const nmz_backend *be, nmz_tensor *t,
     int i;
     if (!net->norm_fitted || net->norm == NMZ_NORM_NONE) return NMZ_OK;
     for (i = 0; i < net->in_rank; i++) per *= (size_t)net->in_shape[i];
-    if (net->in_rank == 3) div = (size_t)net->in_shape[1] * net->in_shape[2];
+    if (net->in_rank == 3 && !net->norm_per_element) div = (size_t)net->in_shape[1] * net->in_shape[2];
     if ((s = norm_ptrs(net, be, &off, &sc)) != NMZ_OK) return s;
     if (!(p = nmz__u(be, t))) return nmz__op_failed();
     return be->norm_apply(be, t->size, per, div, net->norm_groups, off, sc, p, grad);

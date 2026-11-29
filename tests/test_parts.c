@@ -1,0 +1,298 @@
+/* test_parts.c — several data sets in one run, the steps schedule,
+ * normalization groups and fits over parts. */
+#include "test.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* rows of a noisy linear target: y = 0.5 x0 - 0.25 x1 + 0.1 */
+static nmz_dataset *make_ds(int n, unsigned seed, float shift) {
+    nmz_dataset *d = NULL;
+    float *x = malloc((size_t)n * 2 * sizeof *x), *y = malloc((size_t)n * sizeof *y);
+    nmz_rng r;
+    int i;
+    if (!x || !y) {
+        free(x);
+        free(y);
+        return NULL;
+    }
+    nmz_rng_seed(&r, seed, 3);
+    for (i = 0; i < n; i++) {
+        x[2 * i] = (float)nmz_rng_uniform(&r) * 4.0f - 2.0f + shift;
+        x[2 * i + 1] = (float)nmz_rng_uniform(&r) * 4.0f - 2.0f;
+        y[i] = 0.5f * x[2 * i] - 0.25f * x[2 * i + 1] + 0.1f + (float)(nmz_rng_uniform(&r) - 0.5) * 0.05f;
+    }
+    nmz_dataset_create(&d, n, 2, 1, x, y);
+    free(x);
+    free(y);
+    return d;
+}
+
+static nmz_net *make_net(void) {
+    nmz_net *net = NULL;
+    int sizes[3] = {2, 6, 1};
+    nmz_net_create_quick(&net, 3, sizes, 11, NULL);
+    return net;
+}
+
+static nmz_dataset *concat(const nmz_dataset *a, const nmz_dataset *b) {
+    nmz_dataset *d = NULL;
+    int n = a->n_samples + b->n_samples;
+    float *x = malloc((size_t)n * 2 * sizeof *x), *y = malloc((size_t)n * sizeof *y);
+    if (!x || !y) {
+        free(x);
+        free(y);
+        return NULL;
+    }
+    memcpy(x, a->x, (size_t)a->n_samples * 2 * sizeof *x);
+    memcpy(x + (size_t)a->n_samples * 2, b->x, (size_t)b->n_samples * 2 * sizeof *x);
+    memcpy(y, a->y, (size_t)a->n_samples * sizeof *y);
+    memcpy(y + a->n_samples, b->y, (size_t)b->n_samples * sizeof *y);
+    nmz_dataset_create(&d, n, 2, 1, x, y);
+    free(x);
+    free(y);
+    return d;
+}
+
+/* every parameter equal, bit for bit */
+static int same_params(nmz_net *a, nmz_net *b) {
+    int l, j;
+    for (l = 0; l < nmz_net_layer_count(a); l++) {
+        nmz_layer *la = nmz_net_layer(a, l), *lb = nmz_net_layer(b, l);
+        for (j = 0; j < nmz_layer_param_count(la); j++) {
+            const nmz_tensor *ta = nmz_layer_param_value(la, j), *tb = nmz_layer_param_value(lb, j);
+            if (ta->size != tb->size || memcmp(ta->data, tb->data, ta->size * sizeof(float))) return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_parts_like_concat(void) {
+    /* parts whose sizes are multiples of the batch, in order, unshuffled:
+     * the same updates as one data set of both */
+    nmz_dataset *a = make_ds(64, 1, 0.0f), *b = make_ds(32, 2, 0.5f), *c = a && b ? concat(a, b) : NULL;
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r1, r2;
+    const nmz_dataset *parts[2];
+    if (!a || !b || !c || !n1 || !n2) {
+        CHECK(0);
+        goto out;
+    }
+    parts[0] = a;
+    parts[1] = b;
+    o.batch_size = 16;
+    o.shuffle = 0;
+    o.max_epochs = 5;
+    o.learning_rate = 0.05f;
+    o.target_loss = 0;
+    CHECK_OK(nmz_net_train_parts(n1, parts, 2, NULL, &o, NULL, &r1));
+    CHECK_OK(nmz_net_train(n2, c, &o, &r2));
+    CHECK(same_params(n1, n2));
+    CHECK_NEAR(r1.loss, r2.loss, 1e-6 * (1.0 + fabs(r2.loss))); /* summed in another order */
+    CHECK(r1.epochs == 5);
+out:
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+}
+
+static void test_parts_one_is_train_val(void) {
+    nmz_dataset *a = make_ds(80, 3, 0.0f), *v = make_ds(20, 4, 0.0f);
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r1, r2;
+    const nmz_dataset *parts[1];
+    parts[0] = a;
+    o.max_epochs = 6;
+    o.learning_rate = 0.05f;
+    o.target_loss = 0;
+    o.patience = 2;
+    CHECK_OK(nmz_net_train_parts(n1, parts, 1, v, &o, NULL, &r1));
+    CHECK_OK(nmz_net_train_val(n2, a, v, &o, &r2));
+    CHECK(same_params(n1, n2) && r1.loss == r2.loss && r1.val_loss == r2.val_loss && r1.best_epoch == r2.best_epoch);
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+    nmz_dataset_free(v);
+}
+
+static void test_parts_shuffle_and_stop(void) {
+    nmz_dataset *p[4];
+    nmz_dataset *v = make_ds(40, 9, 0.0f);
+    const nmz_dataset *parts[4];
+    nmz_net *n1 = make_net(), *n2 = make_net(), *n3 = make_net();
+    nmz_parts_opts po;
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r1, r2, r3;
+    int k;
+    for (k = 0; k < 4; k++) {
+        p[k] = make_ds(30 + 10 * k, 20u + (unsigned)k, 0.25f * (float)k);
+        parts[k] = p[k];
+    }
+    o.max_epochs = 8;
+    o.learning_rate = 0.05f;
+    o.target_loss = 0;
+    o.patience = 3;
+    po.shuffle_parts = 1;
+    po.seed = 7;
+    CHECK_OK(nmz_net_train_parts(n1, parts, 4, v, &o, &po, &r1));
+    CHECK_OK(nmz_net_train_parts(n2, parts, 4, v, &o, &po, &r2)); /* the same seed: the same run */
+    CHECK(same_params(n1, n2) && r1.val_loss == r2.val_loss);
+    po.seed = 8; /* another order */
+    CHECK_OK(nmz_net_train_parts(n3, parts, 4, v, &o, &po, &r3));
+    CHECK(!same_params(n1, n3));
+    CHECK(r1.epochs >= 1 && r1.epochs <= 8 && isfinite(r1.val_loss));
+    if (r1.best_epoch > 0) CHECK(r1.best_epoch <= r1.epochs);
+    /* a validation split from each part */
+    o.val_fraction = 0.25f;
+    CHECK_OK(nmz_net_train_parts(n3, parts, 4, NULL, &o, &po, &r3));
+    CHECK(isfinite(r3.val_loss));
+    /* parts that do not fit the net */
+    {
+        nmz_dataset *bad = NULL;
+        float x[3] = {1, 2, 3}, y[1] = {0};
+        const nmz_dataset *pp[2];
+        nmz_dataset_create(&bad, 1, 3, 1, x, y);
+        pp[0] = p[0];
+        pp[1] = bad;
+        CHECK_STATUS(nmz_net_train_parts(n3, pp, 2, NULL, NULL, NULL, &r3), NMZ_ERR_SHAPE);
+        CHECK(strstr(nmz_last_error(), "part 2 of 2") != NULL);
+        nmz_dataset_free(bad);
+    }
+    for (k = 0; k < 4; k++) nmz_dataset_free(p[k]);
+    nmz_dataset_free(v);
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_net_free(n3);
+}
+
+static void test_lr_steps(void) {
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_net *n = make_net(), *m = NULL;
+    nmz_dataset *a = make_ds(32, 5, 0.0f);
+    CHECK_OK(nmz_lr_steps_parse("1e-3x3,3e-4x2,1e-4", &o));
+    CHECK(o.schedule == NMZ_SCHED_STEPS && o.n_lr_steps == 3 && o.learning_rate == 1e-3f);
+    CHECK(nmz_schedule_lr(&o, 1) == 1e-3f && nmz_schedule_lr(&o, 3) == 1e-3f);
+    CHECK(nmz_schedule_lr(&o, 4) == 3e-4f && nmz_schedule_lr(&o, 5) == 3e-4f);
+    CHECK(nmz_schedule_lr(&o, 6) == 1e-4f && nmz_schedule_lr(&o, 99) == 1e-4f);
+    CHECK_OK(nmz_lr_steps_parse("0.1x2,0.01x1", &o));
+    CHECK(nmz_schedule_lr(&o, 4) == 0.01f); /* after the last run: its rate */
+    CHECK_STATUS(nmz_lr_steps_parse("0.1,0.01x1", &o), NMZ_ERR_ARG);
+    CHECK_STATUS(nmz_lr_steps_parse("0.1x0", &o), NMZ_ERR_ARG);
+    CHECK_STATUS(nmz_lr_steps_parse("-1x2", &o), NMZ_ERR_ARG);
+    CHECK_STATUS(nmz_lr_steps_parse("", &o), NMZ_ERR_ARG);
+    CHECK(!strcmp(nmz_schedule_name(NMZ_SCHED_STEPS), "steps"));
+    /* stored with the model */
+    CHECK_OK(nmz_lr_steps_parse("0.05x2,0.01", &o));
+    o.max_epochs = 3;
+    o.target_loss = 0;
+    if (n && a) {
+        nmz_train_result r;
+        CHECK_OK(nmz_net_train(n, a, &o, &r));
+        *nmz_net_train_config(n) = o;
+        CHECK_OK(nmz_net_save(n, test_path("t_steps.nmz")));
+        CHECK_OK(nmz_net_load(&m, test_path("t_steps.nmz")));
+        if (m) {
+            const nmz_train_opts *c = nmz_net_train_config(m);
+            CHECK(c->schedule == NMZ_SCHED_STEPS && c->n_lr_steps == 2 && c->lr_steps[1] == 0.01f &&
+                  c->lr_step_epochs[0] == 2 && c->lr_step_epochs[1] == 0);
+        }
+    }
+    nmz_net_free(n);
+    nmz_net_free(m);
+    nmz_dataset_free(a);
+}
+
+static void test_norm_groups_and_parts(void) {
+    nmz_dataset *a = make_ds(50, 31, 0.0f), *b = make_ds(30, 32, 3.0f), *c = a && b ? concat(a, b) : NULL;
+    nmz_net *n1 = make_net(), *n2 = make_net(), *n3 = NULL;
+    const nmz_dataset *parts[2];
+    int g1 = 0, g2 = 0, f = 0;
+    const float *o1, *s1, *o2, *s2;
+    if (!a || !b || !c || !n1 || !n2) {
+        CHECK(0);
+        goto out;
+    }
+    parts[0] = a;
+    parts[1] = b;
+    CHECK_OK(nmz_net_set_normalization(n1, NMZ_NORM_ZSCORE));
+    CHECK_OK(nmz_net_set_normalization(n2, NMZ_NORM_ZSCORE));
+    CHECK_OK(nmz_net_fit_normalization_parts(n1, parts, NULL, 2));
+    CHECK_OK(nmz_net_fit_normalization(n2, c));
+    nmz_net_normalization(n1, &f, &g1, &o1, &s1);
+    nmz_net_normalization(n2, NULL, &g2, &o2, &s2);
+    CHECK(f && g1 == 2 && g2 == 2 && !memcmp(o1, o2, 2 * sizeof *o1) && !memcmp(s1, s2, 2 * sizeof *s1));
+    /* per feature on a [T, F] input: one group per value */
+    {
+        nmz_net *sq = NULL;
+        int shape[2] = {3, 2}, i;
+        nmz_dataset *d = NULL;
+        float x[4 * 6], y[4] = {0, 1, 0, 1};
+        for (i = 0; i < 24; i++) x[i] = (float)(i % 6) * 10.0f + (float)(i / 6);
+        CHECK_OK(nmz_net_create(&sq, 2, shape, 1));
+        if (sq) {
+            nmz_net_add(sq, nmz_layer_flatten());
+            nmz_net_add_dense(sq, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+            CHECK_OK(nmz_net_set_normalization(sq, NMZ_NORM_MINMAX));
+            CHECK(nmz_net_normalization_groups(sq) == NMZ_NORM_GROUPS_CHANNEL);
+            nmz_dataset_create(&d, 4, 6, 1, x, y);
+            CHECK_OK(nmz_net_fit_normalization(sq, d));
+            nmz_net_normalization(sq, NULL, &g1, &o1, NULL);
+            CHECK(g1 == 2); /* channel: the last dimension, F = 2 */
+            CHECK_OK(nmz_net_set_normalization_groups(sq, NMZ_NORM_GROUPS_FEATURE));
+            nmz_net_normalization(sq, &f, NULL, NULL, NULL);
+            CHECK(!f); /* changing the groups drops the fit */
+            CHECK_OK(nmz_net_fit_normalization(sq, d));
+            nmz_net_normalization(sq, NULL, &g1, &o1, &s1);
+            CHECK(g1 == 6 && o1[0] == 0.0f && o1[5] == 50.0f && s1[5] == 1.0f / 3.0f);
+            CHECK_OK(nmz_net_save(sq, test_path("t_groups.nmz")));
+            CHECK_OK(nmz_net_load(&n3, test_path("t_groups.nmz")));
+            if (n3) {
+                nmz_net_normalization(n3, NULL, &g2, &o2, NULL);
+                CHECK(nmz_net_normalization_groups(n3) == NMZ_NORM_GROUPS_FEATURE && g2 == 6 && o2[5] == 50.0f);
+            }
+            nmz_net_free(n3);
+            n3 = NULL;
+            /* unfitted, the mode is kept too */
+            CHECK_OK(nmz_net_set_normalization_groups(sq, NMZ_NORM_GROUPS_CHANNEL));
+            CHECK_OK(nmz_net_set_normalization_groups(sq, NMZ_NORM_GROUPS_FEATURE));
+            CHECK_OK(nmz_net_save(sq, test_path("t_groups2.nmz")));
+            CHECK_OK(nmz_net_load(&n3, test_path("t_groups2.nmz")));
+            if (n3) CHECK(nmz_net_normalization_groups(n3) == NMZ_NORM_GROUPS_FEATURE);
+        }
+        nmz_dataset_free(d);
+        nmz_net_free(sq);
+    }
+    /* a run over parts fits on all of them, and says on how many rows */
+    {
+        nmz_train_result r;
+        nmz_train_opts o = nmz_train_defaults();
+        nmz_net *n4 = make_net();
+        o.max_epochs = 1;
+        CHECK_OK(nmz_net_set_normalization(n4, NMZ_NORM_ZSCORE));
+        CHECK_OK(nmz_net_train_parts(n4, parts, 2, NULL, &o, NULL, &r));
+        CHECK(r.norm_fit_rows == 80);
+        CHECK_OK(nmz_net_train_parts(n4, parts, 2, NULL, &o, NULL, &r));
+        CHECK(r.norm_fit_rows == 0); /* fitted already */
+        nmz_net_free(n4);
+    }
+out:
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_net_free(n3);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+}
+
+const test_case parts_tests[] = {
+    {"parts_like_concat", test_parts_like_concat},
+    {"parts_one_is_train_val", test_parts_one_is_train_val},
+    {"parts_shuffle_and_stop", test_parts_shuffle_and_stop},
+    {"lr_steps", test_lr_steps},
+    {"norm_groups_and_parts", test_norm_groups_and_parts},
+    {NULL, NULL},
+};

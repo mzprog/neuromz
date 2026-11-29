@@ -399,9 +399,12 @@ typedef enum nmz_schedule {
     NMZ_SCHED_WARMUP_COSINE, /* per BATCH s = 1..S (S = max_epochs · batches per epoch),
                                 W = warmup_steps:  s ≤ W: η·s/W
                                 else η_min + ½(η − η_min)(1 + cos(π·(s−W−1)/(S−W))) */
+    NMZ_SCHED_STEPS,        /* η_e = lr_steps[i] for the i-th run of lr_step_epochs[i]
+                               epochs (the last one, or one of 0 epochs, lasts to the end) */
     NMZ_SCHED_COUNT
 } nmz_schedule;
 
+#define NMZ_MAX_LR_STEPS 16
 typedef struct nmz_train_opts {
     int max_epochs;      /* hard limit                                  */
     int batch_size;      /* 1 = online SGD, >= n = full batch           */
@@ -434,6 +437,10 @@ typedef struct nmz_train_opts {
                             gains/biases, embeddings or position tables  */
     int warmup_steps;    /* NMZ_SCHED_WARMUP_COSINE: batches of linear
                             warm-up from 0 to the learning rate          */
+    int n_lr_steps;      /* NMZ_SCHED_STEPS: the rates and how many epochs
+                            each lasts (1..NMZ_MAX_LR_STEPS of them)     */
+    float lr_steps[NMZ_MAX_LR_STEPS];
+    int lr_step_epochs[NMZ_MAX_LR_STEPS];
     nmz_epoch_fn on_epoch;
     nmz_batch_fn on_batch;
     void *user;          /* passed to both callbacks                    */
@@ -448,6 +455,8 @@ typedef struct nmz_train_result {
     double val_loss; /* final validation loss (NaN without a split)   */
     double val_accuracy;
     int best_epoch;  /* epoch whose weights were kept (patience), else 0 */
+    int norm_fit_rows; /* rows the input normalization was fitted on in this
+                          run (0 = it was fitted before, or there is none) */
 } nmz_train_result;
 
 /* Library defaults (not tuned for any dataset). */
@@ -463,6 +472,10 @@ const char *nmz_optimizer_name(nmz_optimizer o);
 const char *nmz_schedule_name(nmz_schedule s);
 nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out);
 nmz_status nmz_schedule_parse(const char *s, nmz_schedule *out);
+/* "1e-3x3,3e-4x3,1e-4": RATExEPOCHS items (the last may leave out xEPOCHS:
+ * it lasts to the end); sets schedule = NMZ_SCHED_STEPS, the steps, and
+ * learning_rate = the first rate */
+nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o);
 
 /* Input normalization, fitted on training data and stored with the model:
  * x' = (x − offset_g) · scale_g, one (offset, scale) per group g: per
@@ -473,6 +486,15 @@ nmz_status nmz_schedule_parse(const char *s, nmz_schedule *out);
 typedef enum nmz_norm { NMZ_NORM_NONE = 0, NMZ_NORM_MINMAX, NMZ_NORM_ZSCORE, NMZ_NORM_COUNT } nmz_norm;
 const char *nmz_norm_name(nmz_norm n);
 nmz_status nmz_norm_parse(const char *s, nmz_norm *out);
+
+/* Groups of the normalization: one (offset, scale) per channel (the
+ * default: the first dimension of [C,H,W] samples, the last of [T,F] or
+ * [F] samples) or per feature (every input value its own). Set before
+ * fitting; changing it drops a fitted normalization. Saved with the model
+ * (as the group count). */
+typedef enum nmz_norm_groups { NMZ_NORM_GROUPS_CHANNEL = 0, NMZ_NORM_GROUPS_FEATURE } nmz_norm_groups;
+nmz_status nmz_net_set_normalization_groups(nmz_net *net, nmz_norm_groups g);
+nmz_norm_groups nmz_net_normalization_groups(const nmz_net *net);
 
 /* Create an empty network for samples of the given per-sample shape. */
 nmz_status nmz_net_create(nmz_net **out, int input_rank, const int *input_shape,
@@ -868,6 +890,24 @@ nmz_status nmz_net_train(nmz_net *net, const nmz_dataset *ds,
  * of the last val_fraction of `ds`; all of `ds` is used for training. */
 nmz_status nmz_net_train_val(nmz_net *net, const nmz_dataset *ds, const nmz_dataset *val, const nmz_train_opts *opts,
                              nmz_train_result *result);
+/* Several data sets (e.g. monthly files) in one run: every epoch goes
+ * through the parts in turn (in a new order each epoch with shuffle_parts,
+ * from its own generator seeded with `seed`, so the net's generator and
+ * the order of rows within a part are as in nmz_net_train), with one
+ * learning-rate schedule, one validation (the separate set `val`, or the
+ * last val_fraction of each part) and early stopping over the whole run.
+ * Losses are over all parts, weighted by their samples. An unfitted
+ * normalization is fitted on the training samples of all parts. With one
+ * part this is nmz_net_train_val exactly. */
+typedef struct nmz_parts_opts {
+    int shuffle_parts; /* 1: a new order of the parts every epoch */
+    uint64_t seed;     /* the order's generator */
+} nmz_parts_opts;
+nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
+                               const nmz_train_opts *opts, const nmz_parts_opts *po, nmz_train_result *result);
+/* Fit the normalization on several data sets together (their first
+ * counts[i] samples, or all when counts is NULL). */
+nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *const *parts, const int *counts, int n);
 /* Whole-set loss and accuracy (accuracy NaN when not meaningful). */
 nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
                             double *accuracy);

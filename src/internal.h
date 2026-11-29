@@ -323,6 +323,7 @@ struct nmz_net {
     nmz_norm norm;
     int norm_fitted;
     int norm_groups;
+    int norm_per_element; /* NMZ_NORM_GROUPS_FEATURE: one group per input value */
     float *norm_offset, *norm_scale;
     nmz_tensor norm_t; /* offset | scale copied for the backend (when norm_ver changes) */
     long norm_ver, norm_t_ver;
@@ -379,6 +380,7 @@ int nmz__sample_next(const float *z, int V, double temperature, int top_k, nmz_r
 
 /* normalize.c */
 int nmz__norm_group_count(const nmz_net *net);
+int nmz__norm_channel_count(const nmz_net *net); /* the groups of NMZ_NORM_GROUPS_CHANNEL */
 /* group of element e (0-based within one sample) */
 int nmz__norm_group_of(const nmz_net *net, size_t e);
 nmz_status nmz__norm_alloc(nmz_net *net, int groups);
