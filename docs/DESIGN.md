@@ -141,7 +141,8 @@ typedef struct nmz_net nmz_net;   /* opaque */
 An `nmz_net` owns: the per-sample input shape, a stack of layers, one
 activation tensor per layer boundary (`acts[0]` = input copy, `acts[i+1]` =
 output of layer `i`), one gradient tensor per boundary (`dacts[i]` =
-∂L/∂acts[i]), the loss kind, the PRNG, optimizer state (one velocity tensor per
+∂L/∂acts[i]), the loss kind (and, for huber, gaussian_nll and heads, its
+heads: decision 190), the PRNG, optimizer state (one velocity tensor per
 parameter), the stored training configuration, optional class names, the
 trace callback, and a step counter. Any number of networks can coexist; the
 library has no mutable global state except the thread-local error message.
@@ -435,6 +436,10 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   nmz_net_add_dense(net, units, act, init) /* Dense+Activation */
                   nmz_layer_dense(units, init); nmz_layer_activation(act, alpha)
                   nmz_net_set_loss(net, loss); nmz_net_build(net);
+                  nmz_net_set_loss_spec(net, "mse:0-3,bce:4:w=0.5,gauss:5-6");
+                  nmz_net_set_loss_heads(net, n, heads); nmz_loss_spec_parse;
+                  nmz_net_loss_spec / _head_count / _head; nmz_net_target_size
+                  (NMZ_LOSS_HUBER, _GAUSSIAN_NLL, _HEADS; decisions 190-195)
                   nmz_net_create_quick(&net, n_sizes, sizes, seed, &quick)
                   nmz_quick_defaults / nmz_quick_train_defaults (choices + reasons)
 /* inspect */     nmz_net_layer_count/layer/input_size/output_size/param_count,
@@ -446,6 +451,7 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   nmz_net_optimizer_step(net, &opts, lr)  /* SGD, Adam or AdamW */
                   nmz_net_optimizer_preview(net, &opts, lr)
                   nmz_net_forward_mode(net, x, training, &y)
+                  nmz_net_predict_raw(net, x, y); nmz_net_output_links(net, rows, raw, out)
                   nmz_net_compute_loss(net, t, &loss)
 /* text */        nmz_utf8_decode/encode, nmz_vocab_*, nmz_text_normalize (flags
                   NMZ_TEXT_STRIP_DIACRITICS | NMZ_TEXT_UNIFY_ALEF),
@@ -461,6 +467,7 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   nmz_net_train(net, ds, &opts, &result);
                   nmz_net_train_val(net, ds, val, &opts, &result) /* separate validation set */
                   nmz_net_evaluate(net, ds, &loss, &accuracy);
+                  nmz_net_evaluate_heads(net, ds, &loss, &acc, head_loss, head_acc);
                   nmz_net_train_config(net)  /* defaults stored with the model */
 /* data */        nmz_dataset_load_csv(&ds, path, &csv_opts); nmz_dataset_create;
                   nmz_dataset_load_idx(&ds, images, labels, limit);
@@ -515,7 +522,8 @@ offset  field
 8       u32          format version = 3 (2 is accepted)
 12      u32          flags = 0 (reserved)
         u32          input rank R, then R × u32 input dims (per sample)
-        u32          loss kind (0 = mse, 1 = cross_entropy)
+        u32          loss kind (0 = mse, 1 = cross_entropy, 2 = huber,
+                     3 = gaussian_nll, 4 = heads; 2-4 have a "loss" section)
         u64, u64     PRNG state, PRNG increment (resume reproducibly)
         u64          step counter
         train config u32 max_epochs, u32 batch_size, f32 learning_rate,
@@ -550,6 +558,12 @@ offset  field
                                   u32 warmup_steps (written only when one
                                   is non-zero, so older models stay
                                   byte-identical)
+                     "loss":      u32 head count H (1-64), then per head
+                                  u32 kind (0 mse, 1 huber, 2 bce, 3 ce,
+                                  4 gauss), u32 first output, u32 output
+                                  count, f32 weight, f32 delta (huber's δ,
+                                  else 0); written only for the loss kinds
+                                  2-4 (decision 194)
 end     u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 ```
 
@@ -565,7 +579,11 @@ Phase 5 added values, not structure: optimizer 2 = AdamW (its section
 stores m and v like Adam), schedule 3 = warm-up + cosine, the layer types
 above and the `train_ext2` section. `tests/data/v3_phase3_names_ar.nmz` and
 `tests/data/v3_phase4_names_en.nmz` (written by the last phase-3 and
-phase-4 commits) must load and generate the same text.
+phase-4 commits) must load and generate the same text. The losses for
+forecasting (decision 194) added loss kinds 2-4 and the `loss` section;
+the header's kind tells a reader from before that it cannot load the
+model ("corrupt loss id 2"), and this reader says "unknown loss id … (written
+by a newer NeuroMZ?)" for a kind it does not know.
 
 ---
 
@@ -2117,6 +2135,141 @@ neuromz-server).
     checks (MSVC plain, OpenMP and CUDA) are still run as the decision on
     local testing says. The script never reads the user's `client.conf`,
     so no check can reach a real server.
+
+### Losses for forecasting (2026-11-29)
+
+A user forecasting time series needed a mean and an uncertainty per
+target, protection against heavy-tailed targets, and one model with
+regression outputs beside a calibrated probability. The library had MSE
+and softmax cross-entropy, one loss for every output.
+
+190. **`--loss` names one loss or a list of heads.** The grammar
+    (`nmz_loss_spec_parse`, the same for `nmz_net_set_loss_spec` and
+    `new --loss`):
+
+    ```
+    SPEC  = mse | cross_entropy | ce | crossentropy      (as before)
+          | huber[:delta=D]                              NMZ_LOSS_HUBER, every output
+          | gauss | gaussian_nll                         NMZ_LOSS_GAUSSIAN_NLL, every output
+          | bce                                          one bce head over every output
+          | HEAD{,HEAD}                                  NMZ_LOSS_HEADS (also a single HEAD with a range)
+    HEAD  = KIND:RANGE{:OPT}
+    KIND  = mse | huber | bce | ce | gauss               (aliases binary_cross_entropy,
+                                                          cross_entropy, crossentropy, gaussian_nll)
+    RANGE = N | N-M                                      output indices, 0-based, inclusive
+    OPT   = w=W | weight=W                               W > 0, default 1
+          | delta=D                                      huber only, D > 0, default 1
+    ```
+
+    e.g. `mse:0-3,bce:4:w=0.5,ce:5-7,huber:8:delta=2,gauss:9-10`. A head
+    owns a range of the last dimension of the output (for a dense output:
+    outputs N to M); every output is in exactly one head, which is checked
+    when the net is built or the loss is set on a built net, with the
+    offending output named ("output 2 is in head 1 (mse) and in head 2
+    (bce)", "output 5 of 0-7 is in no head", "the gauss head (outputs 9-11)
+    has an odd width 3"). The loss is `L = Σ_h w_h · L_h`, each `L_h` the
+    head's mean over rows, like every loss here. Plain `ce` stays the fused
+    cross-entropy of decision 5 (it needs a softmax layer); a `ce` head has
+    its softmax inside and needs a linear output. At most 64 heads. C
+    programs can also pass `nmz_loss_head` structs (`nmz_net_set_loss_heads`)
+    and read them back (`nmz_net_loss_head`; `nmz_net_loss_spec` writes the
+    canonical spec).
+
+191. **The definitions, and targets that are not the outputs.** With
+    `e = y − t` and R rows:
+    `huber` ℓ = Σ_k h(e_k), h(e) = ½e² for |e| ≤ δ and δ(|e| − ½δ) beyond,
+    ∂ℓ/∂y = clamp(e, −δ, δ) — half the squared error near the target like
+    MSE (decision 4; with a δ no error reaches it is MSE bit for bit), and
+    an outlier pulls with at most δ. `bce` ℓ = max(z, 0) − z·t +
+    log(1 + e^−|z|) on the logit z, which is −t·log p − (1−t)·log(1−p) with
+    p = σ(z) without ever forming log p, ∂ℓ/∂z = p − t. `ce` head:
+    −Σ t_k log softmax(z)_k over the head, from z − logsumexp(z),
+    ∂ℓ/∂z = p·Σt − t. `gauss`: the head's 2K outputs are K means μ, then K
+    log-variances s = log σ²; ℓ = Σ_k ½(s_k + (t_k − μ_k)²·e^−s_k),
+    ∂ℓ/∂μ = (μ − t)e^−s, ∂ℓ/∂s = ½(1 − (t − μ)²e^−s). The log-variance
+    because it needs no constraint (σ² = e^s > 0) and makes the loss smooth
+    in it. s is clamped to [−15, 15] (`NMZ_GAUSS_LOGVAR_MIN/MAX`: σ² from
+    3·10⁻⁷ to 3·10⁶, σ from 5.5·10⁻⁴ to 1808) in the loss and in
+    predictions, so neither e^−s nor the gradient overflows a float; the
+    gradient is the one at the clamped value passed straight through to the
+    raw output, as PyTorch's `GaussianNLLLoss` does, so an output beyond the
+    range is still pulled back (with the true derivative of the clamp it
+    would get 0 and stay there). The reported value leaves out the constant
+    ½·log(2π) ≈ 0.919 per target (PyTorch's default too): it changes no
+    gradient, and without it a perfect σ = 1 fit reads ½ per target; the
+    full negative log-likelihood is the value + 0.919·K. A gauss head reads
+    K targets for its 2K outputs, so the target columns of a row are no
+    longer the outputs: they follow the outputs' order, each head taking
+    as many as it reads (for the example above: 0-3 mse, 4 bce, 5-7 ce one-hot,
+    8 huber, 9 the gauss mean's target: 10 columns for 11 outputs).
+    `nmz_net_target_size` says how many; `nmz__net_check_dataset`, the
+    target check of `nmz_net_compute_loss`/`backward` and the training
+    batches use it. For mse, cross_entropy, huber and heads without gauss
+    it equals `nmz_net_output_size`. Text (class-id) data still trains
+    only with cross_entropy.
+
+192. **The new losses are computed on the host, on every backend.**
+    `loss_heads.c` reads the outputs with `nmz__hr`, computes the loss in
+    double and writes ∂L/∂y (one float rounding, w_h·∂ℓ/∂y / R) to the
+    host copy of the output gradient; on a device the layer below fetches
+    it before it reads (§11.3). No op was added to the backend table
+    and the CUDA backend is unchanged (it would have treated an unknown
+    kind as cross-entropy, so the tensor-level loss ops now refuse the new
+    kinds). The cost on a GPU is one copy of the outputs and one of the
+    gradient per batch, small next to the layers for the nets these losses
+    are for. MSE and cross-entropy keep their code paths and their backend
+    ops: their results, models and files are bit-identical. A net trained
+    with one of the new losses must end in a linear layer (a softmax output
+    is refused; bce and ce heads have their own links), and `new` makes the
+    output linear unless you chose its activation.
+
+193. **`nmz_net_predict` applies the links of the new losses; raw
+    outputs stay available.** A prediction should be what the model
+    predicts: for a bce head the probability σ(z), for a ce head the
+    softmax over the head, for a gauss head the K means and then the K
+    standard deviations σ = e^(s/2) (s clamped as in the loss), for mse
+    and huber the value. So `nmz_net_predict` returns these for huber,
+    gaussian_nll and heads, in the outputs' places (the buffer is still
+    `nmz_net_output_size` floats). For mse and cross_entropy it returns
+    exactly what it did (cross_entropy nets end in their softmax layer, so
+    there was never a link to apply). The raw outputs — logits,
+    log-variances — come from `nmz_net_predict_raw` (equal to
+    `nmz_net_predict` for mse and cross_entropy) and, for batches, from
+    `nmz_net_forward`, whose outputs `nmz_net_output_links(net, rows, raw,
+    out)` turns into predictions. A separate "predict with links" function
+    beside an unchanged `nmz_net_predict` was the alternative; it would have
+    made every program print logits for a bce head unless it knew about
+    heads.
+
+194. **Model files: the kind in the header, the heads in a section.** The
+    header's loss field holds the new kinds (2 huber, 3 gaussian_nll, 4
+    heads) and a new optional section `loss` holds the heads (kind, first
+    output, count, weight, δ), written only for these kinds: every other
+    model is byte for byte what it was, and the format version stays 3. An
+    older reader checks the header's kind before anything else and stops
+    with "corrupt loss id 2" — it fails, and cannot load the model as MSE;
+    writing 0 in the header and the kind only in the section would have let
+    it load a gauss model as an MSE model without a word. This reader
+    calls an unknown id "unknown loss id N (corrupt, or written by a newer
+    NeuroMZ?)", checks that the section matches the header's kind, and
+    checks the heads against the net like `nmz_net_build` does.
+
+195. **Accuracy and metrics per head; no loss target by default.**
+    Accuracy stays as decision 23 says for mse and cross_entropy. Huber and
+    gaussian_nll are regression: NaN (also when the targets happen to be
+    0 and 1). For heads, `nmz_net_evaluate_heads` fills each head's loss
+    (its unweighted mean over rows, so the loss is Σ w_h·head_loss[h]) and
+    the accuracy of bce heads (every output of the row on the right side of
+    0.5) and ce heads (arg-max), NaN for the others; the accuracy that
+    training and `nmz_net_evaluate` report is the mean of the bce and ce
+    heads' accuracies, NaN without one. A Gaussian NLL is negative once σ
+    is small, so `target_loss = 0` (the target the program writes for "no
+    target") means no target for these losses instead of "stop as soon as
+    the loss is ≤ 0"; a positive target works as usual. `new` defaults for
+    them: Adam at 0.001 (linear outputs on the data's own scale), at most
+    1000 epochs, no loss target, each choice explained, each head on its
+    own line with its outputs, weight and what it computes, and the number
+    of target columns the data needs.
 
 ---
 

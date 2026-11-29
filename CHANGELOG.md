@@ -11,6 +11,40 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Losses for forecasting — 2026-11-29
+
+- **Huber loss** (`NMZ_LOSS_HUBER`, `--loss huber[:delta=D]`, δ = 1 by
+  default): ½e² near the target, linear beyond, so heavy-tailed targets
+  pull with at most δ (decision 191).
+- **Gaussian negative log-likelihood** (`NMZ_LOSS_GAUSSIAN_NLL`, `--loss
+  gauss` or `gaussian_nll`): 2K outputs, K means then K log-variances
+  clamped to [−15, 15], trained on K targets; the value leaves out
+  ½·log(2π) per target. `nmz_net_predict` gives the means and σ.
+- **Per-output losses with weights** (`NMZ_LOSS_HEADS`, e.g. `--loss
+  "mse:0-3,bce:4:w=0.5,ce:5-7,huber:8:delta=2,gauss:9-10"`): mse, huber,
+  bce (sigmoid inside, stable), ce (softmax over the head) and gauss heads;
+  L = Σ w_h · (head h's mean over rows); every output in exactly one head,
+  with clear errors otherwise (decision 190). `nmz_loss_spec_parse`,
+  `nmz_net_set_loss_spec`, `nmz_net_set_loss_heads`, `nmz_net_loss_spec`,
+  `nmz_net_loss_head_count`, `nmz_net_loss_head`, `nmz_head_kind_name`.
+- **`nmz_net_target_size`**: the target columns the loss reads (K for a
+  gauss range of 2K outputs); data sets are checked against it.
+- **Predictions with links** (decision 193): `nmz_net_predict` applies the
+  links of the new losses (probabilities, softmax, means and σ) and is
+  unchanged for mse and cross_entropy; `nmz_net_predict_raw` and
+  `nmz_net_output_links` are new.
+- **Per-head metrics**: `nmz_net_evaluate_heads` (each head's loss, the
+  accuracy of bce and ce heads); regression-only models keep accuracy NaN.
+- **Model files**: the new kinds in the header and their heads in a new
+  optional `loss` section (decision 194), written only for them; format 3,
+  other models byte-identical. A reader from before stops at the loss id.
+- **`nmz_model_new`**: the `--loss` grammar, a linear output for these
+  losses, one explanation line per head and the target columns the data
+  needs; defaults Adam 0.001, 1000 epochs, no loss target (for these
+  losses a target loss of 0 means none, decision 195).
+- The new losses are computed on the host on every backend (decision 192);
+  MSE and cross-entropy, their results, models and files are unchanged.
+
 ### Explanations of the values you set — 2026-11-29
 
 - **`nmz_model_new` explains a training setting you gave in your own
