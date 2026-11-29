@@ -454,7 +454,7 @@ static void free_spec_parts(lspec *sp) {
 static int parse_layer_ext(char **tok, int nt, const char *s, lspec *sp, int *first) {
     long n;
     if (!strcmp(tok[0], "pool") || !strcmp(tok[0], "maxpool") || !strcmp(tok[0], "avgpool")) {
-        long a, b;
+        long a = 0, b = 0; /* set by parse_int when ok (MSVC C4701 cannot see that) */
         char buf[32], *x;
         int ok = nt >= 2 && strlen(tok[1]) < sizeof buf;
         if (ok) {
@@ -499,7 +499,7 @@ static int parse_layer_ext(char **tok, int nt, const char *s, lspec *sp, int *fi
 static int parse_modifier_ext(const char *tok, lspec *sp, const char *whole) {
     char buf[64], *eq;
     double d;
-    long a, b;
+    long a = 0, b = 0; /* set by parse_int when ok (MSVC C4701 cannot see that) */
     if (sp->kind != LS_POOL && sp->kind != LS_BN && sp->kind != LS_PROJ && sp->kind != LS_LAST && sp->kind != LS_TMEAN)
         return -1;
     strcpy(buf, tok); /* the caller checked the length */
