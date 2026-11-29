@@ -292,6 +292,42 @@ nmz_status nmz__loss_value_queued(const nmz_backend *be, nmz_loss kind, const nm
 nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor *y, const nmz_tensor *t,
                           nmz_tensor *g);
 
+/* ----- losses for forecasting (loss_heads.c, decisions 190-195). They are
+ * computed on the host whatever the backend: the outputs are read with
+ * nmz__hr and ∂L/∂y is written to the host copy (a device reads it from
+ * there), so no backend op is needed. */
+struct nmz_net;
+/* is the net's loss one of these (computed on the host)? */
+#define NMZ__HOST_LOSS(kind) ((kind) >= NMZ_LOSS_HUBER)
+/* outputs per row (the output's last dimension) and target columns per row */
+int nmz__net_out_cols(const struct nmz_net *net);
+int nmz__net_target_cols(const struct nmz_net *net);
+/* check the heads against the built net and resolve their ranges and
+ * target columns (called when the net is built and when the loss is set on
+ * a built net) */
+nmz_status nmz__loss_check(struct nmz_net *net);
+/* the loss of `rows` rows: *total = Σ w_h L_h, per_head[h] = L_h (may be
+ * NULL), g (may be NULL) = ∂total/∂y, rows × out_cols */
+nmz_status nmz__heads_loss(const struct nmz_net *net, size_t rows, const float *y, const float *t, double *total,
+                           double *per_head, float *g);
+/* rows a bce/ce head gets right, added to correct[h] (others unchanged) */
+void nmz__heads_correct(const struct nmz_net *net, size_t rows, const float *y, const float *t, long *correct);
+/* does head h measure accuracy (bce, ce)? */
+int nmz__head_classifies(const struct nmz_net *net, int h);
+/* the loss of the last forward on the host (compute_loss) and the loss with
+ * its gradient into dacts[n_layers] (backward); t is checked by the caller */
+nmz_status nmz__host_loss_value(struct nmz_net *net, const nmz_tensor *t, double *loss);
+nmz_status nmz__host_loss_grad(struct nmz_net *net, const nmz_tensor *t, double *loss);
+/* nmz_net_set_loss with huber (δ = 1), gaussian_nll or heads */
+nmz_status nmz__net_set_host_loss(struct nmz_net *net, nmz_loss loss);
+/* free the heads (back to no heads) */
+void nmz__loss_heads_free(struct nmz_net *net);
+/* the "loss" section of model files (io.c) */
+nmz_status nmz__loss_section_write(const struct nmz_net *net, nmz_writer *w);
+nmz_status nmz__loss_section_read(struct nmz_net *net, nmz_reader *r);
+/* after the sections were read: the header's loss kind and the section agree */
+nmz_status nmz__loss_after_load(struct nmz_net *net, uint32_t kind);
+
 /* ----- the network object (net.c) */
 typedef struct nmz__param_ref {
     int layer;
@@ -352,6 +388,11 @@ struct nmz_net {
     char *data_path;      /* training data source (decision 111)        */
     uint64_t *item_hash;  /* sorted FNV-1a hashes of training items     */
     int n_item_hash;
+
+    /* losses for forecasting (loss_heads.c, decisions 190-195): huber and
+     * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */
+    int n_heads;
+    nmz_loss_head *heads;
 };
 /* net.c: store an already sorted, distinct hash set (takes ownership) */
 void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n);

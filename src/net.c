@@ -184,6 +184,7 @@ void nmz_net_free(nmz_net *net) {
     nmz_bpe_free(net->bpe);
     free(net->data_path);
     free(net->item_hash);
+    nmz__loss_heads_free(net);
     free(net);
 }
 
@@ -238,9 +239,11 @@ nmz_status nmz_net_add_dense(nmz_net *net, int units, nmz_act act, nmz_init init
 nmz_status nmz_net_set_loss(nmz_net *net, nmz_loss loss) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if ((int)loss < 0 || loss >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid loss");
+    if (NMZ__HOST_LOSS(loss)) return nmz__net_set_host_loss(net, loss); /* loss_heads.c */
     if (loss == NMZ_LOSS_CROSS_ENTROPY && net->built && !nmz__net_fused_ce_possible(net))
         return nmz__fail(NMZ_ERR_ARG, "cross_entropy requires a softmax output layer");
     net->loss = loss;
+    nmz__loss_heads_free(net);
     return NMZ_OK;
 }
 
@@ -261,6 +264,7 @@ nmz_status nmz__net_finish_build(nmz_net *net) {
         return nmz__fail(NMZ_ERR_ARG,
                          "cross_entropy requires a softmax output layer (it is computed fused "
                          "with softmax); use --loss mse or make the last activation softmax");
+    if (NMZ__HOST_LOSS(net->loss) && (s = nmz__loss_check(net)) != NMZ_OK) return s; /* the heads fit the outputs */
     for (i = 0; i < net->n_layers; i++) { /* layers that use another layer's parameter (tied weights) */
         nmz_layer *l = net->layers[i];
         if (l->ops->bind && (s = l->ops->bind(l, net->layers, net->n_layers, i)) != NMZ_OK) return s;
@@ -657,7 +661,8 @@ nmz_status nmz_net_forward_mode(nmz_net *net, const nmz_tensor *x, int training,
     return s;
 }
 
-nmz_status nmz_net_predict(nmz_net *net, const float *x, float *y) {
+/* links: apply the loss's output links (huber, gaussian_nll, heads; decision 193) */
+static nmz_status predict(nmz_net *net, const float *x, float *y, int links) {
     const nmz_tensor *out;
     int shape[NMZ_MAX_RANK];
     nmz_status s;
@@ -670,12 +675,28 @@ nmz_status nmz_net_predict(nmz_net *net, const float *x, float *y) {
     memcpy(nmz__hw(&net->in1), x, net->in1.size * sizeof(float));
     if ((s = nmz_net_forward(net, &net->in1, &out)) != NMZ_OK) return s;
     memcpy(y, nmz__hr(out), out->size * sizeof(float));
+    if (links && NMZ__HOST_LOSS(net->loss))
+        return nmz_net_output_links(net, out->size / (size_t)nmz__net_out_cols(net), y, y);
     return NMZ_OK;
 }
+
+nmz_status nmz_net_predict(nmz_net *net, const float *x, float *y) { return predict(net, x, y, 1); }
+nmz_status nmz_net_predict_raw(nmz_net *net, const float *x, float *y) { return predict(net, x, y, 0); }
 
 static nmz_status check_target(const nmz_net *net, const nmz_tensor *t) {
     const nmz_tensor *y = &net->acts[net->n_layers];
     if (!t) return nmz__fail(NMZ_ERR_ARG, "target is NULL");
+    if (NMZ__HOST_LOSS(net->loss)) { /* the output's shape with the targets per row last (decision 191) */
+        int shape[NMZ_MAX_RANK], d;
+        for (d = 0; d < y->rank; d++) shape[d] = y->shape[d];
+        if (y->rank > 0) shape[y->rank - 1] = nmz__net_target_cols(net);
+        if (!nmz__shape_equal(y->rank, shape, t->rank, t->shape))
+            return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %d]: the loss %s reads %d target(s) per row "
+                                            "(the net has %d outputs)",
+                             nmz_net_target_size(net), nmz_loss_name(net->loss), nmz__net_target_cols(net),
+                             nmz_net_output_size(net));
+        return NMZ_OK;
+    }
     if (!nmz__shape_equal(y->rank, y->shape, t->rank, t->shape))
         return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %d] like the output",
                          nmz_net_output_size(net));
@@ -697,10 +718,32 @@ nmz_status nmz_net_compute_loss(nmz_net *net, const nmz_tensor *t, double *loss)
     if (!net || !loss) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (!net->have_forward) return nmz__fail(NMZ_ERR_STATE, "call forward before computing the loss");
     if ((s = check_target(net, t)) != NMZ_OK) return s;
+    if (NMZ__HOST_LOSS(net->loss)) return nmz__host_loss_value(net, t, loss); /* loss_heads.c */
     t = target_on(net, t, &s);
     if (s != NMZ_OK) return s;
     z = nmz__net_fused_ce(net) ? &net->acts[net->n_layers - 1] : NULL;
     return nmz__loss_value(net->be, net->loss, &net->acts[net->n_layers], t, z, loss);
+}
+
+/* steps 1 and 2 of the backward pass for the losses computed on the host */
+static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *L) {
+    const nmz_tensor *y = &net->acts[net->n_layers];
+    nmz_status s;
+    int i;
+    net->step++;
+    for (i = 0; i < net->n_params; i++)
+        if ((s = nmz__zero_on(net->be, layer_param(net->layers[net->param_refs[i].layer], net->param_refs[i].index).grad)) !=
+            NMZ_OK)
+            return s;
+    if ((s = nmz__host_loss_grad(net, t, L)) != NMZ_OK) return s;
+    if (net->trace) {
+        nmz_ctx ctx = make_ctx(net, -1, net->training);
+        nmz_trace_scalar sc = {"L", *L};
+        nmz_trace_item it[2] = {{"y", y}, {"t", t}}, it3[3] = {{"y", y}, {"t", t}, {"dL/dy", &net->dacts[net->n_layers]}};
+        nmz_trace_emit(&ctx, NMZ_TRACE_LOSS, "loss", nmz_loss_name(net->loss), 1, &sc, 2, it);
+        nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", nmz_loss_name(net->loss), 0, NULL, 3, it3);
+    }
+    return NMZ_OK;
 }
 
 nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
@@ -713,6 +756,10 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
     if ((s = check_target(net, t)) != NMZ_OK) return s;
     y = &net->acts[net->n_layers];
     fused = nmz__net_fused_ce(net);
+    if (NMZ__HOST_LOSS(net->loss)) { /* huber, gaussian_nll, heads: on the host (loss_heads.c) */
+        if ((s = host_loss_backward(net, t, &L)) != NMZ_OK) return s;
+        start = net->n_layers - 1;
+    } else { /* mse, cross_entropy: the backend's loss ops */
     {
         const nmz_tensor *user_t = t;
         t = target_on(net, t, &s);
@@ -755,6 +802,7 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
             nmz_trace_item it[3] = {{"y", y}, {"t", t}, {"dL/dy", &net->dacts[net->n_layers]}};
             nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", nmz_loss_name(net->loss), 0, NULL, 3, it);
         }
+    }
     }
 
     /* 3. walk the stack backwards; every layer gets ∂L/∂(its output) */
@@ -1140,7 +1188,13 @@ int nmz_net_summary(const nmz_net *net, char *buf, size_t n) {
         nmz_layer_describe(l, desc, sizeof desc);
         APPEND("  [%d] %-40s out=%-5d params=%zu\n", i, desc, nmz_layer_output_size(l), count);
     }
-    APPEND("loss: %s\n", nmz_loss_name(net->loss));
+    if (NMZ__HOST_LOSS(net->loss)) { /* the loss with its parameters */
+        char spec[512];
+        nmz_net_loss_spec(net, spec, sizeof spec);
+        APPEND("loss: %s\n", spec);
+    } else {
+        APPEND("loss: %s\n", nmz_loss_name(net->loss));
+    }
     APPEND("parameters: %zu\n", nmz_net_param_count(net));
 #undef APPEND
     return len;

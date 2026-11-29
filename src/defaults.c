@@ -37,8 +37,31 @@ nmz_status nmz_quick_defaults(int n_sizes, const int *sizes, nmz_quick *q) {
     return nmz_quick_train_defaults(q->loss, q);
 }
 
+/* huber, gaussian_nll and heads (decision 195): linear outputs whose scale
+ * is the data's, and a Gaussian NLL that can be negative, so Adam at its
+ * usual rate and no loss target */
+static nmz_status forecast_train_defaults(nmz_loss loss, nmz_quick *q) {
+    q->train = nmz_train_defaults();
+    q->train.optimizer = NMZ_OPT_ADAM;
+    q->train.learning_rate = 0.001f;
+    q->why_learning_rate = "0.001 is Adam's standard step size (with --optimizer sgd, try --lr 0.01)";
+    q->train.momentum = 0.9f;
+    q->why_momentum = "0.9 averages recent gradients: smoother steps and faster progress across plateaus";
+    q->train.batch_size = 32;
+    q->why_batch = "mini-batches of 32 (full batch when the dataset is smaller): stable gradients, several updates per epoch";
+    q->train.target_loss = 0.0;
+    q->why_target_loss = loss == NMZ_LOSS_HUBER ? "0 = no loss target: training runs its epochs (a regression loss has no "
+                                                  "natural stopping value)"
+                                                : "0 = no loss target: training runs its epochs (a Gaussian NLL can be "
+                                                  "negative, a sum of heads has no natural stopping value)";
+    q->train.max_epochs = 1000;
+    q->why_epochs = "at most 1000 passes over the data; there is no loss target, so all of them run";
+    return NMZ_OK;
+}
+
 nmz_status nmz_quick_train_defaults(nmz_loss loss, nmz_quick *q) {
     if (!q || (int)loss < 0 || loss >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid loss");
+    if (NMZ__HOST_LOSS(loss)) return forecast_train_defaults(loss, q);
     q->train = nmz_train_defaults();
     q->train.momentum = 0.9f;
     q->why_momentum = "0.9 averages recent gradients: smoother steps and faster progress across plateaus";

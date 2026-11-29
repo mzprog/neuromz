@@ -756,6 +756,93 @@ static int text_vocab(const char *path, int items, unsigned tnorm, nmz_vocab **o
     return 0;
 }
 
+/* ------------------------------------------- losses for forecasting
+ * (decisions 190-195): huber, gaussian_nll and heads read the raw outputs */
+
+/* the output layer for these losses: linear unless you chose, and no text
+ * model; the heads are checked against the output's size before anything
+ * is built or explained */
+static int forecast_loss_layers(int is_text, lspec *out, const char *spec) {
+    nmz_net *probe = NULL;
+    int one = 1, bad;
+    if (is_text)
+        return fail1("a text model predicts the next character with cross-entropy; huber, gauss and heads are for "
+                     "tables of numbers%s", NULL);
+    if (out->act_set && out->act == NMZ_ACT_SOFTMAX)
+        return fail1("huber, gauss and heads read the raw outputs: end with a linear output (e.g. 3 instead of "
+                     "3:softmax; a ce head has its own softmax)%s", NULL);
+    if (!out->act_set) out->act = NMZ_ACT_LINEAR;
+    bad = nmz_net_create(&probe, 1, &one, 0) != NMZ_OK || nmz_net_add(probe, nmz_layer_dense(out->n, NMZ_INIT_AUTO)) != NMZ_OK ||
+          nmz_net_set_loss_spec(probe, spec) != NMZ_OK || nmz__loss_check(probe) != NMZ_OK;
+    nmz_net_free(probe);
+    return bad ? lib_fail("--loss") : 0;
+}
+
+/* the loss lines of `new` for huber, gaussian_nll and heads */
+static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) {
+    char spec[160], why[300], what[64], val[64];
+    int i, n = nmz_net_loss_head_count(net);
+    nmz_loss kind = nmz_net_loss_kind(net);
+    nmz_loss_head h;
+    nmz_net_loss_spec(net, spec, sizeof spec);
+    if (kind == NMZ_LOSS_HUBER) {
+        nmz_net_loss_head(net, 0, &h);
+        snprintf(why, sizeof why, "1/2 e^2 while |y-t| <= %g, then %g*(|e| - %g): a far-off target pulls with at most %g",
+                 (double)h.delta, (double)h.delta, 0.5 * h.delta, (double)h.delta);
+        explain(env, "loss", spec, "[yours]", why);
+        return;
+    }
+    if (kind == NMZ_LOSS_GAUSSIAN_NLL) {
+        nmz_net_loss_head(net, 0, &h);
+        snprintf(why, sizeof why, "%d mean(s), then %d log-variance(s) s; L = 1/2 (s + (t-mu)^2 e^-s) per target "
+                                  "(without 1/2 log 2pi)",
+                 h.count / 2, h.count / 2);
+        explain(env, "loss", spec, "[yours]", why);
+        snprintf(val, sizeof val, "[%g, %g]", (double)NMZ_GAUSS_LOGVAR_MIN, (double)NMZ_GAUSS_LOGVAR_MAX);
+        explain(env, "  log-variance s", val, "[default]",
+                "clamped for stability; predict gives the means and sigma = e^(s/2)");
+        snprintf(val, sizeof val, "%d per row", nmz_net_target_size(net));
+        explain(env, "  targets", val, "[auto]", "one per mean: the data has half as many target columns as outputs");
+        return;
+    }
+    snprintf(val, sizeof val, "%d head%s", n, n == 1 ? "" : "s");
+    explain(env, "loss", val, "[yours]", "L = sum over heads of w * (the head's mean over rows); every output in one head");
+    for (i = 0; i < n; i++) {
+        int a, b;
+        nmz_net_loss_head(net, i, &h);
+        a = h.first;
+        b = h.first + h.count - 1;
+        snprintf(what, sizeof what, "  head %d: %s", i + 1, nmz_head_kind_name(h.kind));
+        if (a == b)
+            snprintf(val, sizeof val, "%d", a);
+        else
+            snprintf(val, sizeof val, "%d-%d", a, b);
+        if (h.weight != 1.0f) snprintf(val + strlen(val), sizeof val - strlen(val), " w=%g", (double)h.weight);
+        switch (h.kind) {
+        case NMZ_HEAD_MSE: snprintf(why, sizeof why, "1/2 (y-t)^2 per output"); break;
+        case NMZ_HEAD_HUBER:
+            snprintf(why, sizeof why, "1/2 e^2 while |e| <= %g, linear beyond (an outlier pulls with at most %g)",
+                     (double)h.delta, (double)h.delta);
+            break;
+        case NMZ_HEAD_BCE:
+            snprintf(why, sizeof why, "yes/no from a logit: p = sigmoid(z) inside, -t log p - (1-t) log(1-p); predict gives p");
+            break;
+        case NMZ_HEAD_CE:
+            snprintf(why, sizeof why, "one of %d classes: softmax inside, -sum t log p, gradient p - t; predict gives p",
+                     h.count);
+            break;
+        default:
+            snprintf(why, sizeof why, "%d mean(s), then %d log-variance(s) for %d target(s); predict gives mean and sigma",
+                     h.count / 2, h.count / 2, h.count / 2);
+            break;
+        }
+        explain(env, what, val, "[yours]", why);
+    }
+    snprintf(val, sizeof val, "%d per row", nmz_net_target_size(net));
+    explain(env, "  targets", val, "[auto]",
+            "in the order of the outputs; a gauss head reads one per mean, a ce head one-hot rows");
+}
+
 /* ------------------------------------------------------------------ new */
 
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **result) {
@@ -765,6 +852,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     uint64_t seed = DEFAULT_SEED;
     unsigned mask = 0;
     nmz_loss loss = NMZ_LOSS_MSE;
+    const char *loss_spec = NULL; /* huber, gaussian_nll, heads: the spec (decision 190) */
     nmz_norm norm = NMZ_NORM_NONE;
     nmz_quick q, qt;
     nmz_train_opts o, user;
@@ -831,10 +919,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 items_set = 1;
             } else if (!strcmp(a, "--loss")) {
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                if (nmz_loss_parse(v, &loss) != NMZ_OK) {
+                if (nmz_loss_spec_parse(v, &loss, NULL, 0, NULL) != NMZ_OK) {
                     lib_fail("--loss");
                     goto out;
                 }
+                loss_spec = v;
                 loss_set = 1;
             } else if (!strcmp(a, "--normalize")) {
                 if (!(v = opt_value(argc, argv, &i))) goto out;
@@ -1021,6 +1110,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             specs[i].act = i == last_dense ? q.output_act : (has_conv || has_rnn ? NMZ_ACT_RELU : q.hidden_act);
     }
     if (!loss_set) loss = specs[last_dense].act == NMZ_ACT_SOFTMAX ? NMZ_LOSS_CROSS_ENTROPY : NMZ_LOSS_MSE;
+    if (NMZ__HOST_LOSS(loss) && forecast_loss_layers(is_text, &specs[last_dense], loss_spec)) goto out;
     nmz_quick_train_defaults(loss, &qt);
     o = qt.train;
     if (pre) {
@@ -1189,6 +1279,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (!why && is_out && is_text && sp->act == NMZ_ACT_SOFTMAX)
                     why = bpe ? "applied at every time step: probabilities for the next token"
                               : "applied at every time step: probabilities for the next character";
+                if (!why && is_out && !sp->act_set && NMZ__HOST_LOSS(loss))
+                    why = "linear: the loss reads the raw outputs (its sigmoid, softmax and variances are inside it)";
                 if (!why) why = sp->act_set ? act_reason(sp->act)
                                             : (is_out ? q.why_output_act
                                                       : (has_conv ? "relu, like the conv layers (He init)" : q.why_hidden_act));
@@ -1302,7 +1394,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             }
         }
     }
-    if (nmz_net_set_loss(net, loss) != NMZ_OK || nmz_net_set_normalization(net, norm) != NMZ_OK ||
+    if ((NMZ__HOST_LOSS(loss) ? nmz_net_set_loss_spec(net, loss_spec) : nmz_net_set_loss(net, loss)) != NMZ_OK ||
+        nmz_net_set_normalization(net, norm) != NMZ_OK ||
         nmz_net_build(net) != NMZ_OK)
         goto libfail;
     *nmz_net_train_config(net) = o;
@@ -1323,12 +1416,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         explain(env, "  init (transformer)", "glorot", "[auto]",
                 "q/k/v/output and feed-forward matrices Glorot uniform (He before relu); LayerNorm g = 1, b = 0; "
                 "learned positions N(0, 0.02^2)");
-    explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set, 0),
-            loss_set ? (loss == NMZ_LOSS_MSE ? "L = 1/2 sum (y-t)^2, averaged over the batch"
-                                             : "L = -sum t*log(p), fused with softmax: delta = p - t")
-                     : loss == q.loss ? q.why_loss
-                     : (loss == NMZ_LOSS_CROSS_ENTROPY ? "softmax output: cross-entropy, gradient p - t"
-                                                       : "the output is not softmax, so squared error"));
+    if (NMZ__HOST_LOSS(loss))
+        explain_forecast_loss(env, net);
+    else
+        explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set, 0),
+                loss_set ? (loss == NMZ_LOSS_MSE ? "L = 1/2 sum (y-t)^2, averaged over the batch"
+                                                 : "L = -sum t*log(p), fused with softmax: delta = p - t")
+                         : loss == q.loss ? q.why_loss
+                         : (loss == NMZ_LOSS_CROSS_ENTROPY ? "softmax output: cross-entropy, gradient p - t"
+                                                           : "the output is not softmax, so squared error"));
     explain(env, "normalize", nmz_norm_name(norm), tag_of(norm_set, pre != NULL),
             pre && !norm_set ? pre->why_norm
                              : norm == NMZ_NORM_ZSCORE ? "inputs -> mean 0, std 1 (fitted at the first train, stored in the model)"
@@ -1398,8 +1494,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (o.target_loss <= 0)
         snprintf(what, sizeof what, "0 = no loss target: training runs its epochs (or early stopping ends it sooner)");
     else
-        snprintf(what, sizeof what, "stop when the average %s <= %g", loss == NMZ_LOSS_MSE ? "1/2*error^2" : "cross-entropy",
-                 o.target_loss);
+        snprintf(what, sizeof what, "stop when the average %s <= %g",
+                 NMZ__HOST_LOSS(loss) ? "loss" : loss == NMZ_LOSS_MSE ? "1/2*error^2" : "cross-entropy", o.target_loss);
     explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET, pre != NULL),
             (mask & NMZ_SET_TARGET) ? what
             : pre ? pre->why_target

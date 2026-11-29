@@ -1,6 +1,7 @@
 /* predict.c — the outputs of many samples, and permutation importance.
  *
- * Batch prediction runs the net in evaluation mode over chunks of rows
+ * Batch prediction runs the net in evaluation mode over chunks of rows,
+ * with the loss's output links (decision 193),
  * (the evaluation's chunk size), so a file of a million rows is a few
  * thousand forward passes instead of a million.
  *
@@ -35,7 +36,8 @@ nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y) 
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
         memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
-        memcpy(y + (size_t)start * n_out, nmz__hr(out), (size_t)b * n_out * sizeof(float));
+        /* the predictions: the loss's links (probabilities, standard deviations), as nmz_net_predict */
+        if ((s = nmz_net_output_links(net, (size_t)b, nmz__hr(out), y + (size_t)start * n_out)) != NMZ_OK) break;
     }
     nmz_tensor_free(&in);
     return s;

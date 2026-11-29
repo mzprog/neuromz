@@ -272,6 +272,11 @@ static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
 /* byte-level BPE models: the tokenizer (decision 174) */
 static void sec_bpe(nmz_net *net, nmz_writer *w) { nmz__bpe_write(net->bpe, w, put_bytes); }
 
+/* losses for forecasting: huber, gaussian_nll and heads with their
+ * parameters (decision 194; only for those, so other models stay
+ * byte-identical) */
+static void sec_loss(nmz_net *net, nmz_writer *w) { nmz__loss_section_write(net, w); }
+
 static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*fn)(nmz_net *, nmz_writer *)) {
     writer_ext counter;
     memset(&counter, 0, sizeof counter);
@@ -342,8 +347,9 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_bpe = net->bpe != NULL;
         int with_groups = with_norm && net->norm_per_element;
         int with_steps = o->schedule == NMZ_SCHED_STEPS;
+        int with_loss = NMZ__HOST_LOSS(net->loss);
         nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src + with_bpe +
-                                    with_groups + with_steps));
+                                    with_groups + with_steps + with_loss));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
@@ -354,6 +360,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_src) write_section(net, w, "data_source", sec_data_source);
         if (with_bpe) write_section(net, w, "bpe", sec_bpe);
         if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
+        if (with_loss) write_section(net, w, "loss", sec_loss);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -592,6 +599,10 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
             nmz_bpe_free(net->bpe);
             net->bpe = b;
         }
+        else if (!strcmp(tag, "loss")) {
+            nmz_status ls = nmz__loss_section_read(net, r); /* checked against the header's loss after the sections */
+            if (ls != NMZ_OK && r->err == NMZ_OK) r->err = ls;
+        }
         else if (!strcmp(tag, "text_norm")) {
             uint32_t f = 0;
             if (nmz_read_u32(r, &f) == NMZ_OK) {
@@ -679,7 +690,8 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
         o.step_size = (int)step_sz;
     }
     if (r->err) return r->err;
-    if (loss >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss id %u", loss);
+    if (loss >= NMZ_LOSS_COUNT)
+        return nmz__fail(NMZ_ERR_FORMAT, "unknown loss id %u (corrupt, or written by a newer NeuroMZ?)", loss);
     if ((inc & 1u) == 0 || u > 1 || o.max_epochs < 0 || o.batch_size < 0 || step > (uint64_t)0x7fffffff)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt header");
     if (o.schedule == NMZ_SCHED_STEPS) { /* its steps come in the "lr_steps" section, checked after the sections */
@@ -699,7 +711,9 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
     net->rng.inc = inc;
     net->step = (long)step;
     net->train = o;
-    net->loss = (nmz_loss)loss;
+    /* huber, gaussian_nll and heads take their heads from the "loss" section:
+     * set after the sections are read (nmz__loss_after_load) */
+    net->loss = NMZ__HOST_LOSS(loss) ? NMZ_LOSS_MSE : (nmz_loss)loss;
 
     if (nmz_read_u32(r, &n_classes) != NMZ_OK) goto fail;
     if (n_classes > NMZ_MAX_CLASSES) {
@@ -791,6 +805,10 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
     if (version >= 3 && read_sections(r, net) != NMZ_OK) goto fail;
     if (net->train.schedule == NMZ_SCHED_STEPS && nmz__train_opts_validate(&net->train) != NMZ_OK) {
         nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: the steps schedule without its lr_steps section");
+        goto fail;
+    }
+    if ((s = nmz__loss_after_load(net, loss)) != NMZ_OK) {
+        r->err = s;
         goto fail;
     }
     {

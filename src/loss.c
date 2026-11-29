@@ -11,7 +11,7 @@
 #include <math.h>
 #include <string.h>
 
-static const char *const k_loss_names[NMZ_LOSS_COUNT] = {"mse", "cross_entropy"};
+static const char *const k_loss_names[NMZ_LOSS_COUNT] = {"mse", "cross_entropy", "huber", "gaussian_nll", "heads"};
 static const char *const k_init_names[NMZ_INIT_COUNT] = {"auto", "xavier", "he", "orthogonal"};
 
 const char *nmz_loss_name(nmz_loss l) {
@@ -31,7 +31,11 @@ nmz_status nmz_loss_parse(const char *s, nmz_loss *out) {
         *out = NMZ_LOSS_CROSS_ENTROPY;
         return NMZ_OK;
     }
-    return nmz__fail(NMZ_ERR_ARG, "unknown loss '%s' (expected mse or cross_entropy)", s);
+    /* the losses for forecasting by name (their parameters: nmz_loss_spec_parse) */
+    if (!strcmp(s, "huber")) { *out = NMZ_LOSS_HUBER; return NMZ_OK; }
+    if (!strcmp(s, "gaussian_nll") || !strcmp(s, "gauss")) { *out = NMZ_LOSS_GAUSSIAN_NLL; return NMZ_OK; }
+    if (!strcmp(s, "heads")) { *out = NMZ_LOSS_HEADS; return NMZ_OK; }
+    return nmz__fail(NMZ_ERR_ARG, "unknown loss '%s' (expected mse, cross_entropy, huber, gaussian_nll or heads)", s);
 }
 
 nmz_status nmz_init_parse(const char *s, nmz_init *out) {
@@ -118,6 +122,8 @@ nmz_status nmz__loss_value_queued(const nmz_backend *be, nmz_loss kind, const nm
     nmz_status s = check_pair(y, t);
     if (s != NMZ_OK) return s;
     if ((int)kind < 0 || kind >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid loss kind %d", (int)kind);
+    if (NMZ__HOST_LOSS(kind)) /* no backend op: loss_heads.c computes them on the host */
+        return nmz__fail(NMZ_ERR_ARG, "the loss %s has no backend op", nmz_loss_name(kind));
     py = nmz__r(be, y);
     pt = nmz__r(be, t);
     if (z && !(pz = nmz__r(be, z))) return nmz__op_failed();
@@ -138,6 +144,8 @@ nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor
     nmz_status s = check_pair(y, t);
     if (s != NMZ_OK) return s;
     if ((int)kind < 0 || kind >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid loss kind %d", (int)kind);
+    if (NMZ__HOST_LOSS(kind)) /* no backend op: loss_heads.c computes them on the host */
+        return nmz__fail(NMZ_ERR_ARG, "the loss %s has no backend op", nmz_loss_name(kind));
     if ((s = nmz_tensor_reshape(g, y->rank, y->shape)) != NMZ_OK) return s;
     py = nmz__r(be, y);
     pt = nmz__r(be, t);

@@ -81,6 +81,7 @@ extern const test_case gpt2_tests[];
 extern const test_case table_tests[];
 extern const test_case parts_tests[];
 extern const test_case predict_tests[];
+extern const test_case loss_tests[];
 
 /* run fn(args[i]) for i < n, each in its own thread; wait for all (1 = ok) */
 typedef void (*test_thread_fn)(void *arg);
