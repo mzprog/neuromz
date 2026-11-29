@@ -99,6 +99,7 @@ conformance() { # conformance NAME SERVER CONFORMANCE-BINARY
     printf 'trainer train %s\nreader read %s\n' "$trainer" "$reader" >"$d/tokens.conf"
     "$srv" --port 0 --port-file "$d/port" --models-dir "$d/models" --datasets-dir "$d/datasets" \
         --tokens-file "$d/tokens.conf" --log-file "$d/server.log" --set network.idle_timeout_s=10 \
+        --set "auth.accounts_file=$d/accounts.json" --set "jobs.dir=$d/jobs" --set "logging.audit_file=$d/audit.log" \
         >"$d/server.out" 2>&1 &
     pid=$!
     i=0
