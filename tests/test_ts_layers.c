@@ -689,6 +689,138 @@ static void test_forecaster_trains(void) {
     nmz_net_free(net);
 }
 
+/* ============================================ the grammar (nmz_model_new) */
+
+static void quiet(const char *line, void *user) {
+    (void)line;
+    ++*(int *)user;
+}
+
+/* build `new ARGS...` from one string (split at spaces); NULL on failure */
+static nmz_net *model(const char *args, int *lines) {
+    char buf[512], *argv[32], *p;
+    int argc = 0;
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    snprintf(buf, sizeof buf, "%s", args);
+    for (p = strtok(buf, " "); p && argc < 32; p = strtok(NULL, " ")) argv[argc++] = p;
+    memset(&env, 0, sizeof env);
+    env.print = quiet;
+    env.user = lines;
+    *lines = 0;
+    if (nmz_model_new(argc, argv, &env, &net) != NMZ_OK) return NULL;
+    return net;
+}
+
+static const char *type_at(nmz_net *net, int i) { return nmz_layer_type(nmz_net_layer(net, i)); }
+
+static void test_grammar(void) {
+    int lines;
+    nmz_net *net;
+    char d[160];
+    /* pool:K is still maxpool2d; the other forms are pool2d */
+    net = model("1x8x8 pool:2 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && nmz_net_param_count(net) == 51);
+    nmz_net_free(net);
+    net = model("1x8x8 pool:3:stride=2 pool:1:max 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && !strcmp(type_at(net, 1), "maxpool2d"));
+    nmz_net_free(net);
+    net = model("1x12x12 pool:2x3 avgpool:2 maxpool:1x2:stride=1 pool:1:stride=1x1:avg 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "pool2d") && !strcmp(type_at(net, 1), "pool2d") &&
+          !strcmp(type_at(net, 2), "pool2d") && !strcmp(type_at(net, 3), "pool2d"));
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+        CHECK(!strcmp(d, "pool2d max 1x12x12->1x6x4 (2x3, stride 2x3)"));
+        nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+        CHECK(!strcmp(d, "pool2d max 1x3x2->1x3x1 (1x2, stride 1x1)"));
+    }
+    nmz_net_free(net);
+    net = model("1x6x6 pool:2:stride=1x2 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "pool2d") && nmz_net_layer(net, 0)->out_shape[1] == 5 &&
+          nmz_net_layer(net, 0)->out_shape[2] == 3);
+    nmz_net_free(net);
+    /* batchnorm */
+    net = model("4 bn batchnorm:momentum=0.25:eps=0.001 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "batchnorm") && !strcmp(type_at(net, 1), "batchnorm"));
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 1), d, sizeof d);
+        CHECK(!strcmp(d, "batchnorm 4 per feature (momentum 0.25, eps 0.001)"));
+    }
+    nmz_net_free(net);
+    /* res: a dense part relu by default, the last part linear */
+    net = model("16 res(16:tanh,16) res(16,res(16),16) 3:softmax", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "residual") && nmz_layer_residual_count(nmz_net_layer(net, 0)) == 3 &&
+          nmz_layer_residual_count(nmz_net_layer(net, 1)) == 4);
+    if (net) {
+        nmz_layer *r = nmz_net_layer(net, 1);
+        CHECK(nmz_layer_activation_kind(nmz_layer_residual_part(r, 1)) == NMZ_ACT_RELU);
+        CHECK(!strcmp(nmz_layer_type(nmz_layer_residual_part(r, 3)), "dense")); /* no activation after the last */
+        CHECK(nmz_layer_residual_count(nmz_layer_residual_part(r, 2)) == 1);
+    }
+    nmz_net_free(net);
+    /* numeric sequences */
+    net = model("500x4 lstm:64 last 1", &lines);
+    CHECK(net && !nmz_net_is_sequence(net) && nmz_net_input_size(net) == 2000 && nmz_net_output_size(net) == 1);
+    if (net) {
+        nmz_layer *l0 = nmz_net_layer(net, 0);
+        CHECK(l0->in_rank == 2 && l0->in_shape[0] == 500 && l0->in_shape[1] == 4);
+        CHECK(nmz_net_layer_count(net) == 3 && !strcmp(type_at(net, 1), "last_step")); /* linear output */
+        CHECK(nmz_net_train_config(net)->optimizer == NMZ_OPT_ADAM && nmz_net_train_config(net)->clip_norm == 5.0f);
+    }
+    nmz_net_free(net);
+    net = model("64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", &lines);
+    CHECK(net && nmz_net_layer_count(net) == 5 && !strcmp(type_at(net, 0), "dense") &&
+          !strcmp(type_at(net, 1), "posenc") && !strcmp(type_at(net, 2), "block") &&
+          !strcmp(type_at(net, 3), "last_step") && nmz_net_output_size(net) == 3);
+    nmz_net_free(net);
+    net = model("30x2 gru:8 rnn:8 tmean 4 2:softmax", &lines);
+    CHECK(net && !strcmp(type_at(net, 2), "time_mean") && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY);
+    nmz_net_free(net);
+    /* HxW without a sequence layer is still a one-channel image */
+    net = model("8x8 conv:2:3 4", &lines);
+    CHECK(net && nmz_net_layer(net, 0)->in_rank == 3 && nmz_net_layer(net, 0)->in_shape[0] == 1);
+    nmz_net_free(net);
+    net = model("8x8 bn 4", &lines);
+    CHECK(net && nmz_net_layer(net, 0)->in_rank == 3);
+    nmz_net_free(net);
+}
+
+static void test_grammar_errors(void) {
+    static const struct {
+        const char *args, *msg;
+    } cases[] = {
+        {"1x4x4 pool 2", "pool needs a window size"},
+        {"1x8x8 pool:3:foo 3", "pool takes stride=S or stride=SxT, and max or avg"},
+        {"1x8x8 pool:2:stride=0x1 3", "stride must be a positive integer, or SxT"},
+        {"4 bn:momentum=2 3", "batchnorm momentum must be in (0, 1]"},
+        {"4 bn:foo 3", "batchnorm takes momentum=M and eps=E"},
+        {"16 res(16:relu,8) 3", "res: f turns the input 16 into 8"},
+        {"16 res(16:relu,,8) 3", "an empty part"},
+        {"16 res(16 3", "unbalanced parentheses"},
+        {"16 res() 3", "needs its layers between the parentheses"},
+        {"16 res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
+        {"16 res(embed:4) 3", "embed and vocab cannot be parts of res"},
+        {"16 res(lstm:16) 3", "a sequence layer inside res(...) needs a sequence input"},
+        {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "both carry state"},
+        {"64x4 last:x 1", "last and tmean take no options"},
+        {"16 last 1", "last and tmean need a sequence input"},
+        {"16 proj:4 1", "proj:D is a dense layer on every step"},
+        {"64x4 proj:8 pos:learned:32 block last 1", "the context window must hold the 64 steps"},
+        {"4 rnn:8 3", "need the `text` input"},
+        {"4 block 2", "need the `text` input"},
+        {"64x4 embed:4 lstm:4 1", "need the `text` input"},
+        {"64x4 lstm:4 vocab", "needs the `text` input"},
+    };
+    size_t i;
+    int lines;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        nmz_net *net = model(cases[i].args, &lines);
+        CHECK_MSG(net == NULL && strstr(nmz_last_error(), cases[i].msg) != NULL, "new %s: got '%s'", cases[i].args,
+                  net ? "(a net)" : nmz_last_error());
+        nmz_net_free(net);
+    }
+}
+
 const test_case ts_layer_tests[] = {
     {"tslayers/pool2d_by_hand", test_pool2d_by_hand},
     {"tslayers/gradcheck_pool2d", test_gradcheck_pool2d},
@@ -702,4 +834,6 @@ const test_case ts_layer_tests[] = {
     {"tslayers/last_and_tmean_by_hand", test_last_and_tmean_by_hand},
     {"tslayers/gradcheck_numeric_sequences", test_gradcheck_numeric_sequences},
     {"tslayers/forecaster_trains", test_forecaster_trains},
+    {"tslayers/grammar", test_grammar},
+    {"tslayers/grammar_errors", test_grammar_errors},
     {NULL, NULL}};
