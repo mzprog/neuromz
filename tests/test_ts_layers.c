@@ -382,7 +382,7 @@ static void test_batchnorm_file_and_gradcheck_state(void) {
     roundtrip(net, 3, "batchnorm.nmz");
     {
         nmz_net *back = NULL;
-        const float *bm, *bv;
+        const float *bm = NULL, *bv = NULL; /* set when the stats call returns 3 (MSVC C4701/C4703 cannot see that) */
         CHECK_OK(nmz_net_load(&back, test_path("batchnorm.nmz")));
         CHECK(back && nmz_layer_batchnorm_stats(nmz_net_layer(back, 0), &bm, &bv) == 3);
         for (k = 0; back && k < 3; k++) CHECK(bm[k] == before[k] && bv[k] == before[k + 3]);

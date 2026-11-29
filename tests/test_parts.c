@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* src/internal.h: the running statistics early stopping keeps (declared at file
+ * scope: a declaration inside a function is MSVC's C4210 under /WX) */
+int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
+
 /* rows of a noisy linear target: y = 0.5 x0 - 0.25 x1 + 0.1 */
 static nmz_dataset *make_ds(int n, unsigned seed, float shift) {
     nmz_dataset *d = NULL;
@@ -331,8 +335,7 @@ static void test_patience_keeps_bn_stats(void) {
             {
                 nmz_tensor *t1[4], *t2[4];
                 int k1 = 0, k2 = 0;
-                extern int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
-                k1 = nmz__layer_stat_tensors(nmz_net_layer(n1, 1), t1, 4);
+                k1 =nmz__layer_stat_tensors(nmz_net_layer(n1, 1), t1, 4);
                 k2 = nmz__layer_stat_tensors(nmz_net_layer(n2, 1), t2, 4);
                 CHECK(k1 == 2 && k2 == 2);
                 if (k1 == 2 && k2 == 2)
