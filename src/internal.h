@@ -213,6 +213,23 @@ extern const nmz_layer_ops nmz__attention_ops;
 extern const nmz_layer_ops nmz__ffn_ops;
 extern const nmz_layer_ops nmz__block_ops;
 extern const nmz_layer_ops nmz__tied_output_ops;
+/* layers for time series and convolutions (pool2d.c, batchnorm.c,
+ * residual.c, time_layers.c; decisions 181-189) */
+extern const nmz_layer_ops nmz__pool2d_ops;
+extern const nmz_layer_ops nmz__batchnorm_ops;
+extern const nmz_layer_ops nmz__residual_ops;
+extern const nmz_layer_ops nmz__last_step_ops;
+extern const nmz_layer_ops nmz__time_mean_ops;
+const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l); /* NULL for average pooling */
+/* gradcheck: the switch pattern of one layer whose input is `in` (relu
+ * sides, max-pool winners; recursive inside res) */
+size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out);
+/* gradcheck: batchnorm running statistics (also inside res), up to max into out */
+int nmz__running_stats(nmz_layer *l, nmz_tensor **out, int max);
+int nmz__batchnorm_running(nmz_layer *l, nmz_tensor **out, int max);
+/* io.c: a layer's type and config inside a composite layer's config */
+nmz_status nmz__save_layer_config(nmz_writer *w, const nmz_layer *l);
+nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out);
 int nmz__recurrent_init_used(const nmz_layer *l);
 /* transformer helpers (attention.c, transformer.c) */
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req);
