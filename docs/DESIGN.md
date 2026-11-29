@@ -600,6 +600,13 @@ offset  field
                                   count, f32 weight, f32 delta (huber's δ,
                                   else 0); written only for the loss kinds
                                   2-4 (decision 194)
+                     "norm_groups": u32 1 (NMZ_NORM_GROUPS_FEATURE),
+                                  written only then, before "normalize"
+                                  (decision 200)
+                     "lr_steps":  u32 n (1-16), n × (f32 rate, u32
+                                  epochs, 0 = to the end); written only
+                                  with schedule 4, NMZ_SCHED_STEPS
+                                  (decision 199)
 end     u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 ```
 
@@ -630,6 +637,52 @@ bytes (the layer record without its parameters, nested to any depth up to
 byte as before.
 
 ---
+
+### 7.1 Tables in binary (`.nmzd`, version 1)
+
+A data file as a table (decisions 196–198): what `nmz_table_save_nmzd`
+writes and `nmz_table_load` reads (by the magic, whatever the name).
+Little-endian; strings are `u32 length` + bytes (at most 4096, no NUL).
+
+```
+offset  field
+0       magic        8 bytes: 89 4E 4D 5A 44 0D 0A 1A  ("\x89NMZD\r\n\x1a")
+8       u32          version = 1
+12      u32          flags: bit 0 = row 0 is a CSV's undecided first row
+16      u64          rows (1 .. 2^31-1)
+24      u32          columns C (1 .. 1 000 000)
+28      u32          dtype = 1 (float32; the only one)
+32      per column:  string name, u32 class count K (0 = numbers, <= 10000),
+                     K × string class name (its values are class ids)
+        u32          section count (<= 64), then per section: string tag,
+                     u32 length, bytes (unknown tags skipped). With flag
+                     bit 0: "row0" (C strings: the first row's texts),
+                     "csv_lines" (u32 per row), "csv_bad" (per column u32
+                     line of the first field that is no number, u32 line
+                     of the first empty label, string that field)
+        rows × C × f32   the values, row-major (row 0 of an undecided table:
+                     NaN where its field is no number)
+end     u32          CRC-32 of every byte above
+```
+
+The loader checks the magic, version, flags, dtype, every count against
+these limits, that the values fill the file exactly, that a label
+column's values are class ids, and the CRC; `tests/test_table.c` flips
+every byte of a file (with the CRC fixed, so the parser itself is
+tested) and truncates it at every length.
+
+**The numbers a CSV holds** (both loaders, `nmz__csv_number`): a field is
+trimmed of spaces, tabs and a trailing CR, and of one pair of surrounding
+double quotes; then it must be read whole by C's `strtod` in the "C"
+locale: an optional `+` or `-`, digits with an optional `.` (`.5`, `-.25`,
+`3.`, `007`), an optional exponent (`1e3`, `2.5E-4`, `-1e+2`), and also
+C's hexadecimal floats (`0x1p3`, `0x10`). It must be finite and within
+±3·10^38 (a float32): `nan`, `inf`, `infinity`, `1e39`, an empty field,
+`1,5` as a decimal comma and `1 000` are not numbers. A column with any
+field that is not a number holds class labels (only the single target
+column may: elsewhere it is an error naming the line). Empty lines and
+lines starting with `#` are skipped; the delimiter is `,` (another with
+`nmz_table_opts.delimiter` or `nmz_csv_opts.delimiter`).
 
 ## 8. CLI
 
@@ -2488,6 +2541,89 @@ and softmax cross-entropy, one loss for every output.
     1000 epochs, no loss target, each choice explained, each head on its
     own line with its outputs, weight and what it computes, and the number
     of target columns the data needs.
+
+### Data for real studies (2026-11-29)
+
+A field report (a forecaster on 2.6 million candles, trained on a remote
+GPU) spent 34 of 71 minutes parsing the same CSV files again, trained 66
+calls an epoch, and could not predict a million rows in reasonable time.
+These decisions are the library's part of the answer.
+
+196. **A table is the parsed file; datasets are made from it.**
+     `nmz_table` holds every column as float32 with the names (and the
+     class names of a label column), and never changes after loading, so a
+     server keeps one per file and shares it between jobs. A dataset is a
+     choice of columns (`nmz_table_dataset`) or of windows
+     (`nmz_table_windows`), made by copying: the training loop and the
+     backends keep their one layout, `x` and `y` arrays.
+
+197. **A table equals the CSV loader, first row included.** Whether a CSV's
+     first row is a header depends, in `nmz_dataset_load_csv`, on its
+     input columns only, which a table does not know when it is read. So
+     the row is kept both ways (its texts, and its numbers) and decided
+     when a dataset is made, by the same rule for the legacy split, with
+     the same messages in the same order (a short row is reported after
+     the column checks, as before). The one case that differs: a
+     first-row label above a column of numbers that is the only target,
+     which the loader makes a class list of every number's text ("8",
+     "0.5"); a table, which keeps no texts, refuses it. Tested on every
+     fixture and 17 edge files, both ways, also through the `.nmzd` cache
+     form.
+
+198. **Windows are cut from the table, with per-window scaling.** A window
+     is `window` rows of the input columns as a `[window, inputs]` sample
+     (a sequence net reads it as `[T, F]`; a flat net as T·F inputs), its
+     targets those of the row `horizon` after its last. Statistics for
+     `minmax`, `zscore` and `last` are shared by the scale columns over
+     the window (OHLC prices scale together); targets scale alike or, for
+     differences, by the scale alone. A `series` column ends a run of
+     windows where its value changes. Windows are materialized: the
+     training loop and device residency need arrays, and `max_bytes`
+     refuses a set too large before it is allocated.
+
+199. **Several data sets in one run, one schedule and one early stopping.**
+     `nmz_net_train_parts` goes through the parts every epoch (in a new
+     order with `shuffle_parts`, drawn from its own generator so the
+     net's generator and every part's row order are those of
+     `nmz_net_train`), with batches inside each part, the schedule over
+     the whole run, validation from a separate set or the end of every
+     part, losses weighted by samples, and patience over epochs of the
+     whole run. One part is `nmz_net_train_val` exactly — that function
+     is now a call of this one, bit-identical on the CLI harness. The
+     steps schedule (`NMZ_SCHED_STEPS`, `--lr-steps 1e-3x3,3e-4x3`) keeps
+     its steps inline in `nmz_train_opts` (no pointers: the struct is
+     copied and stored) and in an `lr_steps` section written only then.
+     Early stopping keeps the best epoch's batchnorm running statistics
+     with its weights.
+
+200. **Normalization groups: per channel, or per input value.** The
+     backends' `norm_apply` already maps an element to its group from the
+     group count and a divisor, so `NMZ_NORM_GROUPS_FEATURE` (one group per
+     value) needed no kernel; it is saved as the group count (read back
+     from it) and, for an unfitted net, a `norm_groups` section. A fit over
+     several parts sums them in order (one part sums as before), and a
+     run reports how many rows it fitted on, so the program can warn when
+     that was a small first shard.
+
+201. **Batch prediction and permutation importance in the library.**
+     `nmz_net_predict_batch` runs 256 rows a forward pass, with the loss's
+     links, and gives the same numbers as `nmz_net_predict` row by row.
+     `nmz_net_importance` shuffles a group's columns together between the
+     samples (keeping their joint distribution) `repeats` times from its
+     own generator, and reports the mean loss increase, a 95% t interval,
+     the first layer's weight RMS over the group (dense, recurrent `W_x`,
+     conv2d per channel) and the spread of the inputs' scales, since
+     weights compare only on a common scale.
+
+202. **A device backend can give back what it keeps between uses.** An
+     optional table entry `trim` (backend ABI 2): the CUDA backend
+     registers every thread's state (stream, cuBLAS handle, scratch,
+     pinned memory), tears each down — the thread makes it again on its
+     next op — and, when no tensor holds device memory, resets the device
+     so the context's memory goes too. `nmz_backend_release_idle` calls it;
+     only the caller knows that nothing computes (a server's idle
+     release), so the library does not decide when. Not compiled here (no
+     nvcc): to verify on Windows with the GPU.
 
 ## 11. Device backends (release 2.1)
 

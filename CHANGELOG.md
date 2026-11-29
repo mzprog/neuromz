@@ -45,6 +45,31 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 - The new losses are computed on the host on every backend (decision 192);
   MSE and cross-entropy, their results, models and files are unchanged.
 
+### Data for real studies — 2026-11-29
+
+- **Tables** (decisions 196–198): `nmz_table_load` (CSV or `.nmzd`),
+  `nmz_table_dataset` (the legacy split, equal to `nmz_dataset_load_csv`,
+  or columns by index, range, name or `NAME..NAME`), `nmz_table_windows`
+  (windows of a series: stride, horizon, a series column, per-window
+  minmax / zscore / last scaling), `nmz_table_save_nmzd` (§7.1). Datasets
+  carry their input names.
+- **Several data sets per run** (decision 199): `nmz_net_train_parts`,
+  `nmz_net_fit_normalization_parts`; `nmz_net_train` and
+  `nmz_net_train_val` are one part of it, bit-identical. The steps
+  schedule `NMZ_SCHED_STEPS` and `nmz_lr_steps_parse` (`--lr-steps`, also
+  in `nmz_train_option`). Early stopping keeps the best epoch's batchnorm
+  statistics.
+- **Normalization groups** (decision 200): `nmz_net_set_normalization_groups`
+  (channel or feature); the result says on how many rows a run fitted.
+- **`nmz_net_predict_batch`, `nmz_net_importance`, `nmz_importance_groups`**
+  (decision 201).
+- **`nmz_backend_release_idle`** (decision 202): backend ABI 2 with
+  `trim`; the CUDA backend's thread registry and device reset (to verify on
+  a GPU).
+- The CSV number forms are documented (§7.1).
+- Bit identity: every model, trace and output of the CLI harness is
+  unchanged.
+
 ### Layers for time series and convolutions — 2026-11-29
 
 - **`pool2d`** (`nmz_layer_pool2d`, decision 181): max or average pooling
