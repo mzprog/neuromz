@@ -47,6 +47,7 @@ typedef struct attn_layer {
     int past;         /* cached positions the last forward attended to (Tc)        */
     nmz_tensor dcv, dqkv, dkv, dP;
     nmz_tensor tmp[6];
+    int inplace;      /* the fast CPU kernels, no cache: keys | values read in qkv (decision 208) */
 } attn_layer;
 
 /* columns col0 … col0+n−1 of a [B, R, C] tensor into [B, R, n] */
@@ -255,13 +256,21 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (ctx->carry && a->state.size > 0 && a->state.rank == 3 && a->state.shape[0] == B) Tp = a->state.shape[1];
     Tk = Tp + T;
     a->past = Tp;
+    /* The fast kernels read the keys and values where the projection put them (columns E…3E of qkv, row stride
+     * 3E) instead of copying them into kv: one copy fewer each way, and no kv, dkv tensors (decision 208). */
+    a->inplace = be == &nmz__cpu_fast_backend && Tp == 0 && !ctx->carry && !tracing;
     shape[0] = B;
     shape[1] = T;
     shape[2] = 3 * E;
     if ((s = nmz_tensor_reshape(&a->qkv, 3, shape)) != NMZ_OK) return s;
     shape[1] = Tk;
     shape[2] = 2 * E;
-    if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) return s;
+    if (a->inplace) {
+        nmz_tensor_free(&a->kv);
+        nmz_tensor_free(&a->dkv);
+    } else if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) {
+        return s;
+    }
     shape[0] = B;
     shape[1] = H;
     shape[2] = T;
@@ -280,11 +289,18 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     pWo = nmz__r(be, &a->Wo);
     pbo = nmz__r(be, &a->bo);
     pqkv = nmz__w(be, &a->qkv);
-    pkv = nmz__w(be, &a->kv);
+    pkv = a->inplace ? pqkv + E : nmz__w(be, &a->kv);
     pP = nmz__w(be, &a->P);
     pcv = nmz__w(be, &a->cv);
     py = nmz__w(be, y);
     if (!px || !pWqkv || !pbqkv || !pWo || !pbo || !pqkv || !pkv || !pP || !pcv || !py) return nmz__op_failed();
+    if (a->inplace) { /* the fast path: the bias in the GEMM, the core on qkv as it is */
+        if ((s = nmz__fast_dense(B * T, D, 3 * E, px, pWqkv, pbqkv, pqkv, NMZ_ACT_LINEAR, 0.0f, NULL)) != NMZ_OK ||
+            (s = nmz__fast_attention(B, H, T, Tk, 0, a->hd, E, 3 * E, pqkv, pkv, pP, pcv)) != NMZ_OK ||
+            (s = nmz__fast_dense(B * T, E, D, pcv, pWo, pbo, py, NMZ_ACT_LINEAR, 0.0f, NULL)) != NMZ_OK)
+            return s;
+        return NMZ_OK;
+    }
     /* [q | k | v] = x·W_qkv + b_qkv */
     if ((s = be->gemm(be, 0, B * T, 3 * E, D, px, D, pWqkv, 3 * E, pqkv, 3 * E)) != NMZ_OK ||
         (s = be->add_bias(be, (size_t)B * T, 3 * E, pqkv, pbqkv)) != NMZ_OK)
@@ -328,7 +344,8 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     (void)y;
     if (a->P.rank != 4 || a->P.shape[0] != B || a->P.shape[2] != T || a->P.shape[3] != Tk)
         return nmz__fail(NMZ_ERR_STATE, "attention: backward without a matching forward");
-    if ((s = nmz_tensor_reshape(&a->dcv, 3, a->cv.shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->dkv, 3, a->kv.shape)) != NMZ_OK ||
+    if ((s = nmz_tensor_reshape(&a->dcv, 3, a->cv.shape)) != NMZ_OK ||
+        (!a->inplace && (s = nmz_tensor_reshape(&a->dkv, 3, a->kv.shape)) != NMZ_OK) ||
         (s = nmz_tensor_reshape(&a->dqkv, 3, a->qkv.shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->dP, 4, a->P.shape)) != NMZ_OK)
         return s;
     px = nmz__r(be, x);
@@ -336,14 +353,14 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     pcv = nmz__r(be, &a->cv);
     pWo = nmz__r(be, &a->Wo);
     pqkv = nmz__r(be, &a->qkv);
-    pkv = nmz__r(be, &a->kv);
+    pkv = a->inplace ? pqkv + E : nmz__r(be, &a->kv);
     pP = nmz__r(be, &a->P);
     pWqkv = nmz__r(be, &a->Wqkv);
     pdWo = nmz__u(be, &a->dWo);
     pdbo = nmz__u(be, &a->dbo);
     pdcv = nmz__w(be, &a->dcv);
-    pdkv = nmz__w(be, &a->dkv);
     pdqkv = nmz__w(be, &a->dqkv);
+    pdkv = a->inplace ? pdqkv + E : nmz__w(be, &a->dkv);
     pdP = nmz__w(be, &a->dP);
     pdWqkv = nmz__u(be, &a->dWqkv);
     pdbqkv = nmz__u(be, &a->dbqkv);
@@ -357,12 +374,18 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
         return s;
     if ((s = be->gemm(be, NMZ_MM_TRANS_B, B * T, E, D, pdy, D, pWo, D, pdcv, E)) != NMZ_OK) return s;
     /* the heads */
-    if ((s = be->fill(be, a->dkv.size, 0.0f, pdkv)) != NMZ_OK || (s = be->fill(be, a->dqkv.size, 0.0f, pdqkv)) != NMZ_OK)
-        return s;
-    if ((s = be->attention_backward(be, B, H, T, Tk, Tp, a->hd, E, pqkv, pkv, pP, pdcv, pdP, pdqkv, pdkv)) != NMZ_OK)
-        return s;
-    /* the new positions' keys | values (cached ones get no gradient) */
-    if ((s = kv_rows(be, B, T, Tk, Tp, E, pdqkv, pdkv, 0)) != NMZ_OK) return s;
+    if (a->inplace) { /* keys' and values' gradients straight into dqkv's columns E…3E */
+        if ((s = be->fill(be, a->dqkv.size, 0.0f, pdqkv)) != NMZ_OK ||
+            (s = nmz__fast_attention_back(B, H, T, Tk, 0, a->hd, E, 3 * E, pqkv, pkv, pP, pdcv, pdP, pdqkv, pdkv)) != NMZ_OK)
+            return s;
+    } else {
+        if ((s = be->fill(be, a->dkv.size, 0.0f, pdkv)) != NMZ_OK || (s = be->fill(be, a->dqkv.size, 0.0f, pdqkv)) != NMZ_OK)
+            return s;
+        if ((s = be->attention_backward(be, B, H, T, Tk, Tp, a->hd, E, pqkv, pkv, pP, pdcv, pdP, pdqkv, pdkv)) != NMZ_OK)
+            return s;
+        /* the new positions' keys | values (cached ones get no gradient) */
+        if ((s = kv_rows(be, B, T, Tk, Tp, E, pdqkv, pdkv, 0)) != NMZ_OK) return s;
+    }
     /* input projection */
     if ((s = be->gemm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, 3 * E, B * T, px, D, pdqkv, 3 * E, pdWqkv, 3 * E)) !=
             NMZ_OK ||

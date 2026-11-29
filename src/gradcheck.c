@@ -133,6 +133,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     if (atol <= 0) atol = 1e-4;
     if (rtol <= 0) rtol = 2e-2;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    nmz__reference_begin(); /* gradient checks compare against the reference kernels (decision 208) */
     memset(&r, 0, sizeof r);
     saved_fn = net->trace;
     saved_step = net->step;
@@ -252,5 +253,6 @@ out:
         free(states);
     }
     *result = r;
+    nmz__reference_end();
     return s;
 }

@@ -82,8 +82,39 @@ set(NMZ_LIB_SOURCES
     src/trace.c src/gradcheck.c src/io.c src/dataset.c src/table.c src/predict.c src/defaults.c src/conv2d.c src/shape_layers.c
     src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
     src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform.c src/bpe.c
-    src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c)
+    src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c
+    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
+# The fast CPU kernels' AVX2 + FMA micro-kernel (decision 208): only its own
+# file is compiled for AVX2, and it is called only on a CPU that has it
+# (checked at run time), so the library still runs on any x86-64 and builds
+# anywhere (no x86: the portable kernel alone).
+include(CheckCCompilerFlag)
+set(NMZ_AVX2_FLAGS "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+  if(MSVC)
+    set(NMZ_AVX2_FLAGS /arch:AVX2)
+  else()
+    check_c_compiler_flag("-mavx2 -mfma" NMZ_CC_HAS_AVX2)
+    if(NMZ_CC_HAS_AVX2)
+      set(NMZ_AVX2_FLAGS -mavx2 -mfma)
+    endif()
+  endif()
+endif()
+# The element-wise fast kernels compare floats in selects (clamps, branches
+# made branch-free); -fno-trapping-math lets the compiler evaluate both sides
+# and vectorise them. It changes no value, only which FP exception flags may
+# be raised (none are read anywhere).
+set(NMZ_FAST_OPS_FLAGS "")
+if(NOT MSVC)
+  set(NMZ_FAST_OPS_FLAGS -fno-trapping-math)
+endif()
+set_source_files_properties(src/cpu_fast_ops_c.c PROPERTIES COMPILE_OPTIONS "${NMZ_FAST_OPS_FLAGS}")
+if(NMZ_AVX2_FLAGS)
+  set_source_files_properties(src/cpu_fast_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS}")
+  set_source_files_properties(src/cpu_fast_ops_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS};${NMZ_FAST_OPS_FLAGS}")
+  target_compile_definitions(neuromz PRIVATE NMZ_FAST_AVX2=1)
+endif()
 add_library(neuromz::neuromz ALIAS neuromz)
 set_target_properties(neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
                                          POSITION_INDEPENDENT_CODE ON)
@@ -168,7 +199,7 @@ if(NMZ_BUILD_TESTS)
       tests/test_main.c tests/test_core.c tests/test_math.c tests/test_train.c tests/test_io.c
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
-      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c)
+      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_include_directories(test_neuromz PRIVATE src)
   target_link_libraries(test_neuromz PRIVATE neuromz nmz_warnings)
@@ -206,6 +237,8 @@ endif()
 
 # ---------------------------------------------------------- examples, bench
 if(NMZ_BUILD_EXAMPLES)
+  add_executable(bench_cpu bench/bench_cpu.c) # the CPU benchmarks (decision 208; bench/run.sh)
+  target_link_libraries(bench_cpu PRIVATE neuromz nmz_warnings)
   foreach(ex api_xor api_mnist bench_conv bench_matmul bench_device)
     add_executable(${ex} examples/${ex}.c)
     set_target_properties(${ex} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

@@ -45,6 +45,50 @@ static char g_note[256] = "default (the CPU unless another backend is selected)"
 static NMZ_THREAD_LOCAL int t_selected;
 static NMZ_THREAD_LOCAL const nmz_backend *t_current;
 static NMZ_THREAD_LOCAL char t_note[256];
+/* which CPU kernels "the CPU" means (decision 208): process-wide, this thread's (-1: the process's), and a
+ * count of reference-only sections (tracing, gradcheck) on this thread */
+static int g_cpu_kernels = NMZ_CPU_REFERENCE;
+static NMZ_THREAD_LOCAL int t_cpu_kernels = -1;
+static NMZ_THREAD_LOCAL int t_reference_only;
+
+/* the table "the CPU" runs on this thread */
+static const nmz_backend *cpu_table(void) {
+    int k = t_cpu_kernels >= 0 ? t_cpu_kernels : g_cpu_kernels;
+    return k == NMZ_CPU_FAST && !t_reference_only ? &nmz__cpu_fast_backend : &nmz__cpu_backend;
+}
+
+const char *nmz_cpu_kernels_name(nmz_cpu_kernels k) { return k == NMZ_CPU_FAST ? "fast" : "reference"; }
+
+nmz_status nmz_cpu_kernels_parse(const char *s, nmz_cpu_kernels *out) {
+    if (!s || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (!strcmp(s, "fast")) *out = NMZ_CPU_FAST;
+    else if (!strcmp(s, "reference")) *out = NMZ_CPU_REFERENCE;
+    else return nmz__fail(NMZ_ERR_ARG, "cpu_kernels is fast or reference, not '%s'", s);
+    return NMZ_OK;
+}
+
+nmz_status nmz_cpu_kernels_set(nmz_cpu_kernels k) {
+    if (k != NMZ_CPU_FAST && k != NMZ_CPU_REFERENCE) return nmz__fail(NMZ_ERR_ARG, "unknown CPU kernels %d", (int)k);
+    nmz__lock();
+    g_cpu_kernels = k;
+    nmz__unlock();
+    return NMZ_OK;
+}
+
+nmz_status nmz_cpu_kernels_set_thread(int k) {
+    if (k != -1 && k != NMZ_CPU_FAST && k != NMZ_CPU_REFERENCE) return nmz__fail(NMZ_ERR_ARG, "unknown CPU kernels %d", k);
+    t_cpu_kernels = k;
+    return NMZ_OK;
+}
+
+nmz_cpu_kernels nmz_cpu_kernels_get(void) {
+    return t_reference_only ? NMZ_CPU_REFERENCE : (nmz_cpu_kernels)(t_cpu_kernels >= 0 ? t_cpu_kernels : g_cpu_kernels);
+}
+
+void nmz__reference_begin(void) { t_reference_only++; }
+void nmz__reference_end(void) {
+    if (t_reference_only > 0) t_reference_only--;
+}
 
 /* everything below that touches g_* runs with the lock held */
 static void add_slot(const nmz_backend *be) {
@@ -67,6 +111,7 @@ static void builtins(void) {
     add_slot(nmz__cuda_backend());
 #endif
     add_slot(&nmz__cpu_generic_backend);
+    /* the fast CPU table is not a slot: "cpu" names the device, nmz_cpu_kernels_set its kernels (decision 208) */
 }
 
 static slot *find(const char *name) {
@@ -123,11 +168,14 @@ static int usable(slot *sl) {
 
 const nmz_backend *nmz_backend_current(void) {
     const nmz_backend *be;
-    if (t_selected) return t_current ? t_current : &nmz__cpu_backend;
-    nmz__lock();
-    be = g_current;
-    nmz__unlock();
-    return be ? be : &nmz__cpu_backend;
+    if (t_selected) be = t_current;
+    else {
+        nmz__lock();
+        be = g_current;
+        nmz__unlock();
+    }
+    if (be == &nmz__cpu_fast_backend && t_reference_only) be = NULL; /* tracing, gradcheck: the reference */
+    return be ? be : cpu_table();
 }
 
 /* what `name` selects (NULL = the CPU; also on an error) and the note for

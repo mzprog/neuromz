@@ -1026,6 +1026,29 @@ typedef struct nmz_window_opts {
 nmz_window_opts nmz_window_defaults(void);
 nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *sel, const nmz_window_opts *w, nmz_dataset **out);
 
+/* ------------------------------------------------------ CPU kernels (decision 208) */
+
+/* Which CPU code "the CPU" device runs. The reference kernels are the loops
+ * every result of this library was checked against: bit for bit the same on
+ * every build (the golden probe). The fast kernels (packed, cache-blocked
+ * GEMM with AVX2/FMA micro-kernels chosen at run time, threads over the
+ * products, vectorised element-wise ops) sum in another order: deterministic
+ * for a given machine and thread count, and within documented tolerances of
+ * the reference (docs/DESIGN.md decision 208). The library's default is the
+ * reference; programs choose (the CLI's and the server's `cpu_kernels`).
+ * Tracing and gradient checks always use the reference. */
+#define NMZ_HAVE_CPU_KERNELS 1
+typedef enum nmz_cpu_kernels { NMZ_CPU_REFERENCE = 0, NMZ_CPU_FAST = 1 } nmz_cpu_kernels;
+const char *nmz_cpu_kernels_name(nmz_cpu_kernels k); /* "reference", "fast" */
+nmz_status nmz_cpu_kernels_parse(const char *s, nmz_cpu_kernels *out);
+nmz_status nmz_cpu_kernels_set(nmz_cpu_kernels k);         /* process-wide */
+nmz_status nmz_cpu_kernels_set_thread(int k);              /* this thread; -1 = the process-wide again */
+nmz_cpu_kernels nmz_cpu_kernels_get(void);                 /* in force on this thread */
+/* the instruction set the fast kernels use on this machine: "avx2+fma" or "portable C" */
+const char *nmz_cpu_fast_isa(void);
+/* C (+)= op(A)·op(B) with the fast kernels (flags as nmz_matmul), whatever is selected */
+nmz_status nmz_matmul_fast(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags);
+
 /* ---------------------------------------------------------------- training */
 
 /* Train with mini-batch SGD + momentum until the whole-set loss reaches

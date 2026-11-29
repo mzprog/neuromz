@@ -114,6 +114,16 @@ nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int n_in,
     return NMZ_OK;
 }
 
+/* the fast kernels' fusion (decision 208): z = x·W + b and a = act(z) in one GEMM epilogue; the net then skips
+ * the activation layer's own forward (its backward reads z, as always) */
+int nmz__dense_act_fused(nmz_layer *l, const nmz_layer *act, const nmz_tensor *x, nmz_tensor *z, nmz_tensor *a,
+                         nmz_status *s) {
+    dense_layer *d = l->self;
+    *s = nmz__fast_dense((int)nmz_tensor_rows(x), d->n_in, d->units, nmz__hr(x), nmz__hr(&d->W), nmz__hr(&d->b), nmz__hw(z),
+                         nmz__activation_layer_act(act), nmz__activation_layer_alpha(act), nmz__hw(a));
+    return 1;
+}
+
 static nmz_status dense_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
                                 const nmz_ctx *ctx) {
     dense_layer *d = l->self;

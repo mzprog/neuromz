@@ -254,7 +254,8 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     int chunk = carry ? 1 : ds->time_steps > 0 ? 64 : 256;
     /* on a device no larger than the training batch, whose activations fit (the
      * CPU keeps the reference chunks: they decide the order the losses are summed in) */
-    if (rd && rd->x) {
+    if ((rd && rd->x) || net->be == &nmz__cpu_fast_backend) { /* the fast CPU kernels too (decision 208): the
+                                                                    training batch's buffers serve, none 8× larger */
         int bsz = net->train_batch > 0 ? net->train_batch : net->train.batch_size; /* this run's, or the stored one */
         if (bsz > 0 && chunk > bsz) chunk = bsz;
     }

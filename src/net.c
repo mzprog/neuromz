@@ -527,6 +527,7 @@ void nmz__net_drop_buffers(nmz_net *net) {
 
 const nmz_backend *nmz__net_backend(nmz_net *net) {
     const nmz_backend *be = nmz_backend_current();
+    if (be == &nmz__cpu_fast_backend && net->trace) be = &nmz__cpu_backend; /* a traced pass: the reference (208) */
     if (net->be != be) {
         if (!net->be->host_memory && be->host_memory) to_host(net);
         net->be = be;
@@ -633,6 +634,17 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
             NMZ_OK)
             return s;
         if ((s = nmz_tensor_reshape(&net->acts[i + 1], l->out_rank + 1, shape)) != NMZ_OK) return s;
+        if (net->be == &nmz__cpu_fast_backend && !net->trace && i + 1 < net->n_layers && l->ops == &nmz__dense_ops &&
+            net->layers[i + 1]->ops == &nmz__activation_ops &&
+            nmz__activation_layer_act(net->layers[i + 1]) != NMZ_ACT_SOFTMAX) {
+            /* the fast kernels: dense and its activation in one pass (decision 208); acts[i+1] is z, acts[i+2] act(z) */
+            nmz_layer *an = net->layers[i + 1];
+            if ((s = nmz_tensor_reshape(&net->acts[i + 2], an->out_rank + 1, shape)) != NMZ_OK) return s;
+            nmz__dense_act_fused(l, an, &net->acts[i], &net->acts[i + 1], &net->acts[i + 2], &s);
+            if (s != NMZ_OK) return s;
+            i++;
+            continue;
+        }
         if (host_layer(net, l)) {
             nmz__hr(&net->acts[i]);
             layer_params_to_host(l, 0);

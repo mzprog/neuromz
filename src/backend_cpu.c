@@ -497,25 +497,40 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
 
 /* ------------------------------------------------------------- the tables */
 
+/* the ops a table may replace: the reference's here, the fast table's below (decision 208) */
+#define OP_GEMM cpu_gemm
+#define OP_ACT_FORWARD nmz__cpu_act_forward
+#define OP_ACT_BACKWARD nmz__cpu_act_backward
+#define OP_SOFTMAX_FORWARD nmz__cpu_softmax_forward
+#define OP_IM2COL cpu_im2col
+#define OP_MAXPOOL_FORWARD nmz__cpu_maxpool_forward
+#define OP_LAYERNORM_FORWARD nmz__cpu_layernorm_forward
+#define OP_LAYERNORM_BACKWARD nmz__cpu_layernorm_backward
+#define OP_ATTENTION_FORWARD nmz__cpu_attention_forward
+#define OP_ATTENTION_BACKWARD nmz__cpu_attention_backward
+#define OP_LSTM_CELL_FORWARD cpu_lstm_cell_forward
+#define OP_LSTM_CELL_BACKWARD cpu_lstm_cell_backward
+#define OP_ADAM_UPDATE cpu_adam_update
+#define OP_NORM_APPLY cpu_norm_apply
 #define CPU_OPS                                                                                                      \
     .abi = NMZ_BACKEND_ABI, .host_memory = 1, .impl = NULL, .init = cpu_init, .info = cpu_info, .alloc = NULL,         \
     .release = NULL, .upload = NULL, .download = NULL, .sync = cpu_sync, .fill = cpu_fill, .copy = cpu_copy,           \
-    .add = cpu_add, .mul = cpu_mul, .gemm = cpu_gemm, .add_bias = cpu_add_bias, .add_bias3 = cpu_add_bias3,            \
+    .add = cpu_add, .mul = cpu_mul, .gemm = OP_GEMM, .add_bias = cpu_add_bias, .add_bias3 = cpu_add_bias3,            \
     .colsum_add = cpu_colsum_add, .rowsum_add = cpu_rowsum_add, .transpose3 = cpu_transpose3,                          \
-    .act_forward = nmz__cpu_act_forward, .act_backward = nmz__cpu_act_backward,                                        \
-    .softmax_forward = nmz__cpu_softmax_forward, .softmax_backward = nmz__cpu_softmax_backward,                        \
-    .loss_value = nmz__cpu_loss_value, .loss_grad = nmz__cpu_loss_grad, .im2col = cpu_im2col, .col2im = cpu_col2im,    \
-    .maxpool_forward = nmz__cpu_maxpool_forward, .maxpool_backward = nmz__cpu_maxpool_backward,                        \
+    .act_forward = OP_ACT_FORWARD, .act_backward = OP_ACT_BACKWARD,                                        \
+    .softmax_forward = OP_SOFTMAX_FORWARD, .softmax_backward = nmz__cpu_softmax_backward,                        \
+    .loss_value = nmz__cpu_loss_value, .loss_grad = nmz__cpu_loss_grad, .im2col = OP_IM2COL, .col2im = cpu_col2im,    \
+    .maxpool_forward = OP_MAXPOOL_FORWARD, .maxpool_backward = nmz__cpu_maxpool_backward,                        \
     .dropout_mask = cpu_dropout_mask, .embed_forward = nmz__cpu_embed_forward,                                         \
     .embed_backward = nmz__cpu_embed_backward, .posenc_forward = nmz__cpu_posenc_forward,                              \
-    .posenc_backward = nmz__cpu_posenc_backward, .layernorm_forward = nmz__cpu_layernorm_forward,                      \
-    .layernorm_backward = nmz__cpu_layernorm_backward, .attention_forward = nmz__cpu_attention_forward,                \
-    .attention_backward = nmz__cpu_attention_backward, .rnn_cell_forward = cpu_rnn_cell_forward,                       \
-    .rnn_cell_backward = cpu_rnn_cell_backward, .lstm_cell_forward = cpu_lstm_cell_forward,                            \
-    .lstm_cell_backward = cpu_lstm_cell_backward, .gru_cell_forward1 = cpu_gru_cell_forward1,                          \
+    .posenc_backward = nmz__cpu_posenc_backward, .layernorm_forward = OP_LAYERNORM_FORWARD,                      \
+    .layernorm_backward = OP_LAYERNORM_BACKWARD, .attention_forward = OP_ATTENTION_FORWARD,                \
+    .attention_backward = OP_ATTENTION_BACKWARD, .rnn_cell_forward = cpu_rnn_cell_forward,                       \
+    .rnn_cell_backward = cpu_rnn_cell_backward, .lstm_cell_forward = OP_LSTM_CELL_FORWARD,                            \
+    .lstm_cell_backward = OP_LSTM_CELL_BACKWARD, .gru_cell_forward1 = cpu_gru_cell_forward1,                          \
     .gru_cell_forward2 = cpu_gru_cell_forward2, .gru_cell_backward1 = cpu_gru_cell_backward1,                          \
-    .gru_cell_backward2 = cpu_gru_cell_backward2, .sgd_velocity = cpu_sgd_velocity, .adam_update = cpu_adam_update,   \
-    .adam_preview = cpu_adam_preview, .sumsq = cpu_sumsq, .scale = cpu_scale, .norm_apply = cpu_norm_apply,           \
+    .gru_cell_backward2 = cpu_gru_cell_backward2, .sgd_velocity = cpu_sgd_velocity, .adam_update = OP_ADAM_UPDATE,   \
+    .adam_preview = cpu_adam_preview, .sumsq = cpu_sumsq, .scale = cpu_scale, .norm_apply = OP_NORM_APPLY,           \
     .gather_rows = cpu_gather_rows, .onehot = cpu_onehot, .count_correct = cpu_count_correct
 
 const nmz_backend nmz__cpu_backend = {
@@ -533,6 +548,254 @@ const nmz_backend nmz__cpu_backend = {
     .gru_forward = nmz__cpu_gru_forward,
     .gru_backward = nmz__cpu_gru_backward,
 };
+
+/* ------------------------------------------------- the fast kernels (208) */
+
+/* The fast table: the generic compositions (like a GPU's: gemm, then the
+ * element-wise steps), with the packed, threaded GEMM of cpu_fast.c and the
+ * vectorised kernels of cpu_fast_ops.h. An op asked for what only a trace
+ * needs (the recorded steps, f'(z), the raw scores) gives it with the
+ * reference loop: a traced pass runs on the reference anyway. */
+static nmz_status fast_gemm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
+                            const float *B, int ldb, float *C, int ldc) {
+    (void)be;
+    return nmz__fast_gemm(flags, M, N, K, A, lda, B, ldb, C, ldc);
+}
+
+static nmz_status fast_act_forward(const nmz_backend *be, nmz_act act, float alpha, size_t n, const float *z, float *a) {
+    (void)be;
+    nmz__fast_ops()->act_forward(act, alpha, n, z, a);
+    return NMZ_OK;
+}
+
+static nmz_status fast_act_backward(const nmz_backend *be, nmz_act act, float alpha, size_t n, const float *z,
+                                    const float *dy, float *dz, float *fprime) {
+    if (fprime) return nmz__cpu_act_backward(be, act, alpha, n, z, dy, dz, fprime);
+    nmz__fast_ops()->act_backward(act, alpha, n, z, dy, dz);
+    return NMZ_OK;
+}
+
+static nmz_status fast_softmax_forward(const nmz_backend *be, size_t rows, int cols, const float *z, float *p) {
+    (void)be;
+    nmz__fast_ops()->softmax(rows, cols, z, p);
+    return NMZ_OK;
+}
+
+/* stride 1 (the common case): each output row of a kernel offset is a contiguous run of the input, with zeros
+ * where it falls into the padding — a copy instead of a test per value */
+static nmz_status fast_im2col(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col) {
+    const size_t P = (size_t)s->OH * s->OW, N = (size_t)s->B * P;
+    int ch, ky, kx, b, oy;
+    size_t k = 0;
+    if (s->stride != 1) return cpu_im2col(be, s, x, col);
+    for (ch = 0; ch < s->C; ch++)
+        for (ky = 0; ky < s->kh; ky++)
+            for (kx = 0; kx < s->kw; kx++, k++) {
+                const int off = kx - s->pad, lo = off < 0 ? -off : 0, hi0 = s->W - off, hi = hi0 < s->OW ? hi0 : s->OW;
+                float *row = col + k * N;
+                for (b = 0; b < s->B; b++) {
+                    const float *xc = x + ((size_t)b * s->C + ch) * s->H * s->W;
+                    float *rb = row + (size_t)b * P;
+                    for (oy = 0; oy < s->OH; oy++) {
+                        const int iy = oy + ky - s->pad;
+                        float *o = rb + (size_t)oy * s->OW;
+                        if (iy < 0 || iy >= s->H || hi <= lo) {
+                            memset(o, 0, (size_t)s->OW * sizeof *o);
+                            continue;
+                        }
+                        if (lo > 0) memset(o, 0, (size_t)lo * sizeof *o);
+                        memcpy(o + lo, xc + (size_t)iy * s->W + lo + off, (size_t)(hi - lo) * sizeof *o);
+                        if (hi < s->OW) memset(o + hi, 0, (size_t)(s->OW - hi) * sizeof *o);
+                    }
+                }
+            }
+    return NMZ_OK;
+}
+
+/* 2 × 2 windows, stride 2 (the usual pooling): the four values compared in the reference's order (the first
+ * maximum wins), without the generic window loops */
+static nmz_status fast_maxpool_forward(const nmz_backend *be, int planes, int H, int W, int size, int stride, int OH,
+                                       int OW, const float *x, float *y, float *argmax) {
+    int bc, oy, ox;
+    if (size != 2 || stride != 2) return nmz__cpu_maxpool_forward(be, planes, H, W, size, stride, OH, OW, x, y, argmax);
+    for (bc = 0; bc < planes; bc++) {
+        const float *xp = x + (size_t)bc * H * W;
+        float *yp = y + (size_t)bc * OH * OW, *ap = argmax + (size_t)bc * OH * OW;
+        for (oy = 0; oy < OH; oy++) {
+            const float *r0 = xp + (size_t)(2 * oy) * W, *r1 = r0 + W;
+            for (ox = 0; ox < OW; ox++) {
+                int i0 = 2 * ox, best = i0;
+                float m = r0[i0];
+                if (r0[i0 + 1] > m) m = r0[i0 + 1], best = i0 + 1;
+                if (r1[i0] > m) m = r1[i0], best = W + i0;
+                if (r1[i0 + 1] > m) m = r1[i0 + 1], best = W + i0 + 1;
+                yp[oy * OW + ox] = m;
+                ap[oy * OW + ox] = (float)((2 * oy) * W + best);
+            }
+        }
+    }
+    return NMZ_OK;
+}
+
+static nmz_status fast_layernorm_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x,
+                                         const float *g, const float *b, float *y, float *xhat, float *mean,
+                                         float *rstd) {
+    (void)be;
+    nmz__fast_ops()->layernorm_forward(rows, D, eps, x, g, b, y, xhat, mean, rstd);
+    return NMZ_OK;
+}
+
+static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
+                                          const float *rstd, const float *gain, float *dx, float *dg, float *db,
+                                          float *dxhat) {
+    float stack[2048], *acc;
+    int k;
+    if (dxhat || 2 * D > 2048) return nmz__cpu_layernorm_backward(be, rows, D, dy, xhat, rstd, gain, dx, dg, db, dxhat);
+    acc = stack;
+    for (k = 0; k < 2 * D; k++) acc[k] = 0.0f;
+    nmz__fast_ops()->layernorm_backward(rows, D, dy, xhat, rstd, gain, dx, acc, acc + D);
+    for (k = 0; k < D; k++) {
+        dg[k] += acc[k];
+        db[k] += acc[D + k];
+    }
+    return NMZ_OK;
+}
+
+nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
+                               float *P, float *ctx) {
+    const nmz_fast_ops *op = nmz__fast_ops();
+    int bh;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+#endif
+    for (bh = 0; bh < B * H; bh++) op->attend(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, ctx, bh / H, bh % H);
+    return NMZ_OK;
+}
+
+nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
+                                    const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv) {
+    const nmz_fast_ops *op = nmz__fast_ops();
+    int bh;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+#endif
+    for (bh = 0; bh < B * H; bh++) op->attend_back(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, dctx, dP, dqkv, dkv, bh / H, bh % H);
+    return NMZ_OK;
+}
+
+static nmz_status fast_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
+                                         const float *qkv, const float *kv, float *P, float *S, float *ctx) {
+    if (S) return nmz__cpu_attention_forward(be, B, H, T, Tk, Tp, d, E, qkv, kv, P, S, ctx);
+    return nmz__fast_attention(B, H, T, Tk, Tp, d, E, 2 * E, qkv, kv, P, ctx);
+}
+
+static nmz_status fast_attention_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
+                                          const float *qkv, const float *kv, const float *P, const float *dctx,
+                                          float *dP, float *dqkv, float *dkv) {
+    (void)be;
+    return nmz__fast_attention_back(B, H, T, Tk, Tp, d, E, 2 * E, qkv, kv, P, dctx, dP, dqkv, dkv);
+}
+
+static nmz_status fast_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,
+                                         nmz_rows h) {
+    (void)be;
+    nmz__fast_ops()->lstm_forward(B, H, a, c_prev, c, h);
+    return NMZ_OK;
+}
+
+static nmz_status fast_lstm_cell_backward(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows c,
+                                          nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows dc_next,
+                                          nmz_rows da, const nmz_seq_record *rec, int t) {
+    if (rec) return cpu_lstm_cell_backward(be, B, H, gates, c, c_prev, dy, dh_next, dc_next, da, rec, t);
+    nmz__fast_ops()->lstm_backward(B, H, gates, c, c_prev, dy, dh_next, dc_next, da);
+    return NMZ_OK;
+}
+
+static nmz_status fast_adam_update(const nmz_backend *be, size_t n, double lr, double b1, double b2, double eps,
+                                   double bc1, double bc2, double decay, float *w, const float *g, float *m, float *v) {
+    (void)be;
+    nmz__fast_ops()->adam(n, (float)lr, (float)b1, (float)b2, (float)eps, (float)bc1, (float)bc2, (float)decay, w, g, m,
+                          v);
+    return NMZ_OK;
+}
+
+static nmz_status fast_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int groups,
+                                  const float *offset, const float *scale, float *x, int grad) {
+    (void)be;
+    if (per == 0) return NMZ_OK;
+    if (div == 0 || n % per) return cpu_norm_apply(be, n, per, div, groups, offset, scale, x, grad);
+    nmz__fast_ops()->norm_apply(n, per, div, groups, offset, scale, x, grad);
+    return NMZ_OK;
+}
+
+#undef OP_GEMM
+#undef OP_ACT_FORWARD
+#undef OP_ACT_BACKWARD
+#undef OP_SOFTMAX_FORWARD
+#undef OP_IM2COL
+#undef OP_MAXPOOL_FORWARD
+#undef OP_LAYERNORM_FORWARD
+#undef OP_LAYERNORM_BACKWARD
+#undef OP_ATTENTION_FORWARD
+#undef OP_ATTENTION_BACKWARD
+#undef OP_LSTM_CELL_FORWARD
+#undef OP_LSTM_CELL_BACKWARD
+#undef OP_ADAM_UPDATE
+#undef OP_NORM_APPLY
+#define OP_GEMM fast_gemm
+#define OP_ACT_FORWARD fast_act_forward
+#define OP_ACT_BACKWARD fast_act_backward
+#define OP_SOFTMAX_FORWARD fast_softmax_forward
+#define OP_IM2COL fast_im2col
+#define OP_MAXPOOL_FORWARD fast_maxpool_forward
+#define OP_LAYERNORM_FORWARD fast_layernorm_forward
+#define OP_LAYERNORM_BACKWARD fast_layernorm_backward
+#define OP_ATTENTION_FORWARD fast_attention_forward
+#define OP_ATTENTION_BACKWARD fast_attention_backward
+#define OP_LSTM_CELL_FORWARD fast_lstm_cell_forward
+#define OP_LSTM_CELL_BACKWARD fast_lstm_cell_backward
+#define OP_ADAM_UPDATE fast_adam_update
+#define OP_NORM_APPLY fast_norm_apply
+static nmz_status fast_dense_forward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
+                                     const float *W, const float *b, float *y) {
+    (void)be;
+    return nmz__fast_dense((int)rows, n_in, units, x, W, b, y, NMZ_ACT_LINEAR, 0.0f, NULL); /* the bias in the epilogue */
+}
+
+const nmz_backend nmz__cpu_fast_backend = {
+    CPU_OPS,
+    .dense_forward = fast_dense_forward,
+    .name = "cpu", /* the same device: which kernels it runs is the cpu_kernels setting, not another backend */
+    .summary = "the CPU with the fast kernels (packed GEMM, AVX2/FMA when present, threads)",
+};
+#undef OP_GEMM
+#undef OP_ACT_FORWARD
+#undef OP_ACT_BACKWARD
+#undef OP_SOFTMAX_FORWARD
+#undef OP_IM2COL
+#undef OP_MAXPOOL_FORWARD
+#undef OP_LAYERNORM_FORWARD
+#undef OP_LAYERNORM_BACKWARD
+#undef OP_ATTENTION_FORWARD
+#undef OP_ATTENTION_BACKWARD
+#undef OP_LSTM_CELL_FORWARD
+#undef OP_LSTM_CELL_BACKWARD
+#undef OP_ADAM_UPDATE
+#undef OP_NORM_APPLY
+#define OP_GEMM cpu_gemm
+#define OP_ACT_FORWARD nmz__cpu_act_forward
+#define OP_ACT_BACKWARD nmz__cpu_act_backward
+#define OP_SOFTMAX_FORWARD nmz__cpu_softmax_forward
+#define OP_IM2COL cpu_im2col
+#define OP_MAXPOOL_FORWARD nmz__cpu_maxpool_forward
+#define OP_LAYERNORM_FORWARD nmz__cpu_layernorm_forward
+#define OP_LAYERNORM_BACKWARD nmz__cpu_layernorm_backward
+#define OP_ATTENTION_FORWARD nmz__cpu_attention_forward
+#define OP_ATTENTION_BACKWARD nmz__cpu_attention_backward
+#define OP_LSTM_CELL_FORWARD cpu_lstm_cell_forward
+#define OP_LSTM_CELL_BACKWARD cpu_lstm_cell_backward
+#define OP_ADAM_UPDATE cpu_adam_update
+#define OP_NORM_APPLY cpu_norm_apply
 
 const nmz_backend nmz__cpu_generic_backend = {
     CPU_OPS,

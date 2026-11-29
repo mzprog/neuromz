@@ -37,6 +37,51 @@ nmz_status nmz__last_status(void);
 /* ----- backends and device copies of tensors (backend.c, DESIGN §11) */
 extern const nmz_backend nmz__cpu_backend;         /* the reference loops                */
 extern const nmz_backend nmz__cpu_generic_backend; /* the same ops, no fused kernels     */
+extern const nmz_backend nmz__cpu_fast_backend;    /* the fast kernels (decision 208)    */
+/* the reference CPU kernels for this thread, whatever is selected (tracing, gradcheck); nests */
+void nmz__reference_begin(void);
+void nmz__reference_end(void);
+/* the fast kernels (cpu_fast.c, decision 208): the register tile, its AVX2 micro-kernel, the strided GEMM */
+#define NMZ_FAST_MR 6
+#define NMZ_FAST_NR 16
+void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ldc, int store);
+void nmz__micro_avx2_direct(int kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c, size_t ldc,
+                            int store);
+nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
+                          float *C, int ldc);
+/* the attention core on the fast kernels with keys | values at row stride kvs (attention.c reads them in place) */
+nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
+                               float *P, float *ctx);
+nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
+                                    const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv);
+nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
+                           nmz_act act, float alpha, float *out);
+/* a dense layer and the activation layer after it in one pass on the fast kernels (dense.c); 1 = done */
+int nmz__dense_act_fused(nmz_layer *dense, const nmz_layer *act, const nmz_tensor *x, nmz_tensor *z, nmz_tensor *a,
+                         nmz_status *s);
+/* the vectorised kernels (cpu_fast_ops.h), one table per compilation (portable, AVX2) */
+typedef struct nmz_fast_ops {
+    void (*act_forward)(nmz_act act, float alpha, size_t n, const float *z, float *a);
+    void (*act_backward)(nmz_act act, float alpha, size_t n, const float *z, const float *dy, float *dz);
+    void (*lstm_forward)(int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c, nmz_rows h);
+    void (*lstm_backward)(int B, int H, nmz_rows gates, nmz_rows c, nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next,
+                          nmz_rows dc_next, nmz_rows da);
+    void (*layernorm_forward)(size_t rows, int D, float eps, const float *x, const float *g, const float *b, float *y,
+                              float *xhat, float *mean, float *rstd);
+    void (*layernorm_backward)(size_t rows, int D, const float *dy, const float *xhat, const float *rstd,
+                               const float *gain, float *dx, float *ag, float *ab);
+    void (*attend)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv, float *P,
+                   float *ctx, int b, int h);
+    void (*attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
+                        const float *P, const float *dctx, float *dP, float *dqkv, float *dkv, int b, int h);
+    void (*adam)(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float decay, float *w,
+                 const float *g, float *m, float *v);
+    void (*norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,
+                       int grad);
+    void (*softmax)(size_t rows, int cols, const float *z, float *p);
+} nmz_fast_ops;
+extern const nmz_fast_ops nmz__fast_ops_table_c, nmz__fast_ops_table_avx2;
+const nmz_fast_ops *nmz__fast_ops(void);
 #ifdef NMZ_HAVE_CUDA
 const nmz_backend *nmz__cuda_backend(void);        /* src/cuda/backend_cuda.cu           */
 #endif

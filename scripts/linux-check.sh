@@ -151,7 +151,8 @@ for cc in $ccs; do
         done
 
         # the server, on the local library and protocol
-        if build "$tag/server" "$ws/neuromz-server" "$b/server" $common $ssan -DNMZS_WERROR=ON $local_paths; then
+        # (OpenMP on, the programs' default: the fast CPU kernels with their threads, decision 208)
+        if build "$tag/server" "$ws/neuromz-server" "$b/server" $common $ssan -DNMZS_WERROR=ON -DNMZ_OPENMP=ON $local_paths; then
             test_dir "$tag/server" "$b/server"
             if [ -x "$b/protocol/nmz-conformance" ]; then
                 step "$tag/conformance" "$log/$tag-conformance.log" conformance "$tag-conformance" \
@@ -160,7 +161,7 @@ for cc in $ccs; do
         fi
 
         # the program, its smoke test's remote section against that server
-        if build "$tag/cli" "$ws/neuromz-cli" "$b/cli" $common $lsan -DNMZ_CLI_WERROR=ON $local_paths \
+        if build "$tag/cli" "$ws/neuromz-cli" "$b/cli" $common $lsan -DNMZ_CLI_WERROR=ON -DNMZ_OPENMP=ON $local_paths \
             -DNMZ_SERVER="$b/server/neuromz-server"; then
             test_dir "$tag/cli" "$b/cli" &&
                 step "$tag/cli: remote section ran" "$log/$tag-cli.remote.log" remote_ran "$b/cli"
