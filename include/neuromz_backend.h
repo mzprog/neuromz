@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 2 /* bumped when the table below changes (2: trim) */
+#define NMZ_BACKEND_ABI 3 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -290,6 +290,35 @@ struct nmz_backend {
      * *freed: bytes of device memory given back that the backend counted;
      * *held: what tensors still hold. */
     nmz_status (*trim)(const nmz_backend *be, size_t *freed, size_t *held);
+
+    /* ---- ABI 3: optional kernels of the layers of decisions 181-188 (decision
+     * 204). NULL, or NMZ_ERR_UNSUPPORTED before touching anything: the layer
+     * computes on the host (its data moved there and back), as before. */
+    /* pool2d on planes of H×W (decision 181): kh×kw windows, strides sh×sw,
+     * OH×OW out; avg 1 = the mean, 0 = the maximum, with its index in the
+     * plane (ties to the first, row-major) into arg as a float */
+    nmz_status (*pool2d_forward)(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
+                                 int OH, int OW, int avg, const float *x, float *y, float *arg);
+    /* dx = ∂L/∂x: the maximum's gradient to its winner, the mean's shared by
+     * the window (each input's sum in the order of the outputs) */
+    nmz_status (*pool2d_backward)(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
+                                  int OH, int OW, int avg, const float *dy, const float *arg, float *dx);
+    /* batchnorm of x [outer, F, inner] per feature (decision 182): batch_stats
+     * 1 = the batch's mean and biased variance, rmean/rvar moved by momentum
+     * (the unbiased variance); 0 = rmean/rvar used. mean, var, rstd [F], xhat
+     * and y written */
+    nmz_status (*batchnorm_forward)(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats,
+                                    double momentum, double eps, const float *x, const float *gamma,
+                                    const float *beta, float *y, float *xhat, float *mean, float *var, float *rstd,
+                                    float *rmean, float *rvar);
+    /* dgamma += Σ dy·x̂, dbeta += Σ dy; dx (optional) =; dxhat (optional, trace) = dy·γ */
+    nmz_status (*batchnorm_backward)(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats,
+                                     const float *dy, const float *xhat, const float *rstd, const float *gamma,
+                                     float *dgamma, float *dbeta, float *dx, float *dxhat);
+    /* [B, T, H] → [B, H] (decision 186): mean 0 = the last step, 1 = the mean over the steps */
+    nmz_status (*steps_forward)(const nmz_backend *be, int B, int T, int H, int mean, const float *x, float *y);
+    /* dx = ∂L/∂x [B, T, H] */
+    nmz_status (*steps_backward)(const nmz_backend *be, int B, int T, int H, int mean, const float *dy, float *dx);
 };
 
 /* Add a backend to the registry (selectable by name with

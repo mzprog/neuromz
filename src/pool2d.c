@@ -1,6 +1,7 @@
 /* pool2d.c — pooling with any window and stride, max or average
- * (DESIGN decision 181). Host code: no NMZ_LAYER_BACKEND, so on a device
- * the engine brings the data to the host for each call.
+ * (DESIGN decision 181). On a device with the pool2d ops (decision 204)
+ * it runs there, with the host's numbers bit for bit; otherwise the loops
+ * below run on the host, the data brought there for each call.
  *
  *   x [C, H, W] → y [C, OH, OW],  OH = (H − kh)/sh + 1,  OW = (W − kw)/sw + 1
  *   max:  y = the largest value of the kh × kw window (ties: the first in
@@ -82,10 +83,22 @@ static nmz_status p2_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
     float *py, *pa = NULL;
     int bc, oy, ox, ky, kx;
     nmz_status s;
-    if (max) {
-        if ((s = nmz_tensor_reshape(&p->argmax, y->rank, y->shape)) != NMZ_OK) return s;
-        pa = nmz__hw(&p->argmax);
+    if (max && (s = nmz_tensor_reshape(&p->argmax, y->rank, y->shape)) != NMZ_OK) return s;
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_forward)) { /* a device kernel (decision 204) */
+        const nmz_backend *be = ctx->backend;
+        const float *dxp = nmz__r(be, x);
+        float *dyp = nmz__w(be, y), *dap = max ? nmz__w(be, &p->argmax) : NULL;
+        if (!dxp || !dyp || (max && !dap)) return nmz__op_failed();
+        s = be->pool2d_forward(be, planes, p->H, p->W, p->kh, p->kw, p->sh, p->sw, p->OH, p->OW, !max, dxp, dyp, dap);
+        if (s != NMZ_ERR_UNSUPPORTED) {
+            if (s == NMZ_OK && NMZ_TRACING(ctx)) {
+                nmz_trace_item it[3] = {{"x", x}, {"y", y}, {"argmax", &p->argmax}};
+                p2_emit(ctx, p, NMZ_TRACE_FORWARD, max ? 3 : 2, it);
+            }
+            return s;
+        }
     }
+    if (max) pa = nmz__hw(&p->argmax);
     px = nmz__hr(x);
     py = nmz__hw(y);
     for (bc = 0; bc < planes; bc++) {
@@ -130,6 +143,21 @@ static nmz_status p2_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     (void)y;
     if (!dx) return NMZ_OK;
     if (max && p->argmax.size != dy->size) return nmz__fail(NMZ_ERR_STATE, "pool2d: backward without a matching forward");
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_backward)) { /* decision 204 */
+        const nmz_backend *be = ctx->backend;
+        const float *dgp = nmz__r(be, dy), *dap = max ? nmz__r(be, &p->argmax) : NULL;
+        float *ddx = nmz__w(be, dx);
+        nmz_status s;
+        if (!dgp || !ddx || (max && !dap)) return nmz__op_failed();
+        s = be->pool2d_backward(be, planes, p->H, p->W, p->kh, p->kw, p->sh, p->sw, p->OH, p->OW, !max, dgp, dap, ddx);
+        if (s != NMZ_ERR_UNSUPPORTED) {
+            if (s == NMZ_OK && NMZ_TRACING(ctx)) {
+                nmz_trace_item it[3] = {{"dL/dy", dy}, {"dL/dx", dx}, {"argmax", &p->argmax}};
+                p2_emit(ctx, p, NMZ_TRACE_BACKWARD, max ? 3 : 2, it);
+            }
+            return s;
+        }
+    }
     pdy = nmz__hr(dy);
     if (max) pa = nmz__hr(&p->argmax);
     pdx = nmz__hw(dx);
@@ -201,7 +229,7 @@ static int p2_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 const nmz_layer_ops nmz__pool2d_ops = {"pool2d",   p2_setup, no_init,     p2_forward, p2_backward, no_params,
                                        no_param,   p2_save,  p2_load,     p2_describe, p2_destroy, NULL,
-                                       0,          NULL,     p2_buffers};
+                                       NMZ_LAYER_BACKEND, NULL,  p2_buffers};
 
 const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l) {
     const pool2d_layer *p = l && l->ops == &nmz__pool2d_ops ? l->self : NULL;

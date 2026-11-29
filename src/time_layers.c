@@ -1,5 +1,7 @@
 /* time_layers.c — one vector per sequence, for a dense head after a
- * recurrent layer or a Transformer block (DESIGN decision 186). Host code.
+ * recurrent layer or a Transformer block (DESIGN decision 186). On a device
+ * with the steps ops (decision 204) it runs there, bit for bit the host's
+ * numbers; otherwise the loops below run on the host.
  *
  *   last_step   x [T, H] → y [H],  y = x_{T−1}
  *               backward: ∂L/∂x_{T−1} = ∂L/∂y, every other step gets 0
@@ -62,11 +64,23 @@ static void t_emit(const nmz_ctx *ctx, const time_layer *t, nmz_trace_phase ph, 
 static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     time_layer *t = l->self;
     const int B = x->shape[0], T = x->shape[1], H = t->H;
-    const float *px = nmz__hr(x);
-    float *py = nmz__hw(y);
-    int b, s, h;
+    const float *px;
+    float *py;
+    int b, s, h, done = 0;
     if (T < 1) return nmz__fail(NMZ_ERR_SHAPE, "%s: the sequence has no steps", t->mean ? "tmean" : "last");
-    for (b = 0; b < B; b++) {
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_forward)) { /* a device kernel (decision 204) */
+        const nmz_backend *be = ctx->backend;
+        const float *dxp = nmz__r(be, x);
+        float *dyp = nmz__w(be, y);
+        nmz_status st;
+        if (!dxp || !dyp) return nmz__op_failed();
+        st = be->steps_forward(be, B, T, H, t->mean, dxp, dyp);
+        if (st != NMZ_OK && st != NMZ_ERR_UNSUPPORTED) return st;
+        done = st == NMZ_OK;
+    }
+    px = done ? NULL : nmz__hr(x);
+    py = done ? NULL : nmz__hw(y);
+    for (b = 0; !done && b < B; b++) {
         const float *xb = px + (size_t)b * T * H;
         float *yb = py + (size_t)b * H;
         if (!t->mean) {
@@ -92,13 +106,23 @@ static nmz_status t_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor
     const int B = x->shape[0], T = x->shape[1], H = t->H;
     const float *pdy;
     float *pdx;
-    int b, s, h;
+    int b, s, h, done = 0;
     (void)y;
     if (!dx) return NMZ_OK;
-    pdy = nmz__hr(dy);
-    pdx = nmz__hw(dx);
-    if (!t->mean) memset(pdx, 0, dx->size * sizeof(float));
-    for (b = 0; b < B; b++) {
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_backward)) { /* decision 204 */
+        const nmz_backend *be = ctx->backend;
+        const float *dgp = nmz__r(be, dy);
+        float *ddx = nmz__w(be, dx);
+        nmz_status st;
+        if (!dgp || !ddx) return nmz__op_failed();
+        st = be->steps_backward(be, B, T, H, t->mean, dgp, ddx);
+        if (st != NMZ_OK && st != NMZ_ERR_UNSUPPORTED) return st;
+        done = st == NMZ_OK;
+    }
+    pdy = done ? NULL : nmz__hr(dy);
+    pdx = done ? NULL : nmz__hw(dx);
+    if (!done && !t->mean) memset(pdx, 0, dx->size * sizeof(float));
+    for (b = 0; !done && b < B; b++) {
         const float *gb = pdy + (size_t)b * H;
         float *db = pdx + (size_t)b * T * H;
         if (!t->mean) {
@@ -146,10 +170,10 @@ static void t_destroy(nmz_layer *l) { free(l->self); }
 
 const nmz_layer_ops nmz__last_step_ops = {"last_step", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  last_load, t_describe, t_destroy,  NULL,
-                                          0,           NULL,    NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL};
 const nmz_layer_ops nmz__time_mean_ops = {"time_mean", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  mean_load, t_describe, t_destroy,  NULL,
-                                          0,           NULL,    NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL};
 
 static nmz_layer *make(int mean) {
     time_layer *t = calloc(1, sizeof *t);

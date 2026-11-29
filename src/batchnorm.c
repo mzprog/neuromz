@@ -1,5 +1,7 @@
 /* batchnorm.c — batch normalisation (Ioffe & Szegedy 2015; DESIGN
- * decisions 182-183). Host code: no NMZ_LAYER_BACKEND.
+ * decisions 182-183). On a device with the batchnorm ops (decision 204) it
+ * runs there (the sums in another order: within float rounding of the host);
+ * otherwise the loops below run on the host.
  *
  * One feature f is normalised over every value that belongs to it in the
  * batch: for [F] inputs the B values x[b, f]; for [C, H, W] the B·H·W
@@ -106,23 +108,34 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
     size_t outer, inner, N, o, k;
     const float *px, *g, *b;
     float *py, *pxh, *pm, *pv, *pr, *rm, *rv;
-    int f;
+    int f, done = 0;
     nmz_status s;
     bn_dims(n, x, &outer, &inner);
     N = outer * inner;
     if ((s = nmz_tensor_reshape(&n->xhat, x->rank, x->shape)) != NMZ_OK) return s;
     n->batch_stats = ctx->training && N > 1;
-    px = nmz__hr(x);
-    g = nmz__hr(&n->gamma);
-    b = nmz__hr(&n->beta);
-    py = nmz__hw(y);
-    pxh = nmz__hw(&n->xhat);
-    pm = nmz__hw(&n->mean);
-    pv = nmz__hw(&n->var);
-    pr = nmz__hw(&n->rstd);
-    rm = nmz__hu(&n->rmean);
-    rv = nmz__hu(&n->rvar);
-    for (f = 0; f < F; f++) {
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_forward)) { /* a device kernel (decision 204) */
+        const nmz_backend *be = ctx->backend;
+        const float *dxp = nmz__r(be, x), *dg = nmz__r(be, &n->gamma), *dbt = nmz__r(be, &n->beta);
+        float *dyp = nmz__w(be, y), *dxh = nmz__w(be, &n->xhat), *dm = nmz__w(be, &n->mean), *dv = nmz__w(be, &n->var),
+              *dr = nmz__w(be, &n->rstd), *drm = nmz__u(be, &n->rmean), *drv = nmz__u(be, &n->rvar);
+        if (!dxp || !dg || !dbt || !dyp || !dxh || !dm || !dv || !dr || !drm || !drv) return nmz__op_failed();
+        s = be->batchnorm_forward(be, outer, F, inner, n->batch_stats, (double)n->momentum, (double)n->eps, dxp, dg, dbt,
+                                  dyp, dxh, dm, dv, dr, drm, drv);
+        if (s != NMZ_OK && s != NMZ_ERR_UNSUPPORTED) return s;
+        done = s == NMZ_OK;
+    }
+    px = done ? NULL : nmz__hr(x);
+    g = done ? NULL : nmz__hr(&n->gamma);
+    b = done ? NULL : nmz__hr(&n->beta);
+    py = done ? NULL : nmz__hw(y);
+    pxh = done ? NULL : nmz__hw(&n->xhat);
+    pm = done ? NULL : nmz__hw(&n->mean);
+    pv = done ? NULL : nmz__hw(&n->var);
+    pr = done ? NULL : nmz__hw(&n->rstd);
+    rm = done ? NULL : nmz__hu(&n->rmean);
+    rv = done ? NULL : nmz__hu(&n->rvar);
+    for (f = 0; !done && f < F; f++) {
         double mu, var, rs;
         if (n->batch_stats) {
             double sum = 0.0, sq = 0.0;
@@ -170,24 +183,33 @@ static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     size_t outer, inner, N, o, k;
     const float *pdy, *pxh, *pr, *g;
     float *pdx = NULL, *pdg, *pdb, *pdxh = NULL;
-    int f;
+    int f, done = 0;
     nmz_status s;
     (void)y;
     if (n->xhat.size != x->size) return nmz__fail(NMZ_ERR_STATE, "batchnorm: backward without a matching forward");
     bn_dims(n, x, &outer, &inner);
     N = outer * inner;
-    if (tracing) {
-        if ((s = nmz_tensor_reshape(&n->dxhat, x->rank, x->shape)) != NMZ_OK) return s;
-        pdxh = nmz__hw(&n->dxhat);
+    if (tracing && (s = nmz_tensor_reshape(&n->dxhat, x->rank, x->shape)) != NMZ_OK) return s;
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_backward)) { /* decision 204 */
+        const nmz_backend *be = ctx->backend;
+        const float *dgy = nmz__r(be, dy), *dxh = nmz__r(be, &n->xhat), *dr = nmz__r(be, &n->rstd),
+                    *dg = nmz__r(be, &n->gamma);
+        float *ddg = nmz__u(be, &n->dgamma), *ddb = nmz__u(be, &n->dbeta), *ddx = dx ? nmz__w(be, dx) : NULL,
+              *ddxh = tracing ? nmz__w(be, &n->dxhat) : NULL;
+        if (!dgy || !dxh || !dr || !dg || !ddg || !ddb || (dx && !ddx) || (tracing && !ddxh)) return nmz__op_failed();
+        s = be->batchnorm_backward(be, outer, F, inner, n->batch_stats, dgy, dxh, dr, dg, ddg, ddb, ddx, ddxh);
+        if (s != NMZ_OK && s != NMZ_ERR_UNSUPPORTED) return s;
+        done = s == NMZ_OK;
     }
-    pdy = nmz__hr(dy);
-    pxh = nmz__hr(&n->xhat);
-    pr = nmz__hr(&n->rstd);
-    g = nmz__hr(&n->gamma);
-    pdg = nmz__hu(&n->dgamma);
-    pdb = nmz__hu(&n->dbeta);
-    if (dx) pdx = nmz__hw(dx);
-    for (f = 0; f < F; f++) {
+    if (tracing && !done) pdxh = nmz__hw(&n->dxhat);
+    pdy = done ? NULL : nmz__hr(dy);
+    pxh = done ? NULL : nmz__hr(&n->xhat);
+    pr = done ? NULL : nmz__hr(&n->rstd);
+    g = done ? NULL : nmz__hr(&n->gamma);
+    pdg = done ? NULL : nmz__hu(&n->dgamma);
+    pdb = done ? NULL : nmz__hu(&n->dbeta);
+    if (dx && !done) pdx = nmz__hw(dx);
+    for (f = 0; !done && f < F; f++) {
         double sdy = 0.0, sdyx = 0.0, m1, m2, rs = pr[f];
         for (o = 0; o < outer; o++)
             for (k = 0; k < inner; k++) {
@@ -318,7 +340,7 @@ static int bn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 const nmz_layer_ops nmz__batchnorm_ops = {"batchnorm",    bn_setup, bn_init, bn_forward, bn_backward,
                                           bn_param_count, bn_param, bn_save, bn_load,    bn_describe,
-                                          bn_destroy,     NULL,     0,       NULL,       bn_buffers};
+                                          bn_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL, bn_buffers};
 
 nmz_layer *nmz_layer_batchnorm(float momentum, float eps) {
     bn_layer *n;

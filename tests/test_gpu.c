@@ -1296,6 +1296,207 @@ static void test_concurrent_gpu(void) {
     test_note("3 GPU jobs and 1 CPU job in 4 threads at once: every file identical to the sequential run");
 }
 
+/* ---------------- the layers and losses of decisions 181-195 on the GPU (204) */
+
+enum { TS_CNN, TS_SEQ_LAST, TS_SEQ_MEAN, TS_HEADS, TS_GAUSS, TS_POOL_ONLY, TS_STEPS_ONLY, TS_LAST_ONLY, TS_COUNT };
+static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+tmean/huber",
+                                           "dense/heads(mse,bce,ce,huber,gauss)", "dense/gauss",
+                                           "pool2d max 2x3 + avg 2x1 (alone)", "tmean (alone)", "last (alone)"};
+static size_t g_ts_ny; /* the outputs' count of the last ts_pass: the first numbers of its result */
+
+static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
+    nmz_net *net = NULL;
+    nmz_rng r;
+    int shape[3], B = 4, i, j;
+    size_t e;
+    *out = NULL;
+    nmz_rng_seed(&r, 500 + (uint64_t)k, 9);
+    switch (k) {
+    case TS_CNN:
+    case TS_POOL_ONLY:
+        shape[0] = 2, shape[1] = 8, shape[2] = 9;
+        if (nmz_net_create(&net, 3, shape, 41) != NMZ_OK) return 0;
+        if (k == TS_CNN) {
+            nmz_layer *parts[3];
+            nmz_net_add(net, nmz_layer_conv2d(4, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO));
+            nmz_net_add(net, nmz_layer_batchnorm(0.1f, 1e-5f));
+            parts[0] = nmz_layer_conv2d(4, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO);
+            parts[1] = nmz_layer_batchnorm(0.2f, 1e-5f);
+            parts[2] = nmz_layer_activation(NMZ_ACT_TANH, 0);
+            nmz_net_add(net, nmz_layer_residual(3, parts));
+        }
+        nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_MAX, 2, 3, 1, 2)); /* overlapping rows: 7 x 4 */
+        nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 1, 2, 1)); /* 3 x 4 */
+        if (k == TS_CNN) {
+            nmz_net_add(net, nmz_layer_flatten());
+            nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+            nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY);
+        } else {
+            nmz_net_set_loss(net, NMZ_LOSS_MSE);
+        }
+        break;
+    case TS_SEQ_LAST:
+    case TS_SEQ_MEAN:
+    case TS_STEPS_ONLY:
+    case TS_LAST_ONLY:
+        shape[0] = 6, shape[1] = 3;
+        if (nmz_net_create(&net, 2, shape, 42 + (uint64_t)k) != NMZ_OK) return 0;
+        if (k == TS_SEQ_LAST) {
+            nmz_net_add(net, nmz_layer_lstm(5, NMZ_INIT_AUTO, 1.0f));
+            nmz_net_add(net, nmz_layer_batchnorm(0.1f, 1e-5f));
+            nmz_net_add(net, nmz_layer_last_step());
+            nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+            nmz_net_set_loss(net, NMZ_LOSS_MSE);
+        } else if (k == TS_SEQ_MEAN) {
+            nmz_net_add_dense(net, 8, NMZ_ACT_TANH, NMZ_INIT_AUTO); /* proj:8 */
+            nmz_net_add(net, nmz_layer_time_mean());
+            nmz_net_add_dense(net, 3, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+            nmz_net_set_loss(net, NMZ_LOSS_HUBER);
+        } else { /* alone: last, or tmean */
+            nmz_net_add(net, k == TS_LAST_ONLY ? nmz_layer_last_step() : nmz_layer_time_mean());
+            nmz_net_set_loss(net, NMZ_LOSS_MSE);
+        }
+        break;
+    default: /* heads, gauss */
+        shape[0] = 6;
+        if (nmz_net_create(&net, 1, shape, 47 + (uint64_t)k) != NMZ_OK) return 0;
+        nmz_net_add_dense(net, 8, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+        nmz_net_add_dense(net, k == TS_HEADS ? 9 : 4, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+        if (nmz_net_set_loss_spec(net, k == TS_HEADS ? "mse:0-1,bce:2:w=0.5,ce:3-5,huber:6:delta=0.5,gauss:7-8" : "gauss") !=
+            NMZ_OK)
+            return 0;
+        break;
+    }
+    if (nmz_net_build(net) != NMZ_OK) return 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++) { /* away from the initial values, the same on both devices */
+        nmz_layer *l = nmz_net_layer(net, i);
+        for (j = 0; j < nmz_layer_param_count(l); j++) {
+            nmz_tensor *v = nmz_layer_param_value(l, j);
+            for (e = 0; e < v->size; e++) v->data[e] += (float)(0.2 * (2.0 * nmz_rng_uniform(&r) - 1.0));
+        }
+    }
+    {
+        const nmz_layer *l0 = nmz_net_layer(net, 0);
+        int s2[2], tc = nmz_net_target_size(net);
+        shape[0] = B;
+        for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
+        nmz_tensor_init(x, l0->in_rank + 1, shape);
+        fill_r(x, &r, -1.5, 1.5);
+        if (k >= TS_POOL_ONLY) {
+            const nmz_layer *ll = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
+            int ts3[4];
+            ts3[0] = B;
+            for (i = 0; i < ll->out_rank; i++) ts3[i + 1] = ll->out_shape[i];
+            nmz_tensor_init(t, ll->out_rank + 1, ts3);
+            fill_r(t, &r, -1.0, 1.0);
+        } else {
+            s2[0] = B;
+            s2[1] = tc;
+            nmz_tensor_init(t, 2, s2);
+            fill_r(t, &r, -1.0, 1.0);
+            for (i = 0; i < B; i++) {
+                float *tr = t->data + (size_t)i * tc;
+                if (k == TS_CNN) {
+                    memset(tr, 0, sizeof(float) * (size_t)tc);
+                    tr[i % tc] = 1.0f;
+                } else if (k == TS_HEADS) { /* 0-1 mse, 2 bce, 3-5 ce (one-hot), 6 huber, 7 gauss mean */
+                    tr[2] = (float)(i % 2);
+                    tr[3] = tr[4] = tr[5] = 0.0f;
+                    tr[3 + i % 3] = 1.0f;
+                }
+            }
+        }
+    }
+    *out = net;
+    return 1;
+}
+
+/* y, every parameter gradient, the input gradient, the running statistics of the outer batchnorms */
+static int ts_pass(int k, const char *backend, int training, result *out) {
+    nmz_net *net;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    int i, j, ok = 0;
+    memset(out, 0, sizeof *out);
+    if (nmz_backend_select(backend) != NMZ_OK || !ts_make(k, &net, &x, &t)) return 0;
+    if (nmz_net_forward_mode(net, &x, training, &y) == NMZ_OK) {
+        push(out, y);
+        g_ts_ny = y->size;
+        if (nmz_net_backward(net, &t, &out->loss) == NMZ_OK) {
+            for (i = 0; i < nmz_net_layer_count(net); i++) {
+                const float *rm = NULL, *rv = NULL;
+                int F = nmz_layer_batchnorm_stats(nmz_net_layer(net, i), &rm, &rv);
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++)
+                    push(out, nmz_layer_param_grad(nmz_net_layer(net, i), j));
+                if (F > 0) {
+                    out->v = realloc(out->v, (out->n + 2 * (size_t)F) * sizeof *out->v);
+                    memcpy(out->v + out->n, rm, sizeof(float) * (size_t)F);
+                    memcpy(out->v + out->n + F, rv, sizeof(float) * (size_t)F);
+                    out->n += 2 * (size_t)F;
+                }
+            }
+            push(out, nmz_net_input_grad(net));
+            ok = 1;
+        }
+    }
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_backend_select("cpu");
+    return ok;
+}
+
+static void test_ts_layers_gpu(void) {
+    int k, training;
+    for (k = 0; k < TS_COUNT; k++)
+        for (training = 1; training >= 0; training--) {
+            result a, b;
+            double d;
+            size_t ny;
+            int same_y;
+            CHECK_MSG(ts_pass(k, "cpu", training, &a), "%s on the CPU: %s", k_ts[k], nmz_last_error());
+            ny = g_ts_ny;
+            CHECK_MSG(ts_pass(k, "cuda", training, &b), "%s on the GPU: %s", k_ts[k], nmz_last_error());
+            d = rel(a.v, b.v, a.n < b.n ? a.n : b.n);
+            same_y = a.n == b.n && ny <= a.n && !memcmp(a.v, b.v, ny * sizeof(float));
+            /* the layers alone repeat the host's loops: their outputs bit for bit (the gradient
+             * reaching them comes from the GPU's loss kernel, so within rounding) */
+            CHECK_MSG(a.n == b.n && a.n > 0 && (k >= TS_POOL_ONLY ? same_y && d < 1e-6 : d < 1e-4) &&
+                          fabs(a.loss - b.loss) < 1e-5 * (1 + fabs(a.loss)),
+                      "%s (%s): GPU vs CPU relative difference %.3g, outputs %s, loss %.9g vs %.9g", k_ts[k],
+                      training ? "training" : "evaluation", d, same_y ? "identical" : "differ", a.loss, b.loss);
+            test_note("%-36s %-10s %5zu numbers, max rel diff %.1e%s", k_ts[k], training ? "training" : "evaluation", a.n,
+                      d, k >= TS_POOL_ONLY && same_y ? ", outputs bit-identical" : "");
+            free(a.v);
+            free(b.v);
+        }
+    for (k = 0; k < TS_POOL_ONLY; k++) /* gradient checks on the GPU, both modes */
+        for (training = 0; training < 2; training++) {
+            nmz_net *net;
+            nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+            nmz_gradcheck_result res;
+            memset(&res, 0, sizeof res);
+            nmz_backend_select("cuda");
+            if (!ts_make(k, &net, &x, &t)) {
+                CHECK_MSG(0, "%s: %s", k_ts[k], nmz_last_error());
+                continue;
+            }
+            /* the step: 1e-3, but 3e-3 through an LSTM into batch statistics, where a float32
+             * forward pass on the GPU rounds differently enough to move a 0.003 gradient by 1e-4
+             * (the analytic gradients equal the CPU's to 5e-7, the comparison above) */
+            CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, k == TS_SEQ_LAST && training ? 3e-3 : 1e-3, 3e-4, 3e-2, training, &res));
+            CHECK_MSG(res.failures == 0 && res.checked > 0, "%s (%s): %zu/%zu mismatches; worst layer %d %s[%zu]: %.6g vs %.6g",
+                      k_ts[k], training ? "training" : "evaluation", res.failures, res.checked, res.worst_layer,
+                      res.worst_param, res.worst_index, res.worst_analytic, res.worst_numeric);
+            test_note("gradcheck %-26s %-10s %5zu grads, max |err| %.2e%s", k_ts[k], training ? "training" : "evaluation",
+                      res.checked, res.max_abs_err, res.kinks ? " (kinks skipped)" : "");
+            nmz_net_free(net);
+            nmz_tensor_free(&x);
+            nmz_tensor_free(&t);
+        }
+    nmz_backend_select("cpu");
+}
+
 /* what a thread keeps on the GPU (its stream, cuBLAS handle and buffers) is
  * given back when the thread ends: a server runs a thread per request, and a
  * few MiB left behind per thread filled the card until Windows paged it to
@@ -1372,6 +1573,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/info_and_out_of_memory", test_info_and_oom},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
+                               {"gpu/ts_layers_and_losses", test_ts_layers_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

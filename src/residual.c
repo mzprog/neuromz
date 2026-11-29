@@ -13,8 +13,9 @@
  * Parameters are named "f<i>.<name>" (part i's own name). Trace events of
  * a part reach the net's callback with `detail` = "f<i>" (or "f<i>.<its
  * own detail>", e.g. "f1.relu"); the layer adds its own event with x, f(x)
- * and y. Host code (no NMZ_LAYER_BACKEND): on a device the engine brings
- * its data to the host, and its parts compute on the CPU. */
+ * and y. Its own arithmetic is the backend's add, so on a device it and its
+ * parts compute there (decision 204); a part without device kernels moves
+ * its own data to the host. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -169,7 +170,6 @@ static nmz_status res_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
     const float *px, *pf;
     float *py;
     relay rl;
-    size_t e;
     int i;
     nmz_status s;
     for (i = 0; i < r->n; i++) {
@@ -180,10 +180,11 @@ static nmz_status res_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
         in = &r->buf[i];
     }
     if (r->buf[r->n - 1].size != x->size) return nmz__fail(NMZ_ERR_SHAPE, "res: f(x) does not have the shape of x");
-    px = nmz__hr(x);
-    pf = nmz__hr(&r->buf[r->n - 1]);
-    py = nmz__hw(y);
-    for (e = 0; e < x->size; e++) py[e] = px[e] + pf[e];
+    px = nmz__r(ctx->backend, x); /* y = x + f(x) where the parts computed (decision 204) */
+    pf = nmz__r(ctx->backend, &r->buf[r->n - 1]);
+    py = nmz__w(ctx->backend, y);
+    if (!px || !pf || !py) return nmz__op_failed();
+    if ((s = ctx->backend->add(ctx->backend, x->size, px, pf, py)) != NMZ_OK) return s;
     r->last_x = x;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_scalar sc[1] = {{"parts", r->n}};
@@ -208,11 +209,11 @@ static nmz_status res_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
         if ((s = nmz_tensor_reshape(&r->dbuf[i], in->rank, in->shape)) != NMZ_OK) return s;
         if ((s = sub->ops->backward(sub, in, &r->buf[i], dout, &r->dbuf[i], &c)) != NMZ_OK) return s;
     }
-    if (dx) {
-        const float *pdy = nmz__hr(dy), *pdf = nmz__hr(&r->dbuf[0]);
-        float *pdx = nmz__hw(dx);
-        size_t e;
-        for (e = 0; e < dx->size; e++) pdx[e] = pdy[e] + pdf[e]; /* the shortcut + the path through f */
+    if (dx) { /* the shortcut + the path through f */
+        const float *pdy = nmz__r(ctx->backend, dy), *pdf = nmz__r(ctx->backend, &r->dbuf[0]);
+        float *pdx = nmz__w(ctx->backend, dx);
+        if (!pdy || !pdf || !pdx) return nmz__op_failed();
+        if ((s = ctx->backend->add(ctx->backend, dx->size, pdy, pdf, pdx)) != NMZ_OK) return s;
     }
     if (NMZ_TRACING(ctx)) {
         nmz_trace_item it[3] = {{"dL/dy", dy}, {"dL/dx_f", &r->dbuf[0]}, {"dL/dx", dx}};
@@ -325,7 +326,7 @@ static int res_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 const nmz_layer_ops nmz__residual_ops = {"residual",      res_setup, res_init, res_forward,  res_backward,
                                          res_param_count, res_param, res_save, res_load,     res_describe,
-                                         res_destroy,     res_state, 0,        NULL,         res_buffers};
+                                         res_destroy,     res_state, NMZ_LAYER_BACKEND, NULL,  res_buffers};
 
 nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers) {
     res_layer *r = NULL;

@@ -2363,6 +2363,262 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     out->mem_limit = g.limit;
 }
 
+/* --------------------------- pool2d, batchnorm, last/tmean (decision 204) */
+
+/* pool2d: one output per thread, the loops of pool2d.c (the same numbers bit for bit) */
+template <typename I>
+__global__ void k_pool2d_fwd(I planes, int H, int W, int kh, int kw, int sh, int sw, int OH, int OW, int avg,
+                             const float *x, float *y, float *arg) {
+    const double inv = 1.0 / ((double)kh * kw);
+    GRID_STRIDE_T(I, i, planes * (I)OH * OW) {
+        I bc = i / ((I)OH * OW);
+        int o = (int)(i - bc * ((I)OH * OW)), oy = o / OW, ox = o - oy * OW, y0 = oy * sh, x0 = ox * sw;
+        const float *xp = x + bc * ((I)H * W);
+        if (avg) {
+            double sum = 0.0;
+            for (int ky = 0; ky < kh; ky++)
+                for (int kx = 0; kx < kw; kx++) sum += xp[(y0 + ky) * W + x0 + kx];
+            y[i] = (float)(sum * inv);
+        } else {
+            int best = y0 * W + x0;
+            for (int ky = 0; ky < kh; ky++)
+                for (int kx = 0; kx < kw; kx++) {
+                    int idx = (y0 + ky) * W + x0 + kx;
+                    if (xp[idx] > xp[best]) best = idx;
+                }
+            y[i] = xp[best];
+            arg[i] = (float)best;
+        }
+    }
+}
+
+/* one input per thread: the outputs whose window holds it, in the order the
+ * host adds them (oy, then ox), so the sums are the host's bit for bit and no
+ * atomics are needed where windows overlap */
+template <typename I>
+__global__ void k_pool2d_bwd(I planes, int H, int W, int kh, int kw, int sh, int sw, int OH, int OW, int avg,
+                             const float *dy, const float *arg, float *dx) {
+    const float inv = (float)(1.0 / ((double)kh * kw));
+    GRID_STRIDE_T(I, i, planes * (I)H * W) {
+        I bc = i / ((I)H * W);
+        int e = (int)(i - bc * ((I)H * W)), iy = e / W, ix = e - iy * W;
+        int oy0 = iy >= kh ? (iy - kh) / sh + 1 : 0, oy1 = iy / sh < OH - 1 ? iy / sh : OH - 1;
+        int ox0 = ix >= kw ? (ix - kw) / sw + 1 : 0, ox1 = ix / sw < OW - 1 ? ix / sw : OW - 1;
+        const float *gp = dy + bc * ((I)OH * OW), *ap = avg ? NULL : arg + bc * ((I)OH * OW);
+        float s = 0.0f;
+        for (int oy = oy0; oy <= oy1; oy++)
+            for (int ox = ox0; ox <= ox1; ox++) {
+                int o = oy * OW + ox;
+                if (avg) s += gp[o] * inv;
+                else if ((int)ap[o] == e) s += gp[o];
+            }
+        dx[i] = s;
+    }
+}
+
+static nmz_status cu_pool2d_fwd(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
+                                int OH, int OW, int avg, const float *x, float *y, float *arg) {
+    size_t n = (size_t)planes * OH * OW;
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(x && y && (avg || arg));
+    if (FITS32(n) && FITS32((size_t)planes * H * W))
+        k_pool2d_fwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>((unsigned)planes, H, W, kh, kw, sh, sw, OH, OW,
+                                                                     avg, x, y, arg);
+    else
+        k_pool2d_fwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, kh, kw, sh, sw, OH, OW, avg,
+                                                                   x, y, arg);
+    return check("pool2d");
+}
+
+static nmz_status cu_pool2d_bwd(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
+                                int OH, int OW, int avg, const float *dy, const float *arg, float *dx) {
+    size_t n = (size_t)planes * H * W;
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(dy && dx && (avg || arg));
+    if (FITS32(n) && FITS32((size_t)planes * OH * OW))
+        k_pool2d_bwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>((unsigned)planes, H, W, kh, kw, sh, sw, OH, OW,
+                                                                     avg, dy, arg, dx);
+    else
+        k_pool2d_bwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, kh, kw, sh, sw, OH, OW, avg,
+                                                                   dy, arg, dx);
+    return check("pool2d backward");
+}
+
+/* [B, T, H] -> [B, H]: the last step, or the mean over the steps (time_layers.c's loops) */
+__global__ void k_steps_fwd(int B, int T, int H, int mean, const float *x, float *y) {
+    GRID_STRIDE(i, (size_t)B * H) {
+        size_t b = i / (size_t)H;
+        int h = (int)(i - b * (size_t)H);
+        const float *xb = x + b * (size_t)T * H;
+        if (!mean) {
+            y[i] = xb[(size_t)(T - 1) * H + h];
+        } else {
+            double sum = 0.0;
+            for (int s = 0; s < T; s++) sum += xb[(size_t)s * H + h];
+            y[i] = (float)(sum / T);
+        }
+    }
+}
+
+__global__ void k_steps_bwd(int B, int T, int H, int mean, const float *dy, float *dx) {
+    GRID_STRIDE(i, (size_t)B * T * H) {
+        size_t b = i / ((size_t)T * H), r = i - b * (size_t)T * H;
+        int s = (int)(r / (size_t)H), h = (int)(r - (size_t)s * H);
+        float g = dy[b * (size_t)H + h];
+        dx[i] = mean ? g / (float)T : (s == T - 1 ? g : 0.0f);
+    }
+}
+
+static nmz_status cu_steps_fwd(const nmz_backend *be, int B, int T, int H, int mean, const float *x, float *y) {
+    (void)be;
+    if (!B || !H) return NMZ_OK;
+    NEED(x && y && T > 0);
+    k_steps_fwd<<<blocks_for((size_t)B * H), TPB, 0, TS->stream>>>(B, T, H, mean, x, y);
+    return check(mean ? "tmean" : "last");
+}
+
+static nmz_status cu_steps_bwd(const nmz_backend *be, int B, int T, int H, int mean, const float *dy, float *dx) {
+    (void)be;
+    if (!B || !T || !H) return NMZ_OK;
+    NEED(dy && dx);
+    k_steps_bwd<<<blocks_for((size_t)B * T * H), TPB, 0, TS->stream>>>(B, T, H, mean, dy, dx);
+    return check(mean ? "tmean backward" : "last backward");
+}
+
+/* a block's sum in a fixed order (warps, then the warps' sums in turn), the same for every thread */
+__device__ double block_sumd(double v, double *red) {
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5), k;
+    v = warp_sumd(v);
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double t = 0.0;
+        for (k = 0; k < nw; k++) t += red[k];
+        red[32] = t;
+    }
+    __syncthreads();
+    v = red[32];
+    __syncthreads();
+    return v;
+}
+
+#define BN_X(o, k) (((o) * (size_t)F + f) * inner + (k))
+
+/* one block per feature: the batch's mean and biased variance (two passes, as
+ * batchnorm.c), the running statistics moved, μ and 1/σ kept in double (d) */
+__global__ void k_bn_stats(size_t outer, int F, size_t inner, double momentum, double eps, const float *x, float *mean,
+                           float *var, float *rstd, float *rm, float *rv, double *d) {
+    __shared__ double red[33];
+    const int f = blockIdx.x;
+    const size_t N = outer * inner;
+    double sum = 0.0, sq = 0.0, mu;
+    for (size_t j = threadIdx.x; j < N; j += blockDim.x) sum += x[BN_X(j / inner, j % inner)];
+    mu = block_sumd(sum, red) / (double)N;
+    for (size_t j = threadIdx.x; j < N; j += blockDim.x) {
+        double e = (double)x[BN_X(j / inner, j % inner)] - mu;
+        sq += e * e;
+    }
+    sq = block_sumd(sq, red);
+    if (threadIdx.x == 0) {
+        double v = sq / (double)N, rs = 1.0 / sqrt(v + eps);
+        rm[f] = (float)((1.0 - momentum) * rm[f] + momentum * mu);
+        rv[f] = (float)((1.0 - momentum) * rv[f] + momentum * (sq / (double)(N - 1)));
+        mean[f] = (float)mu;
+        var[f] = (float)v;
+        rstd[f] = (float)rs;
+        d[f] = mu;
+        d[F + f] = rs;
+    }
+}
+
+/* evaluation: the running statistics */
+__global__ void k_bn_running(int F, double eps, const float *rm, const float *rv, float *mean, float *var, float *rstd,
+                             double *d) {
+    GRID_STRIDE(f, (size_t)F) {
+        double mu = rm[f], v = rv[f], rs = 1.0 / sqrt(v + eps);
+        mean[f] = (float)mu;
+        var[f] = (float)v;
+        rstd[f] = (float)rs;
+        d[f] = mu;
+        d[F + f] = rs;
+    }
+}
+
+__global__ void k_bn_apply(size_t n, int F, size_t inner, const float *x, const float *g, const float *b,
+                           const double *d, float *xhat, float *y) {
+    GRID_STRIDE(e, n) {
+        int f = (int)((e / inner) % (size_t)F);
+        float xh = (float)(((double)x[e] - d[f]) * d[F + f]);
+        xhat[e] = xh;
+        y[e] = g[f] * xh + b[f];
+    }
+}
+
+/* one block per feature: Σ dy and Σ dy·x̂ (into dbeta, dgamma) and the two means the input gradient needs */
+__global__ void k_bn_grad_sums(size_t outer, int F, size_t inner, int batch_stats, const float *dy, const float *xhat,
+                               const float *g, float *dg, float *db, double *d) {
+    __shared__ double red[33];
+    const int f = blockIdx.x;
+    const size_t N = outer * inner;
+    double sdy = 0.0, sdyx = 0.0;
+    for (size_t j = threadIdx.x; j < N; j += blockDim.x) {
+        size_t e = BN_X(j / inner, j % inner);
+        sdy += dy[e];
+        sdyx += (double)dy[e] * xhat[e];
+    }
+    sdy = block_sumd(sdy, red);
+    sdyx = block_sumd(sdyx, red);
+    if (threadIdx.x == 0) {
+        dg[f] += (float)sdyx;
+        db[f] += (float)sdy;
+        d[f] = batch_stats ? (double)g[f] * sdy / (double)N : 0.0;
+        d[F + f] = batch_stats ? (double)g[f] * sdyx / (double)N : 0.0;
+    }
+}
+
+__global__ void k_bn_dx(size_t n, int F, size_t inner, const float *dy, const float *xhat, const float *rstd,
+                        const float *g, const double *d, float *dx, float *dxhat) {
+    GRID_STRIDE(e, n) {
+        int f = (int)((e / inner) % (size_t)F);
+        if (dxhat) dxhat[e] = dy[e] * g[f];
+        if (dx) dx[e] = (float)((double)rstd[f] * ((double)dy[e] * g[f] - d[f] - xhat[e] * d[F + f]));
+    }
+}
+#undef BN_X
+
+static nmz_status cu_bn_fwd(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats, double momentum,
+                            double eps, const float *x, const float *gamma, const float *beta, float *y, float *xhat,
+                            float *mean, float *var, float *rstd, float *rmean, float *rvar) {
+    size_t n = outer * (size_t)F * inner;
+    double *d;
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(x && gamma && beta && y && xhat && mean && var && rstd && rmean && rvar);
+    NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
+    if (batch_stats)
+        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d);
+    else
+        k_bn_running<<<blocks_for((size_t)F), TPB, 0, TS->stream>>>(F, eps, rmean, rvar, mean, var, rstd, d);
+    k_bn_apply<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, x, gamma, beta, d, xhat, y);
+    return check("batchnorm");
+}
+
+static nmz_status cu_bn_bwd(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats, const float *dy,
+                            const float *xhat, const float *rstd, const float *gamma, float *dgamma, float *dbeta,
+                            float *dx, float *dxhat) {
+    size_t n = outer * (size_t)F * inner;
+    double *d;
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(dy && xhat && rstd && gamma && dgamma && dbeta);
+    NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
+    k_bn_grad_sums<<<F, TPB, 0, TS->stream>>>(outer, F, inner, batch_stats, dy, xhat, gamma, dgamma, dbeta, d);
+    if (dx || dxhat) k_bn_dx<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, dy, xhat, rstd, gamma, d, dx, dxhat);
+    return check("batchnorm backward");
+}
+
 extern "C" const nmz_backend *nmz__cuda_backend(void) {
     nmz_backend *b = &g_be;
     if (b->abi) return b;
@@ -2379,6 +2635,12 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->download = cu_download;
     b->sync = cu_sync;
     b->trim = cu_trim;
+    b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 (decision 204) */
+    b->pool2d_backward = cu_pool2d_bwd;
+    b->batchnorm_forward = cu_bn_fwd;
+    b->batchnorm_backward = cu_bn_bwd;
+    b->steps_forward = cu_steps_fwd;
+    b->steps_backward = cu_steps_bwd;
     b->fill = cu_fill;
     b->copy = cu_copy;
     b->add = cu_add;
