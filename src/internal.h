@@ -196,6 +196,20 @@ struct nmz_reader {
 };
 uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
 
+/* CSV reading, shared by dataset.c and table.c: the whole file (NUL bytes
+ * refused), split into rows of trimmed fields that point into the buffer
+ * (empty lines and '#' comments skipped), and strtod's numbers (finite,
+ * |v| <= 3e38) */
+typedef struct nmz__csv_row {
+    char **f;
+    int n;
+    int line;
+} nmz__csv_row;
+nmz_status nmz__csv_read_all(const char *path, char **out);
+nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n);
+void nmz__csv_free_rows(nmz__csv_row *rows, int n);
+int nmz__csv_number(const char *s, float *out);
+
 /* ----- built-in layer ops */
 extern const nmz_layer_ops nmz__dense_ops;
 extern const nmz_layer_ops nmz__activation_ops;

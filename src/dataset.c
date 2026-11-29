@@ -64,12 +64,7 @@ nmz_status nmz_dataset_create(nmz_dataset **out, int n_samples, int n_inputs, in
 
 /* ------------------------------------------------------------------- CSV */
 
-typedef struct row {
-    char **f;
-    int n;
-    int line;
-} row;
-
+/* the row type and these helpers are shared with table.c (internal.h) */
 static char *trim(char *s) {
     char *e;
     while (*s == ' ' || *s == '\t') s++;
@@ -82,7 +77,7 @@ static char *trim(char *s) {
     return s;
 }
 
-static int parse_number(const char *s, float *out) {
+int nmz__csv_number(const char *s, float *out) {
     char *end;
     double v;
     if (!*s) return 0;
@@ -93,7 +88,7 @@ static int parse_number(const char *s, float *out) {
     return 1;
 }
 
-static nmz_status read_all(const char *path, char **out) {
+nmz_status nmz__csv_read_all(const char *path, char **out) {
     FILE *f = nmz__fopen(path, "rb");
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
@@ -129,20 +124,20 @@ static nmz_status read_all(const char *path, char **out) {
     return NMZ_OK;
 }
 
-static void free_rows(row *rows, int n) {
+void nmz__csv_free_rows(nmz__csv_row *rows, int n) {
     int i;
     for (i = 0; i < n; i++) free(rows[i].f);
     free(rows);
 }
 
 /* Split the buffer into rows of trimmed fields (pointers into buf). */
-static nmz_status split(char *buf, char delim, row **out_rows, int *out_n) {
-    row *rows = NULL;
+nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n) {
+    nmz__csv_row *rows = NULL;
     int n = 0, cap = 0, line = 0;
     char *p = buf;
     while (*p) {
         char *eol = strchr(p, '\n'), *s, *fs;
-        row r;
+        nmz__csv_row r;
         int fcap = 8;
         line++;
         if (eol) *eol = '\0';
@@ -169,7 +164,7 @@ static nmz_status split(char *buf, char delim, row **out_rows, int *out_n) {
             fs = d + 1;
         }
         if (n == cap) {
-            row *q = realloc(rows, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *q);
+            nmz__csv_row *q = realloc(rows, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *q);
             if (!q) {
                 free(r.f);
                 goto oom;
@@ -182,7 +177,7 @@ static nmz_status split(char *buf, char delim, row **out_rows, int *out_n) {
     *out_n = n;
     return NMZ_OK;
 oom:
-    free_rows(rows, n);
+    nmz__csv_free_rows(rows, n);
     return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 }
 
@@ -196,7 +191,7 @@ static int find_class(char **names, int n, const char *s) {
 nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_csv_opts *opts) {
     nmz_csv_opts o = opts ? *opts : nmz_csv_defaults();
     char *buf = NULL;
-    row *rows = NULL;
+    nmz__csv_row *rows = NULL;
     int n_rows = 0, first = 0, n_cols, n_in, i, k, categorical;
     int *labels = NULL;
     nmz_dataset *ds = NULL;
@@ -207,8 +202,8 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     *out = NULL;
     if (o.delimiter == '\0' || o.delimiter == '\n' || o.delimiter == '"')
         return nmz__fail(NMZ_ERR_ARG, "invalid CSV delimiter");
-    if ((s = read_all(path, &buf)) != NMZ_OK) return s;
-    if ((s = split(buf, o.delimiter, &rows, &n_rows)) != NMZ_OK) goto done;
+    if ((s = nmz__csv_read_all(path, &buf)) != NMZ_OK) return s;
+    if ((s = nmz__csv_split(buf, o.delimiter, &rows, &n_rows)) != NMZ_OK) goto done;
     if (n_rows == 0) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: no data rows", path);
         goto done;
@@ -234,7 +229,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
         first = 1;
     } else if (o.header == -1) {
         for (k = 0; k < n_in; k++)
-            if (!parse_number(rows[0].f[k], &tmp)) first = 1;
+            if (!nmz__csv_number(rows[0].f[k], &tmp)) first = 1;
     }
     if (first >= n_rows) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: only a header, no data rows", path);
@@ -252,7 +247,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
         categorical = o.categorical == 1;
         if (o.categorical == -1)
             for (i = first; i < n_rows; i++)
-                if (!parse_number(rows[i].f[n_in], &tmp)) categorical = 1;
+                if (!nmz__csv_number(rows[i].f[n_in], &tmp)) categorical = 1;
     } else if (o.categorical == 1) {
         s = nmz__fail(NMZ_ERR_ARG, "categorical labels need exactly one target column");
         goto done;
@@ -281,7 +276,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     for (i = first; i < n_rows; i++) {
         int r = i - first;
         for (k = 0; k < n_in; k++)
-            if (!parse_number(rows[i].f[k], &ds->x[(size_t)r * n_in + k])) {
+            if (!nmz__csv_number(rows[i].f[k], &ds->x[(size_t)r * n_in + k])) {
                 s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: column %d: '%s' is not a number", path, rows[i].line,
                               k + 1, rows[i].f[k]);
                 goto done;
@@ -324,7 +319,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
             ds->y[(size_t)r * ds->n_outputs + labels[r]] = 1.0f; /* one-hot */
         } else {
             for (k = 0; k < o.n_targets; k++)
-                if (!parse_number(rows[i].f[n_in + k], &ds->y[(size_t)r * ds->n_outputs + k])) {
+                if (!nmz__csv_number(rows[i].f[n_in + k], &ds->y[(size_t)r * ds->n_outputs + k])) {
                     s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", path,
                                   rows[i].line, n_in + k + 1, rows[i].f[n_in + k]);
                     goto done;
@@ -339,7 +334,7 @@ done:
         nmz_dataset_free(ds);
     }
     free(labels);
-    free_rows(rows, n_rows);
+    nmz__csv_free_rows(rows, n_rows);
     free(buf);
     return s;
 }

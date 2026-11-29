@@ -1,0 +1,327 @@
+/* test_table.c — tables: CSV and .nmzd, column choices, windows. */
+#include "test.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n); /* io.c (internal) */
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static unsigned char *slurp(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    unsigned char *b;
+    long len;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    rewind(f);
+    b = malloc((size_t)len + 1);
+    if (b && fread(b, 1, (size_t)len, f) != (size_t)len) {
+        free(b);
+        b = NULL;
+    }
+    fclose(f);
+    *n = (size_t)len;
+    return b;
+}
+
+/* two datasets hold the same samples, bit for bit */
+static int same_dataset(const nmz_dataset *a, const nmz_dataset *b) {
+    int k;
+    if (a->n_samples != b->n_samples || a->n_inputs != b->n_inputs || a->n_outputs != b->n_outputs ||
+        a->n_classes != b->n_classes)
+        return 0;
+    if (memcmp(a->x, b->x, (size_t)a->n_samples * a->n_inputs * sizeof(float))) return 0;
+    if (memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float))) return 0;
+    for (k = 0; k < a->n_classes; k++)
+        if (strcmp(a->class_names[k], b->class_names[k])) return 0;
+    return 1;
+}
+
+/* the table's dataset equals nmz_dataset_load_csv's, or both fail with the same message */
+static void check_like_csv(const char *path, int n_inputs, int header) {
+    nmz_csv_opts co = nmz_csv_defaults();
+    nmz_select sel = nmz_select_defaults();
+    nmz_dataset *a = NULL, *b = NULL;
+    nmz_table *t = NULL;
+    nmz_status sa, sb;
+    char ea[600];
+    co.n_inputs = n_inputs;
+    co.header = header;
+    sa = nmz_dataset_load_csv(&a, path, &co);
+    snprintf(ea, sizeof ea, "%s", nmz_last_error());
+    sel.n_inputs = n_inputs;
+    sel.header = header;
+    sb = nmz_table_load(&t, path, NULL);
+    if (sb == NMZ_OK) sb = nmz_table_dataset(t, &sel, &b);
+    CHECK_MSG(sa == sb, "%s (inputs %d, header %d): the loader says %s (%s), the table %s (%s)", path, n_inputs, header,
+              nmz_status_str(sa), ea, nmz_status_str(sb), nmz_last_error());
+    if (sa == NMZ_OK && sb == NMZ_OK) CHECK_MSG(same_dataset(a, b), "%s (inputs %d, header %d): different data", path, n_inputs, header);
+    if (sa != NMZ_OK && sb != NMZ_OK) CHECK_MSG(!strcmp(ea, nmz_last_error()), "%s: '%s' vs '%s'", path, ea, nmz_last_error());
+    /* and through the server's cache: the undecided form written and read back */
+    if (t && sa == NMZ_OK) {
+        nmz_table *u = NULL;
+        nmz_dataset *c = NULL;
+        CHECK_OK(nmz_table_save_nmzd(t, -2, test_path("t_cache.nmzd")));
+        CHECK_OK(nmz_table_load(&u, test_path("t_cache.nmzd"), NULL));
+        sel.name = path;
+        if (u) CHECK_OK(nmz_table_dataset(u, &sel, &c));
+        if (c) CHECK_MSG(same_dataset(a, c), "%s: different data after the cache", path);
+        nmz_dataset_free(c);
+        nmz_table_free(u);
+    }
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_table_free(t);
+}
+
+static void test_table_like_csv(void) {
+    static const char *const files[] = {"examples/xor.csv", "examples/xor_and.csv", "examples/iris.csv",
+                                        "examples/iris_train.csv"};
+    static const int inputs[] = {2, 2, 4, 4};
+    static const char *const texts[] = {
+        "a,b,y\n1,2,3\n4,5,6\n",               /* a header */
+        "1,2,3\n4,5,6\n",                      /* none */
+        "x,y,label\n1,2,cat\n3,4,dog\n5,6,cat\n", /* a header and labels */
+        "1,2,cat\n3,4,dog\n5,6,cat\n",         /* labels, no header: the first row is data */
+        "1,2,dog\n3,4,cat\n5,6,dog\n7,8,bird\n", /* the first row's class first */
+        "  1 , \"2\" ,3\r\n# a comment\n\n4,5,6\n", /* spaces, quotes, CR, comments */
+        "1,2,3\n4,5\n",                        /* a short row */
+        "1,x,3\n4,5,6\n",                      /* a header by the rule: x is no number */
+        "1,2,3\n4,x,6\n",                      /* no number in an input */
+        "a,b,y\n",                             /* only a header */
+        "1,2,cat\n3,4,cat\n",                  /* one class */
+        "1,2,\n3,4,cat\n",                     /* an empty label */
+        "1,2,y\n3,4,z\n",                      /* labels */
+        "1,2,3,4\n5,6,7,8\n",                  /* two targets */
+        "1,2,3,a\n5,6,7,8\n",                  /* a label among two targets (one target: see below) */
+        ".5,-.25,+1e-3\n1e3,-2E2,0x10\n",      /* number forms */
+        "1,nan,3\n4,5,6\n",                    /* nan is no number */
+    };
+    char path[64];
+    int i, n_in, h;
+    for (i = 0; i < 4; i++)
+        for (h = -1; h <= 1; h++) check_like_csv(files[i], inputs[i], h);
+    for (i = 0; i < (int)(sizeof texts / sizeof texts[0]); i++) {
+        snprintf(path, sizeof path, "t_like_%d.csv", i);
+        write_file(test_path(path), texts[i]);
+        for (n_in = 0; n_in <= 3; n_in++)
+            for (h = -1; h <= 1; h++) {
+                /* The one difference: a first-row label above a column of numbers that is the
+                 * only target. The loader makes every field a class ("a", "8"); a table
+                 * refuses it ("target column 4: 'a' is not a number"), as it keeps no texts. */
+                if (i == 14 && (n_in == 0 || n_in == 3) && h != 1) {
+                    nmz_table *t = NULL;
+                    nmz_dataset *d = NULL;
+                    nmz_select sel = nmz_select_defaults();
+                    sel.n_inputs = n_in;
+                    sel.header = h;
+                    CHECK_OK(nmz_table_load(&t, test_path(path), NULL));
+                    if (t) CHECK_STATUS(nmz_table_dataset(t, &sel, &d), NMZ_ERR_FORMAT);
+                    nmz_table_free(t);
+                    continue;
+                }
+                check_like_csv(test_path(path), n_in, h);
+            }
+    }
+}
+
+static void test_table_nmzd(void) {
+    nmz_table *t = NULL, *u = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_dataset *a = NULL, *b = NULL;
+    write_file(test_path("t_named.csv"), "time,open,close,d1,dir\n1,1.5,1.25,0.5,up\n2,1.25,1.75,-0.25,down\n3,1.75,1.5,0.125,up\n");
+    CHECK_OK(nmz_table_load(&t, test_path("t_named.csv"), NULL));
+    if (!t) return;
+    CHECK(nmz_table_rows(t) == 4 && nmz_table_cols(t) == 5 && !nmz_table_header_known(t));
+    CHECK_OK(nmz_table_save_nmzd(t, -1, test_path("t_named.nmzd"))); /* the header decided: names */
+    CHECK_OK(nmz_table_load(&u, test_path("t_named.nmzd"), NULL));
+    if (u) {
+        CHECK(nmz_table_rows(u) == 3 && nmz_table_header_known(u));
+        CHECK(!strcmp(nmz_table_col_name(u, 1), "open") && nmz_table_col_classes(u, 4) == 2);
+        CHECK(!strcmp(nmz_table_class_name(u, 4, 0), "up") && !strcmp(nmz_table_class_name(u, 4, 1), "down"));
+    }
+    sel.inputs = "open..close";
+    sel.targets = "d1";
+    CHECK_OK(nmz_table_dataset(t, &sel, &a));
+    if (u) CHECK_OK(nmz_table_dataset(u, &sel, &b));
+    if (a && b) {
+        CHECK(same_dataset(a, b));
+        CHECK(a->n_samples == 3 && a->n_inputs == 2 && a->n_outputs == 1);
+        CHECK(a->x[0] == 1.5f && a->x[1] == 1.25f && a->y[2] == 0.125f);
+    }
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    a = b = NULL;
+    /* labels as the target: one-hot, the class names kept */
+    sel.inputs = "1,2";
+    sel.targets = "dir";
+    CHECK_OK(nmz_table_dataset(u, &sel, &a));
+    if (a) CHECK(a->n_outputs == 2 && a->n_classes == 2 && a->y[0] == 1.0f && a->y[3] == 1.0f);
+    nmz_dataset_free(a);
+    a = NULL;
+    /* labels as an input: refused, by name */
+    sel.inputs = "open,dir";
+    sel.targets = "d1";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_FORMAT);
+    CHECK(strstr(nmz_last_error(), "holds class labels") != NULL);
+    /* errors in specs */
+    sel.inputs = "nope";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_ARG);
+    CHECK(strstr(nmz_last_error(), "no column named 'nope'") != NULL);
+    sel.inputs = "0-9";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_ARG);
+    sel.inputs = "3-1";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_ARG);
+    sel.inputs = "1,1";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_ARG);
+    sel.inputs = "1-2";
+    sel.targets = "2";
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_ARG);
+    /* targets default to the other columns */
+    sel.inputs = "1-2";
+    sel.targets = NULL;
+    sel.header = 1;
+    CHECK_STATUS(nmz_table_dataset(u, &sel, &a), NMZ_ERR_FORMAT); /* time, d1, dir: dir holds labels */
+    nmz_table_free(t);
+    nmz_table_free(u);
+}
+
+static void test_table_corrupt(void) {
+    unsigned char *b, *c;
+    size_t n = 0, i;
+    nmz_table *t = NULL;
+    write_file(test_path("t_small.csv"), "a,b,lab\n1,2,x\n3,4,y\n5,6,x\n");
+    CHECK_OK(nmz_table_load(&t, test_path("t_small.csv"), NULL));
+    if (!t) return;
+    CHECK_OK(nmz_table_save_nmzd(t, -2, test_path("t_small.nmzd")));
+    nmz_table_free(t);
+    b = slurp(test_path("t_small.nmzd"), &n);
+    CHECK(b != NULL && n > 40);
+    if (!b) return;
+    c = malloc(n);
+    if (!c) {
+        free(b);
+        return;
+    }
+    for (i = 0; i < n; i++) { /* every byte flipped, with the CRC fixed so the parser itself is tested */
+        nmz_table *u = NULL;
+        uint32_t crc;
+        nmz_status s;
+        memcpy(c, b, n);
+        c[i] ^= 0xA5;
+        if (i < n - 4) {
+            crc = nmz__crc32(0, c, n - 4);
+            c[n - 4] = (unsigned char)crc;
+            c[n - 3] = (unsigned char)(crc >> 8);
+            c[n - 2] = (unsigned char)(crc >> 16);
+            c[n - 1] = (unsigned char)(crc >> 24);
+        }
+        s = nmz_table_load_nmzd_mem(&u, c, n);
+        if (s == NMZ_OK) { /* a value or a name changed: still a table, and usable */
+            nmz_dataset *d = NULL;
+            nmz_select sel = nmz_select_defaults();
+            sel.n_inputs = 2;
+            nmz_table_dataset(u, &sel, &d);
+            nmz_dataset_free(d);
+        }
+        nmz_table_free(u);
+    }
+    for (i = 0; i < n; i++) { /* every truncation */
+        nmz_table *u = NULL;
+        CHECK(nmz_table_load_nmzd_mem(&u, b, i) != NMZ_OK);
+        nmz_table_free(u);
+    }
+    free(c);
+    free(b);
+}
+
+static void test_table_windows(void) {
+    /* two symbols, 6 and 4 rows: sym, open, close, target */
+    nmz_table *t = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *d = NULL;
+    write_file(test_path("t_series.csv"), "sym,open,close,t\n"
+                                          "A,1,2,10\nA,2,3,11\nA,3,4,12\nA,4,5,13\nA,5,6,14\nA,6,7,15\n"
+                                          "B,10,20,1\nB,20,30,2\nB,30,40,3\nB,40,50,4\n");
+    CHECK_OK(nmz_table_load(&t, test_path("t_series.csv"), NULL));
+    if (!t) return;
+    sel.inputs = "open,close";
+    sel.targets = "t";
+    w.window = 3;
+    w.series = "sym";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d)); /* A: starts 0..3, B: starts 6..7 */
+    if (d) {
+        CHECK(d->n_samples == 6 && d->n_inputs == 6 && d->sample_rank == 2 && d->sample_shape[0] == 3 &&
+              d->sample_shape[1] == 2);
+        CHECK(d->x[0] == 1.0f && d->x[1] == 2.0f && d->x[5] == 4.0f && d->y[0] == 12.0f);
+        CHECK(d->x[4 * 6] == 10.0f && d->y[4] == 3.0f && d->y[5] == 4.0f);
+    }
+    nmz_dataset_free(d);
+    d = NULL;
+    w.stride = 2;
+    w.horizon = 1;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d)); /* A: starts 0, 2 (targets rows 3, 5); B: start 6 (row 9) */
+    if (d) CHECK(d->n_samples == 3 && d->y[0] == 13.0f && d->y[1] == 15.0f && d->y[2] == 4.0f);
+    nmz_dataset_free(d);
+    d = NULL;
+    w.stride = 1;
+    w.horizon = 0;
+    w.scale = NMZ_WSCALE_MINMAX;
+    w.scale_targets = 2; /* the scale only */
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d));
+    if (d) { /* window 0: open 1..3, close 2..4: min 1, max 4 */
+        CHECK_NEAR(d->x[0], 0.0, 1e-7);
+        CHECK_NEAR(d->x[5], 1.0, 1e-7);
+        CHECK_NEAR(d->x[1], 1.0 / 3.0, 1e-7);
+        CHECK_NEAR(d->y[0], 12.0 / 3.0, 1e-6);
+    }
+    nmz_dataset_free(d);
+    d = NULL;
+    w.scale = NMZ_WSCALE_LAST;
+    w.scale_ref = "close";
+    w.scale_targets = 0;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d));
+    if (d) { /* window 0: the last close is 4 */
+        CHECK_NEAR(d->x[0], 1.0 / 4.0 - 1.0, 1e-7);
+        CHECK_NEAR(d->x[5], 0.0, 1e-7);
+        CHECK(d->y[0] == 12.0f);
+    }
+    nmz_dataset_free(d);
+    d = NULL;
+    w.scale = NMZ_WSCALE_ZSCORE;
+    w.scale_ref = NULL;
+    w.scale_columns = "close";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d));
+    if (d) { /* window 0: close 2, 3, 4 (mean 3, sd sqrt(2/3)); open unscaled */
+        CHECK_NEAR(d->x[1], -1.0 / sqrt(2.0 / 3.0), 1e-6);
+        CHECK(d->x[0] == 1.0f);
+    }
+    nmz_dataset_free(d);
+    d = NULL;
+    w = nmz_window_defaults();
+    w.window = 7;
+    w.series = "sym";
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_FORMAT); /* no series is that long */
+    w.window = 2;
+    w.max_bytes = 16;
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG);
+    nmz_table_free(t);
+}
+
+const test_case table_tests[] = {
+    {"table_like_csv", test_table_like_csv},
+    {"table_nmzd", test_table_nmzd},
+    {"table_corrupt", test_table_corrupt},
+    {"table_windows", test_table_windows},
+    {NULL, NULL},
+};

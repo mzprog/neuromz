@@ -773,6 +773,90 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
 /* Keep only the first n samples (n >= 1). */
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n);
 
+/* ------------------------------------------------------------------ tables */
+
+/* A table: every column of a CSV or binary (.nmzd) file as float32, with
+ * the column names, parsed once and kept (the server caches them). A
+ * column whose values are not numbers holds class labels: its values are
+ * class ids and it has class names. A CSV's first row is kept both ways
+ * until a dataset is made from the table: whether it is a header is decided
+ * then, by the same rule nmz_dataset_load_csv uses, so a dataset made from
+ * a table equals the one read directly. The table is never changed after
+ * loading, so threads may share it. .nmzd (docs/DESIGN.md §7.1): little-
+ * endian float32 rows with a header of shape and column names, and a CRC. */
+typedef struct nmz_table nmz_table;
+typedef struct nmz_table_opts {
+    char delimiter; /* CSV: default ',' */
+    int header;     /* CSV: 1 yes, 0 no, -1 decided when selecting (default) */
+} nmz_table_opts;
+nmz_table_opts nmz_table_defaults(void);
+/* a CSV or .nmzd file (told apart by the .nmzd magic, not the name) */
+nmz_status nmz_table_load(nmz_table **out, const char *path, const nmz_table_opts *opts);
+/* a .nmzd file from memory (e.g. an upload) */
+nmz_status nmz_table_load_nmzd_mem(nmz_table **out, const void *data, size_t n);
+void nmz_table_free(nmz_table *t);
+int nmz_table_rows(const nmz_table *t);  /* data rows (a CSV's first row counted while undecided) */
+int nmz_table_cols(const nmz_table *t);
+int nmz_table_header_known(const nmz_table *t); /* 1 when the column names are final */
+/* the column's name ("c1", "c2", ... without a header), its class count
+ * (0 = numbers) and class names */
+const char *nmz_table_col_name(const nmz_table *t, int col);
+int nmz_table_col_classes(const nmz_table *t, int col);
+const char *nmz_table_class_name(const nmz_table *t, int col, int k);
+/* the bytes the table takes in memory */
+size_t nmz_table_bytes(const nmz_table *t);
+/* Write .nmzd (header: 1, 0 or -1 = the auto rule over every column, for
+ * a CSV's undecided first row). Atomic (a temporary file, then rename). */
+nmz_status nmz_table_save_nmzd(const nmz_table *t, int header, const char *path);
+
+/* Which columns are inputs and which are targets. A column spec is a
+ * comma-separated list of items: an index (0-based), a range A-B of
+ * indices (both included), a column name, or a range of names NAME..NAME.
+ * Without specs, the legacy split of nmz_dataset_load_csv applies: the
+ * first n_inputs columns are inputs and the rest targets (n_inputs = 0:
+ * the last n_targets columns are targets). A single target column of class
+ * labels is one-hot encoded; labels anywhere else are an error. */
+typedef struct nmz_select {
+    const char *inputs;  /* column spec, or NULL */
+    const char *targets; /* column spec, or NULL (with inputs set: every other column) */
+    int n_inputs;        /* legacy split */
+    int n_targets;       /* legacy split (default 1) */
+    int header;          /* 1, 0 or -1 (auto), for a CSV's first row */
+    const char *name;    /* the file's name for error messages (NULL: the table's path) */
+} nmz_select;
+nmz_select nmz_select_defaults(void);
+nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *sel, nmz_dataset **out);
+/* The column indices a spec names, in order (*n of them, at most max). */
+nmz_status nmz_table_columns(const nmz_table *t, int header, const char *spec, int *cols, int max, int *n);
+
+/* Windows cut from a series (one row per time step): sample k is rows
+ * [p, p + window) of the input columns, as a [window, inputs] sample, and
+ * its targets are the target columns of row p + window - 1 + horizon; p
+ * advances by stride. A window never crosses a change of the `series`
+ * column (e.g. the symbol). Each window may be scaled on its own, with
+ * statistics shared by the scale columns over the window's rows:
+ *   minmax: (x - min) / (max - min)        zscore: (x - mean) / sd
+ *   last:   x / ref - 1, ref = the scale_ref column at the window's last row
+ * and the targets the same way (scale_targets 1), or by the scale only,
+ * without the offset (2: for targets that are differences). */
+typedef enum nmz_wscale { NMZ_WSCALE_NONE = 0, NMZ_WSCALE_MINMAX, NMZ_WSCALE_ZSCORE, NMZ_WSCALE_LAST, NMZ_WSCALE_COUNT } nmz_wscale;
+const char *nmz_wscale_name(nmz_wscale s);
+nmz_status nmz_wscale_parse(const char *s, nmz_wscale *out);
+typedef struct nmz_window_opts {
+    int window;                /* rows per window (>= 1)                         */
+    int stride;                /* rows between window starts (default 1)        */
+    int horizon;               /* targets from this many rows after the window's
+                                  last row (default 0: the last row's targets)   */
+    nmz_wscale scale;
+    const char *scale_columns; /* column spec sharing the statistics (NULL: every input column) */
+    const char *scale_ref;     /* last: the reference column (NULL: the last scale column) */
+    int scale_targets;         /* 0 no, 1 like the inputs, 2 the scale only      */
+    const char *series;        /* a column that splits the series, or NULL      */
+    size_t max_bytes;          /* > 0: refuse windows larger than this in memory */
+} nmz_window_opts;
+nmz_window_opts nmz_window_defaults(void);
+nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *sel, const nmz_window_opts *w, nmz_dataset **out);
+
 /* ---------------------------------------------------------------- training */
 
 /* Train with mini-batch SGD + momentum until the whole-set loss reaches
