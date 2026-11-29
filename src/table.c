@@ -1261,7 +1261,7 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     for (r = 0; r < n; r++)
         for (k = 0; k < ni; k++) ds->x[(size_t)r * ni + k] = num_at(&v, ic[k], rows[r]);
     s = make_targets(&v, tc, nt, one_hot, ds, rows, n);
-    if (s == NMZ_OK && (sel.inputs || sel.targets)) s = set_input_names(&v, ic, ni, ds);
+    if (s == NMZ_OK) s = set_input_names(&v, ic, ni, ds); /* the header's names, or c0, c1, ... */
 done:
     if (s == NMZ_OK) *out = ds;
     else nmz_dataset_free(ds);
