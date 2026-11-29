@@ -78,7 +78,7 @@ endif()
 
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES
-    src/error.c src/tensor.c src/rng.c src/activation.c src/dense.c src/loss.c src/net.c src/train.c
+    src/error.c src/tensor.c src/rng.c src/activation.c src/dense.c src/loss.c src/loss_heads.c src/net.c src/train.c
     src/trace.c src/gradcheck.c src/io.c src/dataset.c src/defaults.c src/conv2d.c src/shape_layers.c
     src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
     src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform.c src/bpe.c

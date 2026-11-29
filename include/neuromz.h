@@ -202,6 +202,15 @@ typedef enum nmz_init {
 typedef enum nmz_loss {
     NMZ_LOSS_MSE = 0,       /* L = (1/rows) Σ_rows ½ Σ_k (y_k − t_k)²          */
     NMZ_LOSS_CROSS_ENTROPY, /* L = −(1/rows) Σ_rows Σ_k t_k log p_k (softmax)  */
+    /* losses for forecasting (DESIGN decisions 190-195), computed on the host: */
+    NMZ_LOSS_HUBER,         /* L = (1/rows) Σ_rows Σ_k h(y_k − t_k), h(e) = ½e² for
+                               |e| ≤ δ, δ(|e| − ½δ) beyond (δ = 1 unless set)   */
+    NMZ_LOSS_GAUSSIAN_NLL,  /* 2K outputs: K means μ, then K log-variances s; K
+                               targets. L = (1/rows) Σ_rows Σ_k ½(s_k + (t_k − μ_k)²·e^(−s_k)),
+                               s clamped to [NMZ_GAUSS_LOGVAR_MIN, _MAX]; the constant
+                               ½·log(2π) per target is left out              */
+    NMZ_LOSS_HEADS,         /* one loss per range of outputs ("heads"), weighted:
+                               L = Σ_h w_h · (head h's mean over rows)          */
     NMZ_LOSS_COUNT
 } nmz_loss;
 
@@ -213,6 +222,41 @@ nmz_status nmz_act_parse(const char *s, nmz_act *out);
 nmz_status nmz_init_parse(const char *s, nmz_init *out);
 nmz_status nmz_loss_parse(const char *s, nmz_loss *out);
 
+/* ---- losses for forecasting: Huber, Gaussian NLL, per-output heads
+ * (DESIGN decisions 190-195). Outputs are indexed along the last dimension
+ * of the net's output (for dense outputs: output i). */
+#define NMZ_HAVE_LOSS_HEADS 1
+#define NMZ_MAX_LOSS_HEADS 64
+/* the log-variance s of a gauss output is clamped to this range in the loss
+ * and in predictions (σ² from e^-15 ≈ 3.1e-7 to e^15 ≈ 3.3e6) */
+#define NMZ_GAUSS_LOGVAR_MIN (-15.0f)
+#define NMZ_GAUSS_LOGVAR_MAX 15.0f
+typedef enum nmz_head_kind {
+    NMZ_HEAD_MSE = 0, /* ½(y − t)² per output, one target per output             */
+    NMZ_HEAD_HUBER,   /* h(y − t) per output (δ = `delta`), one target per output    */
+    NMZ_HEAD_BCE,     /* logit z, p = sigmoid(z) inside the loss:
+                         max(z,0) − z·t + log(1 + e^−|z|) per output (= −t log p − (1−t) log(1−p)) */
+    NMZ_HEAD_CE,      /* logits z, p = softmax over the head: −Σ t log p, one-hot targets */
+    NMZ_HEAD_GAUSS,   /* 2K outputs (K means, K log-variances), K targets          */
+    NMZ_HEAD_COUNT
+} nmz_head_kind;
+const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss" */
+typedef struct nmz_loss_head {
+    nmz_head_kind kind;
+    int first;        /* first output of the head                                   */
+    int count;        /* outputs (2K for gauss); 0 = every output (a single head)   */
+    float weight;     /* w_h >= 0 (1 by default)                                     */
+    float delta;      /* huber: δ > 0 (1 by default); 0 for the other kinds          */
+    int target_first; /* filled in by the net: the head's target columns            */
+    int target_count; /* (outputs, or K for gauss); targets follow the outputs' order */
+} nmz_loss_head;
+/* Parse a loss as `--loss` spells it (the grammar is in DESIGN §10, decision 190):
+ *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce
+ *   | HEAD,HEAD,...   HEAD = KIND:N[-M][:w=W][:delta=D], KIND = mse huber bce ce gauss
+ * heads (may be NULL) receives up to max_heads heads, *n_heads (may be NULL)
+ * their number (0 for mse and cross_entropy). Syntax only: whether the heads
+ * fit a net is checked when they are set on a built net or the net is built. */
+nmz_status nmz_loss_spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *heads, int max_heads, int *n_heads);
 /* Scalar activation and its derivative w.r.t. its input z (not softmax). */
 float nmz_act_apply(nmz_act a, float z, float alpha);
 float nmz_act_derivative(nmz_act a, float z, float alpha);
@@ -527,7 +571,36 @@ nmz_status nmz_net_forward(nmz_net *net, const nmz_tensor *x, const nmz_tensor *
 nmz_status nmz_net_forward_mode(nmz_net *net, const nmz_tensor *x, int training, const nmz_tensor **y);
 /* Single sample convenience: x has input_size floats, y receives output_size. */
 nmz_status nmz_net_predict(nmz_net *net, const float *x, float *y);
-/* Loss of the last forward pass against target t (same shape as output). */
+/* ---- the losses for forecasting on a net (decisions 190-195) */
+/* Set the loss from a spec (any loss nmz_net_set_loss sets, and the
+ * parameterised ones). nmz_net_set_loss(NMZ_LOSS_HUBER) means δ = 1;
+ * NMZ_LOSS_GAUSSIAN_NLL every output; NMZ_LOSS_HEADS needs this or _heads. */
+nmz_status nmz_net_set_loss_spec(nmz_net *net, const char *spec);
+/* Set a list of heads (kind NMZ_LOSS_HEADS): every output must belong to
+ * exactly one head (checked now on a built net, else when it is built). */
+nmz_status nmz_net_set_loss_heads(nmz_net *net, int n, const nmz_loss_head *heads);
+/* The loss as a spec string ("mse", "huber:delta=2", "mse:0-3,bce:4:w=0.5", ...);
+ * returns the length it needs, like snprintf. */
+int nmz_net_loss_spec(const nmz_net *net, char *buf, size_t n);
+/* Heads of the loss: 0 for mse and cross_entropy, 1 for huber and
+ * gaussian_nll (over every output), n for a list of heads. */
+int nmz_net_loss_head_count(const nmz_net *net);
+nmz_status nmz_net_loss_head(const nmz_net *net, int i, nmz_loss_head *out);
+/* Target values per sample the loss reads: nmz_net_output_size for mse,
+ * cross_entropy, huber and heads without gauss; a gauss range of 2K outputs
+ * reads K. The data set's n_outputs must equal it. */
+int nmz_net_target_size(const nmz_net *net);
+/* Predictions with the loss's links (decision 193): nmz_net_predict applies
+ * them for huber (none), gaussian_nll and heads — bce: sigmoid(z); ce head:
+ * softmax over the head; gauss: the K means, then the K standard deviations
+ * σ = e^(s/2) (s clamped) — and is unchanged for mse and cross_entropy. The
+ * raw outputs (logits, log-variances): nmz_net_predict_raw and nmz_net_forward.
+ * nmz_net_output_links applies the links to `rows` raw output rows (from
+ * nmz_net_forward) into out (out may equal raw). */
+nmz_status nmz_net_predict_raw(nmz_net *net, const float *x, float *y);
+nmz_status nmz_net_output_links(const nmz_net *net, size_t rows, const float *raw, float *out);
+/* Loss of the last forward pass against target t (same shape as output;
+ * the last dimension is nmz_net_target_size's per row, decision 191). */
 nmz_status nmz_net_compute_loss(nmz_net *net, const nmz_tensor *t, double *loss);
 /* Backward pass for the last forward: zeroes all gradients, then computes
  * every gradient (nothing is updated). Optionally returns the loss. */
@@ -787,6 +860,15 @@ nmz_status nmz_net_train_val(nmz_net *net, const nmz_dataset *ds, const nmz_data
 /* Whole-set loss and accuracy (accuracy NaN when not meaningful). */
 nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
                             double *accuracy);
+/* The same, and per head (arrays of nmz_net_loss_head_count entries, either
+ * may be NULL): head_loss[h] = head h's mean over rows (unweighted; the loss
+ * is Σ w_h·head_loss[h]), head_accuracy[h] = the fraction of rows a bce head
+ * (every output on the right side of 0.5) or a ce head (arg-max) gets right,
+ * NaN for mse, huber and gauss heads. For heads, *accuracy is the mean of
+ * the bce and ce heads' accuracies (NaN without one); huber and
+ * gaussian_nll are regression: NaN. */
+nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy,
+                                  double *head_loss, double *head_accuracy);
 
 /* -------------------------------------------------------------- quick mode */
 
