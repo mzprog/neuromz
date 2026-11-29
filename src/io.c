@@ -170,7 +170,10 @@ static const nmz_layer_ops *const k_registry[] = {&nmz__dense_ops,     &nmz__act
                                                   &nmz__embedding_ops, &nmz__rnn_ops,       &nmz__lstm_ops,
                                                   &nmz__gru_ops,       &nmz__posenc_ops,    &nmz__layernorm_ops,
                                                   &nmz__attention_ops, &nmz__ffn_ops,       &nmz__block_ops,
-                                                  &nmz__tied_output_ops};
+                                                  &nmz__tied_output_ops,
+                                                  /* layers for time series and convolutions (decisions 181-189) */
+                                                  &nmz__pool2d_ops,    &nmz__batchnorm_ops, &nmz__residual_ops,
+                                                  &nmz__last_step_ops, &nmz__time_mean_ops};
 
 const nmz_layer_ops *nmz_layer_ops_find(const char *type) {
     size_t i;
@@ -178,6 +181,50 @@ const nmz_layer_ops *nmz_layer_ops_find(const char *type) {
     for (i = 0; i < sizeof k_registry / sizeof k_registry[0]; i++)
         if (strcmp(k_registry[i]->type, type) == 0) return k_registry[i];
     return NULL;
+}
+
+/* ------------------------------------------------- nested layer configs
+ * A composite layer (res, decision 185) stores its parts inside its own
+ * config the way the file stores layers: string type, u32 config length,
+ * config bytes. Their parameters are the composite's own (prefixed names). */
+
+nmz_status nmz__save_layer_config(nmz_writer *w, const nmz_layer *l) {
+    writer_ext counter;
+    memset(&counter, 0, sizeof counter);
+    l->ops->save_config(l, &counter.w); /* first pass: measure */
+    if (counter.w.err != NMZ_OK) return w->err = counter.w.err;
+    write_str(w, l->ops->type);
+    nmz_write_u32(w, (uint32_t)counter.count);
+    l->ops->save_config(l, w);
+    return w->err;
+}
+
+nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out) {
+    char *type = NULL;
+    const nmz_layer_ops *ops;
+    uint32_t cfg_len = 0;
+    size_t before;
+    nmz_status s;
+    *out = NULL;
+    if (read_str(r, &type) != NMZ_OK) return r->err;
+    ops = nmz_layer_ops_find(type);
+    if (!ops) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "unknown layer type '%s' inside a composite layer (written by a newer NeuroMZ?)",
+                      type);
+        free(type);
+        return r->err = s;
+    }
+    free(type);
+    if (nmz_read_u32(r, &cfg_len) != NMZ_OK) return r->err;
+    before = ((reader_ext *)r)->count;
+    if ((s = ops->load_config(out, r)) != NMZ_OK) return r->err != NMZ_OK ? r->err : (r->err = s);
+    if (((reader_ext *)r)->count - before != cfg_len) {
+        nmz_layer_free(*out);
+        *out = NULL;
+        return r->err = nmz__fail(NMZ_ERR_FORMAT, "a %s inside a composite layer has a config of the wrong length",
+                                  ops->type);
+    }
+    return NMZ_OK;
 }
 
 /* ------------------------------------------------------------------- save */

@@ -355,6 +355,46 @@ nmz_layer *nmz_layer_tied_output(int vocab);
 nmz_layer *nmz_layer_tied_output_nobias(int vocab);
 /* 1 for attention layers and blocks (they hold a KV cache when carrying). */
 int nmz_layer_has_attention(const nmz_layer *l);
+
+/* ---- Layers for time series and convolutions (DESIGN decisions 181-189).
+ * They are host code: on a device the engine brings their data to the host
+ * for each call, so they run on every backend. */
+/* Pooling over per-sample [C, H, W] with kh × kw windows and strides sh, sw
+ * (0 = the window size), no padding: OH = (H − kh)/sh + 1. MAX keeps the
+ * largest value (ties: the first in row-major order) and sends the whole
+ * gradient to it; AVG keeps the mean and shares the gradient equally.
+ * Square max pooling is also nmz_layer_maxpool2d (the older layer). */
+typedef enum nmz_pool { NMZ_POOL_MAX = 0, NMZ_POOL_AVG, NMZ_POOL_COUNT } nmz_pool;
+nmz_layer *nmz_layer_pool2d(nmz_pool kind, int kh, int kw, int sh, int sw);
+const char *nmz_pool_name(nmz_pool k);
+/* Batch normalisation, per feature: [F] inputs per feature, [C, H, W] per
+ * channel (over the batch and the H·W positions), [T, F] per last-dim
+ * feature (over the batch and the steps).
+ *   training:   x̂ = (x − μ_B)/√(σ²_B + ε) with the batch's mean and (biased)
+ *               variance; running ← (1 − m)·running + m·batch (the running
+ *               variance takes the unbiased batch variance)
+ *   evaluation: x̂ = (x − running_mean)/√(running_var + ε)
+ *   y = γ ⊙ x̂ + β      (parameters "gamma" starts at 1, "beta" at 0)
+ * A training batch with one value per feature has no variance: it is
+ * normalised with the running statistics, which are not updated. The
+ * running statistics are not parameters: they are stored in the layer's
+ * configuration in model files. momentum 0 / eps 0 = the defaults. */
+#define NMZ_BATCHNORM_MOMENTUM 0.1f
+#define NMZ_BATCHNORM_EPS 1e-5f
+nmz_layer *nmz_layer_batchnorm(float momentum, float eps);
+/* The running statistics of a batchnorm layer (F values each; NULL before
+ * the net is built); returns F, or -1 for other layers. */
+int nmz_layer_batchnorm_stats(const nmz_layer *l, const float **mean, const float **var);
+/* Residual connection y = x + f(x), f = the n layers in order (a composite
+ * layer: it owns them, also when it fails). f must give back x's shape.
+ * Parameters are named "f<i>.<name>" (f0.W, f1.b, ...). */
+nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers);
+int nmz_layer_residual_count(const nmz_layer *l);             /* parts of f, or 0 */
+nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i); /* part i, or NULL  */
+/* [T, H] → [H]: the last time step (a forecaster's summary of a sequence). */
+nmz_layer *nmz_layer_last_step(void);
+/* [T, H] → [H]: the mean over the time steps. */
+nmz_layer *nmz_layer_time_mean(void);
 /* Free a layer that was NOT added to a net. */
 void nmz_layer_free(nmz_layer *l);
 

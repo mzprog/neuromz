@@ -241,8 +241,9 @@ What was planned before phase 3 held up; this is what exists now.
   pass (`time_step` = −1: x, h₀, W_xh, W_hh, b, all h) and one event per
   step (x_t, h_prev, z_t, h_t forward; dL/dh_out, dL/dh_next, dL/dh, dL/dz,
   dL/dh_prev backward), so the CLI can draw the unrolled network.
-* **Attention / residual connections** (still planned) stay composite
-  layers inside the sequential stack.
+* **Attention / residual connections** stay composite layers inside the
+  sequential stack: the Transformer block (§3.2) and, for any other net,
+  `res(...)` (decisions 184–185).
 
 ### 3.1 LSTM and GRU (implemented in phase 4, no engine change)
 
@@ -327,6 +328,31 @@ does the job:
 stopping, clipping, the file format's structure and the trace mechanism did
 not change. The KV cache is the carried state of phase 3 (decision 98).
 
+### 3.3 Time series and convolutions (decisions 181–189)
+
+| layer | shapes | parameters | what it does |
+|---|---|---|---|
+| `pool2d` | `[C, H, W]` → `[C, OH, OW]` | none | max or average over kh × kw windows, strides sh × sw; `OH = (H − kh)/sh + 1` |
+| `batchnorm` | any of `[F]`, `[T, F]`, `[C, H, W]` → same | `gamma`, `beta` `[F]` (running mean and variance in the config) | `y = γ ⊙ (x − μ)/√(σ² + ε) + β`, μ and σ² of the batch in training, the running ones in evaluation |
+| `residual` | x → x's shape | its parts', named `f0.W`, `f1.b`, … | `y = x + f(x)`, f = its parts in order |
+| `last_step` | `[T, H]` → `[H]` | none | `y = x_{T−1}` |
+| `time_mean` | `[T, H]` → `[H]` | none | `y = (1/T) Σ_t x_t` |
+
+Numbers in sequence (`new 500x4 lstm:64 last 1`): the net's input is
+`[T, F]` with a fixed T, the recurrent layers read it as they read
+embeddings (their `W_x` is the learned input projection), a Transformer
+starts with `proj:D` (a dense layer on the last dimension, which dense
+already was), and `last` or `tmean` turns the steps into one vector for a
+dense head. Such a net is not a "sequence net" in the sense of §3 (its T is
+not `NMZ_ANY_LENGTH`): `predict`, CSV data (a row holds the T·F numbers
+step by step, x₀'s F values first, then the targets) and `--normalize`
+(per feature, over every step) work as for any fixed-size input; text
+models, generation and the KV cache are untouched.
+
+All five layers are host code (no `NMZ_LAYER_BACKEND`, decision 189): on a
+device the engine brings their data to the host for each call (the path of
+§2.3 that every layer without the flag takes), so they run everywhere.
+
 ## 4. Trace system
 
 Goal: show every number the math produces, at near-zero cost when unused.
@@ -400,6 +426,10 @@ Item names are a fixed, documented vocabulary (tensors are `[B, …]`):
 | tied_output | forward `x`, `W` (the embedding's matrix), `b`, `z`; scalar `embedding_layer`; backward `dL/dz`, `dL/dW` (the shared gradient so far), `dL/dx` |
 | clip (update phase, layer −1) | scalars `norm` (before), `max_norm`, `scale`; `detail` = clipped / unchanged |
 | dropout | forward `x`, `y`, `mask` (training only); backward `dL/dy`, `dL/dx`, `mask`; scalars `rate`, `training` |
+| pool2d | forward `x`, `y`, `argmax` (max only); backward `dL/dy`, `dL/dx`, `argmax` (max only); scalars `kh`, `kw`, `stride_h`, `stride_w`; `detail` = max / avg |
+| batchnorm | forward `x`, `mean`, `var` (the batch's, or the running ones used), `x_hat`, `gamma`, `beta`, `y`, `running_mean`, `running_var` (after the update); scalars `momentum`, `epsilon`, `batch_stats` (1 = the batch's statistics), `count` (values per feature); backward `dL/dy`, `dL/dx_hat`, `dL/dgamma`, `dL/dbeta`, `dL/dx`; `detail` = batch / running |
+| residual | forward `x`, `f(x)`, `y`; scalar `parts`; backward `dL/dy`, `dL/dx_f` (∂L/∂x through f), `dL/dx` (= dL/dy + dL/dx_f). Its parts emit their own events with `detail` = `f<i>`, or `f<i>.<their detail>` (`f1.relu`; nested: `f2.f0`) |
+| last_step, time_mean | forward `x`, `y`; backward `dL/dy`, `dL/dx`; scalar `steps` |
 | update, SGD (per param) | `value` (before), `grad`, `velocity_prev`, `delta` (= new velocity); scalars `lr`, `momentum`; `detail` = param name |
 | update, Adam (per param) | `value` (before), `grad`, `m`, `v` (new moments), `m_hat`, `v_hat`, `delta`; scalars `lr`, `beta1`, `beta2`, `epsilon`, `t`; AdamW adds `weight_decay` (the λ applied to that parameter, 0 when excluded) |
 
@@ -430,6 +460,10 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   nmz_layer_attention(heads, head_dim); nmz_layer_ffn(F, act)
                   nmz_layer_block(heads, head_dim, F, act, dropout)
                   nmz_layer_tied_output(V); nmz_layer_has_attention
+                  nmz_layer_pool2d(MAX|AVG, kh, kw, sh, sw); nmz_pool_name
+                  nmz_layer_batchnorm(momentum, eps); nmz_layer_batchnorm_stats
+                  nmz_layer_residual(n, layers); nmz_layer_residual_count/part
+                  nmz_layer_last_step(); nmz_layer_time_mean()
                   nmz_net_context_length; NMZ_ACT_GELU
                   nmz_net_set_normalization(net, NMZ_NORM_ZSCORE|MINMAX|NONE)
                   nmz_net_add(net, layer)             /* takes ownership      */
@@ -536,7 +570,9 @@ offset  field
                                 "maxpool2d", "flatten", "dropout",
                                 "embedding", "rnn", "lstm", "gru",
                                 "posenc", "layernorm", "attention",
-                                "ffn", "block", "tied_output")
+                                "ffn", "block", "tied_output",
+                                "pool2d", "batchnorm", "residual",
+                                "last_step", "time_mean")
                        u32      config byte length, then config bytes
                        u32      parameter count P, then per parameter:
                                 string name, u32 rank, rank × u32 dims,
@@ -584,6 +620,14 @@ forecasting (decision 194) added loss kinds 2-4 and the `loss` section;
 the header's kind tells a reader from before that it cannot load the
 model ("corrupt loss id 2"), and this reader says "unknown loss id … (written
 by a newer NeuroMZ?)" for a kind it does not know.
+The layers of decisions 181–189 added types, not structure. Their configs:
+`pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32
+momentum, f32 ε, u32 F, F × f32 running mean, F × f32 running variance;
+`residual` u32 n, then per part string type, u32 config length, config
+bytes (the layer record without its parameters, nested to any depth up to
+8), its parts' parameters being its own under prefixed names;
+`last_step` and `time_mean` none. A file without them is written byte for
+byte as before.
 
 ---
 
@@ -633,6 +677,33 @@ T [--pos P] [--layer N] [--head H]` shows attention at one position with
 real numbers; `show attention` a heatmap and the head patterns over any
 text; `show params` the parameters per component; `generate --context N
 --no-cache`; `compare` accepts Transformers.
+
+Time series and convolutions (decisions 181–189), in the same style:
+
+```
+pool:K[:stride=S]                    square max pooling: the maxpool2d layer, as before
+pool:KxL | maxpool:KxL               max pooling over K rows x L columns (pool2d)
+avgpool:K | avgpool:KxL              average pooling (pool2d)
+pool:K[xL]:avg | pool:K[xL]:max      the same, kind as an option
+   ...:stride=S | :stride=SxT        strides (rows x columns; default = the window)
+bn | batchnorm[:momentum=M][:eps=E]  batch normalisation (M in (0, 1], default 0.1;
+                                     E in (0, 1), default 1e-5)
+res(SPEC,SPEC,...)                   y = x + f(x), f = the specs in order (any spec
+                                     of this grammar but embed and vocab, res(...)
+                                     included); f(x) must have x's shape. A dense or
+                                     conv part defaults to relu, the last part to
+                                     linear. Quote it in a shell: 'res(16:relu,16)'
+proj:D[:ACT][:INIT]                  a dense layer on the last dimension (every step)
+last | tmean                         [T, H] -> [H]: the last step, the mean over steps
+input STEPSxFEATURES                 e.g. 500x4: a numeric sequence [T, F] when the
+                                     net has a sequence layer (rnn, lstm, gru, proj,
+                                     pos, block, attn, ffn, ln, last, tmean) and no
+                                     conv/pool layer; otherwise HxW = 1xHxW as before
+```
+
+Examples: `new 500x4 lstm:64 last 1`, `new 64x4 proj:32 pos:learned:64
+block:heads=2 last 3:linear`, `new 1x28x28 conv:16:3:pad=same bn
+'res(conv:16:3:pad=same,bn,conv:16:3:pad=same)' avgpool:2 10:softmax`.
 
 Remote mode (decisions 161–165; over the NeuroMZ protocol, decisions 166–168):
 profiles in `client.conf` (`--profile NAME`, `--host`, `--token`); the same
@@ -2136,6 +2207,153 @@ neuromz-server).
     local testing says. The script never reads the user's `client.conf`,
     so no check can reach a real server.
 
+### Layers for time series and convolutions (2026-11-29)
+
+Forecasting from numbers in sequence, and convolutional nets as they are
+built today, needed five layers and a few words of grammar (§3.3, §8). They
+are plain C on the vtable of §2.3; `net.c`, `train.c`, `loss.c` and the
+normalisation did not change.
+
+181. **Pooling with any window, stride and kind is a new layer type,
+    `pool2d`; `pool:K` is still `maxpool2d`.** `pool2d` takes kh × kw
+    windows with strides sh × sw (0 = the window size) and keeps the
+    maximum (the winner's index recorded, ties to the first in row-major
+    order, as in maxpool2d) or the mean (the gradient shared equally by the
+    window; without padding every window is full, so the divisor is always
+    kh·kw). Widening `maxpool2d` instead would have changed its config, so
+    every saved CNN and the spec `pool:K` would have meant a new layer;
+    as it is, the grammar builds `maxpool2d` whenever the window and stride
+    are square and the kind is max (`pool:2`, `pool:3:stride=2`,
+    `pool:2:max`), and `pool2d` for everything else (`pool:2x1`,
+    `avgpool:2`, `pool:2:stride=1x2`). Files and specs from before read and
+    build what they always did.
+
+182. **Batch normalisation normalises per feature, the feature being what
+    the next layer sees as one.** `[F]`: each of the F values over the
+    batch; `[C, H, W]`: each channel over the batch and all H·W positions
+    (a convolution applies one filter everywhere, so its channel is one
+    feature); `[T, F]`: each of the F values over the batch and all steps.
+    Training normalises with the batch's mean and biased variance (the
+    numbers the gradient formula of the paper is written for) and moves the
+    running statistics by `running ← (1 − m)·running + m·batch`, the
+    running variance taking the unbiased batch variance, as PyTorch does
+    (m = 0.1 and ε = 1e-5 by default, the same numbers). Evaluation — the
+    net's training flag off, so `predict`, `test` and validation — uses the
+    running statistics, and the backward pass then treats μ and σ² as
+    constants. γ starts at 1 and β at 0; both are vectors, so AdamW does
+    not decay them (decision 94). A training batch with a single value per
+    feature (a batch of one `[F]` sample, which a data set's last batch can
+    be, or `step` on one sample) has no variance: that batch is normalised
+    with the running statistics, which it does not update, instead of
+    failing the run.
+
+183. **The running statistics are configuration, not parameters and not
+    carried state.** As parameters the optimizer would update them, AdamW
+    would see them, gradcheck would perturb them and the trace would list
+    gradients that do not exist; as carried state (`state`) the engine
+    would reset them at every epoch start. So they live in the layer's
+    config bytes (`f32 momentum, f32 ε, u32 F, F × mean, F × variance`), are
+    written with every save and read back before the layer is set up (the
+    shape is checked against F then), and `nmz_net_reinit` puts them back
+    to 0 and 1. A training-mode gradient check runs dozens of forward
+    passes; it now saves and restores the running statistics of every
+    batchnorm (inside `res` too), so a check changes nothing. One
+    consequence is not handled, because the training loop stays as it is:
+    early stopping (`--patience`) restores the parameters of the best epoch
+    but keeps the running statistics of the last one.
+
+184. **`res(...)` is a composite layer, built like the Transformer
+    block.** `y = x + f(x)` with f its parts in order; it owns them, calls
+    them through their ops tables with its own buffers (`buf[i]` the output
+    of part i, `dbuf[i]` the gradient at its input) and adds the shortcut
+    in the backward pass (`∂L/∂x = ∂L/∂y + ∂L/∂x through f`). f must give
+    back x's shape — a projection shortcut would be a second branch, and a
+    clear error ("f turns the input 16 into 8") says what to change
+    instead. Its parameters are its parts', named `f<i>.<name>` (nested:
+    `f2.f0.W`), so the optimizer, the saver, gradcheck and `show params`
+    see them with no change. A part's trace events reach the callback with
+    `detail` = `f<i>`, or `f<i>.<its own detail>` when it had one: the
+    block overwrites the detail of its parts, which have none, but an
+    activation inside `res` must still say it is a relu (`f1.relu`); the
+    layer adds its own event with x, f(x) and y. At most one part may carry
+    state (an LSTM inside `res` keeps its carried state and is reset like
+    any other; two would need two state tensors in one), and an embedding
+    or a tied output cannot be a part (f(x) is added to x). Gradcheck's
+    kink detector (decision 45) looks inside it: relu sides and max-pool
+    winners of its parts count, as inside a block's feed-forward layer.
+
+185. **A composite layer stores its parts inside its config, the way the
+    file stores layers.** `residual`'s config is `u32 n`, then per part
+    the layer record without parameters — string type, u32 config length,
+    config — written and read by `nmz__save_layer_config` /
+    `nmz__load_layer_config` in `io.c`, so a part can be any registered
+    layer, `res` itself included. The parameters stay where every
+    parameter is, in the layer's own list (prefixed names, checked by name
+    and shape on load). The file format's structure and version are
+    unchanged; a reader from before stops at "unknown layer type
+    'residual'". Nesting is limited to 8 levels and 64 parts on load, so a
+    corrupt file cannot exhaust the stack.
+
+186. **`last` and `tmean` are layers of their own.** A forecaster turns
+    `[T, H]` into one vector for a dense head; doing it as an option of
+    every recurrent layer would have touched rnn, lstm, gru and the block,
+    while a layer works after any of them (and after `proj`, `bn` or
+    `res`). `last_step` keeps x_{T−1} (the step that has seen the whole
+    sequence; its gradient goes to that step only), `time_mean` the mean
+    (every step gets ∂L/∂y / T). Both compute from the batch's actual T.
+    The grammar rejects them in text models, which predict at every step.
+
+187. **Numbers in sequence: `STEPSxFEATURES` is `[T, F]` when the net has a
+    sequence layer.** `new 500x4 …` used to mean a 1×500×4 image, and still
+    does when the net has a conv or pool layer or no sequence layer (rnn,
+    lstm, gru, proj, pos, block, attn, ffn, ln, last, tmean, inside `res`
+    too): then it is 500 steps of 4 floats. Nothing new was needed in the
+    recurrent layers — they always read `[B, T, D]`, and their `W_x` is the
+    learned input projection an embedding is for text. A Transformer gets
+    `proj:D`, a dense layer on the last dimension (dense always worked on
+    the last dimension, §3's time-distributed head: the spec only skips the
+    flatten),
+    so `new 64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear` is a
+    complete model; the grammar checks that the context window holds the
+    steps. T is fixed, so these nets are not sequence nets in the sense of
+    §3: `predict` takes one flat sample, a CSV row holds the T·F numbers
+    step by step, `--normalize` works per feature across the steps (the
+    existing grouping by the last dimension), and nothing of text models —
+    any-length input, embeddings, generation, the KV cache — changed.
+
+188. **Defaults for numeric sequences, and for the parts of `res`.** A
+    numeric-sequence net defaults to Adam at 0.001 (recurrent and attention
+    weights do poorly with plain SGD at quick mode's rates), at most 50
+    epochs, gradient clipping at 5 with a recurrent layer and 1 otherwise
+    (the values of text models, decisions 64 and 104), relu hidden layers in
+    the dense head, and a linear output when it has one unit (a forecast is
+    any real number; quick mode's sigmoid suits 0/1 targets, so the reason
+    says to write `:sigmoid` for those). Several outputs keep softmax and
+    cross-entropy. Inside `res(...)` a dense or conv part defaults to relu
+    and the last part to linear: f(x) is a correction added to x and must
+    be able to be negative. Every part gets its own explanation line, and
+    the inits used inside `res` are reported after the build like the
+    others.
+
+189. **The new layers are host code.** There is no CUDA compiler on the
+    machine they were written on, and a device kernel that has never run is
+    not a feature, so none of the five has `NMZ_LAYER_BACKEND`: on a device
+    the engine brings their input, output, parameters and gradients to the
+    host before each call and marks what they wrote (§2.3, the path every
+    layer without the flag takes), and their own caches never have device
+    copies. They therefore run on every backend with the CPU's numbers. The
+    price is two transfers per layer per pass; for `res` its parts run on
+    the CPU as well (they get the CPU in their context), even a dense or
+    conv part that could have run on the GPU. Still to be done on a CUDA
+    machine: the GPU test suite with these layers in nets (the CPU and the
+    GPU agree to the usual tolerance, gradient checks pass on the device),
+    training a CNN with `bn` and `res` and a forecaster on the GPU, and
+    measuring whether device kernels are worth it — batchnorm and pooling
+    are memory-bound and small next to the convolutions, `res` is the one
+    whose parts lose the most.
+
+---
+
 ### Losses for forecasting (2026-11-29)
 
 A user forecasting time series needed a mean and an uncertainty per
@@ -2270,8 +2488,6 @@ and softmax cross-entropy, one loss for every output.
     1000 epochs, no loss target, each choice explained, each head on its
     own line with its outputs, weight and what it computes, and the number
     of target columns the data needs.
-
----
 
 ## 11. Device backends (release 2.1)
 

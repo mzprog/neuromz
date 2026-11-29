@@ -22,6 +22,16 @@
  *            attn[:heads=H][:head_dim=K]  ffn[:F][:gelu|gelu_tanh|relu]  ln
  *                                               the block's parts on their own
  *            vocab:tied                         output = embedding matrix, transposed
+ *   time series and convolutions (decisions 181-189, parse_layer_ext):
+ *            input STEPSxFEATURES (e.g. 500x4) = a numeric sequence [T, F]
+ *            when the net has a sequence layer (rnn, lstm, gru, proj, pos,
+ *            block, attn, ffn, ln, last, tmean) and no conv/pool layer
+ *            pool:KxL | maxpool:KxL | avgpool:K[xL] | pool:K[xL]:avg|max,
+ *            [:stride=S|SxT]          (pool:K[:stride=S] is maxpool2d, as before)
+ *            bn | batchnorm[:momentum=M][:eps=E]
+ *            res(SPEC,SPEC,...)       y = x + f(x), f = the specs in order
+ *            proj:D[:ACT][:INIT]      a dense layer on the last dimension
+ *            last | tmean             [T, H] -> [H]: the last step, the mean
  * A flatten is inserted automatically before a dense layer that follows
  * conv/pool layers. The last layer must be dense (the output).
  *
@@ -143,7 +153,8 @@ static void say(const nmz_model_env *env, const char *fmt, ...) {
 
 typedef enum {
     LS_DENSE, LS_CONV, LS_POOL, LS_FLATTEN, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
-    LS_POS, LS_BLOCK, LS_ATTN, LS_FFN, LS_LN
+    LS_POS, LS_BLOCK, LS_ATTN, LS_FFN, LS_LN,
+    LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* decisions 181-189 */
 } ls_kind;
 #define IS_RECURRENT(k) ((k) == LS_RNN || (k) == LS_LSTM || (k) == LS_GRU)
 #define IS_TF(k) ((k) >= LS_POS && (k) <= LS_LN)
@@ -162,6 +173,11 @@ typedef struct lspec {
     int heads, head_dim, ff, tied; /* transformer: block/attn/ffn sizes; vocab:tied */
     nmz_posenc posk;
     const char *why; /* preset explanation */
+    /* decisions 181-189: pool2d, batchnorm, res(...) */
+    int pool_avg, sh, sw; /* average pooling; strides (0 = the window) */
+    float momentum, eps;  /* batchnorm (0 = the defaults) */
+    int n_sub;            /* res: the parts of f */
+    struct lspec *sub;
 } lspec;
 
 /* ------------------------------------------------------------- presets */
@@ -418,12 +434,213 @@ out:
     return ok;
 }
 
+/* ------------------------------ layers for time series and convolutions
+ * (decisions 181-189): pool with any window, stride and kind; batchnorm;
+ * res(SPEC,...); proj:D; last; tmean. Their own functions, so the grammar
+ * of the older layers above and below is untouched. */
+
+static int parse_layer(const char *s, lspec *sp);
+
+static void free_spec_parts(lspec *sp) {
+    int i;
+    if (!sp || !sp->sub) return;
+    for (i = 0; i < sp->n_sub; i++) free_spec_parts(&sp->sub[i]);
+    free(sp->sub);
+    sp->sub = NULL;
+    sp->n_sub = 0;
+}
+
+/* 1 parsed, 0 error (message set), -1 not one of these layers */
+static int parse_layer_ext(char **tok, int nt, const char *s, lspec *sp, int *first) {
+    long n;
+    if (!strcmp(tok[0], "pool") || !strcmp(tok[0], "maxpool") || !strcmp(tok[0], "avgpool")) {
+        long a, b;
+        char buf[32], *x;
+        int ok = nt >= 2 && strlen(tok[1]) < sizeof buf;
+        if (ok) {
+            strcpy(buf, tok[1]);
+            x = strchr(buf, 'x');
+            if (x) *x++ = '\0';
+            ok = parse_int(buf, 1, 1000, &a) && (!x || parse_int(x, 1, 1000, &b));
+            if (ok && !x) b = a;
+        }
+        if (!ok)
+            return fail1("pool needs a window size: pool:K (e.g. pool:2) or pool:KxL (e.g. pool:2x1), got '%s'", s), 0;
+        sp->kind = LS_POOL;
+        sp->n = (int)a;
+        sp->kh = (int)a;
+        sp->kw = (int)b;
+        sp->pool_avg = tok[0][0] == 'a';
+        *first = 2;
+        return 1;
+    }
+    if (!strcmp(tok[0], "bn") || !strcmp(tok[0], "batchnorm")) {
+        sp->kind = LS_BN;
+        *first = 1;
+        return 1;
+    }
+    if (!strcmp(tok[0], "last") || !strcmp(tok[0], "tmean")) {
+        sp->kind = tok[0][0] == 'l' ? LS_LAST : LS_TMEAN;
+        *first = 1;
+        return 1;
+    }
+    if (!strcmp(tok[0], "proj")) {
+        if (nt < 2 || !parse_int(tok[1], 1, 1000000, &n))
+            return fail1("proj needs a size: proj:D (a dense layer on every step, e.g. proj:32), got '%s'", s), 0;
+        sp->kind = LS_PROJ;
+        sp->n = (int)n;
+        *first = 2;
+        return 1;
+    }
+    return -1;
+}
+
+/* the modifiers of the layers above: 1 ok, 0 error, -1 not theirs */
+static int parse_modifier_ext(const char *tok, lspec *sp, const char *whole) {
+    char buf[64], *eq;
+    double d;
+    long a, b;
+    if (sp->kind != LS_POOL && sp->kind != LS_BN && sp->kind != LS_PROJ && sp->kind != LS_LAST && sp->kind != LS_TMEAN)
+        return -1;
+    strcpy(buf, tok); /* the caller checked the length */
+    eq = strchr(buf, '=');
+    if (eq) *eq++ = '\0';
+    if (sp->kind == LS_POOL) {
+        if (eq && !strcmp(buf, "stride")) {
+            char *x = strchr(eq, 'x');
+            if (x) *x++ = '\0';
+            if (!parse_int(eq, 1, 1000, &a) || (x && !parse_int(x, 1, 1000, &b)))
+                return fail1("stride must be a positive integer, or SxT for rows x columns, in '%s'", whole), 0;
+            if (!x) b = a;
+            sp->sh = (int)a;
+            sp->sw = (int)b;
+            sp->stride = a == b ? (int)a : 0;
+            return 1;
+        }
+        if (!eq && (!strcmp(buf, "avg") || !strcmp(buf, "max"))) {
+            sp->pool_avg = buf[0] == 'a';
+            return 1;
+        }
+        return fail1("'%s': pool takes stride=S or stride=SxT, and max or avg (e.g. pool:2x2:stride=1x2:avg)", whole), 0;
+    }
+    if (sp->kind == LS_BN) {
+        if (eq && !strcmp(buf, "momentum")) {
+            if (!parse_double(eq, &d) || !(d > 0 && d <= 1))
+                return fail1("batchnorm momentum must be in (0, 1] (0.1 is usual): '%s'", whole), 0;
+            sp->momentum = (float)d;
+            sp->act_set = 1; /* the tag says [yours] */
+            return 1;
+        }
+        if (eq && (!strcmp(buf, "eps") || !strcmp(buf, "epsilon"))) {
+            if (!parse_double(eq, &d) || !(d > 0 && d < 1))
+                return fail1("batchnorm eps must be in (0, 1) (1e-5 is usual): '%s'", whole), 0;
+            sp->eps = (float)d;
+            sp->act_set = 1;
+            return 1;
+        }
+        return fail1("'%s': batchnorm takes momentum=M and eps=E (e.g. bn:momentum=0.1:eps=1e-5)", whole), 0;
+    }
+    if (sp->kind == LS_PROJ) {
+        nmz_act act;
+        nmz_init in;
+        if (nmz_act_parse(buf, &act) == NMZ_OK && act != NMZ_ACT_SOFTMAX) {
+            sp->act = act;
+            sp->act_set = 1;
+            if (eq) {
+                if (act != NMZ_ACT_LEAKY_RELU || !parse_double(eq, &d) || d <= 0 || d >= 1)
+                    return fail1("only leaky_relu takes a parameter, in (0,1): '%s'", whole), 0;
+                sp->alpha = (float)d;
+            }
+            return 1;
+        }
+        if (!eq && nmz_init_parse(buf, &in) == NMZ_OK && in != NMZ_INIT_ORTHOGONAL) {
+            sp->init = in;
+            sp->init_set = in != NMZ_INIT_AUTO;
+            return 1;
+        }
+        return fail1("'%s': proj takes an activation (linear tanh relu ...) and an init (auto xavier he)", whole), 0;
+    }
+    return fail1("'%s': last and tmean take no options", whole), 0;
+}
+
+static void free_parts(lspec *parts, int n) {
+    int i;
+    for (i = 0; i < n; i++) free_spec_parts(&parts[i]);
+    free(parts);
+}
+
+/* res(SPEC,SPEC,...): the parts split at the commas outside parentheses */
+static int parse_res(const char *s, lspec *sp) {
+    size_t len = strlen(s), i, start = 4;
+    int depth = 0, n = 0, cap = 0;
+    lspec *parts = NULL;
+    memset(sp, 0, sizeof *sp);
+    for (i = 3; i < len; i++) { /* "res(" ... ")" with balanced parentheses, nothing after */
+        if (s[i] == '(') depth++;
+        if (s[i] == ')' && (--depth < 0 || (depth == 0 && i != len - 1))) break;
+    }
+    if (i != len || depth != 0 || len < 6)
+        return fail1(len < 6 && depth == 0 ? "res(...) needs its layers between the parentheses, e.g. res(16:relu,16), "
+                                             "got '%s'"
+                                           : "res(...): unbalanced parentheses or text after the closing one in '%s'",
+                     s),
+               0;
+    for (i = 4, depth = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '(') depth++;
+        if (c == ')' && i != len - 1) depth--;
+        if ((c == ',' && depth == 0) || i == len - 1) {
+            char part[512];
+            size_t m = i - start;
+            if (m == 0 || m >= sizeof part) {
+                free_parts(parts, n);
+                return fail1(m ? "res(...): a part is too long in '%s'"
+                               : "res(...): an empty part in '%s' (separate the parts with single commas)",
+                             s),
+                       0;
+            }
+            if (n == 64) {
+                free_parts(parts, n);
+                return fail1("res(...) takes at most 64 parts: '%s'", s), 0;
+            }
+            if (n == cap) {
+                lspec *p2 = realloc(parts, (size_t)(cap = cap ? 2 * cap : 4) * sizeof *p2);
+                if (!p2) {
+                    free_parts(parts, n);
+                    return fail1("out of memory%s", NULL), 0;
+                }
+                parts = p2;
+            }
+            memcpy(part, s + start, m);
+            part[m] = '\0';
+            if (!parse_layer(part, &parts[n])) {
+                char msg[600];
+                nmz_status st = nmz__last_status();
+                snprintf(msg, sizeof msg, "%s", nmz_last_error());
+                free_parts(parts, n);
+                nmz__fail(st, "in %s: %s", s, msg);
+                return 0;
+            }
+            n++;
+            start = i + 1;
+        }
+    }
+    sp->kind = LS_RES;
+    sp->sub = parts;
+    sp->n_sub = n;
+    return 1;
+}
+
 /* act[=alpha] | init | key=value modifiers after the fixed fields */
 static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
     char buf[64], *eq;
     double d;
     long n;
     if (strlen(tok) >= sizeof buf) return fail1("layer spec part too long: '%s'", tok), 0;
+    {
+        int r = parse_modifier_ext(tok, sp, whole);
+        if (r >= 0) return r;
+    }
     strcpy(buf, tok);
     eq = strchr(buf, '=');
     if (eq) *eq++ = '\0';
@@ -612,6 +829,10 @@ static int parse_layer(const char *s, lspec *sp) {
     double d;
     memset(sp, 0, sizeof *sp);
     sp->stride = 0;
+    if (!strncmp(s, "res(", 4)) { /* before the split at ':': the parts have their own */
+        free(copy);
+        return parse_res(s, sp);
+    }
     if (!copy) return fail1("out of memory%s", NULL), 0;
     tok[nt++] = copy;
     for (i = 0; copy[i] && nt < 16; i++)
@@ -620,7 +841,8 @@ static int parse_layer(const char *s, lspec *sp) {
             tok[nt++] = copy + i + 1;
         }
     {
-        int r = parse_text_layer(tok, nt, s, sp, &first);
+        int r = parse_layer_ext(tok, nt, s, sp, &first);
+        if (r < 0) r = parse_text_layer(tok, nt, s, sp, &first);
         if (r == 0) goto out;
         if (r == 1) goto modifiers;
     }
@@ -644,15 +866,7 @@ static int parse_layer(const char *s, lspec *sp) {
         sp->n = (int)n;
         sp->stride = 1;
         first = 3;
-    } else if (!strcmp(tok[0], "pool") || !strcmp(tok[0], "maxpool")) {
-        if (nt < 2 || !parse_int(tok[1], 1, 1000, &n)) {
-            fail1("pool needs a window size: pool:K (e.g. pool:2), got '%s'", s);
-            goto out;
-        }
-        sp->kind = LS_POOL;
-        sp->n = (int)n;
-        first = 2;
-    } else if (!strcmp(tok[0], "flatten")) {
+    } else if (!strcmp(tok[0], "flatten")) { /* (pool, maxpool, avgpool: parse_layer_ext) */
         sp->kind = LS_FLATTEN;
     } else if (!strcmp(tok[0], "dropout")) {
         if (nt < 2 || !parse_double(tok[1], &d) || d < 0 || d >= 1) {
@@ -664,7 +878,8 @@ static int parse_layer(const char *s, lspec *sp) {
         first = 2;
     } else {
         nmz__fail(NMZ_ERR_ARG, "layer spec must be a positive integer size (e.g. 64:relu) or start with dense:, conv:, pool:, "
-                               "flatten, dropout:, embed:, rnn:, lstm:, gru:, pos:, block, attn, ffn, ln or vocab — got '%s'", s);
+                               "flatten, dropout:, embed:, rnn:, lstm:, gru:, pos:, block, attn, ffn, ln or vocab — got '%s'"
+                               " (also: avgpool:, bn, res(...), proj:, last, tmean)", s);
         goto out;
     }
 modifiers:
@@ -843,6 +1058,246 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
             "in the order of the outputs; a gauss head reads one per mean, a ce head one-hot rows");
 }
 
+/* ------------- building and explaining the layers of decisions 181-189 */
+
+#define IS_SEQ_LAYER(k) \
+    (IS_RECURRENT(k) || IS_TF(k) || (k) == LS_PROJ || (k) == LS_LAST || (k) == LS_TMEAN)
+
+/* what a list of specs holds, the parts of res(...) included */
+typedef struct spec_scan {
+    int conv, seq, rnn, tf, attn;
+} spec_scan;
+
+static void scan_specs(const lspec *sp, int n, spec_scan *f) {
+    int i;
+    for (i = 0; i < n; i++) {
+        f->conv |= sp[i].kind == LS_CONV || sp[i].kind == LS_POOL;
+        f->seq |= IS_SEQ_LAYER(sp[i].kind);
+        f->rnn |= IS_RECURRENT(sp[i].kind);
+        f->tf |= IS_TF(sp[i].kind);
+        f->attn |= sp[i].kind == LS_BLOCK || sp[i].kind == LS_ATTN;
+        if (sp[i].kind == LS_RES) scan_specs(sp[i].sub, sp[i].n_sub, f);
+    }
+}
+
+/* STEPSxFEATURES is a numeric sequence [T, F] when the net has a sequence
+ * layer and no conv/pool layer; otherwise HxW stays a 1-channel image
+ * (decision 187). parse_input read it as [1, T, F]. */
+static int numeric_sequence(const char *input, const lspec *specs, int n, int *rank, int *shape) {
+    spec_scan f;
+    const char *x = strchr(input, 'x');
+    memset(&f, 0, sizeof f);
+    scan_specs(specs, n, &f);
+    if (!x || strchr(x + 1, 'x') || *rank != 3 || !f.seq || f.conv) return 0;
+    *rank = 2;
+    shape[0] = shape[1];
+    shape[1] = shape[2];
+    return 1;
+}
+
+/* Checks of the new layers and of the parts of res(...), and the parts'
+ * default activations: a dense or conv part relu, the last part of f
+ * linear (f(x) may need negative values). 0 = fine, 1 = error set. */
+static int check_specs_ext(lspec *sp, int n, int inside, int is_text, int is_seq, int steps) {
+    int i;
+    for (i = 0; i < n; i++) {
+        lspec *p = &sp[i];
+        if (inside && (p->kind == LS_EMBED || (p->kind == LS_DENSE && (p->n == VOCAB_UNITS || p->tied))))
+            return fail1("embed and vocab cannot be parts of res(...): f(x) is added to x, so it keeps x's shape%s",
+                         NULL);
+        if (inside && !is_text && !is_seq && IS_SEQ_LAYER(p->kind))
+            return fail1("a sequence layer inside res(...) needs a sequence input: the `text` input, or numbers as "
+                         "STEPSxFEATURES (e.g. new 64x4 lstm:32 res(lstm:32) last 1)%s",
+                         NULL);
+        if ((p->kind == LS_LAST || p->kind == LS_TMEAN) && !is_seq)
+            return fail1(is_text ? "last and tmean need a numeric sequence input like 64x4: a text model predicts "
+                                   "the next token at every step%s"
+                                 : "last and tmean need a sequence input given as STEPSxFEATURES (e.g. new 64x4 "
+                                   "lstm:32 last 1)%s",
+                         NULL);
+        if (p->kind == LS_PROJ && !is_seq && !is_text)
+            return fail1("proj:D is a dense layer on every step of a sequence: it needs an input given as "
+                         "STEPSxFEATURES (e.g. new 64x4 proj:32 pos:learned:64 block last 1)%s",
+                         NULL);
+        if (p->kind == LS_POS && is_seq && p->n < steps) {
+            nmz__fail(NMZ_ERR_ARG, "pos:...:%d: the context window must hold the %d steps of the input (pos:%s:%d)",
+                      p->n, steps, p->posk == NMZ_POS_LEARNED ? "learned" : "sin", steps);
+            return 1;
+        }
+        if (inside && !p->act_set && (p->kind == LS_DENSE || p->kind == LS_CONV))
+            p->act = i == n - 1 ? NMZ_ACT_LINEAR : NMZ_ACT_RELU;
+        if (p->kind == LS_RES && check_specs_ext(p->sub, p->n_sub, 1, is_text, is_seq, steps)) return 1;
+    }
+    return 0;
+}
+
+static int pool_is_2d(const lspec *sp) {
+    return sp->pool_avg || sp->kh != sp->kw || (sp->sh && sp->sh != sp->sw);
+}
+
+/* pool:K (square max, square stride) is the older maxpool2d layer */
+static nmz_layer *make_pool(const lspec *sp) {
+    if (!pool_is_2d(sp)) return nmz_layer_maxpool2d(sp->n, sp->stride);
+    return nmz_layer_pool2d(sp->pool_avg ? NMZ_POOL_AVG : NMZ_POOL_MAX, sp->kh, sp->kw, sp->sh, sp->sw);
+}
+
+static nmz_layer *make_ext_layer(const lspec *sp, int V);
+
+/* one part of res(...): the layer, and its activation after it (or NULL) */
+static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
+    nmz_layer *l = NULL;
+    *act = NULL;
+    switch (sp->kind) {
+    case LS_DENSE: l = nmz_layer_dense(sp->n, sp->init); break;
+    case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
+    case LS_POOL: l = make_pool(sp); break;
+    case LS_FLATTEN: l = nmz_layer_flatten(); break;
+    case LS_DROPOUT: l = nmz_layer_dropout(sp->rate); break;
+    case LS_RNN: l = nmz_layer_rnn(sp->n, sp->init); break;
+    case LS_LSTM: l = nmz_layer_lstm(sp->n, sp->init, sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS); break;
+    case LS_GRU: l = nmz_layer_gru(sp->n, sp->init); break;
+    case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
+    case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
+    case LS_ATTN: l = nmz_layer_attention(sp->heads, sp->head_dim); break;
+    case LS_FFN: l = nmz_layer_ffn(sp->ff, sp->act); break;
+    case LS_LN: l = nmz_layer_layernorm(); break;
+    case LS_EMBED: fail1("embed cannot be a part of res(...)%s", NULL); return NULL;
+    default: l = make_ext_layer(sp, V); break;
+    }
+    if (l && (sp->kind == LS_DENSE || sp->kind == LS_CONV || sp->kind == LS_PROJ) && sp->act != NMZ_ACT_LINEAR &&
+        !(*act = nmz_layer_activation(sp->act, sp->alpha))) {
+        nmz_layer_free(l);
+        return NULL;
+    }
+    return l;
+}
+
+/* the layers of decisions 181-189 (pool: make_pool) */
+static nmz_layer *make_ext_layer(const lspec *sp, int V) {
+    switch (sp->kind) {
+    case LS_BN: return nmz_layer_batchnorm(sp->momentum, sp->eps);
+    case LS_PROJ: return nmz_layer_dense(sp->n, sp->init);
+    case LS_LAST: return nmz_layer_last_step();
+    case LS_TMEAN: return nmz_layer_time_mean();
+    case LS_POOL: return make_pool(sp);
+    case LS_RES: {
+        nmz_layer *parts[128];
+        int i, k = 0;
+        for (i = 0; i < sp->n_sub; i++) {
+            nmz_layer *act = NULL, *l = make_part(&sp->sub[i], V, &act);
+            if (!l || k + 2 > 128) {
+                nmz_layer_free(l);
+                while (k--) nmz_layer_free(parts[k]);
+                if (l) fail1("res(...) has too many layers%s", NULL);
+                return NULL;
+            }
+            parts[k++] = l;
+            if (act) parts[k++] = act;
+        }
+        return nmz_layer_residual(k, parts);
+    }
+    default: break;
+    }
+    fail1("unknown layer spec%s", NULL);
+    return NULL;
+}
+
+/* the explanation line of a new layer: what, value, why */
+static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, const char *outs, char *what, size_t wn,
+                        char *val, size_t vn, const char **why) {
+    switch (sp->kind) {
+    case LS_POOL:
+        snprintf(what, wn, "%s %s->%s", sp->pool_avg ? "avgpool" : "maxpool", in, outs);
+        if (sp->sh && (sp->sh != sp->kh || sp->sw != sp->kw))
+            snprintf(val, vn, "%dx%d s%dx%d", sp->kh, sp->kw, sp->sh, sp->sw);
+        else
+            snprintf(val, vn, "%dx%d", sp->kh, sp->kw);
+        if (!*why)
+            *why = sp->pool_avg ? "keeps the mean of each window: smooths, and every input gets its share of the "
+                                  "gradient"
+                                : "keeps the largest value of each window; the gradient goes to the winner";
+        break;
+    case LS_BN:
+        snprintf(what, wn, "batchnorm %s", in);
+        snprintf(val, vn, "m %g eps %g", sp->momentum ? (double)sp->momentum : (double)NMZ_BATCHNORM_MOMENTUM,
+                 sp->eps ? (double)sp->eps : (double)NMZ_BATCHNORM_EPS);
+        if (!*why)
+            *why = l->in_rank == 3 ? "each channel -> mean 0, variance 1 over the batch and every position, then a "
+                                     "learned gain and bias; evaluation uses running averages"
+                   : l->in_rank == 2 ? "each feature -> mean 0, variance 1 over the batch and every step, then a "
+                                       "learned gain and bias; evaluation uses running averages"
+                                     : "each feature -> mean 0, variance 1 over the batch, then a learned gain and "
+                                       "bias; evaluation uses running averages";
+        break;
+    case LS_RES:
+        snprintf(what, wn, "res %s->%s", in, outs);
+        snprintf(val, vn, "%d part%s", nmz_layer_residual_count(l), nmz_layer_residual_count(l) == 1 ? "" : "s");
+        if (!*why) *why = "y = x + f(x): the shortcut carries x, and the gradient, past f unchanged";
+        break;
+    case LS_PROJ:
+        snprintf(what, wn, "proj %s->%s", in, outs);
+        snprintf(val, vn, "%s", nmz_act_name(sp->act));
+        if (!*why) *why = "a dense layer applied to every step on its own: each step's numbers -> a vector of D";
+        break;
+    case LS_LAST:
+        snprintf(what, wn, "last %s->%s", in, outs);
+        val[0] = '\0';
+        if (!*why) *why = "keeps the last step's vector: after a recurrent layer it has seen the whole sequence";
+        break;
+    case LS_TMEAN:
+        snprintf(what, wn, "tmean %s->%s", in, outs);
+        val[0] = '\0';
+        if (!*why) *why = "the mean of the steps' vectors: every step counts the same";
+        break;
+    default:
+        snprintf(what, wn, "%s", nmz_layer_type(l));
+        val[0] = '\0';
+        break;
+    }
+}
+
+/* one line per part of a res(...) (recursively), after its own line */
+static void explain_res_parts(const nmz_model_env *env, const nmz_layer *l, int depth) {
+    int i;
+    for (i = 0; i < nmz_layer_residual_count(l); i++) {
+        const nmz_layer *p = nmz_layer_residual_part(l, i);
+        char what[64], d[160];
+        snprintf(what, sizeof what, "%*sf%d", 2 * depth, "", i);
+        nmz_layer_describe(p, d, sizeof d);
+        explain(env, what, nmz_layer_type(p), "[part]", d);
+        if (nmz_layer_residual_count(p)) explain_res_parts(env, p, depth + 1);
+    }
+}
+
+/* the inits used inside res(...), after the net is built */
+static void explain_res_inits(const nmz_model_env *env, const nmz_layer *l, const char *prefix,
+                              const char *(*reason)(int)) {
+    int i;
+    for (i = 0; i < nmz_layer_residual_count(l); i++) {
+        const nmz_layer *p = nmz_layer_residual_part(l, i);
+        char what[96];
+        int init = nmz_layer_init_used(p);
+        snprintf(what, sizeof what, "%s.f%d", prefix, i);
+        if (nmz_layer_residual_count(p)) explain_res_inits(env, p, what, reason);
+        if (init < 0) continue;
+        {
+            char w2[128];
+            snprintf(w2, sizeof w2, "%s (%s)", what, nmz_layer_type(p));
+            explain(env, w2, nmz_init_name((nmz_init)init), "[auto]", reason(init));
+        }
+    }
+}
+
+/* the training settings of a numeric-sequence net that the text block
+ * explains for text models */
+static void explain_seq_settings(const nmz_model_env *env, const nmz_train_opts *o, unsigned mask) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%g", (double)o->clip_norm);
+    explain(env, "clip norm", buf, (mask & NMZ_SET_CLIP) ? "[yours]" : "[default]",
+            o->clip_norm > 0 ? "if the gradient's global L2 norm exceeds this, scale it down (exploding gradients)"
+                             : "no gradient clipping");
+}
+
 /* ------------------------------------------------------------------ new */
 
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **result) {
@@ -863,6 +1318,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     const nmz_layer *prev;
     int is_text = 0, items = -1, items_set = 0, has_rnn = 0, V = 0, items_used = 0, has_tf = 0, ctx_len = 0, n_blocks = 0;
     int has_attn = 0, tied = 0;
+    int is_seq = 0, seq_linear = 0; /* a numeric sequence STEPSxFEATURES; its linear output (decisions 187-188) */
     const char *data = NULL;
     nmz_vocab *vocab = NULL;
     nmz_bpe *bpe = NULL;
@@ -1044,12 +1500,14 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         fail1("--strip-diacritics/--unify-alef apply to text models only%s", NULL);
         goto out;
     }
+    if (!is_text) is_seq = numeric_sequence(input_text, specs, n_specs, &rank, shape);
     for (i = 0; i < n_specs; i++) {
         if (IS_TF(specs[i].kind) || (specs[i].kind == LS_DENSE && specs[i].tied)) {
-            if (!is_text) {
+            if (!is_text && (!is_seq || specs[i].tied)) {
                 fail1("Transformer layers (pos, block, attn, ffn, ln, vocab:tied) need the `text` input (e.g. new text "
                          "embed:64 pos:learned:128 block block ln vocab:tied --data FILE)%s",
-                         NULL);
+                         specs[i].tied ? "" : "; numbers given as STEPSxFEATURES are a sequence too (e.g. new 64x4 "
+                                              "proj:32 pos:learned:64 block last 1)");
                 goto out;
             }
             has_tf = 1;
@@ -1059,10 +1517,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             if (specs[i].kind == LS_POS && (ctx_len == 0 || specs[i].n < ctx_len)) ctx_len = specs[i].n;
         }
         if (specs[i].kind == LS_EMBED || IS_RECURRENT(specs[i].kind)) {
-            if (!is_text) {
+            if (!is_text && (!is_seq || specs[i].kind == LS_EMBED)) {
                 fail1("embed/rnn/lstm/gru layers need the `text` input (e.g. new text embed:32 lstm:64 vocab --data "
                          "FILE)%s",
-                         NULL);
+                         specs[i].kind == LS_EMBED ? "" : "; numbers given as STEPSxFEATURES are a sequence too (e.g. "
+                                                          "new 64x4 lstm:32 last 1)");
                 goto out;
             }
             has_rnn |= IS_RECURRENT(specs[i].kind);
@@ -1079,6 +1538,18 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (is_text && specs[0].kind != LS_EMBED) {
         fail1("a text model starts with an embedding layer (e.g. embed:32): characters arrive as ids%s", NULL);
         goto out;
+    }
+    if (check_specs_ext(specs, n_specs, 0, is_text, is_seq, is_seq ? shape[0] : 0)) goto out;
+    { /* what the parts of res(...) hold counts like the layers outside it */
+        spec_scan f;
+        memset(&f, 0, sizeof f);
+        scan_specs(specs, n_specs, &f);
+        has_rnn |= f.rnn && (is_text || is_seq);
+        if (f.conv) has_conv = 1;
+        if (is_text) {
+            has_tf |= f.tf;
+            has_attn |= f.attn;
+        }
     }
     for (i = 0; i < n_specs; i++) {
         if (specs[i].kind == LS_CONV || specs[i].kind == LS_POOL) has_conv = 1;
@@ -1105,9 +1576,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     for (i = 0; i < n_specs; i++) {
         if (specs[i].act_set) continue;
+        if (i == last_dense && is_seq && q.output_act == NMZ_ACT_SIGMOID) seq_linear = 1; /* a forecast */
         if (specs[i].kind == LS_CONV) specs[i].act = NMZ_ACT_RELU;
         if (specs[i].kind == LS_DENSE)
-            specs[i].act = i == last_dense ? q.output_act : (has_conv || has_rnn ? NMZ_ACT_RELU : q.hidden_act);
+            specs[i].act = i == last_dense ? (seq_linear ? NMZ_ACT_LINEAR : q.output_act)
+                                           : (has_conv || has_rnn || is_seq ? NMZ_ACT_RELU : q.hidden_act);
     }
     if (!loss_set) loss = specs[last_dense].act == NMZ_ACT_SOFTMAX ? NMZ_LOSS_CROSS_ENTROPY : NMZ_LOSS_MSE;
     if (NMZ__HOST_LOSS(loss) && forecast_loss_layers(is_text, &specs[last_dense], loss_spec)) goto out;
@@ -1132,6 +1605,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.learning_rate = 0.003f;
         o.max_epochs = 30;
         o.target_loss = 0;
+    } else if (is_seq) { /* numeric sequences (decision 188) */
+        o.optimizer = NMZ_OPT_ADAM;
+        o.learning_rate = 0.001f;
+        o.max_epochs = 50;
+        o.clip_norm = has_rnn ? 5.0f : 1.0f;
     }
     if (is_text) { /* recurrent defaults: clipping, validation, early stopping */
         o.seq_len = pre && pre->seq_len ? pre->seq_len : items_used ? 16 : 64;
@@ -1223,6 +1701,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         say(env, "Input text   %s as ids 0..%d\n", bpe ? "byte-level BPE tokens" : "characters (Unicode code points)", V - 1);
     else if (rank == 3)
         say(env, "Input %s   %d channel(s) of %dx%d per sample\n", input_text, shape[0], shape[1], shape[2]);
+    else if (is_seq)
+        say(env, "Input %s   %d steps of %d number%s per sample (a numeric sequence, not token ids)\n", input_text,
+            shape[0], shape[1], shape[1] == 1 ? "" : "s");
     else
         say(env, "Input %s   %d value(s) per sample\n", input_text, shape[0]);
     for (i = 0; i < n_specs; i++) {
@@ -1235,7 +1716,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
             shape_str(buf, sizeof buf, prev, 0);
             snprintf(what, sizeof what, "flatten %s->%d", buf, prev->out_shape[0]);
-            explain(env, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
+            explain(env, what, "", "[auto]",
+                    is_seq ? "a dense layer after [steps, features] gets all steps in one row (last or tmean give one "
+                             "vector per sequence)"
+                           : "dense layers need a flat vector: the maps are laid out in one row");
         }
         switch (sp->kind) {
         case LS_DENSE:
@@ -1249,13 +1733,19 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         case LS_FFN: l = nmz_layer_ffn(sp->ff, sp->act); break;
         case LS_LN: l = nmz_layer_layernorm(); break;
         case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
-        case LS_POOL: l = nmz_layer_maxpool2d(sp->n, sp->stride); break;
+        case LS_POOL: l = make_pool(sp); break;
         case LS_FLATTEN: l = nmz_layer_flatten(); break;
         case LS_DROPOUT: l = nmz_layer_dropout(sp->rate); break;
         case LS_EMBED: l = nmz_layer_embedding(V, sp->n, sp->init); break;
         case LS_RNN: l = nmz_layer_rnn(sp->n, sp->init); break;
         case LS_LSTM: l = nmz_layer_lstm(sp->n, sp->init, sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS); break;
         case LS_GRU: l = nmz_layer_gru(sp->n, sp->init); break;
+        default: /* decisions 181-189 */
+            if (!(l = make_ext_layer(sp, V))) {
+                lib_fail("new"); /* the factory's own message (res: which part, and why) */
+                goto out;
+            }
+            break;
         }
         if (nmz_net_add(net, l) != NMZ_OK) goto libfail;
         l = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
@@ -1282,8 +1772,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (!why && is_out && !sp->act_set && NMZ__HOST_LOSS(loss))
                     why = "linear: the loss reads the raw outputs (its sigmoid, softmax and variances are inside it)";
                 if (!why) why = sp->act_set ? act_reason(sp->act)
-                                            : (is_out ? q.why_output_act
-                                                      : (has_conv ? "relu, like the conv layers (He init)" : q.why_hidden_act));
+                                            : (is_out ? (seq_linear ? "linear: a forecast can be any real number "
+                                                                      "(give :sigmoid for 0/1 targets)"
+                                                                    : q.why_output_act)
+                                                      : (has_conv  ? "relu, like the conv layers (He init)"
+                                                         : is_seq    ? "relu: the usual hidden layer of a dense head"
+                                                                     : q.why_hidden_act));
                 break;
             case LS_CONV:
                 snprintf(what, sizeof what, "conv %s->%s", in, outs);
@@ -1292,6 +1786,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                             : "relu after a convolution is the standard choice; pairs with He init";
                 break;
             case LS_POOL:
+                if (pool_is_2d(sp)) {
+                    explain_ext(sp, l, in, outs, what, sizeof what, val, sizeof val, &why);
+                    break;
+                }
                 snprintf(what, sizeof what, "maxpool %s->%s", in, outs);
                 snprintf(val, sizeof val, "%dx%d", sp->n, sp->n);
                 if (!why) why = "keeps the largest value of each window; halves the map for a 2x2 window";
@@ -1368,8 +1866,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 val[0] = '\0';
                 if (!why) why = "each position's vector -> mean 0, variance 1, then a learned gain and bias";
                 break;
+            default: explain_ext(sp, l, in, outs, what, sizeof what, val, sizeof val, &why); break;
             }
             explain(env, what, val, tag_of(sp->act_set, sp->why != NULL), why);
+            if (sp->kind == LS_RES) explain_res_parts(env, l, 1);
             if (sp->kind == LS_BLOCK) {
                 char fwhy[200];
                 size_t pc = 0;
@@ -1411,6 +1911,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             snprintf(what, sizeof what, "  init layer %d (%s)", li, nmz_layer_type(l));
             explain(env, what, nmz_init_name((nmz_init)init), "[auto]", init_reason(init));
         }
+        for (li = 0; li < nmz_net_layer_count(net); li++) /* the parts of res(...) */
+            if (nmz_layer_residual_count(nmz_net_layer(net, li))) {
+                snprintf(what, sizeof what, "  init %d", li);
+                explain_res_inits(env, nmz_net_layer(net, li), what, init_reason);
+            }
     }
     if (has_tf)
         explain(env, "  init (transformer)", "glorot", "[auto]",
@@ -1422,7 +1927,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set, 0),
                 loss_set ? (loss == NMZ_LOSS_MSE ? "L = 1/2 sum (y-t)^2, averaged over the batch"
                                                  : "L = -sum t*log(p), fused with softmax: delta = p - t")
-                         : loss == q.loss ? q.why_loss
+                         : loss == q.loss && !seq_linear ? q.why_loss
                          : (loss == NMZ_LOSS_CROSS_ENTROPY ? "softmax output: cross-entropy, gradient p - t"
                                                            : "the output is not softmax, so squared error"));
     explain(env, "normalize", nmz_norm_name(norm), tag_of(norm_set, pre != NULL),
@@ -1437,13 +1942,14 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             : o.optimizer == NMZ_OPT_ADAM
                 ? (has_conv ? "Adam: per-weight step sizes, robust for conv nets"
                    : is_text ? "Adam: per-weight step sizes; robust for embedding + recurrent weights"
+                   : is_seq  ? "Adam: per-weight step sizes; robust for recurrent and attention weights on sequences"
                              : "Adam: per-weight step sizes from running gradient averages")
                 : "gradient descent with momentum: the textbook method");
     snprintf(buf, sizeof buf, "%g", (double)o.learning_rate);
     explain(env, "learning rate", buf, tag_of(mask & NMZ_SET_LR, pre != NULL),
             (mask & NMZ_SET_LR) ? "your step size: each update moves the weights by the rate times the gradient"
             : pre ? pre->why_lr
-            : has_tf ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
+            : has_tf && !is_seq ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
             : o.optimizer == NMZ_OPT_ADAM
                 ? (is_text && o.learning_rate > 0.0015f ? "a bit above Adam's usual 0.001: fine for a small RNN with clipping"
                                                        : "0.001 is Adam's standard step size")
@@ -1489,6 +1995,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             : has_conv ? "at most 10 passes; use --limit while experimenting"
             : is_text  ? (has_tf ? "at most 20 passes; early stopping usually ends sooner"
                                  : "at most 30 passes; early stopping usually ends sooner")
+            : is_seq   ? "at most 50 passes over the sequences (or until the target loss)"
                        : qt.why_epochs);
     snprintf(buf, sizeof buf, "%g", o.target_loss);
     if (o.target_loss <= 0)
@@ -1503,6 +2010,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                                   : qt.why_target_loss);
     explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE, 0),
             "visit samples in a new random order every epoch");
+    if (is_seq) explain_seq_settings(env, &o, mask);
     if (is_text) {
         if (bpe) {
             snprintf(buf, sizeof buf, "BPE, %d tokens", V);
@@ -1561,7 +2069,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     explain(env, "seed", buf, tag_of(seed_set, 0), "same seed => same initial weights and same shuffling, every run");
     if (env && env->after_settings) env->after_settings(env->user); /* e.g. the program's device line */
     if (has_tf && !ctx_len)
-        say(env, "note: no position encoding (pos:learned:N or pos:sin:N): attention cannot tell where a character is\n");
+        say(env, "note: no position encoding (pos:learned:N or pos:sin:N): attention cannot tell where a %s is\n",
+            is_seq ? "step" : "character");
     if (has_tf) {
         int li, heads = 0, hd = 0;
         for (li = 0; li < nmz_net_layer_count(net); li++) {
@@ -1572,7 +2081,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 break;
         }
         say(env, "Transformer: context %d %s, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len,
-            bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
+            is_seq ? "steps" : bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
             tied ? " (the output shares the embedding)" : "");
     }
     say(env, "Created a network with %zu parameters.\n", nmz_net_param_count(net));
@@ -1586,6 +2095,7 @@ out:
     nmz_net_free(net);
     nmz_vocab_free(vocab);
     nmz_bpe_free(bpe);
+    for (i = 0; specs && i < n_specs; i++) free_spec_parts(&specs[i]); /* res(...) parts */
     free(specs);
     free(dense_sizes);
     if (rc == 0) return NMZ_OK;

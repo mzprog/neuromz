@@ -34,6 +34,9 @@ static size_t signature(const nmz_net *net, float *out) {
             for (e = 0; e < am->size; e++, n++)
                 if (out) out[n] = a[e];
         }
+        else if (l->ops == &nmz__pool2d_ops || l->ops == &nmz__residual_ops) {
+            n += nmz__layer_kinks(l, &net->acts[i], out ? out + n : NULL);
+        }
         else {
             n += nmz__kink_signature(l, out ? out + n : NULL);
         }
@@ -121,6 +124,8 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     nmz_rng rng0;
     sigbuf sb = {NULL, NULL, 0, 0, NULL};
     nmz_tensor *states = NULL;
+    nmz_tensor *stats[64], saved_stats[64]; /* batchnorm running statistics (decision 183) */
+    int n_stats = 0;
     int li;
     int k;
     if (!net || !x || !t || !result) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
@@ -146,6 +151,12 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
             goto out;
     }
     sb.states = states;
+    memset(saved_stats, 0, sizeof saved_stats);
+    for (li = 0; li < net->n_layers; li++)
+        n_stats += nmz__running_stats(net->layers[li], stats + (n_stats < 64 ? n_stats : 64), n_stats < 64 ? 64 - n_stats : 0);
+    if (n_stats > 64) n_stats = 64;
+    for (k = 0; k < n_stats; k++)
+        if ((s = nmz_tensor_copy(&saved_stats[k], stats[k])) != NMZ_OK) goto out;
     net->rng = rng0;
     if ((s = restore_states(net, states)) != NMZ_OK) goto out;
     if ((s = nmz__net_forward(net, x, training, NULL)) != NMZ_OK) goto out;
@@ -226,6 +237,11 @@ out:
     net->step = saved_step;
     net->rng = rng0; /* the check consumes no randomness */
     net->have_forward = net->have_grads = 0;
+    for (k = 0; k < n_stats; k++) { /* the check changes no running statistics */
+        if (saved_stats[k].size == stats[k]->size && saved_stats[k].data)
+            memcpy(nmz__hw(stats[k]), saved_stats[k].data, saved_stats[k].size * sizeof(float));
+        nmz_tensor_free(&saved_stats[k]);
+    }
     nmz_tensor_free(&xp);
     nmz_tensor_free(&grads);
     free(sb.base);

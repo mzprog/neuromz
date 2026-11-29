@@ -1,0 +1,839 @@
+/* test_ts_layers.c — layers for time series and convolutions (decisions
+ * 181-189): pool2d (non-square, strides, average), batchnorm (training and
+ * evaluation, per feature / channel / step), res(...) (a composite layer),
+ * last_step and time_mean, and the recurrent and Transformer layers on
+ * numeric sequences. Hand-computed values, gradient checks, trace events,
+ * save/load, errors. */
+#include "test.h"
+#include "neuromz_layer.h"
+#include "internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
+    size_t i;
+    for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
+}
+
+/* distinct values (spacing 0.05, shuffled): no max-pool near-ties */
+static void fill_distinct(nmz_tensor *t, nmz_rng *r) {
+    size_t i;
+    for (i = 0; i < t->size; i++) t->data[i] = (float)(0.05 * (double)i - 0.025 * (double)t->size);
+    for (i = t->size - 1; i > 0; i--) {
+        size_t j = nmz_rng_below(r, (uint32_t)i + 1);
+        float tmp = t->data[i];
+        t->data[i] = t->data[j];
+        t->data[j] = tmp;
+    }
+}
+
+static nmz_net *mknet(int rank, int a, int b, int c, uint64_t seed) {
+    nmz_net *net = NULL;
+    int shape[3];
+    shape[0] = a;
+    shape[1] = b;
+    shape[2] = c;
+    CHECK_OK(nmz_net_create(&net, rank, shape, seed));
+    return net;
+}
+
+static void input_for(const nmz_net *net0, int batch, nmz_tensor *x) {
+    nmz_net *net = (nmz_net *)net0;
+    nmz_layer *l0 = nmz_net_layer(net, 0);
+    int shape[NMZ_MAX_RANK], i;
+    shape[0] = batch;
+    for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
+    CHECK_OK(nmz_tensor_init(x, l0->in_rank + 1, shape));
+}
+
+/* Gradcheck a net on a random batch (biases and betas made non-zero). */
+static void check(const char *label, nmz_net *net, int batch, int distinct_input, int training, uint64_t seed) {
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result res;
+    const nmz_tensor *y;
+    nmz_rng r;
+    int i, j;
+    memset(&res, 0, sizeof res);
+    nmz_rng_seed(&r, seed, 9);
+    CHECK_OK(nmz_net_build(net));
+    for (i = 0; i < nmz_net_layer_count(net); i++) {
+        nmz_layer *l = nmz_net_layer(net, i);
+        for (j = 0; j < nmz_layer_param_count(l); j++) {
+            const char *nm = nmz_layer_param_name(l, j);
+            size_t len = strlen(nm);
+            if ((len >= 1 && nm[len - 1] == 'b' && (len == 1 || nm[len - 2] == '.')) || strstr(nm, "beta"))
+                fill(nmz_layer_param_value(l, j), &r, -0.3, 0.3);
+            if (strstr(nm, "gamma")) fill(nmz_layer_param_value(l, j), &r, 0.5, 1.5);
+        }
+    }
+    input_for(net, batch, &x);
+    if (distinct_input)
+        fill_distinct(&x, &r);
+    else
+        fill(&x, &r, -1.0, 1.0);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK_OK(nmz_tensor_init(&t, y->rank, y->shape));
+    fill(&t, &r, 0.0, 1.0);
+    CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, 1e-3, 0, 0, training, &res));
+    CHECK_MSG(res.failures == 0 && res.checked > 0,
+              "%s: %zu/%zu mismatches; worst layer %d %s[%zu]: analytic %.6g numeric %.6g", label, res.failures,
+              res.checked, res.worst_layer, res.worst_param, res.worst_index, res.worst_analytic, res.worst_numeric);
+    test_note("%-46s %5zu grads, max |err| %.2e", label, res.checked, res.max_abs_err);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
+static void head(nmz_net *net, int outputs) { /* flatten → dense (linear) */
+    CHECK_OK(nmz_net_add(net, nmz_layer_flatten()));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(outputs, NMZ_INIT_XAVIER)));
+}
+
+/* save to a file, load it back: the same outputs, and the same bytes again */
+static void roundtrip(nmz_net *net, int batch, const char *file) {
+    nmz_net *back = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    float *y1;
+    size_t i;
+    nmz_rng r;
+    FILE *f1, *f2;
+    char again[256];
+    nmz_rng_seed(&r, 5, 5);
+    input_for(net, batch, &x);
+    fill(&x, &r, -1, 1);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    y1 = malloc(y->size * sizeof *y1);
+    memcpy(y1, y->data, y->size * sizeof *y1);
+    CHECK_OK(nmz_net_save(net, test_path(file)));
+    CHECK_OK(nmz_net_load(&back, test_path(file)));
+    if (back) {
+        CHECK_OK(nmz_net_forward(back, &x, &y));
+        for (i = 0; i < y->size; i++) CHECK(y->data[i] == y1[i]);
+        snprintf(again, sizeof again, "%s", test_path("again.nmz"));
+        CHECK_OK(nmz_net_save(back, again));
+        f1 = fopen(test_path(file), "rb");
+        f2 = fopen(again, "rb");
+        CHECK(f1 && f2);
+        if (f1 && f2) {
+            int a, b;
+            do {
+                a = fgetc(f1);
+                b = fgetc(f2);
+            } while (a == b && a != EOF);
+            CHECK_MSG(a == b, "%s: the saved file changes after a load", file);
+        }
+        if (f1) fclose(f1);
+        if (f2) fclose(f2);
+    }
+    nmz_net_free(back);
+    nmz_tensor_free(&x);
+    free(y1);
+}
+
+/* ================================================================ pool2d */
+
+static void test_pool2d_by_hand(void) {
+    static const float v[16] = {1, 9, 2, 3, 4, 0, 8, 7, 5, 5, 6, 1, 2, 3, 0, 6};
+    nmz_net *net = mknet(3, 1, 4, 4, 1);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    const float *dx;
+    int xs[4] = {1, 1, 4, 4}, ts[4] = {1, 1, 2, 2};
+    char d[128];
+    /* average 2x2, stride 2 */
+    CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 2, 0, 0)));
+    CHECK_OK(nmz_tensor_init(&x, 4, xs));
+    memcpy(x.data, v, sizeof v);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->data[0] == 3.5f && y->data[1] == 5.0f && y->data[2] == 3.75f && y->data[3] == 3.25f);
+    CHECK_OK(nmz_tensor_init(&t, 4, ts));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    dx = nmz_net_input_grad(net)->data;
+    /* rows = 2: δ = y/2, shared by the 4 inputs of each window */
+    CHECK_NEAR(dx[0], 3.5 / 2 / 4, 1e-7);
+    CHECK_NEAR(dx[5], 3.5 / 2 / 4, 1e-7);
+    CHECK_NEAR(dx[15], 3.25 / 2 / 4, 1e-7);
+    nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+    CHECK(!strcmp(d, "pool2d avg 1x4x4->1x2x2 (2x2, stride 2x2)"));
+    nmz_net_free(net);
+    nmz_tensor_free(&t);
+
+    /* max 1x3 window, stride 2x1: [4,4] -> [2,2] */
+    net = mknet(3, 1, 4, 4, 1);
+    CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_MAX, 1, 3, 2, 1)));
+    CHECK(nmz_net_layer(net, 0)->out_shape[1] == 2 && nmz_net_layer(net, 0)->out_shape[2] == 2);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    /* rows 0 and 2: max(1,9,2)=9, max(9,2,3)=9, max(5,5,6)=6, max(5,6,1)=6 */
+    CHECK(y->data[0] == 9 && y->data[1] == 9 && y->data[2] == 6 && y->data[3] == 6);
+    CHECK_OK(nmz_tensor_init(&t, 4, ts));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    dx = nmz_net_input_grad(net)->data;
+    CHECK(dx[1] == 9.0f && dx[10] == 6.0f && dx[0] == 0.0f && dx[2] == 0.0f); /* two windows share the winner */
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
+static void test_gradcheck_pool2d(void) {
+    struct {
+        const char *label;
+        nmz_pool kind;
+        int c, h, w, kh, kw, sh, sw;
+    } cases[] = {
+        {"pool2d max 2x3 s2x3 on 2x4x6", NMZ_POOL_MAX, 2, 4, 6, 2, 3, 0, 0},
+        {"pool2d max 3x2 s1x2 (overlapping rows)", NMZ_POOL_MAX, 1, 5, 4, 3, 2, 1, 2},
+        {"pool2d max 2x2 s1 (overlapping)", NMZ_POOL_MAX, 1, 4, 4, 2, 2, 1, 1},
+        {"pool2d avg 2x2 s2 on 2x4x4", NMZ_POOL_AVG, 2, 4, 4, 2, 2, 0, 0},
+        {"pool2d avg 3x3 s2 (overlapping)", NMZ_POOL_AVG, 1, 5, 5, 3, 3, 2, 2},
+        {"pool2d avg 1x4 s1x2 (edge cut)", NMZ_POOL_AVG, 2, 3, 7, 1, 4, 1, 2},
+    };
+    size_t i;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        nmz_net *net = mknet(3, cases[i].c, cases[i].h, cases[i].w, 30 + i);
+        CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(cases[i].kind, cases[i].kh, cases[i].kw, cases[i].sh, cases[i].sw)));
+        head(net, 3);
+        check(cases[i].label, net, 2, 1, 1, 300 + i);
+        nmz_net_free(net);
+    }
+    { /* a CNN with average pooling, relu kinks avoided by tanh */
+        nmz_net *net = mknet(3, 1, 6, 6, 4);
+        CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(2, 3, 3, 1, 1, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_TANH, 0)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 3, 2, 3)));
+        head(net, 2);
+        check("conv-tanh-avgpool 2x3-dense", net, 2, 0, 1, 39);
+        nmz_net_free(net);
+    }
+}
+
+static void test_pool2d_errors_and_file(void) {
+    nmz_net *net = mknet(3, 1, 4, 4, 1);
+    CHECK(nmz_layer_pool2d(NMZ_POOL_MAX, 0, 2, 0, 0) == NULL && strstr(nmz_last_error(), "pool2d"));
+    CHECK(nmz_layer_pool2d((nmz_pool)7, 2, 2, 0, 0) == NULL && strstr(nmz_last_error(), "max or avg"));
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 5, 2, 0, 0)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "larger than the input 4x4") != NULL);
+    nmz_net_free(net);
+    net = mknet(1, 16, 0, 0, 1);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_MAX, 2, 2, 0, 0)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "[channels, height, width]") != NULL);
+    nmz_net_free(net);
+    net = mknet(3, 2, 6, 6, 3);
+    CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 3, 1, 2)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_MAX, 2, 1, 0, 0)));
+    head(net, 2);
+    CHECK_OK(nmz_net_build(net));
+    roundtrip(net, 2, "pool2d.nmz");
+    nmz_net_free(net);
+}
+
+/* ============================================================= batchnorm */
+
+static void test_batchnorm_by_hand(void) {
+    nmz_net *net = mknet(1, 2, 0, 0, 1);
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    const float *rm, *rv;
+    int xs[2] = {4, 2};
+    static const float v[8] = {1, 10, 2, 20, 3, 30, 6, 40};
+    CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0.5f, 0)));
+    CHECK_OK(nmz_net_build(net));
+    CHECK(nmz_layer_batchnorm_stats(nmz_net_layer(net, 0), &rm, &rv) == 2 && rm[0] == 0 && rv[1] == 1);
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    memcpy(x.data, v, sizeof v);
+    /* training: feature 0 has mean 3, variance (4+1+0+9)/4 = 3.5 */
+    CHECK_OK(nmz_net_forward_mode(net, &x, 1, &y));
+    CHECK_NEAR(y->data[0], (1 - 3) / sqrt(3.5 + 1e-5), 1e-5);
+    CHECK_NEAR(y->data[6], (6 - 3) / sqrt(3.5 + 1e-5), 1e-5);
+    CHECK_NEAR(y->data[1], (10 - 25) / sqrt(125 + 1e-5), 1e-5);
+    /* running ← 0.5·running + 0.5·batch, variance unbiased: 3.5·4/3 */
+    CHECK_NEAR(rm[0], 1.5, 1e-6);
+    CHECK_NEAR(rv[0], 0.5 + 0.5 * 3.5 * 4 / 3, 1e-5);
+    CHECK_NEAR(rm[1], 12.5, 1e-5);
+    /* evaluation uses the running statistics */
+    CHECK_OK(nmz_net_forward_mode(net, &x, 0, &y));
+    CHECK_NEAR(y->data[0], (1 - 1.5) / sqrt(0.5 + 0.5 * 3.5 * 4 / 3 + 1e-5), 1e-5);
+    CHECK_NEAR(rm[0], 1.5, 1e-6); /* and leaves them alone */
+    nmz_tensor_free(&x);
+    /* a training batch of one value per feature: running statistics, not updated */
+    xs[0] = 1;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    x.data[0] = 7;
+    x.data[1] = 8;
+    CHECK_OK(nmz_net_forward_mode(net, &x, 1, &y));
+    CHECK_NEAR(y->data[0], (7 - 1.5) / sqrt(0.5 + 0.5 * 3.5 * 4 / 3 + 1e-5), 1e-5);
+    CHECK_NEAR(rm[0], 1.5, 1e-6);
+    nmz_tensor_free(&x);
+    nmz_net_free(net);
+
+    /* per channel on [C, H, W]: the statistics are over B·H·W values */
+    net = mknet(3, 2, 1, 2, 1);
+    CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(1.0f, 0)));
+    CHECK_OK(nmz_net_build(net));
+    {
+        int s4[4] = {2, 2, 1, 2};
+        static const float w[8] = {1, 2, 100, 100, 3, 6, 100, 300}; /* channel 0: 1 2 3 6; channel 1: 100 100 100 300 */
+        CHECK_OK(nmz_tensor_init(&x, 4, s4));
+        memcpy(x.data, w, sizeof w);
+        CHECK_OK(nmz_net_forward_mode(net, &x, 1, &y));
+        nmz_layer_batchnorm_stats(nmz_net_layer(net, 0), &rm, &rv);
+        CHECK_NEAR(rm[0], 3, 1e-6);
+        CHECK_NEAR(rm[1], 150, 1e-4);
+        CHECK_NEAR(rv[0], 14.0 / 3, 1e-5);
+        CHECK_NEAR(y->data[5], (6 - 3) / sqrt(3.5 + 1e-5), 1e-5);
+        nmz_tensor_free(&x);
+    }
+    {
+        char d[128];
+        nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+        CHECK(!strcmp(d, "batchnorm 2 per channel (momentum 1, eps 1e-05)"));
+    }
+    nmz_net_free(net);
+    CHECK(nmz_layer_batchnorm(1.5f, 0) == NULL && strstr(nmz_last_error(), "momentum must be in (0, 1]"));
+    CHECK(nmz_layer_batchnorm(0.1f, -1) == NULL && strstr(nmz_last_error(), "eps must be in (0, 1)"));
+}
+
+static void test_gradcheck_batchnorm(void) {
+    int mode;
+    for (mode = 1; mode >= 0; mode--) {
+        char label[96];
+        nmz_net *net = mknet(1, 5, 0, 0, 3);
+        CHECK_OK(nmz_net_add_dense(net, 4, NMZ_ACT_TANH, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0, 0)));
+        CHECK_OK(nmz_net_add_dense(net, 3, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_build(net));
+        if (!mode) { /* evaluation: non-trivial running statistics first */
+            nmz_tensor x = NMZ_TENSOR_EMPTY;
+            nmz_rng r;
+            int k;
+            nmz_rng_seed(&r, 4, 4);
+            input_for(net, 6, &x);
+            for (k = 0; k < 5; k++) {
+                fill(&x, &r, -2, 2);
+                CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL));
+            }
+            nmz_tensor_free(&x);
+        }
+        snprintf(label, sizeof label, "batchnorm [F], %s", mode ? "training, batch 4" : "evaluation");
+        check(label, net, 4, 0, mode, 41 + mode);
+        nmz_net_free(net);
+
+        net = mknet(3, 2, 3, 3, 5);
+        /* (a conv bias right before batchnorm has a gradient of exactly 0 in
+         * training: the batch mean removes it; tanh in between avoids that) */
+        CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(3, 2, 2, 1, 0, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_TANH, 0)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0, 0)));
+        head(net, 2);
+        snprintf(label, sizeof label, "conv-tanh-batchnorm [C,H,W], %s", mode ? "training, batch 2" : "evaluation");
+        check(label, net, 2, 0, mode, 43 + mode);
+        nmz_net_free(net);
+
+        net = mknet(2, 4, 3, 0, 6);
+        CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0, 0)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_lstm(4, NMZ_INIT_AUTO, 1.0f)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_last_step()));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_AUTO)));
+        snprintf(label, sizeof label, "batchnorm [T,F] -> lstm -> last, %s", mode ? "training, batch 2" : "evaluation");
+        check(label, net, 2, 0, mode, 45 + mode);
+        nmz_net_free(net);
+    }
+    { /* training batch of 1 on [F]: the running-statistics path */
+        nmz_net *net = mknet(1, 3, 0, 0, 7);
+        CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0, 0)));
+        CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO));
+        check("batchnorm, training batch of 1", net, 1, 0, 1, 47);
+        nmz_net_free(net);
+    }
+}
+
+static void test_batchnorm_file_and_gradcheck_state(void) {
+    nmz_net *net = mknet(1, 3, 0, 0, 8);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result res;
+    const float *rm, *rv;
+    float before[6];
+    nmz_rng r;
+    int k;
+    CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0.25f, 1e-3f)));
+    CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_build(net));
+    nmz_rng_seed(&r, 1, 1);
+    input_for(net, 5, &x);
+    for (k = 0; k < 3; k++) {
+        fill(&x, &r, -3, 3);
+        CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL));
+    }
+    nmz_layer_batchnorm_stats(nmz_net_layer(net, 0), &rm, &rv);
+    for (k = 0; k < 3; k++) {
+        before[k] = rm[k];
+        before[k + 3] = rv[k];
+    }
+    CHECK(rm[0] != 0 && rv[0] != 1);
+    /* a training-mode gradient check leaves the running statistics as they were */
+    {
+        int ts[2] = {5, 2};
+        CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    }
+    CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, 1e-3, 0, 0, 1, &res));
+    CHECK(res.failures == 0);
+    for (k = 0; k < 3; k++) CHECK(rm[k] == before[k] && rv[k] == before[k + 3]);
+    /* the running statistics are saved (eval output equal after a load) */
+    roundtrip(net, 3, "batchnorm.nmz");
+    {
+        nmz_net *back = NULL;
+        const float *bm, *bv;
+        CHECK_OK(nmz_net_load(&back, test_path("batchnorm.nmz")));
+        CHECK(back && nmz_layer_batchnorm_stats(nmz_net_layer(back, 0), &bm, &bv) == 3);
+        for (k = 0; back && k < 3; k++) CHECK(bm[k] == before[k] && bv[k] == before[k + 3]);
+        CHECK(back && nmz_layer_param_count(nmz_net_layer(back, 0)) == 2 &&
+              !strcmp(nmz_layer_param_name(nmz_net_layer(back, 0), 0), "gamma"));
+        nmz_net_free(back);
+    }
+    /* reinit puts them back to 0 and 1 */
+    CHECK_OK(nmz_net_reinit(net, 3));
+    CHECK(rm[0] == 0.0f && rv[2] == 1.0f);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+}
+
+/* ================================================================== res */
+
+static void test_res_by_hand_and_errors(void) {
+    nmz_net *net = mknet(1, 3, 0, 0, 1);
+    nmz_layer *parts[3];
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    nmz_layer *res;
+    int xs[2] = {1, 3}, i;
+    char d[160];
+    parts[0] = nmz_layer_dense(3, NMZ_INIT_XAVIER);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(1, parts)));
+    CHECK_OK(nmz_net_build(net));
+    res = nmz_net_layer(net, 0);
+    CHECK(nmz_layer_param_count(res) == 2 && !strcmp(nmz_layer_param_name(res, 0), "f0.W") &&
+          !strcmp(nmz_layer_param_name(res, 1), "f0.b"));
+    CHECK(nmz_layer_residual_count(res) == 1 && !strcmp(nmz_layer_type(nmz_layer_residual_part(res, 0)), "dense"));
+    nmz_tensor_zero(nmz_layer_param_value(res, 0));
+    for (i = 0; i < 3; i++) nmz_layer_param_value(res, 1)->data[i] = 0.5f * (float)i;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    x.data[0] = 1;
+    x.data[1] = 2;
+    x.data[2] = 3;
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->data[0] == 1.0f && y->data[1] == 2.5f && y->data[2] == 4.0f); /* x + (0·x + b) */
+    nmz_layer_describe(res, d, sizeof d);
+    CHECK(!strcmp(d, "res 3 (y = x + f(x), f = dense)"));
+    nmz_tensor_free(&x);
+    nmz_net_free(net);
+
+    /* f must keep the shape */
+    net = mknet(1, 4, 0, 0, 1);
+    parts[0] = nmz_layer_dense(8, NMZ_INIT_AUTO);
+    parts[1] = nmz_layer_activation(NMZ_ACT_RELU, 0);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_residual(2, parts)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "res: f turns the input 4 into 8") != NULL);
+    /* a part's own error names the part */
+    parts[0] = nmz_layer_dense(4, NMZ_INIT_AUTO);
+    parts[1] = nmz_layer_maxpool2d(2, 0);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_residual(2, parts)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "res part 1 (maxpool2d):") != NULL);
+    /* a NULL part, an embedding, two stateful parts */
+    parts[0] = nmz_layer_dense(4, NMZ_INIT_AUTO);
+    parts[1] = NULL;
+    CHECK(nmz_layer_residual(2, parts) == NULL && strstr(nmz_last_error(), "part 1 is NULL"));
+    parts[0] = nmz_layer_embedding(10, 4, NMZ_INIT_AUTO);
+    CHECK(nmz_layer_residual(1, parts) == NULL && strstr(nmz_last_error(), "embedding layer cannot be inside res"));
+    parts[0] = nmz_layer_rnn(4, NMZ_INIT_AUTO);
+    parts[1] = nmz_layer_lstm(4, NMZ_INIT_AUTO, 1);
+    CHECK(nmz_layer_residual(2, parts) == NULL && strstr(nmz_last_error(), "both carry state"));
+    CHECK(nmz_layer_residual(0, parts) == NULL && strstr(nmz_last_error(), "1 to 64 layers"));
+    nmz_net_free(net);
+}
+
+static void test_gradcheck_res(void) {
+    nmz_layer *p[4], *inner[2];
+    nmz_net *net = mknet(1, 4, 0, 0, 2);
+    p[0] = nmz_layer_dense(6, NMZ_INIT_AUTO);
+    p[1] = nmz_layer_activation(NMZ_ACT_TANH, 0);
+    p[2] = nmz_layer_dense(4, NMZ_INIT_AUTO);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(3, p)));
+    CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    check("res(dense, tanh, dense) on [4]", net, 3, 0, 1, 51);
+    nmz_net_free(net);
+
+    /* relu inside: the kink detector sees it (input away from kinks) */
+    net = mknet(1, 4, 0, 0, 3);
+    p[0] = nmz_layer_dense(4, NMZ_INIT_AUTO);
+    p[1] = nmz_layer_activation(NMZ_ACT_RELU, 0);
+    p[2] = nmz_layer_dense(4, NMZ_INIT_AUTO);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(3, p)));
+    CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    check("res(dense, relu, dense)", net, 2, 0, 1, 52);
+    nmz_net_free(net);
+
+    /* a residual conv block on [2,4,4] (tanh before batchnorm: a conv bias
+     * right before it has a gradient of exactly 0, see above) */
+    net = mknet(3, 2, 4, 4, 4);
+    p[0] = nmz_layer_conv2d(2, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO);
+    p[1] = nmz_layer_activation(NMZ_ACT_TANH, 0);
+    p[2] = nmz_layer_batchnorm(0, 0);
+    p[3] = nmz_layer_conv2d(2, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(4, p)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 2, 0, 0)));
+    head(net, 2);
+    check("res(conv, tanh, bn, conv) -> avgpool", net, 2, 0, 1, 53);
+    check("res(conv, tanh, bn, conv), evaluation", net, 2, 0, 0, 54);
+    nmz_net_free(net);
+
+    /* nested: res(res(dense, tanh), dense) */
+    net = mknet(1, 3, 0, 0, 5);
+    inner[0] = nmz_layer_dense(3, NMZ_INIT_AUTO);
+    inner[1] = nmz_layer_activation(NMZ_ACT_TANH, 0);
+    p[0] = nmz_layer_residual(2, inner);
+    p[1] = nmz_layer_dense(3, NMZ_INIT_AUTO);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(2, p)));
+    CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO));
+    check("res(res(dense, tanh), dense)", net, 2, 0, 1, 55);
+    CHECK(!strcmp(nmz_layer_param_name(nmz_net_layer(net, 0), 0), "f0.f0.W"));
+    nmz_net_free(net);
+
+    /* a residual LSTM on a numeric sequence */
+    net = mknet(2, 5, 3, 0, 6);
+    p[0] = nmz_layer_lstm(3, NMZ_INIT_AUTO, 1.0f);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(1, p)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_time_mean()));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_AUTO)));
+    check("res(lstm) on 5x3 -> tmean", net, 2, 0, 1, 56);
+    nmz_net_free(net);
+}
+
+static void test_res_trace_and_file(void) {
+    nmz_layer *p[3], *inner[2];
+    nmz_net *net = mknet(1, 3, 0, 0, 7);
+    nmz_trace_recorder *rec = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    size_t i;
+    int saw_part = 0, saw_act = 0, saw_res_f = 0, saw_res_b = 0, saw_nested = 0, saw_update = 0;
+    inner[0] = nmz_layer_dense(3, NMZ_INIT_AUTO);
+    inner[1] = nmz_layer_activation(NMZ_ACT_RELU, 0);
+    p[0] = nmz_layer_dense(3, NMZ_INIT_AUTO);
+    p[1] = nmz_layer_activation(NMZ_ACT_TANH, 0);
+    p[2] = nmz_layer_residual(2, inner);
+    CHECK_OK(nmz_net_add(net, nmz_layer_residual(3, p)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0, 0)));
+    CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_trace_recorder_create(&rec));
+    nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
+    input_for(net, 2, &x);
+    {
+        nmz_rng r;
+        nmz_rng_seed(&r, 3, 3);
+        fill(&x, &r, -1, 1);
+    }
+    {
+        int ts[2] = {2, 2};
+        CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    }
+    CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    CHECK_OK(nmz_net_update(net, 0.1f, 0));
+    for (i = 0; i < nmz_trace_recorder_count(rec); i++) {
+        const nmz_trace_event *ev = nmz_trace_recorder_get(rec, i);
+        if (ev->layer == 0 && !strcmp(ev->layer_type, "dense") && !strcmp(ev->detail, "f0")) saw_part++;
+        if (ev->layer == 0 && !strcmp(ev->layer_type, "activation") && !strcmp(ev->detail, "f1.tanh")) saw_act++;
+        if (ev->layer == 0 && !strcmp(ev->layer_type, "activation") && !strcmp(ev->detail, "f2.f1.relu")) saw_nested++;
+        if (!strcmp(ev->layer_type, "residual") && ev->phase == NMZ_TRACE_FORWARD &&
+            (!strcmp(ev->detail, "") || !strcmp(ev->detail, "f2")) && nmz_trace_find(ev, "f(x)") &&
+            nmz_trace_find(ev, "y"))
+            saw_res_f++;
+        if (!strcmp(ev->layer_type, "residual") && ev->phase == NMZ_TRACE_BACKWARD && nmz_trace_find(ev, "dL/dx_f"))
+            saw_res_b++;
+        if (ev->phase == NMZ_TRACE_UPDATE && !strcmp(ev->layer_type, "residual") && !strcmp(ev->detail, "f2.f0.W"))
+            saw_update++;
+        if (!strcmp(ev->layer_type, "batchnorm") && ev->phase == NMZ_TRACE_FORWARD)
+            CHECK(nmz_trace_find(ev, "running_mean") && nmz_trace_find(ev, "x_hat") && !strcmp(ev->detail, "batch"));
+    }
+    CHECK(saw_part == 2 && saw_act == 2 && saw_nested == 2); /* forward and backward each */
+    CHECK_MSG(saw_res_f == 2 && saw_res_b == 2 && saw_update == 1, "%d %d %d", saw_res_f, saw_res_b, saw_update);
+    nmz_net_set_trace(net, NULL, NULL);
+    nmz_trace_recorder_free(rec);
+    roundtrip(net, 2, "res.nmz");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+}
+
+/* ============================================== numeric sequence input */
+
+static void test_last_and_tmean_by_hand(void) {
+    nmz_net *net = mknet(2, 3, 2, 0, 1);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    const float *dx;
+    int xs[3] = {1, 3, 2}, ts[2] = {1, 2}, i;
+    char d[96];
+    CHECK_OK(nmz_net_add(net, nmz_layer_last_step()));
+    CHECK_OK(nmz_tensor_init(&x, 3, xs));
+    for (i = 0; i < 6; i++) x.data[i] = (float)(i + 1); /* steps (1,2) (3,4) (5,6) */
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->rank == 2 && y->shape[1] == 2 && y->data[0] == 5 && y->data[1] == 6);
+    CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    dx = nmz_net_input_grad(net)->data;
+    CHECK(dx[0] == 0 && dx[3] == 0 && dx[4] == 5 && dx[5] == 6); /* rows = 1: δ = y */
+    nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+    CHECK(!strcmp(d, "last_step 3x2->2 (the last step)"));
+    nmz_net_free(net);
+    net = mknet(2, 3, 2, 0, 1);
+    CHECK_OK(nmz_net_add(net, nmz_layer_time_mean()));
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->data[0] == 3 && y->data[1] == 4);
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    dx = nmz_net_input_grad(net)->data;
+    CHECK_NEAR(dx[0], 1.0, 1e-7);
+    CHECK_NEAR(dx[5], 4.0 / 3, 1e-6);
+    nmz_net_free(net);
+    net = mknet(1, 4, 0, 0, 1);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_last_step()), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "last needs [steps, features]") != NULL);
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
+static void test_gradcheck_numeric_sequences(void) {
+    int pool;
+    for (pool = 0; pool < 2; pool++) {
+        const char *how = pool ? "tmean" : "last";
+        char label[96];
+        nmz_net *net;
+        int kind;
+        for (kind = 0; kind < 3; kind++) {
+            static const char *const names[3] = {"rnn", "lstm", "gru"};
+            net = mknet(2, 6, 3, 0, 60 + kind);
+            CHECK_OK(nmz_net_add(net, kind == 0   ? nmz_layer_rnn(4, NMZ_INIT_AUTO)
+                                      : kind == 1 ? nmz_layer_lstm(4, NMZ_INIT_AUTO, 1.0f)
+                                                  : nmz_layer_gru(4, NMZ_INIT_AUTO)));
+            CHECK_OK(nmz_net_add(net, pool ? nmz_layer_time_mean() : nmz_layer_last_step()));
+            CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+            snprintf(label, sizeof label, "%s on 6x3 floats -> %s -> dense", names[kind], how);
+            check(label, net, 2, 0, 1, 600 + kind);
+            CHECK(!nmz_net_is_sequence(net) && nmz_net_input_size(net) == 18 && nmz_net_output_size(net) == 2);
+            nmz_net_free(net);
+        }
+        /* a Transformer on numbers: proj (dense on the last dim) -> pos -> block */
+        net = mknet(2, 5, 3, 0, 70);
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, 8)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_block(2, 0, 16, NMZ_ACT_GELU, 0)));
+        CHECK_OK(nmz_net_add(net, pool ? nmz_layer_time_mean() : nmz_layer_last_step()));
+        CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+        CHECK(nmz_net_layer(net, 0)->out_rank == 2 && nmz_net_layer(net, 0)->out_shape[0] == 5 &&
+              nmz_net_layer(net, 0)->out_shape[1] == 8);
+        snprintf(label, sizeof label, "proj-pos-block on 5x3 floats -> %s", how);
+        check(label, net, 2, 0, 1, 700 + pool);
+        nmz_net_free(net);
+    }
+    { /* the context window must hold the steps */
+        nmz_net *net = mknet(2, 9, 3, 0, 1);
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(4, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_posenc(NMZ_POS_SINUSOIDAL, 8)));
+        input_for(net, 1, &x);
+        CHECK_STATUS(nmz_net_forward(net, &x, NULL), NMZ_ERR_SHAPE);
+        CHECK(strstr(nmz_last_error(), "9 positions do not fit the context window of 8") != NULL);
+        nmz_tensor_free(&x);
+        nmz_net_free(net);
+    }
+}
+
+/* a numeric-sequence forecaster learns something and saves/loads */
+static void test_forecaster_trains(void) {
+    nmz_net *net = mknet(2, 8, 1, 0, 9);
+    nmz_dataset *ds = NULL;
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result res;
+    float *x, *y;
+    int i, k, n = 64;
+    double first = 0, last = 0;
+    x = malloc((size_t)n * 8 * sizeof *x);
+    y = malloc((size_t)n * sizeof *y);
+    for (i = 0; i < n; i++) { /* a sine wave: predict the next value */
+        for (k = 0; k < 8; k++) x[i * 8 + k] = (float)sin(0.4 * (i + k));
+        y[i] = (float)sin(0.4 * (i + 8));
+    }
+    CHECK_OK(nmz_net_add(net, nmz_layer_gru(8, NMZ_INIT_AUTO)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_last_step()));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_AUTO)));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_dataset_create(&ds, n, 8, 1, x, y));
+    o.optimizer = NMZ_OPT_ADAM;
+    o.learning_rate = 0.01f;
+    o.batch_size = 16;
+    o.target_loss = 0;
+    o.max_epochs = 1;
+    CHECK_OK(nmz_net_train(net, ds, &o, &res));
+    first = res.loss;
+    o.max_epochs = 60;
+    CHECK_OK(nmz_net_train(net, ds, &o, &res));
+    last = res.loss;
+    CHECK_MSG(last < first * 0.2, "loss %g -> %g", first, last);
+    test_note("gru forecaster on a sine wave: loss %.4f -> %.4f", first, last);
+    roundtrip(net, 4, "forecaster.nmz");
+    nmz_dataset_free(ds);
+    free(x);
+    free(y);
+    nmz_net_free(net);
+}
+
+/* ============================================ the grammar (nmz_model_new) */
+
+static void quiet(const char *line, void *user) {
+    (void)line;
+    ++*(int *)user;
+}
+
+/* build `new ARGS...` from one string (split at spaces); NULL on failure */
+static nmz_net *model(const char *args, int *lines) {
+    char buf[512], *argv[32], *p;
+    int argc = 0;
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    snprintf(buf, sizeof buf, "%s", args);
+    for (p = strtok(buf, " "); p && argc < 32; p = strtok(NULL, " ")) argv[argc++] = p;
+    memset(&env, 0, sizeof env);
+    env.print = quiet;
+    env.user = lines;
+    *lines = 0;
+    if (nmz_model_new(argc, argv, &env, &net) != NMZ_OK) return NULL;
+    return net;
+}
+
+static const char *type_at(nmz_net *net, int i) { return nmz_layer_type(nmz_net_layer(net, i)); }
+
+static void test_grammar(void) {
+    int lines;
+    nmz_net *net;
+    char d[160];
+    /* pool:K is still maxpool2d; the other forms are pool2d */
+    net = model("1x8x8 pool:2 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && nmz_net_param_count(net) == 51);
+    nmz_net_free(net);
+    net = model("1x8x8 pool:3:stride=2 pool:1:max 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && !strcmp(type_at(net, 1), "maxpool2d"));
+    nmz_net_free(net);
+    net = model("1x12x12 pool:2x3 avgpool:2 maxpool:1x2:stride=1 pool:1:stride=1x1:avg 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "pool2d") && !strcmp(type_at(net, 1), "pool2d") &&
+          !strcmp(type_at(net, 2), "pool2d") && !strcmp(type_at(net, 3), "pool2d"));
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+        CHECK(!strcmp(d, "pool2d max 1x12x12->1x6x4 (2x3, stride 2x3)"));
+        nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+        CHECK(!strcmp(d, "pool2d max 1x3x2->1x3x1 (1x2, stride 1x1)"));
+    }
+    nmz_net_free(net);
+    net = model("1x6x6 pool:2:stride=1x2 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "pool2d") && nmz_net_layer(net, 0)->out_shape[1] == 5 &&
+          nmz_net_layer(net, 0)->out_shape[2] == 3);
+    nmz_net_free(net);
+    /* batchnorm */
+    net = model("4 bn batchnorm:momentum=0.25:eps=0.001 3", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "batchnorm") && !strcmp(type_at(net, 1), "batchnorm"));
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 1), d, sizeof d);
+        CHECK(!strcmp(d, "batchnorm 4 per feature (momentum 0.25, eps 0.001)"));
+    }
+    nmz_net_free(net);
+    /* res: a dense part relu by default, the last part linear */
+    net = model("16 res(16:tanh,16) res(16,res(16),16) 3:softmax", &lines);
+    CHECK(net && !strcmp(type_at(net, 0), "residual") && nmz_layer_residual_count(nmz_net_layer(net, 0)) == 3 &&
+          nmz_layer_residual_count(nmz_net_layer(net, 1)) == 4);
+    if (net) {
+        nmz_layer *r = nmz_net_layer(net, 1);
+        CHECK(nmz_layer_activation_kind(nmz_layer_residual_part(r, 1)) == NMZ_ACT_RELU);
+        CHECK(!strcmp(nmz_layer_type(nmz_layer_residual_part(r, 3)), "dense")); /* no activation after the last */
+        CHECK(nmz_layer_residual_count(nmz_layer_residual_part(r, 2)) == 1);
+    }
+    nmz_net_free(net);
+    /* numeric sequences */
+    net = model("500x4 lstm:64 last 1", &lines);
+    CHECK(net && !nmz_net_is_sequence(net) && nmz_net_input_size(net) == 2000 && nmz_net_output_size(net) == 1);
+    if (net) {
+        nmz_layer *l0 = nmz_net_layer(net, 0);
+        CHECK(l0->in_rank == 2 && l0->in_shape[0] == 500 && l0->in_shape[1] == 4);
+        CHECK(nmz_net_layer_count(net) == 3 && !strcmp(type_at(net, 1), "last_step")); /* linear output */
+        CHECK(nmz_net_train_config(net)->optimizer == NMZ_OPT_ADAM && nmz_net_train_config(net)->clip_norm == 5.0f);
+    }
+    nmz_net_free(net);
+    net = model("64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", &lines);
+    CHECK(net && nmz_net_layer_count(net) == 5 && !strcmp(type_at(net, 0), "dense") &&
+          !strcmp(type_at(net, 1), "posenc") && !strcmp(type_at(net, 2), "block") &&
+          !strcmp(type_at(net, 3), "last_step") && nmz_net_output_size(net) == 3);
+    nmz_net_free(net);
+    net = model("30x2 gru:8 rnn:8 tmean 4 2:softmax", &lines);
+    CHECK(net && !strcmp(type_at(net, 2), "time_mean") && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY);
+    nmz_net_free(net);
+    /* HxW without a sequence layer is still a one-channel image */
+    net = model("8x8 conv:2:3 4", &lines);
+    CHECK(net && nmz_net_layer(net, 0)->in_rank == 3 && nmz_net_layer(net, 0)->in_shape[0] == 1);
+    nmz_net_free(net);
+    net = model("8x8 bn 4", &lines);
+    CHECK(net && nmz_net_layer(net, 0)->in_rank == 3);
+    nmz_net_free(net);
+}
+
+static void test_grammar_errors(void) {
+    static const struct {
+        const char *args, *msg;
+    } cases[] = {
+        {"1x4x4 pool 2", "pool needs a window size"},
+        {"1x8x8 pool:3:foo 3", "pool takes stride=S or stride=SxT, and max or avg"},
+        {"1x8x8 pool:2:stride=0x1 3", "stride must be a positive integer, or SxT"},
+        {"4 bn:momentum=2 3", "batchnorm momentum must be in (0, 1]"},
+        {"4 bn:foo 3", "batchnorm takes momentum=M and eps=E"},
+        {"16 res(16:relu,8) 3", "res: f turns the input 16 into 8"},
+        {"16 res(16:relu,,8) 3", "an empty part"},
+        {"16 res(16 3", "unbalanced parentheses"},
+        {"16 res() 3", "needs its layers between the parentheses"},
+        {"16 res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
+        {"16 res(embed:4) 3", "embed and vocab cannot be parts of res"},
+        {"16 res(lstm:16) 3", "a sequence layer inside res(...) needs a sequence input"},
+        {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "both carry state"},
+        {"64x4 last:x 1", "last and tmean take no options"},
+        {"16 last 1", "last and tmean need a sequence input"},
+        {"16 proj:4 1", "proj:D is a dense layer on every step"},
+        {"64x4 proj:8 pos:learned:32 block last 1", "the context window must hold the 64 steps"},
+        {"4 rnn:8 3", "need the `text` input"},
+        {"4 block 2", "need the `text` input"},
+        {"64x4 embed:4 lstm:4 1", "need the `text` input"},
+        {"64x4 lstm:4 vocab", "needs the `text` input"},
+    };
+    size_t i;
+    int lines;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        nmz_net *net = model(cases[i].args, &lines);
+        CHECK_MSG(net == NULL && strstr(nmz_last_error(), cases[i].msg) != NULL, "new %s: got '%s'", cases[i].args,
+                  net ? "(a net)" : nmz_last_error());
+        nmz_net_free(net);
+    }
+}
+
+const test_case ts_layer_tests[] = {
+    {"tslayers/pool2d_by_hand", test_pool2d_by_hand},
+    {"tslayers/gradcheck_pool2d", test_gradcheck_pool2d},
+    {"tslayers/pool2d_errors_and_file", test_pool2d_errors_and_file},
+    {"tslayers/batchnorm_by_hand", test_batchnorm_by_hand},
+    {"tslayers/gradcheck_batchnorm", test_gradcheck_batchnorm},
+    {"tslayers/batchnorm_file_gradcheck_state", test_batchnorm_file_and_gradcheck_state},
+    {"tslayers/res_by_hand_and_errors", test_res_by_hand_and_errors},
+    {"tslayers/gradcheck_res", test_gradcheck_res},
+    {"tslayers/res_trace_and_file", test_res_trace_and_file},
+    {"tslayers/last_and_tmean_by_hand", test_last_and_tmean_by_hand},
+    {"tslayers/gradcheck_numeric_sequences", test_gradcheck_numeric_sequences},
+    {"tslayers/forecaster_trains", test_forecaster_trains},
+    {"tslayers/grammar", test_grammar},
+    {"tslayers/grammar_errors", test_grammar_errors},
+    {NULL, NULL}};
