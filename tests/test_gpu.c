@@ -1189,6 +1189,17 @@ static void test_info_and_oom(void) {
     CHECK(big == NULL);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("%s", nmz_last_error());
+    /* the device's own free memory counts as well (decision 203): with a cap above it, an
+     * allocation that would leave less than 64 MiB free fails instead of WDDM paging */
+    CHECK_OK(nmz_backend_memory_limit(di.mem_total * 2));
+    CHECK_OK(nmz_backend_info(&di));
+    big = gpu->alloc(gpu, di.mem_free - ((size_t)32 << 20));
+    CHECK(big == NULL);
+    CHECK(strstr(nmz_last_error(), "stay free") != NULL && strstr(nmz_last_error(), "smaller batch") != NULL);
+    test_note("%s", nmz_last_error());
+    if (big) gpu->release(gpu, big);
+    CHECK_OK(nmz_backend_memory_limit(0));
+    CHECK_OK(nmz_backend_info(&di));
     /* fill the device but for 48 MiB, then train with a batch that needs more */
     x = malloc(sizeof(float) * 4096 * 1024);
     y = calloc(4096 * 10, sizeof(float));
@@ -1285,6 +1296,65 @@ static void test_concurrent_gpu(void) {
     test_note("3 GPU jobs and 1 CPU job in 4 threads at once: every file identical to the sequential run");
 }
 
+/* what a thread keeps on the GPU (its stream, cuBLAS handle and buffers) is
+ * given back when the thread ends: a server runs a thread per request, and a
+ * few MiB left behind per thread filled the card until Windows paged it to
+ * the host and every kernel crawled. 500 short-lived threads, 4 at a time,
+ * each one prediction on its own net: the device's free memory stays flat. */
+typedef struct short_thread {
+    int seed;
+    nmz_status status;
+    char err[300];
+} short_thread;
+
+static void short_thread_run(void *arg) {
+    short_thread *t = (short_thread *)arg;
+    nmz_net *net = NULL;
+    int shape[1] = {16}, i;
+    float x[16], y[4];
+    for (i = 0; i < 16; i++) x[i] = 0.1f * (float)(i - t->seed % 7);
+    t->status = nmz_backend_select_thread("cuda");
+    if (t->status == NMZ_OK) t->status = nmz_net_create(&net, 1, shape, (uint64_t)t->seed);
+    if (t->status == NMZ_OK) t->status = nmz_net_add_dense(net, 32, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+    if (t->status == NMZ_OK) t->status = nmz_net_add_dense(net, 4, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    if (t->status == NMZ_OK) t->status = nmz_net_build(net);
+    if (t->status == NMZ_OK) t->status = nmz_net_predict(net, x, y);
+    if (t->status != NMZ_OK) snprintf(t->err, sizeof t->err, "%s", nmz_last_error());
+    nmz_net_free(net);
+    nmz_backend_select_thread(NULL);
+}
+
+static void test_thread_state_released(void) {
+    enum { WAVE = 4, WAVES = 125 };
+    short_thread t[WAVE];
+    void *args[WAVE];
+    nmz_device_info d0, d1;
+    double grew;
+    int w, i, bad = 0;
+    if (!backends()) return;
+    for (i = 0; i < WAVE; i++) args[i] = &t[i];
+    /* the first wave starts the device and whatever the driver keeps once */
+    for (w = 0; w < 2; w++) {
+        memset(t, 0, sizeof t);
+        for (i = 0; i < WAVE; i++) t[i].seed = w * WAVE + i + 1;
+        CHECK(test_run_threads(WAVE, short_thread_run, args));
+    }
+    CHECK_OK(nmz_backend_query("cuda", &d0));
+    for (w = 0; w < WAVES; w++) {
+        memset(t, 0, sizeof t);
+        for (i = 0; i < WAVE; i++) t[i].seed = 100 + w * WAVE + i;
+        CHECK(test_run_threads(WAVE, short_thread_run, args));
+        for (i = 0; i < WAVE; i++)
+            if (t[i].status != NMZ_OK && bad++ < 3) CHECK_MSG(0, "thread %d of wave %d: %s", i, w, t[i].err);
+    }
+    CHECK_OK(nmz_backend_query("cuda", &d1));
+    grew = ((double)d0.mem_free - (double)d1.mem_free) / 1048576.0;
+    test_note("%d short-lived threads: the device's free memory %.0f -> %.0f MiB (%+.1f MiB, %.3f MiB a thread)",
+              WAVE * WAVES, d0.mem_free / 1048576.0, d1.mem_free / 1048576.0, -grew, grew / (WAVE * WAVES));
+    /* other programs share the card: 64 MiB of slack, where the leak was 4 GB */
+    CHECK_MSG(grew < 64.0, "%.1f MiB of device memory were not given back by %d threads", grew, WAVE * WAVES);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -1301,6 +1371,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/kv_cache", test_kv_cache_gpu},
                                {"gpu/info_and_out_of_memory", test_info_and_oom},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
+                               {"gpu/thread_state_released", test_thread_state_released},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

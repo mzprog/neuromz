@@ -17,6 +17,9 @@
  *   - One stream per host thread (with its own cuBLAS handle, work
  *     buffers and pending results), so nets trained in parallel threads
  *     run side by side on the GPU without sharing state (decision 158).
+ *     These states come from a pool: a thread that ends gives its state
+ *     back for the next thread, so a server's thread per request holds as
+ *     many as run at once, never one per request (decision 203).
  *     Ops are asynchronous; scalars an op returns (losses, norms, counts)
  *     are written by a kernel to device memory, copied to pinned host
  *     memory on the thread's stream, and delivered at that thread's sync().
@@ -32,6 +35,7 @@
 
 #include <math.h>
 #include <mutex>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,11 +79,13 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm)(cublasHandle_t, cublasOperation_t
                                                 const float *, const float *, int, const float *, int, const float *,
                                                 float *, int);
 typedef cublasStatus_t(CUBLASWINAPI *pf_get_version)(cublasHandle_t, int *);
+typedef cublasStatus_t(CUBLASWINAPI *pf_set_workspace)(cublasHandle_t, void *, size_t);
 typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
                                                    const float *, const float *, int, long long, const float *, int,
                                                    long long, const float *, float *, int, long long, int);
 
 #define MAX_PENDING 64
+#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap (decision 203) */
 
 typedef struct alloc_slot {
     void *p;
@@ -97,6 +103,7 @@ static struct {
     pf_set_stream set_stream;
     pf_sgemm sgemm;
     pf_sgemm_sb sgemm_sb; /* strided batched: attention, one GEMM per head */
+    pf_set_workspace set_workspace; /* cublasSetWorkspace_v2 (cuBLAS 11.6+), or NULL */
     int blas_version;
     size_t used, peak;
     size_t limit, limit_default; /* what alloc may hand out (decision 142) */
@@ -105,12 +112,19 @@ static struct {
 } g;
 static std::mutex g_mu; /* the allocation table, used/peak/limit */
 
-/* one per host thread that computes (decision 158): created on the thread's
- * first op, released when the thread ends */
+/* one per host thread that computes (decision 158), from a pool (decision
+ * 203): a thread takes a state on its first op and gives it back when it
+ * ends, and the next thread takes it again. Nothing of CUDA happens at a
+ * thread's end: on Windows that runs under the loader lock, where freeing
+ * CUDA objects did not give the memory back (a server's thread per request
+ * left ~8 MiB on the device each, until Windows paged the card to the host
+ * and every kernel crawled). */
 struct cu_thread {
-    int started = 0;
+    int started = 0;                  /* the CUDA objects below exist             */
+    int busy = 0;                     /* a thread holds it (g_tmu)                */
     cudaStream_t stream = 0;
     cublasHandle_t blas = NULL;
+    void *blas_ws = NULL;             /* cuBLAS's workspace, allocated here: counted and under the cap */
     double *pinned = NULL;            /* MAX_PENDING scalars on their way to the host */
     double *dscal = NULL;             /* the same on the device                       */
     double *pend_dst[MAX_PENDING] = {};
@@ -119,11 +133,14 @@ struct cu_thread {
     size_t scratch_cap = 0;
     float *work[4] = {};              /* the fused sequences' buffers (grow only)    */
     size_t work_cap[4] = {};
-    ~cu_thread();
 };
-static thread_local cu_thread t_state;
+/* the calling thread's claim on a state: its end gives the state back */
+struct cu_claim {
+    cu_thread *t = NULL;
+    ~cu_claim();
+};
+static thread_local cu_claim t_claim;
 static cu_thread *thread_state(void);
-static void register_thread(cu_thread *t); /* below: the registry of decision 199 */
 #define TS (thread_state())
 
 static nmz_backend g_be;
@@ -209,6 +226,21 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
                                                      : "the limit set with NMZ_CUDA_MEMORY or nmz_backend_memory_limit");
         return NULL;
     }
+    { /* and what the device has (decision 203): the cap counts this library's memory only, while the
+       * context, the driver and other programs use the card too; beyond its memory WDDM would page */
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < bytes + DEVICE_RESERVE) {
+            nmz_backend_error(NMZ_ERR_NOMEM,
+                              "out of GPU memory: %.1f MiB more were needed and the device has %.1f MiB free of %.0f MiB "
+                              "(this library holds %.1f MiB; the CUDA context, the driver and other programs the rest), "
+                              "and %.0f MiB stay free so that the driver does not page GPU memory out to the host. Try a "
+                              "smaller batch size (or a smaller model)",
+                              bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
+                              DEVICE_RESERVE / 1048576.0);
+            return NULL;
+        }
+        (void)cudaGetLastError();
+    }
     e = cudaMalloc(&p, bytes);
     if (e != cudaSuccess) {
         size_t fr = 0, tot = 0;
@@ -240,53 +272,23 @@ static void cu_release(const nmz_backend *be, void *p) {
     cudaFree(p);
 }
 
-/* the calling thread's stream, cuBLAS handle and buffers, made on first use;
- * a failure leaves NULLs that make the ops fail with a message, not crash */
-static cu_thread *thread_state(void) {
-    cu_thread *t = &t_state;
-    if (t->started) return t;
-    t->started = 1;
-    register_thread(t);
-    if (cudaSetDevice(g.dev) != cudaSuccess || cudaStreamCreateWithFlags(&t->stream, cudaStreamNonBlocking) != cudaSuccess) {
-        (void)cudaGetLastError();
-        t->stream = 0;
-        nmz_backend_error(NMZ_ERR_STATE, "CUDA: could not create a stream for this thread");
-        return t;
-    }
-    if (g.create(&t->blas) != CUBLAS_STATUS_SUCCESS || g.set_stream(t->blas, t->stream) != CUBLAS_STATUS_SUCCESS) {
-        t->blas = NULL;
-        nmz_backend_error(NMZ_ERR_STATE, "CUDA: could not start cuBLAS for this thread");
-    }
-    if (cudaMallocHost((void **)&t->pinned, MAX_PENDING * sizeof(double)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        t->pinned = NULL;
-    }
-    t->dscal = (double *)cu_alloc(&g_be, MAX_PENDING * sizeof(double));
-    return t;
+/* ------------------------------------------- the per-thread state pool (203) */
+
+#define KEEP_IDLE 4                     /* started states nobody holds, kept for the next threads */
+#define MAX_EXTRA 16                    /* torn down at most per take                              */
+#define BLAS_WS_BYTES ((size_t)4 << 20) /* cuBLAS's own default workspace below compute 9.0        */
+/* every state made; never freed, like the mutex (a thread may end after the
+ * program's static destructors ran, and its claim gives the state back) */
+static cu_thread **g_states;
+static int g_n_states, g_cap_states;
+static std::mutex &tmu(void) {
+    static std::mutex *m = new std::mutex;
+    return *m;
 }
+static cu_thread g_none; /* when no state could be had: its NULLs make the ops fail with a message */
 
-/* every thread's state, so an idle server can give it back (decision 199) */
-#define MAX_THREADS 1024
-static std::mutex g_tmu;
-static cu_thread *g_threads[MAX_THREADS];
-static int g_n_threads;
-
-static void register_thread(cu_thread *t) {
-    std::lock_guard<std::mutex> lock(g_tmu);
-    if (g_n_threads < MAX_THREADS) g_threads[g_n_threads++] = t;
-}
-
-static void unregister_thread(cu_thread *t) {
-    int i;
-    std::lock_guard<std::mutex> lock(g_tmu);
-    for (i = 0; i < g_n_threads; i++)
-        if (g_threads[i] == t) {
-            g_threads[i] = g_threads[--g_n_threads];
-            break;
-        }
-}
-
-/* free what a thread's state holds; its next op makes it again */
+/* free what a state holds on the device; its holder's next op makes it again.
+ * Called by a live thread only, without g_tmu held */
 static void teardown(cu_thread *t) {
     int i;
     if (!t->started) return;
@@ -305,32 +307,138 @@ static void teardown(cu_thread *t) {
     t->pinned = NULL;
     if (t->blas && g.destroy) g.destroy(t->blas);
     t->blas = NULL;
+    if (t->blas_ws) cu_release(&g_be, t->blas_ws); /* after the handle that used it */
+    t->blas_ws = NULL;
     if (t->stream) cudaStreamDestroy(t->stream);
     t->stream = 0;
     t->n_pending = 0;
     t->started = 0;
 }
 
-cu_thread::~cu_thread() {
-    unregister_thread(this);
-    teardown(this);
+/* a state's CUDA objects, made by the thread that took it; a failure leaves
+ * NULLs that make the ops fail with a message, not crash */
+static void state_start(cu_thread *t) {
+    t->started = 1;
+    if (cudaStreamCreateWithFlags(&t->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void)cudaGetLastError();
+        t->stream = 0;
+        nmz_backend_error(NMZ_ERR_STATE, "CUDA: could not create a stream for this thread");
+        return;
+    }
+    if (g.create(&t->blas) != CUBLAS_STATUS_SUCCESS || g.set_stream(t->blas, t->stream) != CUBLAS_STATUS_SUCCESS) {
+        t->blas = NULL;
+        nmz_backend_error(NMZ_ERR_STATE, "CUDA: could not start cuBLAS for this thread");
+    } else if (g.set_workspace) { /* after set_stream, which resets it to cuBLAS's own */
+        t->blas_ws = cu_alloc(&g_be, BLAS_WS_BYTES);
+        if (t->blas_ws && g.set_workspace(t->blas, t->blas_ws, BLAS_WS_BYTES) != CUBLAS_STATUS_SUCCESS) {
+            cu_release(&g_be, t->blas_ws);
+            t->blas_ws = NULL;
+        }
+    }
+    if (cudaMallocHost((void **)&t->pinned, MAX_PENDING * sizeof(double)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        t->pinned = NULL;
+    }
+    t->dscal = (double *)cu_alloc(&g_be, MAX_PENDING * sizeof(double));
 }
 
-/* nothing computes: every thread's state goes, and the context too when no
- * tensor holds device memory (cudaDeviceReset; the next op starts it again) */
+/* a state for the calling thread: a started one nobody holds, else one to
+ * start, else a new one. Started states beyond KEEP_IDLE that nobody holds
+ * are torn down here, by a live thread (never at a thread's end). */
+static cu_thread *pool_take(void) {
+    cu_thread *t = NULL, *extra[MAX_EXTRA];
+    int i, n_extra = 0, idle = 0;
+    {
+        std::lock_guard<std::mutex> lock(tmu());
+        for (i = 0; i < g_n_states; i++) {
+            cu_thread *s = g_states[i];
+            if (!s->busy && (!t || (s->started && !t->started))) t = s;
+        }
+        if (!t) {
+            if (g_n_states == g_cap_states) {
+                int cap = g_cap_states ? g_cap_states * 2 : 16;
+                cu_thread **n = (cu_thread **)realloc(g_states, (size_t)cap * sizeof *n);
+                if (!n) return NULL;
+                g_states = n;
+                g_cap_states = cap;
+            }
+            t = new (std::nothrow) cu_thread;
+            if (!t) return NULL;
+            g_states[g_n_states++] = t;
+        }
+        t->busy = 1;
+        for (i = 0; i < g_n_states && n_extra < MAX_EXTRA; i++) {
+            cu_thread *s = g_states[i];
+            if (!s->busy && s->started && ++idle > KEEP_IDLE) {
+                s->busy = 1; /* ours while it is torn down */
+                extra[n_extra++] = s;
+            }
+        }
+    }
+    for (i = 0; i < n_extra; i++) {
+        teardown(extra[i]);
+        std::lock_guard<std::mutex> lock(tmu());
+        extra[i]->busy = 0;
+    }
+    return t;
+}
+
+/* the calling thread's stream, cuBLAS handle and buffers: its claimed state,
+ * claimed (and started) on its first op */
+static cu_thread *thread_state(void) {
+    cu_thread *t = t_claim.t;
+    if (t && t->started) return t;
+    if (!t) {
+        if (cudaSetDevice(g.dev) != cudaSuccess) { /* the runtime's device is per host thread */
+            (void)cudaGetLastError();
+            nmz_backend_error(NMZ_ERR_STATE, "CUDA: could not select the device for this thread");
+            g_none.started = 1;
+            return &g_none;
+        }
+        if (!(t = pool_take())) {
+            nmz_backend_error(NMZ_ERR_NOMEM, "out of host memory for this thread's CUDA state");
+            g_none.started = 1;
+            return &g_none;
+        }
+        t_claim.t = t;
+    }
+    if (!t->started) state_start(t);
+    return t;
+}
+
+/* the thread ends: its state goes back to the pool as it is (no CUDA call
+ * here: see cu_thread). The next holder's ops queue after the ended thread's
+ * on the same stream; the scalars still on their way were the ended thread's. */
+cu_claim::~cu_claim() {
+    if (!t) return;
+    std::lock_guard<std::mutex> lock(tmu());
+    t->n_pending = 0;
+    t->busy = 0;
+    t = NULL;
+}
+
+/* nothing computes: every state's CUDA objects go (a holder makes them again
+ * on its next op), and the context too when no tensor holds device memory
+ * (cudaDeviceReset; the next op starts it again). The states are torn down
+ * without g_tmu held, so a thread ending meanwhile never waits on CUDA. */
 static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
     size_t before, after;
-    int i;
+    cu_thread **all = NULL;
+    int i, n = 0;
     (void)be;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         before = g.used;
     }
     {
-        std::lock_guard<std::mutex> lock(g_tmu);
-        for (i = 0; i < g_n_threads; i++) teardown(g_threads[i]);
-        g_n_threads = 0; /* a thread registers again on its next op */
+        std::lock_guard<std::mutex> lock(tmu());
+        if (g_n_states && (all = (cu_thread **)malloc((size_t)g_n_states * sizeof *all)) != NULL) {
+            memcpy(all, g_states, (size_t)g_n_states * sizeof *all);
+            n = g_n_states;
+        }
     }
+    for (i = 0; i < n; i++) teardown(all[i]);
+    free(all);
     {
         std::lock_guard<std::mutex> lock(g_mu);
         after = g.used;
@@ -2196,6 +2304,7 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     g.sgemm = (pf_sgemm)symbol(g.lib, "cublasSgemm_v2");
     g.sgemm_sb = (pf_sgemm_sb)symbol(g.lib, "cublasSgemmStridedBatched");
     get_version = (pf_get_version)symbol(g.lib, "cublasGetVersion_v2");
+    g.set_workspace = (pf_set_workspace)symbol(g.lib, "cublasSetWorkspace_v2");
     if (!g.create || !g.destroy || !g.set_stream || !g.sgemm || !g.sgemm_sb) {
         snprintf(why, n, "%s lacks cublasCreate_v2/cublasSgemm_v2/cublasSgemmStridedBatched", CUBLAS_LIB);
         return NMZ_ERR_UNSUPPORTED;
@@ -2235,6 +2344,19 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     cudaMemGetInfo(&fr, &tot);
     out->mem_total = tot ? tot : g.prop.totalGlobalMem;
     out->mem_free = fr;
+    { /* the per-thread states (decision 203) */
+        int i, j;
+        std::lock_guard<std::mutex> lock(tmu());
+        for (i = 0; i < g_n_states; i++) {
+            const cu_thread *s = g_states[i];
+            if (!s->started) continue;
+            out->thread_states++;
+            if (s->busy) out->thread_states_busy++;
+            out->mem_thread_states += (s->blas_ws ? BLAS_WS_BYTES : 0) + (s->dscal ? MAX_PENDING * sizeof(double) : 0) +
+                                      (s->scratch ? s->scratch_cap : 0);
+            for (j = 0; j < 4; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_mu);
     out->mem_used = g.used;
     out->mem_peak = g.peak;

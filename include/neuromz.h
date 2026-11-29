@@ -127,6 +127,12 @@ typedef struct nmz_device_info {
     size_t mem_limit;        /* what it may hold (nmz_backend_memory_limit)     */
     int threads;             /* CPU threads (OpenMP); 0 for a device           */
     char note[256];          /* how it was chosen, or why it is unavailable    */
+    /* a device's per-thread states (a stream, a cuBLAS handle and buffers
+     * each; decision 203): those made, those a thread holds now, and the
+     * device bytes they hold (part of mem_used). 0 for the CPU. */
+    int thread_states;
+    int thread_states_busy;
+    size_t mem_thread_states;
 } nmz_device_info;
 
 /* Select the backend by name: "cpu", "cuda", or "auto" (CUDA when a usable
