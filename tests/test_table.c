@@ -318,10 +318,98 @@ static void test_table_windows(void) {
     nmz_table_free(t);
 }
 
+
+/* decision 207: a minmax range, a scale-only column, a mode per target, the
+ * rows that end a window (the references computed by hand) */
+static void test_table_windows_study(void) {
+    nmz_table *t = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *d = NULL;
+    static const float want_x[3][8] = {{0.0f, -1.0f, -0.5f, 0.5f, 1.0f, -0.5f, 0.5f, 1.0f},
+                                       {1.0f, -1.0f, 0.5f, 1.5f, 0.5f, -0.5f, 0.0f, 0.75f},
+                                       {0.0f, -1.0f, -0.5f, 0.75f, 1.0f, -0.5f, 0.5f, 1.25f}};
+    static const float want_y[3][2] = {{-0.5f, -1.0f}, {0.5f, -1.0f}, {-0.25f, 1.0f}};
+    int k, j;
+    write_file(test_path("t_study.csv"), "high,low,close,atr,d1,dir,end\n"
+                                         "10,8,9,1.0,0.5,1,0\n12,9,11,2.0,-1.0,-1,1\n14,10,13,3.0,2.0,1,0\n"
+                                         "13,11,12,1.5,1.0,-1,1\n15,12,14,2.5,-0.5,1,1\n");
+    CHECK_OK(nmz_table_load(&t, test_path("t_study.csv"), NULL));
+    if (!t) return;
+    sel.inputs = "high,low,close,atr";
+    sel.targets = "d1,dir";
+    w.window = 2;
+    w.scale = NMZ_WSCALE_MINMAX;
+    w.has_range = 1;
+    w.range_lo = -1.0;
+    w.range_hi = 1.0;
+    w.scale_columns = "high..close";
+    w.scale_only = "atr";
+    w.target_modes = "diff,none";
+    w.rows = "end";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d)); /* windows end at rows 1, 3 and 4 */
+    if (d) {
+        CHECK(d->n_samples == 3 && d->n_inputs == 8 && d->n_outputs == 2);
+        for (k = 0; k < 3 && d->n_samples == 3; k++) {
+            for (j = 0; j < 8; j++) CHECK_NEAR(d->x[k * 8 + j], want_x[k][j], 1e-6);
+            for (j = 0; j < 2; j++) CHECK_NEAR(d->y[k * 2 + j], want_y[k][j], 1e-6);
+        }
+    }
+    nmz_dataset_free(d);
+    d = NULL;
+    /* one mode for every target; same = shifted and scaled like the prices */
+    w.target_modes = "same";
+    w.rows = NULL;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &d)); /* window 0 (rows 0-1): d1 -1 -> -1 + (-1 - 8) / 2 */
+    if (d) CHECK(d->n_samples == 4 && fabs(d->y[0] - (-5.5f)) < 1e-6 && fabs(d->y[1] - (-1.0f + (-1.0f - 8.0f) * 0.5f)) < 1e-6);
+    nmz_dataset_free(d);
+    d = NULL;
+    /* the errors */
+    w.target_modes = "diff,none,same";
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* 3 modes, 2 targets */
+    w.target_modes = "diff,sideways";
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG);
+    w.target_modes = NULL;
+    w.scale_only = "close";
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* a scale column too */
+    w.scale_only = "d1";
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* not an input */
+    w.scale_only = NULL;
+    w.scale = NMZ_WSCALE_ZSCORE;
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* a range is minmax's */
+    w.scale = NMZ_WSCALE_MINMAX;
+    w.range_lo = 1.0;
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* LO < HI */
+    w.has_range = 0;
+    w.rows = "end";
+    w.stride = 2;
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG); /* the column decides, stride 1 */
+    /* a [0, 1] range is plain minmax, bit for bit */
+    {
+        nmz_dataset *a = NULL, *b = NULL;
+        w = nmz_window_defaults();
+        w.window = 2;
+        w.scale = NMZ_WSCALE_MINMAX;
+        w.scale_targets = 1;
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+        w.has_range = 1;
+        w.range_lo = 0.0;
+        w.range_hi = 1.0;
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+        if (a && b)
+            CHECK(!memcmp(a->x, b->x, (size_t)a->n_samples * a->n_inputs * sizeof(float)) &&
+                  !memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float)));
+        nmz_dataset_free(a);
+        nmz_dataset_free(b);
+    }
+    nmz_table_free(t);
+}
+
 const test_case table_tests[] = {
     {"table_like_csv", test_table_like_csv},
     {"table_nmzd", test_table_nmzd},
     {"table_corrupt", test_table_corrupt},
     {"table_windows", test_table_windows},
+    {"table_windows_study", test_table_windows_study},
     {NULL, NULL},
 };

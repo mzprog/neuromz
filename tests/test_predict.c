@@ -103,6 +103,105 @@ static void test_importance(void) {
     nmz_dataset_free(d);
 }
 
+
+/* pass counter for the progress callback */
+static int g_passes, g_passes_total;
+static int count_pass(int done, int total, void *user) {
+    (void)user;
+    g_passes = done;
+    g_passes_total = total;
+    return 0;
+}
+
+/* decision 206: overlapping groups, each permuted on its own; a seed per
+ * repeat; each target's own term (two targets: y0 = 2 x0, y1 = x1) */
+static void test_importance_set(void) {
+    nmz_net *net = NULL;
+    char *args[] = {"3", "8:tanh", "2:linear", "--loss", "mse:0,mse:1:w=0.5", "--seed", "3"};
+    nmz_model_env env;
+    int i, g;
+    nmz_dataset *d = NULL;
+    float *x = malloc(300 * 3 * sizeof *x), *y = malloc(300 * 2 * sizeof *y);
+    nmz_rng r;
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_importance_opts io = nmz_importance_defaults();
+    nmz_importance *imp = NULL, *alone = NULL;
+    nmz_importance_set *set = NULL;
+    double base = 0.0;
+    if (!x || !y) return;
+    nmz_rng_seed(&r, 9, 1);
+    for (i = 0; i < 300; i++) {
+        int k;
+        for (k = 0; k < 3; k++) x[3 * i + k] = (float)nmz_rng_uniform(&r) * 2.0f - 1.0f;
+        y[2 * i] = 2.0f * x[3 * i];
+        y[2 * i + 1] = x[3 * i + 1];
+    }
+    nmz_dataset_create(&d, 300, 3, 2, x, y);
+    free(x);
+    free(y);
+    memset(&env, 0, sizeof env);
+    CHECK_OK(nmz_model_new(7, args, &env, &net)); /* two heads, the second weighted 0.5 */
+    if (!net || !d) return;
+    o.max_epochs = 300;
+    o.learning_rate = 0.05f;
+    o.optimizer = NMZ_OPT_SGD;
+    o.target_loss = 0;
+    CHECK_OK(nmz_net_train(net, d, &o, NULL));
+    /* a overlaps b (input 0 in both), and one group per line with a comment */
+    CHECK_OK(nmz_importance_set_parse(d, "a=0\n# a comment\n\nb = 0, 1\nc=2", &set));
+    if (!set) return;
+    CHECK(set->n_groups == 3 && set->start[1] - set->start[0] == 1 && set->start[2] - set->start[1] == 2);
+    CHECK(set->members[set->start[1]] == 0 && set->members[set->start[1] + 1] == 1 && !strcmp(set->names[1], "b"));
+    io.repeats = 3;
+    io.seed = 42;
+    io.on_pass = count_pass;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &imp));
+    CHECK(g_passes == 1 + 3 * 3 && g_passes_total == 10);
+    if (imp) {
+        CHECK(imp->size[0] == 1 && imp->size[1] == 2 && imp->n_targets == 2);
+        CHECK(imp->seeds[0] == 42 && imp->seeds[2] == 44);
+        CHECK(imp->delta[0] > 0.1 && imp->delta[1] > imp->delta[0]); /* b holds a's input and another */
+        CHECK(fabs(imp->delta[2]) < 0.05);
+        /* a (x0) matters for target 0 only; the terms add up to the loss */
+        CHECK(imp->target_delta[0] > 0.1 && fabs(imp->target_delta[1]) < 0.02);
+        CHECK(imp->target_delta[2 * 1 + 1] > 0.05); /* b: x1 moves target 1 */
+        for (g = 0; g < 3; g++) {
+            double sum = imp->target_delta[2 * g] + imp->target_delta[2 * g + 1], rep = 0.0;
+            CHECK_NEAR(sum, imp->delta[g], 1e-9);
+            for (i = 0; i < 3; i++) rep += imp->repeat_delta[g * 3 + i];
+            CHECK_NEAR(rep / 3.0, imp->delta[g], 1e-12);
+        }
+        CHECK_NEAR(imp->target_base[0] + imp->target_base[1], imp->base_loss, 1e-12);
+        CHECK_OK(nmz_net_evaluate(net, d, &base, NULL));
+        CHECK_NEAR(imp->base_loss, base, 1e-6 * (1.0 + base));
+    }
+    /* repeat 2 alone (seed 44, one repeat) gives repeat 2's numbers */
+    io.repeats = 1;
+    io.seed = 44;
+    io.on_pass = NULL;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    if (imp && alone)
+        for (g = 0; g < 3; g++) CHECK(alone->delta[g] == imp->repeat_delta[g * 3 + 2]);
+    nmz_importance_free(imp);
+    nmz_importance_free(alone);
+    nmz_importance_set_free(set);
+    set = NULL;
+    /* an empty group is an error; an overlap is one for the one-group-per-input form */
+    CHECK_STATUS(nmz_importance_set_parse(d, "a=0;b=", &set), NMZ_ERR_ARG);
+    {
+        int *go = NULL, ng = 0;
+        char **names = NULL;
+        CHECK_STATUS(nmz_importance_groups(d, "a=0;b=0-1", &go, &names, &ng), NMZ_ERR_ARG);
+        CHECK(strstr(nmz_last_error(), "groups 'a' and 'b'") != NULL);
+    }
+    /* the generated specs become sets too */
+    CHECK_OK(nmz_importance_set_parse(d, "inputs", &set));
+    if (set) CHECK(set->n_groups == 3 && set->start[3] == 3 && set->members[2] == 2);
+    nmz_importance_set_free(set);
+    nmz_net_free(net);
+    nmz_dataset_free(d);
+}
+
 static void test_importance_groups_windows(void) {
     /* [T=4, F=2] samples named open, close */
     nmz_dataset *d = NULL;
@@ -146,6 +245,7 @@ static void test_importance_groups_windows(void) {
 const test_case predict_tests[] = {
     {"predict_batch", test_predict_batch},
     {"importance", test_importance},
+    {"importance_set", test_importance_set},
     {"importance_groups_windows", test_importance_groups_windows},
     {NULL, NULL},
 };

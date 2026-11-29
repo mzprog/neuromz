@@ -591,7 +591,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         long seen = 0, total_steps = (long)n_batches * o.max_epochs;
         float lr = nmz_schedule_lr(&o, epoch);
         nmz_epoch_info info;
-        if (shuffle_parts)
+        if (shuffle_parts && epoch >= po->shuffle_from) /* before shuffle_from: the listed order (decision 205) */
             for (i = n_parts - 1; i > 0; i--) { /* Fisher–Yates over the parts */
                 int j = (int)nmz_rng_below(&prng, (uint32_t)i + 1u), t = order[i];
                 order[i] = order[j];
@@ -699,7 +699,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if (res.loss <= o.target_loss && !(NMZ__HOST_LOSS(net->loss) && o.target_loss == 0)) res.converged = 1;
         if (o.on_epoch && o.on_epoch(&info, o.user)) res.stopped = 1;
         if (res.converged || res.stopped) break;
-        if (keep_best && epoch - best_epoch >= o.patience) break; /* early stopping */
+        if (keep_best && epoch - best_epoch >= o.patience) { /* early stopping */
+            res.early_stopped = epoch < o.max_epochs;
+            break;
+        }
     }
     if (keep_best && best_epoch > 0 && best_epoch != res.epochs) { /* go back to the best weights */
         if ((s = params_copy(net, &best, 0)) != NMZ_OK) goto done;

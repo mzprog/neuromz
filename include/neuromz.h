@@ -553,6 +553,9 @@ typedef struct nmz_train_result {
     int best_epoch;  /* epoch whose weights were kept (patience), else 0 */
     int norm_fit_rows; /* rows the input normalization was fitted on in this
                           run (0 = it was fitted before, or there is none) */
+    int early_stopped; /* 1: patience ended the run (that many epochs without a better validation
+                          loss) before max_epochs; a run that reaches max_epochs is 0, even when it
+                          kept an earlier best epoch (decision 205) */
 } nmz_train_result;
 
 /* Library defaults (not tuned for any dataset). */
@@ -990,7 +993,10 @@ nmz_status nmz_table_columns(const nmz_table *t, int header, const char *spec, i
  *   minmax: (x - min) / (max - min)        zscore: (x - mean) / sd
  *   last:   x / ref - 1, ref = the scale_ref column at the window's last row
  * and the targets the same way (scale_targets 1), or by the scale only,
- * without the offset (2: for targets that are differences). */
+ * without the offset (2: for targets that are differences). Every window
+ * scaling is x' = (x - off) * mul (+ range_lo for a minmax range); a
+ * scale-only column is x * mul, a "diff" target y * mul. */
+#define NMZ_MAX_TARGET_MODES 256
 typedef enum nmz_wscale { NMZ_WSCALE_NONE = 0, NMZ_WSCALE_MINMAX, NMZ_WSCALE_ZSCORE, NMZ_WSCALE_LAST, NMZ_WSCALE_COUNT } nmz_wscale;
 const char *nmz_wscale_name(nmz_wscale s);
 nmz_status nmz_wscale_parse(const char *s, nmz_wscale *out);
@@ -1005,6 +1011,17 @@ typedef struct nmz_window_opts {
     int scale_targets;         /* 0 no, 1 like the inputs, 2 the scale only      */
     const char *series;        /* a column that splits the series, or NULL      */
     size_t max_bytes;          /* > 0: refuse windows larger than this in memory */
+    /* decision 207 (all optional: zero / NULL keeps the behaviour above) */
+    int has_range;             /* minmax: 1 = map [min, max] to [range_lo, range_hi] instead of [0, 1]:
+                                  x' = range_lo + (x - min) * (range_hi - range_lo) / (max - min) */
+    double range_lo, range_hi;
+    const char *scale_only;    /* input columns divided by the window's scale without the shift
+                                  (x' = x * mul, mul as for the scale columns: e.g. an ATR in units of
+                                  the window's price range); not also a scale column */
+    const char *target_modes;  /* "M,M,...": a mode per target column (none, same, diff), or one mode
+                                  for every target; overrides scale_targets */
+    const char *rows;          /* a column: only rows where it is nonzero (and not NaN) end a window
+                                  (strides, offsets, split boundaries chosen by the data); stride 1 */
 } nmz_window_opts;
 nmz_window_opts nmz_window_defaults(void);
 nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *sel, const nmz_window_opts *w, nmz_dataset **out);
@@ -1032,6 +1049,9 @@ nmz_status nmz_net_train_val(nmz_net *net, const nmz_dataset *ds, const nmz_data
 typedef struct nmz_parts_opts {
     int shuffle_parts; /* 1: a new order of the parts every epoch */
     uint64_t seed;     /* the order's generator */
+    int shuffle_from;  /* with shuffle_parts: the first shuffled epoch (0 or 1 = every epoch); the epochs
+                          before it keep the listed order, a curriculum pass (decision 205). The first
+                          shuffled epoch's order is the one epoch 1 would have had without it. */
 } nmz_parts_opts;
 nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
                                const nmz_train_opts *opts, const nmz_parts_opts *po, nmz_train_result *result);
@@ -1102,8 +1122,12 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
                                  int *n_groups);
 typedef struct nmz_importance_opts {
     int repeats;   /* permutations per group (default 5) */
-    uint64_t seed; /* their generator */
+    uint64_t seed; /* their generator (nmz_net_importance_set: repeat r's seed is seed + r) */
     int limit;     /* > 0: only the first `limit` samples */
+    /* nmz_net_importance_set: called after each pass over the data (the
+     * base, then each group of each repeat), done of total; nonzero stops */
+    int (*on_pass)(int done, int total, void *user);
+    void *user;
 } nmz_importance_opts;
 nmz_importance_opts nmz_importance_defaults(void);
 typedef struct nmz_importance {
@@ -1117,6 +1141,13 @@ typedef struct nmz_importance {
     double scale_ratio; /* largest / smallest standard deviation of the inputs as the first layer sees
                            them (after the normalization); weights compare only when this is near 1 */
     int repeats, samples;
+    /* nmz_net_importance_set only (NULL from nmz_net_importance): */
+    uint64_t *seeds;      /* [repeats]: repeat r's seed (one row order per repeat, for every group) */
+    double *repeat_delta; /* [n_groups × repeats]: each repeat's loss increase */
+    int n_targets;        /* the targets the loss reads (nmz_net_target_size) */
+    double *target_base;  /* [n_targets]: each target's own loss term with nothing permuted (its head's
+                             weight included: the terms add up to base_loss) */
+    double *target_delta; /* [n_groups × n_targets]: each term's mean increase (they add up to delta) */
 } nmz_importance;
 /* Permutation importance: for each group and repeat, the rows of the
  * group's columns are shuffled together and the loss over the data set is
@@ -1124,6 +1155,27 @@ typedef struct nmz_importance {
 nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *ds, const int *group_of, char *const *names,
                               int n_groups, const nmz_importance_opts *opts, nmz_importance **out);
 void nmz_importance_free(nmz_importance *imp);
+/* Groups that may overlap (decision 206): group g's inputs are
+ * members[start[g] .. start[g + 1] - 1], sorted. The spec is
+ * nmz_importance_groups's, and the explicit form may also put one group
+ * per line (blank lines and lines starting with '#' are skipped). An input
+ * may be in several explicit groups; a group without inputs is an error. */
+typedef struct nmz_importance_set {
+    int n_groups;
+    char **names;
+    int *start;   /* [n_groups + 1] */
+    int *members; /* [start[n_groups]] */
+} nmz_importance_set;
+nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz_importance_set **out);
+void nmz_importance_set_free(nmz_importance_set *set);
+/* Permutation importance over a set: each group is permuted on its own
+ * pass. Repeat r draws one row order from seed + r and permutes every
+ * group with it, so the groups are compared on the same draws and a
+ * repeat can be reproduced alone. The loss here is each target's own term
+ * summed (the result's target_base and target_delta), equal to
+ * nmz_net_evaluate's loss to rounding. */
+nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *ds, const nmz_importance_set *set,
+                                  const nmz_importance_opts *opts, nmz_importance **out);
 
 /* ---------------------------------------------------------------- file I/O */
 

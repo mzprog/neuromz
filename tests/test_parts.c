@@ -140,6 +140,7 @@ static void test_parts_shuffle_and_stop(void) {
     o.learning_rate = 0.05f;
     o.target_loss = 0;
     o.patience = 3;
+    memset(&po, 0, sizeof po);
     po.shuffle_parts = 1;
     po.seed = 7;
     CHECK_OK(nmz_net_train_parts(n1, parts, 4, v, &o, &po, &r1));
@@ -149,6 +150,7 @@ static void test_parts_shuffle_and_stop(void) {
     CHECK_OK(nmz_net_train_parts(n3, parts, 4, v, &o, &po, &r3));
     CHECK(!same_params(n1, n3));
     CHECK(r1.epochs >= 1 && r1.epochs <= 8 && isfinite(r1.val_loss));
+    CHECK(r1.early_stopped == (r1.epochs < 8)); /* patience ended it, or the epoch limit did (decision 205) */
     if (r1.best_epoch > 0) CHECK(r1.best_epoch <= r1.epochs);
     /* a validation split from each part */
     o.val_fraction = 0.25f;
@@ -171,6 +173,48 @@ static void test_parts_shuffle_and_stop(void) {
     nmz_net_free(n1);
     nmz_net_free(n2);
     nmz_net_free(n3);
+}
+
+
+/* decision 205: shuffle_from keeps the listed order before that epoch */
+static void test_parts_shuffle_from(void) {
+    nmz_dataset *p[4];
+    const nmz_dataset *parts[4];
+    nmz_net *a = make_net(), *b = make_net(), *c = make_net(), *e = make_net(), *f = make_net();
+    nmz_parts_opts po, plain;
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r;
+    int k;
+    for (k = 0; k < 4; k++) {
+        p[k] = make_ds(30 + 10 * k, 40u + (unsigned)k, 0.25f * (float)k);
+        parts[k] = p[k];
+    }
+    o.max_epochs = 1;
+    o.learning_rate = 0.05f;
+    o.target_loss = 0;
+    memset(&po, 0, sizeof po);
+    memset(&plain, 0, sizeof plain);
+    po.shuffle_parts = 1;
+    po.seed = 7;
+    po.shuffle_from = 2;
+    CHECK_OK(nmz_net_train_parts(a, parts, 4, NULL, &o, &po, &r));    /* epoch 1: the listed order */
+    CHECK_OK(nmz_net_train_parts(b, parts, 4, NULL, &o, &plain, &r)); /* no shuffling at all */
+    CHECK(same_params(a, b));
+    o.max_epochs = 3;
+    po.shuffle_from = 1; /* 1 is every epoch, as 0 */
+    CHECK_OK(nmz_net_train_parts(c, parts, 4, NULL, &o, &po, &r));
+    po.shuffle_from = 0;
+    CHECK_OK(nmz_net_train_parts(e, parts, 4, NULL, &o, &po, &r));
+    CHECK(same_params(c, e));
+    po.shuffle_from = 2;
+    CHECK_OK(nmz_net_train_parts(f, parts, 4, NULL, &o, &po, &r)); /* differs once it shuffles */
+    CHECK(!same_params(f, e));
+    nmz_net_free(f);
+    for (k = 0; k < 4; k++) nmz_dataset_free(p[k]);
+    nmz_net_free(a);
+    nmz_net_free(b);
+    nmz_net_free(c);
+    nmz_net_free(e);
 }
 
 static void test_lr_steps(void) {
@@ -357,6 +401,7 @@ const test_case parts_tests[] = {
     {"parts_like_concat", test_parts_like_concat},
     {"parts_one_is_train_val", test_parts_one_is_train_val},
     {"parts_shuffle_and_stop", test_parts_shuffle_and_stop},
+    {"parts_shuffle_from", test_parts_shuffle_from},
     {"lr_steps", test_lr_steps},
     {"norm_groups_and_parts", test_norm_groups_and_parts},
     {NULL, NULL},

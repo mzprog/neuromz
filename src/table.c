@@ -1283,8 +1283,10 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     nmz_window_opts w = wp ? *wp : nmz_window_defaults();
     view v;
     int *ic = NULL, *tc = NULL, *sc = NULL, ni = 0, nt = 0, ns = 0, ref = -1, series = -1, one_hot = 0, line, col;
-    int *starts = NULL, n_win = 0, cap = 0, r, k, j;
+    int *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1, tmode[NMZ_MAX_TARGET_MODES];
+    double add = 0.0; /* + range_lo after a minmax with a range */
     const char *text;
+    char text_buf[64];
     nmz_dataset *ds = NULL;
     nmz_status s;
     if (!t || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
@@ -1295,6 +1297,13 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     if ((int)w.scale < 0 || w.scale >= NMZ_WSCALE_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid window scaling");
     if (w.scale_targets < 0 || w.scale_targets > 2) return nmz__fail(NMZ_ERR_ARG, "scale_targets is 0, 1 or 2");
     if (!sel.inputs && !sel.targets) return nmz__fail(NMZ_ERR_ARG, "windows need their columns: inputs and targets");
+    if (w.has_range && (w.scale != NMZ_WSCALE_MINMAX || !(w.range_hi > w.range_lo) || !isfinite(w.range_lo) ||
+                        !isfinite(w.range_hi)))
+        return nmz__fail(NMZ_ERR_ARG, "a scale range is for minmax, as LO,HI with LO < HI (e.g. minmax:-1,1)");
+    if (w.rows && w.stride != 1) return nmz__fail(NMZ_ERR_ARG, "with a column of window ends (rows), the stride is 1");
+    if ((w.scale_only || w.target_modes) && w.scale == NMZ_WSCALE_NONE)
+        return nmz__fail(NMZ_ERR_ARG, "%s needs a window scaling (minmax, zscore or last)",
+                         w.scale_only ? "a scale-only column set" : "a scaling mode per target");
     view_make(t, &sel, &v);
     if ((s = spec_columns(&v, &sel, &ic, &ni, &tc, &nt)) != NMZ_OK) return s;
     if (t->broken_line) {
@@ -1326,6 +1335,67 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         int one;
         if ((s = parse_spec(&v, w.series, &series, 1, &one)) != NMZ_OK) goto done;
     }
+    if (w.rows) {
+        int one;
+        if ((s = parse_spec(&v, w.rows, &mark, 1, &one)) != NMZ_OK) goto done;
+        if (first_bad(&v, &mark, 1, &line, &text, &col)) {
+            s = bad_field(&v, "window-end column", line, col, text);
+            goto done;
+        }
+    }
+    if (w.scale_only) {
+        if (!(so = malloc((size_t)t->cols * sizeof *so))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        if ((s = parse_spec(&v, w.scale_only, so, t->cols, &nso)) != NMZ_OK) goto done;
+        for (k = 0; k < nso; k++) {
+            int in_inputs = 0;
+            for (j = 0; j < ni; j++) in_inputs |= ic[j] == so[k];
+            for (j = 0; j < ns; j++)
+                if (sc[j] == so[k]) {
+                    s = nmz__fail(NMZ_ERR_ARG, "column %s is both a scale column and a scale-only column",
+                                  col_name(&v, so[k], text_buf, sizeof text_buf));
+                    goto done;
+                }
+            if (!in_inputs) {
+                s = nmz__fail(NMZ_ERR_ARG, "scale-only column %s is not an input column",
+                              col_name(&v, so[k], text_buf, sizeof text_buf));
+                goto done;
+            }
+        }
+    }
+    for (k = 0; k < NMZ_MAX_TARGET_MODES; k++) tmode[k] = w.scale != NMZ_WSCALE_NONE ? w.scale_targets : 0;
+    if (w.target_modes) { /* one per target, or one for all */
+        const char *p = w.target_modes;
+        int n = 0, all;
+        while (*p) {
+            const char *c = strchr(p, ',');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            int m = len == 4 && !strncmp(p, "none", 4) ? 0 : len == 4 && !strncmp(p, "same", 4) ? 1
+                  : len == 4 && !strncmp(p, "diff", 4) ? 2 : -1;
+            if (m < 0) {
+                s = nmz__fail(NMZ_ERR_ARG, "target scaling '%.*s': each is none, same or diff", (int)len, p);
+                goto done;
+            }
+            if (n == NMZ_MAX_TARGET_MODES) {
+                s = nmz__fail(NMZ_ERR_ARG, "at most %d target scaling modes", NMZ_MAX_TARGET_MODES);
+                goto done;
+            }
+            tmode[n++] = m;
+            p = c ? c + 1 : p + len;
+        }
+        all = n == 1;
+        if (!all && n != nt) {
+            s = nmz__fail(NMZ_ERR_ARG, "%d target scaling modes for %d target columns (give one, or one per target)", n, nt);
+            goto done;
+        }
+        if (nt > NMZ_MAX_TARGET_MODES && !all) {
+            s = nmz__fail(NMZ_ERR_ARG, "a mode per target takes at most %d targets", NMZ_MAX_TARGET_MODES);
+            goto done;
+        }
+        for (k = 1; all && k < NMZ_MAX_TARGET_MODES; k++) tmode[k] = tmode[0];
+    }
     if (first_bad(&v, ic, ni, &line, &text, &col)) {
         s = bad_field(&v, "column", line, col, text);
         goto done;
@@ -1340,7 +1410,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     }
     if (nt == 1 && t->nclass[tc[0]]) {
         one_hot = 1;
-        if (w.scale_targets) {
+        if (w.scale_targets || tmode[0]) {
             s = nmz__fail(NMZ_ERR_ARG, "the target is a column of class labels: it cannot be scaled");
             goto done;
         }
@@ -1362,6 +1432,10 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             end = t->rows;
         }
         for (p = r; p + w.window - 1 + w.horizon < end; p += w.stride) {
+            if (mark >= 0) { /* only the rows the column marks end a window */
+                double m = num_at(&v, mark, p + w.window - 1);
+                if (m == 0.0 || isnan(m)) continue;
+            }
             if (n_win == cap) {
                 int *q = realloc(starts, (size_t)(cap = cap ? cap * 2 : 1024) * sizeof *q);
                 if (!q) {
@@ -1421,6 +1495,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             goto done;
         }
         for (k = 0; k < ns; k++) is_sc[sc[k]] = 1;
+        for (k = 0; k < nso; k++) is_sc[so[k]] = 2;
         for (k = 0; k < n_win; k++) trow[k] = starts[k] + w.window - 1 + w.horizon;
         if ((s = make_targets(&v, tc, nt, one_hot, ds, trow, n_win)) != NMZ_OK) {
             free(trow);
@@ -1443,7 +1518,11 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                         sum += x;
                         cnt++;
                     }
-                if (w.scale == NMZ_WSCALE_MINMAX) {
+                if (w.scale == NMZ_WSCALE_MINMAX && w.has_range) { /* [min, max] -> [range_lo, range_hi] */
+                    off = lo;
+                    mul = hi > lo ? (w.range_hi - w.range_lo) / (hi - lo) : 0.0;
+                    add = w.range_lo;
+                } else if (w.scale == NMZ_WSCALE_MINMAX) {
                     off = lo;
                     mul = hi > lo ? 1.0 / (hi - lo) : 0.0;
                 } else {
@@ -1471,12 +1550,17 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             for (r = 0; r < w.window; r++)
                 for (j = 0; j < ni; j++) {
                     double x = num_at(&v, ic[j], p + r);
-                    if (w.scale != NMZ_WSCALE_NONE && is_sc[ic[j]]) x = (x - off) * mul;
+                    if (w.scale != NMZ_WSCALE_NONE && is_sc[ic[j]] == 1) x = add ? (x - off) * mul + add : (x - off) * mul;
+                    else if (is_sc[ic[j]] == 2) x = x * mul; /* scale only */
                     xs[(size_t)r * ni + j] = (float)x;
                 }
-            if (w.scale != NMZ_WSCALE_NONE && w.scale_targets) {
+            if (w.scale != NMZ_WSCALE_NONE && !one_hot) {
                 float *ys = ds->y + (size_t)k * nt;
-                for (j = 0; j < nt; j++) ys[j] = (float)(w.scale_targets == 1 ? (ys[j] - off) * mul : ys[j] * mul);
+                for (j = 0; j < nt; j++) {
+                    int m = tmode[j < NMZ_MAX_TARGET_MODES ? j : 0];
+                    if (m == 1) ys[j] = (float)(add ? (ys[j] - off) * mul + add : (ys[j] - off) * mul);
+                    else if (m == 2) ys[j] = (float)(ys[j] * mul);
+                }
             }
         }
         free(is_sc);
@@ -1488,5 +1572,6 @@ done:
     free(ic);
     free(tc);
     free(sc);
+    free(so);
     return s;
 }

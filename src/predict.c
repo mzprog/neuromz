@@ -50,6 +50,8 @@ nmz_importance_opts nmz_importance_defaults(void) {
     o.repeats = 5;
     o.seed = 1;
     o.limit = 0;
+    o.on_pass = NULL;
+    o.user = NULL;
     return o;
 }
 
@@ -62,6 +64,10 @@ void nmz_importance_free(nmz_importance *imp) {
     free(imp->delta);
     free(imp->ci);
     free(imp->weight);
+    free(imp->seeds);
+    free(imp->repeat_delta);
+    free(imp->target_base);
+    free(imp->target_delta);
     free(imp);
 }
 
@@ -101,6 +107,123 @@ static int find_feature(const nmz_dataset *ds, int F, const char *s, size_t len)
         if (strlen(nm) == len && !memcmp(nm, s, len)) return f;
     }
     return -1;
+}
+
+/* "NAME=COLS;NAME=COLS" (also one group per line): every group's inputs,
+ * sorted and without repeats, as start[g] .. start[g + 1] in members; an
+ * input may be in several groups; a group without inputs is an error */
+static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, int F, char ***names_out, int *n_out,
+                              int **start_out, int **members_out) {
+    const char *p = spec;
+    char **nm = NULL, buf[64];
+    int n = 0, cap = 0, *start = NULL, *mem = NULL, n_mem = 0, cap_mem = 0, *mark = NULL, e;
+    nmz_status s = NMZ_OK;
+    if (!(mark = calloc((size_t)ds->n_inputs + 1, sizeof *mark)) || !(start = malloc(sizeof *start))) {
+        free(mark);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    start[0] = 0;
+    while (*p && s == NMZ_OK) {
+        const char *semi = p, *eq, *q, *end;
+        size_t len;
+        int first = n_mem, cnt, *ns;
+        while (*semi && *semi != ';' && *semi != '\n') semi++;
+        len = (size_t)(semi - p);
+        end = p + len;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++; /* blank lines and spaces around a group */
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) end--;
+        if (p == end || *p == '#') { /* nothing, or a comment line */
+            p = *semi ? semi + 1 : semi;
+            continue;
+        }
+        len = (size_t)(end - p);
+        eq = memchr(p, '=', len);
+        if (!eq || eq == p) {
+            s = nmz__fail(NMZ_ERR_ARG, "--groups: '%.*s' is not NAME=COLUMNS (groups are separated by ';' or lines)",
+                          (int)len, p);
+            break;
+        }
+        {
+            const char *ne = eq;
+            while (ne > p && (ne[-1] == ' ' || ne[-1] == '\t')) ne--;
+            snprintf(buf, sizeof buf, "%.*s", (int)(ne - p) < 63 ? (int)(ne - p) : 63, p);
+        }
+        if ((s = add_name(&nm, &n, &cap, buf)) != NMZ_OK) break;
+        for (q = eq + 1; q < end && s == NMZ_OK;) {
+            const char *c = memchr(q, ',', (size_t)(end - q));
+            size_t il = c ? (size_t)(c - q) : (size_t)(end - q);
+            char item[64], *x;
+            long a, b;
+            int f, t;
+            while (il && (*q == ' ' || *q == '\t')) q++, il--;
+            while (il && (q[il - 1] == ' ' || q[il - 1] == '\t')) il--;
+            if (!il || il >= sizeof item) {
+                s = nmz__fail(NMZ_ERR_ARG, "--groups: an empty or too long item in group '%s'", buf);
+                break;
+            }
+            memcpy(item, q, il);
+            item[il] = '\0';
+            a = strtol(item, &x, 10);
+            if (x != item && *x == '\0') {
+                b = a;
+            } else if (x != item && *x == '-' && (b = strtol(x + 1, &x, 10), *x == '\0')) {
+                /* A-B */
+            } else if ((f = find_feature(ds, F, item, il)) >= 0) { /* a feature: every time step */
+                a = 1;
+                b = 0;
+                for (t = 0; t < T; t++) mark[t * F + f] = n;
+            } else {
+                s = nmz__fail(NMZ_ERR_ARG, "--groups: no input named '%s'", item);
+                break;
+            }
+            if (b >= a && (a < 0 || b >= ds->n_inputs)) {
+                s = nmz__fail(NMZ_ERR_ARG, "--groups: inputs %s are out of range (0..%d)", item, ds->n_inputs - 1);
+                break;
+            }
+            for (; a <= b; a++) mark[a] = n; /* group n - 1 + 1: marks are 1-based */
+            q = c ? c + 1 : end;
+        }
+        if (s != NMZ_OK) break;
+        for (e = 0, cnt = 0; e < ds->n_inputs; e++) cnt += mark[e] == n;
+        if (!cnt) {
+            s = nmz__fail(NMZ_ERR_ARG, "--groups: group '%s' has no inputs", buf);
+            break;
+        }
+        if (n_mem + cnt > cap_mem) {
+            int nc = cap_mem ? cap_mem : 1024, *nmm;
+            while (nc < n_mem + cnt) nc *= 2;
+            if (!(nmm = realloc(mem, (size_t)nc * sizeof *nmm))) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                break;
+            }
+            mem = nmm;
+            cap_mem = nc;
+        }
+        for (e = 0; e < ds->n_inputs; e++)
+            if (mark[e] == n) mem[n_mem++] = e;
+        if (!(ns = realloc(start, (size_t)(n + 1) * sizeof *ns))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            break;
+        }
+        start = ns;
+        start[n - 1] = first;
+        start[n] = n_mem;
+        p = *semi ? semi + 1 : semi;
+    }
+    if (s == NMZ_OK && n == 0) s = nmz__fail(NMZ_ERR_ARG, "--groups: no groups");
+    free(mark);
+    if (s != NMZ_OK) {
+        for (e = 0; e < n; e++) free(nm[e]);
+        free(nm);
+        free(start);
+        free(mem);
+        return s;
+    }
+    *names_out = nm;
+    *n_out = n;
+    *start_out = start;
+    *members_out = mem ? mem : malloc(1);
+    return *members_out ? NMZ_OK : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 }
 
 nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
@@ -145,53 +268,30 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
             else snprintf(buf, sizeof buf, "ages %d-%d", e * per, hi);
             s = add_name(&nm, &n, &cap, buf);
         }
-    } else { /* NAME=COLS;NAME=COLS */
-        const char *p = spec;
-        for (e = 0; e < ds->n_inputs; e++) go[e] = -1;
-        while (*p && s == NMZ_OK) {
-            const char *semi = strchr(p, ';'), *eq = strchr(p, '=');
-            size_t len = semi ? (size_t)(semi - p) : strlen(p);
-            const char *q, *end = p + len;
-            if (!eq || eq >= end || eq == p) {
-                s = nmz__fail(NMZ_ERR_ARG, "--groups: '%.*s' is not NAME=COLUMNS (groups are separated by ';')", (int)len, p);
-                break;
+    } else { /* NAME=COLS;NAME=COLS: an input in one group only here (nmz_importance_set_parse allows overlaps) */
+        int *gs = NULL, *gm = NULL, g, k;
+        free(go);
+        go = NULL;
+        if ((s = parse_named(ds, spec, T, F, &nm, &n, &gs, &gm)) != NMZ_OK) return s;
+        if (!(go = malloc((size_t)ds->n_inputs * sizeof *go + 1))) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        for (e = 0; go && e < ds->n_inputs; e++) go[e] = -1;
+        for (g = 0; go && g < n && s == NMZ_OK; g++)
+            for (k = gs[g]; k < gs[g + 1]; k++) {
+                if (go[gm[k]] >= 0) {
+                    s = nmz__fail(NMZ_ERR_ARG, "--groups: input %d is in groups '%s' and '%s' (here an input is in one group; "
+                                  "nmz_importance_set_parse permutes overlapping groups each on its own)", gm[k],
+                                  nm[go[gm[k]]], nm[g]);
+                    break;
+                }
+                go[gm[k]] = g;
             }
-            snprintf(buf, sizeof buf, "%.*s", (int)(eq - p) < 63 ? (int)(eq - p) : 63, p);
-            if ((s = add_name(&nm, &n, &cap, buf)) != NMZ_OK) break;
-            for (q = eq + 1; q < end && s == NMZ_OK;) {
-                const char *c = memchr(q, ',', (size_t)(end - q));
-                size_t il = c ? (size_t)(c - q) : (size_t)(end - q);
-                char item[64], *x;
-                long a, b;
-                int f;
-                if (!il || il >= sizeof item) {
-                    s = nmz__fail(NMZ_ERR_ARG, "--groups: an empty or too long item in group '%s'", buf);
-                    break;
-                }
-                memcpy(item, q, il);
-                item[il] = '\0';
-                a = strtol(item, &x, 10);
-                if (x != item && *x == '\0') {
-                    b = a;
-                } else if (x != item && *x == '-' && (b = strtol(x + 1, &x, 10), *x == '\0')) {
-                    /* A-B */
-                } else if ((f = find_feature(ds, F, item, il)) >= 0) { /* a feature: every time step */
-                    int t;
-                    for (t = 0; t < T; t++) go[t * F + f] = n - 1;
-                    q += il + (c ? 1 : 0);
-                    continue;
-                } else {
-                    s = nmz__fail(NMZ_ERR_ARG, "--groups: no input named '%s'", item);
-                    break;
-                }
-                if (a < 0 || b < a || b >= ds->n_inputs) {
-                    s = nmz__fail(NMZ_ERR_ARG, "--groups: inputs %s are out of range (0..%d)", item, ds->n_inputs - 1);
-                    break;
-                }
-                for (; a <= b; a++) go[a] = n - 1;
-                q += il + (c ? 1 : 0);
-            }
-            p = semi ? semi + 1 : end;
+        free(gs);
+        free(gm);
+        if (s != NMZ_OK) {
+            for (e = 0; e < n; e++) free(nm[e]);
+            free(nm);
+            free(go);
+            return s;
         }
     }
     if (s == NMZ_OK && n == 0) s = nmz__fail(NMZ_ERR_ARG, "--groups: no groups");
@@ -401,6 +501,336 @@ done:
     free(perm);
     free(cols);
     free(sum);
+    free(sq);
+    return s;
+}
+
+/* ------------------------------------------- importance sets (decision 206) */
+
+void nmz_importance_set_free(nmz_importance_set *set) {
+    int g;
+    if (!set) return;
+    for (g = 0; set->names && g < set->n_groups; g++) free(set->names[g]);
+    free(set->names);
+    free(set->start);
+    free(set->members);
+    free(set);
+}
+
+nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz_importance_set **out) {
+    nmz_importance_set *set;
+    int T, F, *go = NULL, n = 0, g, e, k;
+    char **nm = NULL;
+    const char *p = spec;
+    nmz_status s;
+    if (!ds || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (!(set = calloc(1, sizeof *set))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    sample_tf(ds, &T, &F);
+    while (p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p && *p && strcmp(p, "inputs") && strcmp(p, "features") && !(!strncmp(p, "ages", 4) && (p[4] == '\0' || p[4] == ':'))) {
+        s = parse_named(ds, p, T, F, &set->names, &set->n_groups, &set->start, &set->members);
+        if (s != NMZ_OK) {
+            free(set);
+            return s;
+        }
+        *out = set;
+        return NMZ_OK;
+    }
+    if ((s = nmz_importance_groups(ds, p, &go, &nm, &n)) != NMZ_OK) {
+        free(set);
+        return s;
+    }
+    set->n_groups = n;
+    set->names = nm;
+    set->start = calloc((size_t)n + 1, sizeof *set->start);
+    set->members = malloc((size_t)ds->n_inputs * sizeof *set->members + 1);
+    if (!set->start || !set->members) {
+        free(go);
+        nmz_importance_set_free(set);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (e = 0; e < ds->n_inputs; e++)
+        if (go[e] >= 0) set->start[go[e] + 1]++;
+    for (g = 0; g < n; g++) set->start[g + 1] += set->start[g];
+    {
+        int *at = malloc((size_t)n * sizeof *at + 1);
+        if (!at) {
+            free(go);
+            nmz_importance_set_free(set);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
+        for (g = 0; g < n; g++) at[g] = set->start[g];
+        for (e = 0; e < ds->n_inputs; e++)
+            if (go[e] >= 0) set->members[at[go[e]]++] = e;
+        free(at);
+    }
+    free(go);
+    for (g = 0; g < n; g++)
+        if (set->start[g + 1] == set->start[g]) {
+            s = nmz__fail(NMZ_ERR_ARG, "--groups: group '%s' has no inputs", set->names[g]);
+            nmz_importance_set_free(set);
+            return s;
+        }
+    (void)k;
+    *out = set;
+    return NMZ_OK;
+}
+
+/* each target's own loss term over rows of raw outputs y [rows × out cols]
+ * and targets t [rows × target cols], added to acc (its head's weight
+ * included, so the terms add up to the loss) */
+static void target_terms(const nmz_net *net, size_t rows, const float *y, const float *t, double *acc) {
+    int cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), k, h;
+    size_t r;
+    if (!NMZ__HOST_LOSS(net->loss)) {
+        for (r = 0; r < rows; r++) {
+            const float *yr = y + r * (size_t)cols, *tr = t + r * (size_t)tcols;
+            if (net->loss == NMZ_LOSS_CROSS_ENTROPY) {
+                for (k = 0; k < cols; k++)
+                    if (tr[k] != 0.0f) acc[k] -= tr[k] * log(fmax((double)yr[k], 1e-300));
+            } else {
+                for (k = 0; k < cols; k++) {
+                    double e = (double)yr[k] - tr[k];
+                    acc[k] += 0.5 * e * e;
+                }
+            }
+        }
+        return;
+    }
+    for (h = 0; h < net->n_heads; h++) {
+        const nmz_loss_head *hd = &net->heads[h];
+        double w = hd->weight;
+        int c = hd->count;
+        for (r = 0; r < rows; r++) {
+            const float *yr = y + r * (size_t)cols + hd->first, *tr = t + r * (size_t)tcols + hd->target_first;
+            double *a = acc + hd->target_first;
+            switch (hd->kind) {
+            case NMZ_HEAD_MSE:
+                for (k = 0; k < c; k++) {
+                    double e = (double)yr[k] - tr[k];
+                    a[k] += w * 0.5 * e * e;
+                }
+                break;
+            case NMZ_HEAD_HUBER:
+                for (k = 0; k < c; k++) {
+                    double e = (double)yr[k] - tr[k], ab = fabs(e), d = hd->delta;
+                    a[k] += w * (ab <= d ? 0.5 * e * e : d * (ab - 0.5 * d));
+                }
+                break;
+            case NMZ_HEAD_BCE:
+                for (k = 0; k < c; k++) {
+                    double z = yr[k];
+                    a[k] += w * ((z > 0 ? z : 0.0) - z * tr[k] + log1p(exp(-fabs(z))));
+                }
+                break;
+            case NMZ_HEAD_CE: {
+                double mx = yr[0], sum = 0.0, lse;
+                for (k = 1; k < c; k++)
+                    if (yr[k] > mx) mx = yr[k];
+                for (k = 0; k < c; k++) sum += exp((double)yr[k] - mx);
+                lse = mx + log(sum);
+                for (k = 0; k < c; k++)
+                    if (tr[k] != 0.0f) a[k] -= w * tr[k] * ((double)yr[k] - lse);
+                break;
+            }
+            case NMZ_HEAD_GAUSS: {
+                int K = c / 2;
+                for (k = 0; k < K; k++) {
+                    double sv = yr[K + k], iv, e = (double)tr[k] - yr[k];
+                    sv = sv < NMZ_GAUSS_LOGVAR_MIN ? NMZ_GAUSS_LOGVAR_MIN : sv > NMZ_GAUSS_LOGVAR_MAX ? NMZ_GAUSS_LOGVAR_MAX : sv;
+                    iv = exp(-sv);
+                    a[k] += w * 0.5 * (sv + e * e * iv);
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+}
+
+/* the loss over ds (rows of x), each target's term in terms[tcols]; *total their sum */
+static nmz_status loss_terms(nmz_net *net, const nmz_dataset *ds, const float *x, double *terms, int tcols,
+                             double *total) {
+    nmz_tensor in = NMZ_TENSOR_EMPTY;
+    int shape[NMZ_MAX_RANK + 1], i, start, chunk = 256, n_in = ds->n_inputs, n = ds->n_samples;
+    nmz_status s = NMZ_OK;
+    for (i = 0; i < tcols; i++) terms[i] = 0.0;
+    for (start = 0; start < n && s == NMZ_OK; start += chunk) {
+        int b = n - start < chunk ? n - start : chunk;
+        const nmz_tensor *out;
+        shape[0] = b;
+        for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
+        if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
+        memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
+        if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
+        target_terms(net, (size_t)b, nmz__hr(out), ds->y + (size_t)start * tcols, terms);
+    }
+    nmz_tensor_free(&in);
+    *total = 0.0;
+    for (i = 0; i < tcols; i++) {
+        terms[i] /= (double)n;
+        *total += terms[i];
+    }
+    return s;
+}
+
+nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nmz_importance_set *set,
+                                  const nmz_importance_opts *op, nmz_importance **out) {
+    nmz_importance_opts o = op ? *op : nmz_importance_defaults();
+    nmz_importance *imp = NULL;
+    nmz_dataset ds;
+    float *x = NULL, *saved = NULL;
+    double *w2 = NULL, *terms = NULL, *sq = NULL;
+    int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes;
+    nmz_status s = NMZ_OK;
+    if (!net || !dsp || !set || !out || set->n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (o.repeats < 1 || o.repeats > 1000) return nmz__fail(NMZ_ERR_ARG, "repeats must be 1..1000");
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    ds = *dsp;
+    if (o.limit > 0 && o.limit < ds.n_samples) ds.n_samples = o.limit;
+    if (ds.n_samples < 2) return nmz__fail(NMZ_ERR_ARG, "permutation importance needs at least 2 samples");
+    if (ds.time_steps > 0 || nmz_net_is_sequence(net))
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "permutation importance is for numeric inputs, not text");
+    tcols = nmz__net_target_cols(net);
+    if (!ds.y || ds.n_outputs != tcols || ds.n_inputs != nmz_net_input_size(net))
+        return nmz__fail(NMZ_ERR_ARG, "the data has %d inputs and %d targets; the model takes %d and reads %d",
+                         ds.n_inputs, ds.n_outputs, nmz_net_input_size(net), tcols);
+    n_in = ds.n_inputs;
+    n_groups = set->n_groups;
+    for (g = 0; g < n_groups; g++)
+        for (k = set->start[g]; k < set->start[g + 1]; k++)
+            if (set->members[k] < 0 || set->members[k] >= n_in)
+                return nmz__fail(NMZ_ERR_ARG, "group %d names input %d of %d", g + 1, set->members[k], n_in);
+    total_passes = 1 + n_groups * o.repeats;
+    imp = calloc(1, sizeof *imp);
+    x = malloc((size_t)ds.n_samples * n_in * sizeof *x + 1);
+    saved = malloc((size_t)ds.n_samples * n_in * sizeof *saved + 1);
+    w2 = malloc((size_t)n_in * sizeof *w2 + 1);
+    perm = malloc((size_t)ds.n_samples * sizeof *perm);
+    terms = malloc((size_t)tcols * sizeof *terms + 1);
+    sq = calloc((size_t)n_groups, sizeof *sq);
+    if (!imp || !x || !saved || !w2 || !perm || !terms || !sq) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    imp->n_groups = n_groups;
+    imp->repeats = o.repeats;
+    imp->samples = ds.n_samples;
+    imp->n_targets = tcols;
+    imp->names = calloc((size_t)n_groups, sizeof *imp->names);
+    imp->size = calloc((size_t)n_groups, sizeof *imp->size);
+    imp->delta = calloc((size_t)n_groups, sizeof *imp->delta);
+    imp->ci = malloc((size_t)n_groups * sizeof *imp->ci);
+    imp->weight = malloc((size_t)n_groups * sizeof *imp->weight);
+    imp->seeds = malloc((size_t)o.repeats * sizeof *imp->seeds);
+    imp->repeat_delta = calloc((size_t)n_groups * o.repeats, sizeof *imp->repeat_delta);
+    imp->target_base = calloc((size_t)tcols + 1, sizeof *imp->target_base);
+    imp->target_delta = calloc((size_t)n_groups * tcols + 1, sizeof *imp->target_delta);
+    if (!imp->names || !imp->size || !imp->delta || !imp->ci || !imp->weight || !imp->seeds || !imp->repeat_delta ||
+        !imp->target_base || !imp->target_delta) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    for (g = 0; g < n_groups; g++) {
+        char nb[24];
+        snprintf(nb, sizeof nb, "group %d", g + 1);
+        if (!(imp->names[g] = nmz__strdup(set->names && set->names[g] ? set->names[g] : nb))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        imp->size[g] = set->start[g + 1] - set->start[g];
+    }
+    memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
+    ds.x = x;
+    if ((s = loss_terms(net, &ds, x, imp->target_base, tcols, &imp->base_loss)) != NMZ_OK) goto done;
+    if (o.on_pass && o.on_pass(++done, total_passes, o.user)) {
+        s = nmz__fail(NMZ_ERR_ARG, "stopped");
+        goto done;
+    }
+    for (r = 0; r < o.repeats; r++) {
+        nmz_rng rng;
+        imp->seeds[r] = o.seed + (uint64_t)r; /* one seed, one row order per repeat: every group sees the same */
+        nmz_rng_seed(&rng, imp->seeds[r], 0x1a2bu);
+        for (i = 0; i < ds.n_samples; i++) perm[i] = i;
+        for (i = ds.n_samples - 1; i > 0; i--) {
+            int j = (int)nmz_rng_below(&rng, (uint32_t)i + 1u), t = perm[i];
+            perm[i] = perm[j];
+            perm[j] = t;
+        }
+        for (g = 0; g < n_groups; g++) {
+            const int *cols = set->members + set->start[g];
+            int nc = set->start[g + 1] - set->start[g];
+            double L = 0.0, d;
+            for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
+                for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
+            for (i = 0; i < ds.n_samples; i++)
+                for (k = 0; k < nc; k++) {
+                    float t = x[(size_t)i * n_in + cols[k]];
+                    x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+                    saved[(size_t)i * nc + k] = t; /* the original, to put back */
+                }
+            s = loss_terms(net, &ds, x, terms, tcols, &L);
+            for (i = 0; i < ds.n_samples; i++)
+                for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+            if (s != NMZ_OK) goto done;
+            d = L - imp->base_loss;
+            imp->repeat_delta[(size_t)g * o.repeats + r] = d;
+            imp->delta[g] += d;
+            sq[g] += d * d;
+            for (k = 0; k < tcols; k++) imp->target_delta[(size_t)g * tcols + k] += terms[k] - imp->target_base[k];
+            if (o.on_pass && o.on_pass(++done, total_passes, o.user)) {
+                s = nmz__fail(NMZ_ERR_ARG, "stopped");
+                goto done;
+            }
+        }
+    }
+    for (g = 0; g < n_groups; g++) {
+        double sum = imp->delta[g];
+        imp->delta[g] = sum / o.repeats;
+        for (k = 0; k < tcols; k++) imp->target_delta[(size_t)g * tcols + k] /= o.repeats;
+        if (o.repeats > 1) {
+            double var = (sq[g] - sum * sum / o.repeats) / (o.repeats - 1);
+            imp->ci[g] = t975(o.repeats - 1) * sqrt(var > 0.0 ? var : 0.0) / sqrt((double)o.repeats);
+        } else {
+            imp->ci[g] = NAN;
+        }
+    }
+    { /* the first layer's weights, and how comparable the inputs' scales are (as nmz_net_importance) */
+        int known = first_weights(net, &ds, w2), fitted = 0, ng = 0;
+        const float *off = NULL, *sc = NULL;
+        double lo = HUGE_VAL, hi = 0.0;
+        nmz_norm kind = nmz_net_normalization(net, &fitted, &ng, &off, &sc);
+        for (g = 0; g < n_groups; g++) {
+            double t = 0.0;
+            int c = set->start[g + 1] - set->start[g];
+            for (k = set->start[g]; known && k < set->start[g + 1]; k++) t += w2[set->members[k]];
+            imp->weight[g] = known && c ? sqrt(t / c) : NAN;
+        }
+        for (i = 0; i < n_in; i++) {
+            double m = 0.0, v = 0.0, f = 1.0;
+            int rr;
+            if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, (size_t)i)];
+            for (rr = 0; rr < ds.n_samples; rr++) m += x[(size_t)rr * n_in + i];
+            m /= ds.n_samples;
+            for (rr = 0; rr < ds.n_samples; rr++) v += (x[(size_t)rr * n_in + i] - m) * (x[(size_t)rr * n_in + i] - m);
+            v = sqrt(v / ds.n_samples) * fabs(f);
+            if (v > 0.0 && v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
+    }
+done:
+    if (s == NMZ_OK) *out = imp;
+    else nmz_importance_free(imp);
+    free(x);
+    free(saved);
+    free(w2);
+    free(perm);
+    free(terms);
     free(sq);
     return s;
 }
