@@ -1639,6 +1639,12 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         }
         return 1;
     }
+    if (!strcmp(a, "--lr-steps")) { /* decision 196: RATExEPOCHS,... */
+        if (!(v = opt_value(argc, argv, i))) return -1;
+        if (nmz_lr_steps_parse(v, o) != NMZ_OK) return -1;
+        *mask |= NMZ_SET_LR | NMZ_SET_SCHEDULE;
+        return 1;
+    }
     if (!strcmp(a, "--carry") || !strcmp(a, "--no-carry")) {
         o->carry_state = !strcmp(a, "--carry");
         *mask |= NMZ_SET_CARRY;
@@ -1767,6 +1773,13 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
         put(buf, n, &w, ", step schedule (x%g every %d epochs)", (double)o->gamma, o->step_size);
     else if (o->schedule == NMZ_SCHED_COSINE)
         put(buf, n, &w, ", cosine schedule to %g", (double)o->min_lr);
+    else if (o->schedule == NMZ_SCHED_STEPS) {
+        int k2;
+        put(buf, n, &w, ", rate steps");
+        for (k2 = 0; k2 < o->n_lr_steps && k2 < NMZ_MAX_LR_STEPS; k2++)
+            if (o->lr_step_epochs[k2] > 0) put(buf, n, &w, "%s%g x%d", k2 ? ", " : " ", (double)o->lr_steps[k2], o->lr_step_epochs[k2]);
+            else put(buf, n, &w, "%s%g", k2 ? ", " : " ", (double)o->lr_steps[k2]);
+    }
     else if (o->schedule == NMZ_SCHED_WARMUP_COSINE)
         put(buf, n, &w, ", warm-up %d batches then cosine to %g (per batch)", o->warmup_steps, (double)o->min_lr);
     put(buf, n, &w, ", batch %d, max epochs %d, target loss %g, shuffle %s", o->batch_size, o->max_epochs, o->target_loss,

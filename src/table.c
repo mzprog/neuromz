@@ -1151,7 +1151,7 @@ static nmz_status spec_columns(view *v, const nmz_select *sel, int **ic, int *ni
     if (!sel->inputs)
         for (c = 0; c < v->t->cols; c++)
             if (!used[c]) in[n_in++] = c;
-    if (n_in < 1 || n_tg < 1) {
+    if (n_in < 1 || (n_tg < 1 && !sel->inputs_only)) {
         s = nmz__fail(NMZ_ERR_ARG, "%s: %d input and %d target column(s): at least one of each is needed", v->name, n_in,
                       n_tg);
         goto fail;
@@ -1193,13 +1193,15 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     view_make(t, &sel, &v);
     if (!sel.inputs && !sel.targets) { /* the legacy split, with its messages */
         int n_targets = sel.n_targets, n_in;
-        if (sel.n_inputs > 0) {
+        if (sel.inputs_only && sel.n_inputs == t->cols) { /* inputs only: prediction */
+            n_targets = 0;
+        } else if (sel.n_inputs > 0) {
             if (sel.n_inputs >= t->cols)
                 return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s), but %d input column(s) plus at least one target are "
                                                  "needed", v.name, line_of(&v, 0), t->cols, sel.n_inputs);
             n_targets = t->cols - sel.n_inputs;
         }
-        if (n_targets < 1 || n_targets >= t->cols)
+        if (n_targets != 0 && (n_targets < 1 || n_targets >= t->cols))
             return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s) cannot hold %d target column(s) plus at least one input",
                              v.name, line_of(&v, 0), t->cols, n_targets);
         n_in = t->cols - n_targets;
@@ -1229,7 +1231,9 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
         s = bad_field(&v, "column", line, col, text);
         goto done;
     }
-    if (nt == 1 && (t->nclass[tc[0]] || (t->undecided && !v.header && !row0_number(t, tc[0])))) {
+    if (nt == 0) {
+        /* inputs only */
+    } else if (nt == 1 && (t->nclass[tc[0]] || (t->undecided && !v.header && !row0_number(t, tc[0])))) {
         if (!t->nclass[tc[0]]) { /* a first-row label in a column of numbers: not a class list */
             s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", v.name, line_of(&v, 0),
                           tc[0] + 1, t->row0[tc[0]]);

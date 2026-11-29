@@ -922,6 +922,7 @@ typedef struct nmz_select {
     int n_targets;       /* legacy split (default 1) */
     int header;          /* 1, 0 or -1 (auto), for a CSV's first row */
     const char *name;    /* the file's name for error messages (NULL: the table's path) */
+    int inputs_only;     /* 1: no target columns is fine (prediction): n_outputs 0 */
 } nmz_select;
 nmz_select nmz_select_defaults(void);
 nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *sel, nmz_dataset **out);
