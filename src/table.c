@@ -259,26 +259,24 @@ static nmz_status load_csv(nmz_table **out, const char *path, const nmz_table_op
             }
         }
     }
-    for (c = 0; c < cols; c++) {
-        float tmp;
-        int label = 0;
-        /* a column with a field that is no number (from `start` on) holds labels */
-        for (i = start; i < n_rows && !label; i++)
-            if (!nmz__csv_number(rows[i].f[c], &tmp)) {
-                label = 1;
+    /* one row-major pass: every field parsed once; a column with a field that
+     * is no number (from `start` on) holds labels, read again below */
+    for (i = start; i < n_rows; i++) {
+        float *row = t->v + (size_t)(i - first) * cols;
+        for (c = 0; c < cols; c++)
+            if (!nmz__csv_number(rows[i].f[c], &row[c]) && !t->bad_line[c]) {
                 t->bad_line[c] = rows[i].line;
                 if (!(t->bad_text[c] = nmz__strdup(rows[i].f[c]))) {
                     s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                     goto done;
                 }
             }
-        if (t->undecided) { /* row 0: its number, or NaN */
+    }
+    if (t->undecided) /* row 0: its numbers, or NaN */
+        for (c = 0; c < cols; c++)
             if (!nmz__csv_number(rows[0].f[c], &t->v[c])) t->v[c] = NAN;
-        }
-        if (!label) {
-            for (i = start; i < n_rows; i++) nmz__csv_number(rows[i].f[c], &t->v[(size_t)(i - first) * cols + c]);
-            continue;
-        }
+    for (c = 0; c < cols; c++) {
+        if (!t->bad_line[c]) continue; /* numbers */
         t->classes[c] = calloc(NMZ_TABLE_MAX_CLASSES, sizeof(char *));
         if (!t->classes[c]) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
