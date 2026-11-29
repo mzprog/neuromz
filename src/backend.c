@@ -204,6 +204,21 @@ nmz_status nmz_backend_memory_limit(size_t bytes) {
     return be->memory_limit(be, bytes);
 }
 
+nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *held) {
+    slot *sl;
+    const nmz_backend *be = NULL;
+    if (freed) *freed = 0;
+    if (held) *held = 0;
+    if (!name) return nmz__fail(NMZ_ERR_ARG, "name is NULL");
+    nmz__lock();
+    sl = find(name);
+    if (sl && sl->state == 1) be = sl->be; /* never started: nothing to give back */
+    nmz__unlock();
+    if (!sl) return nmz__fail(NMZ_ERR_ARG, "no backend named '%s'", name);
+    if (!be || be->host_memory || !be->trim) return NMZ_OK;
+    return be->trim(be, freed, held);
+}
+
 nmz_status nmz_backend_sync(void) {
     const nmz_backend *be = nmz_backend_current();
     return be->sync ? be->sync(be) : NMZ_OK;

@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 1 /* bumped when the table below changes */
+#define NMZ_BACKEND_ABI 2 /* bumped when the table below changes (2: trim) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -281,6 +281,15 @@ struct nmz_backend {
                                const float *h0, const float *gates, const float *Wx, const float *Wh, const float *dy,
                                float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                const nmz_seq_record *rec);
+
+    /* ---- ABI 2: give back what the backend keeps between uses (decision 199):
+     * every thread's own state (streams, library handles, scratch buffers,
+     * pinned host memory) and, when no tensor holds device memory any more,
+     * the device context itself. Called only while no thread computes on the
+     * backend; the next op makes what it needs again. NULL = it keeps nothing.
+     * *freed: bytes of device memory given back that the backend counted;
+     * *held: what tensors still hold. */
+    nmz_status (*trim)(const nmz_backend *be, size_t *freed, size_t *held);
 };
 
 /* Add a backend to the registry (selectable by name with

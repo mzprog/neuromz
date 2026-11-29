@@ -149,6 +149,12 @@ nmz_status nmz_backend_info(nmz_device_info *out);
 /* Any built-in backend by name (initialising it if needed); for one that
  * cannot be used: NMZ_ERR_UNSUPPORTED, the reason in out->note. */
 nmz_status nmz_backend_query(const char *name, nmz_device_info *out);
+/* Give back what a device backend keeps between uses: per-thread state,
+ * and the device context when no tensor holds device memory (decision 199;
+ * a server's idle release). Call it only while no thread computes on that
+ * backend. NMZ_OK also when the backend keeps nothing or never started.
+ * *freed, *held (may be NULL): bytes given back, bytes still held. */
+nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *held);
 /* Cap the device memory the library may hold, in bytes (0 = the default:
  * the memory that was free when the device was initialised). Allocations
  * beyond it fail with NMZ_ERR_NOMEM and a message (a smaller batch size)

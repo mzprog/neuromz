@@ -123,6 +123,7 @@ struct cu_thread {
 };
 static thread_local cu_thread t_state;
 static cu_thread *thread_state(void);
+static void register_thread(cu_thread *t); /* below: the registry of decision 199 */
 #define TS (thread_state())
 
 static nmz_backend g_be;
@@ -245,6 +246,7 @@ static cu_thread *thread_state(void) {
     cu_thread *t = &t_state;
     if (t->started) return t;
     t->started = 1;
+    register_thread(t);
     if (cudaSetDevice(g.dev) != cudaSuccess || cudaStreamCreateWithFlags(&t->stream, cudaStreamNonBlocking) != cudaSuccess) {
         (void)cudaGetLastError();
         t->stream = 0;
@@ -263,17 +265,84 @@ static cu_thread *thread_state(void) {
     return t;
 }
 
-cu_thread::~cu_thread() {
+/* every thread's state, so an idle server can give it back (decision 199) */
+#define MAX_THREADS 1024
+static std::mutex g_tmu;
+static cu_thread *g_threads[MAX_THREADS];
+static int g_n_threads;
+
+static void register_thread(cu_thread *t) {
+    std::lock_guard<std::mutex> lock(g_tmu);
+    if (g_n_threads < MAX_THREADS) g_threads[g_n_threads++] = t;
+}
+
+static void unregister_thread(cu_thread *t) {
     int i;
-    if (!started) return;
-    if (stream) cudaStreamSynchronize(stream);
-    for (i = 0; i < 4; i++)
-        if (work[i]) cu_release(&g_be, work[i]);
-    if (scratch) cu_release(&g_be, scratch);
-    if (dscal) cu_release(&g_be, dscal);
-    if (pinned) cudaFreeHost(pinned);
-    if (blas && g.destroy) g.destroy(blas);
-    if (stream) cudaStreamDestroy(stream);
+    std::lock_guard<std::mutex> lock(g_tmu);
+    for (i = 0; i < g_n_threads; i++)
+        if (g_threads[i] == t) {
+            g_threads[i] = g_threads[--g_n_threads];
+            break;
+        }
+}
+
+/* free what a thread's state holds; its next op makes it again */
+static void teardown(cu_thread *t) {
+    int i;
+    if (!t->started) return;
+    if (t->stream) cudaStreamSynchronize(t->stream);
+    for (i = 0; i < 4; i++) {
+        if (t->work[i]) cu_release(&g_be, t->work[i]);
+        t->work[i] = NULL;
+        t->work_cap[i] = 0;
+    }
+    if (t->scratch) cu_release(&g_be, t->scratch);
+    t->scratch = NULL;
+    t->scratch_cap = 0;
+    if (t->dscal) cu_release(&g_be, t->dscal);
+    t->dscal = NULL;
+    if (t->pinned) cudaFreeHost(t->pinned);
+    t->pinned = NULL;
+    if (t->blas && g.destroy) g.destroy(t->blas);
+    t->blas = NULL;
+    if (t->stream) cudaStreamDestroy(t->stream);
+    t->stream = 0;
+    t->n_pending = 0;
+    t->started = 0;
+}
+
+cu_thread::~cu_thread() {
+    unregister_thread(this);
+    teardown(this);
+}
+
+/* nothing computes: every thread's state goes, and the context too when no
+ * tensor holds device memory (cudaDeviceReset; the next op starts it again) */
+static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
+    size_t before, after;
+    int i;
+    (void)be;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        before = g.used;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_tmu);
+        for (i = 0; i < g_n_threads; i++) teardown(g_threads[i]);
+        g_n_threads = 0; /* a thread registers again on its next op */
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        after = g.used;
+    }
+    if (after == 0) {
+        cudaDeviceSynchronize();
+        cudaDeviceReset();
+        (void)cudaGetLastError();
+    }
+    if (freed) *freed = before - after;
+    if (held) *held = after;
+    return NMZ_OK;
 }
 
 /* grow-only work space for reductions */
@@ -2187,6 +2256,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->upload = cu_upload;
     b->download = cu_download;
     b->sync = cu_sync;
+    b->trim = cu_trim;
     b->fill = cu_fill;
     b->copy = cu_copy;
     b->add = cu_add;
