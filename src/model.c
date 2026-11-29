@@ -1345,7 +1345,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 : "gradient descent with momentum: the textbook method");
     snprintf(buf, sizeof buf, "%g", (double)o.learning_rate);
     explain(env, "learning rate", buf, tag_of(mask & NMZ_SET_LR, pre != NULL),
-            pre && !(mask & NMZ_SET_LR) ? pre->why_lr
+            (mask & NMZ_SET_LR) ? "your step size: each update moves the weights by the rate times the gradient"
+            : pre ? pre->why_lr
             : has_tf ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
             : o.optimizer == NMZ_OPT_ADAM
                 ? (is_text && o.learning_rate > 0.0015f ? "a bit above Adam's usual 0.001: fine for a small RNN with clipping"
@@ -1359,7 +1360,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     if (o.optimizer == NMZ_OPT_SGD) {
         snprintf(buf, sizeof buf, "%g", (double)o.momentum);
-        explain(env, "momentum", buf, tag_of(mask & NMZ_SET_MOMENTUM, 0), qt.why_momentum);
+        explain(env, "momentum", buf, tag_of(mask & NMZ_SET_MOMENTUM, 0),
+                (mask & NMZ_SET_MOMENTUM) ? "your share of the previous step kept in each update (0 = plain gradient descent)"
+                                          : qt.why_momentum);
     } else {
         snprintf(buf, sizeof buf, "%g/%g/%g", (double)o.beta1, (double)o.beta2, (double)o.epsilon);
         explain(env, "beta1/beta2/eps", buf, tag_of(mask & NMZ_SET_BETAS, 0),
@@ -1379,18 +1382,27 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 "about 5% of all updates: early Adam steps are noisy, and big early updates can stall attention");
     }
     snprintf(buf, sizeof buf, "%d", o.batch_size);
+    snprintf(what, sizeof what, "mini-batches of %d (the whole set when it is smaller): one update per batch", o.batch_size);
     explain(env, "batch size", buf, tag_of(mask & NMZ_SET_BATCH, pre != NULL),
-            pre && !(mask & NMZ_SET_BATCH) ? pre->why_batch : qt.why_batch);
+            (mask & NMZ_SET_BATCH) ? what : pre ? pre->why_batch : qt.why_batch);
     snprintf(buf, sizeof buf, "%d", o.max_epochs);
+    snprintf(what, sizeof what, "at most %d passes over the data", o.max_epochs);
     explain(env, "max epochs", buf, tag_of(mask & NMZ_SET_EPOCHS, pre != NULL),
-            pre && !(mask & NMZ_SET_EPOCHS) ? pre->why_epochs
+            (mask & NMZ_SET_EPOCHS) ? what
+            : pre ? pre->why_epochs
             : has_conv ? "at most 10 passes; use --limit while experimenting"
             : is_text  ? (has_tf ? "at most 20 passes; early stopping usually ends sooner"
                                  : "at most 30 passes; early stopping usually ends sooner")
                        : qt.why_epochs);
     snprintf(buf, sizeof buf, "%g", o.target_loss);
+    if (o.target_loss <= 0)
+        snprintf(what, sizeof what, "0 = no loss target: training runs its epochs (or early stopping ends it sooner)");
+    else
+        snprintf(what, sizeof what, "stop when the average %s <= %g", loss == NMZ_LOSS_MSE ? "1/2*error^2" : "cross-entropy",
+                 o.target_loss);
     explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET, pre != NULL),
-            pre && !(mask & NMZ_SET_TARGET) ? pre->why_target
+            (mask & NMZ_SET_TARGET) ? what
+            : pre ? pre->why_target
             : is_text && !(mask & NMZ_SET_TARGET) ? "0 = no loss target; the validation loss decides (patience)"
                                                   : qt.why_target_loss);
     explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE, 0),

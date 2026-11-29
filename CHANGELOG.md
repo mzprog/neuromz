@@ -11,6 +11,16 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Explanations of the values you set — 2026-11-29
+
+- **`nmz_model_new` explains a training setting you gave in your own
+  words** (the field report): `--batch 128` or `--target-loss 0` showed
+  `[yours]` beside the default's reason ("mini-batches of 32 ...",
+  "stop when the average cross-entropy <= 0.07 ..."). The learning rate,
+  momentum, batch size, epochs and target loss now say what your value
+  does; `--target-loss 0` says there is no loss target. Only the
+  explanation's text changed: models and training are bit-identical.
+
 ### GCC 12 and Clang warnings, linux-check.sh — 2026-11-28
 
 - **Warnings fixed in `src/backend.c`** (GCC 12, no change in behaviour):
