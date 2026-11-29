@@ -1033,6 +1033,18 @@ static nmz_status bad_field(const view *v, const char *what, int line, int col, 
     return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %s %d: '%s' is not a number", v->name, line, what, col + 1, text);
 }
 
+/* the dataset's input names: the chosen columns' */
+static nmz_status set_input_names(const view *v, const int *ic, int ni, nmz_dataset *ds) {
+    int k;
+    char buf[24];
+    ds->input_names = calloc((size_t)ni, sizeof *ds->input_names);
+    if (!ds->input_names) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    ds->n_input_names = ni;
+    for (k = 0; k < ni; k++)
+        if (!(ds->input_names[k] = nmz__strdup(col_name(v, ic[k], buf, sizeof buf)))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    return NMZ_OK;
+}
+
 /* fill a dataset's targets from the chosen columns (one-hot for one label column) */
 static nmz_status make_targets(const view *v, const int *tc, int nt, int one_hot, nmz_dataset *ds, const int *rows,
                                int n_rows) {
@@ -1245,6 +1257,7 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     for (r = 0; r < n; r++)
         for (k = 0; k < ni; k++) ds->x[(size_t)r * ni + k] = num_at(&v, ic[k], rows[r]);
     s = make_targets(&v, tc, nt, one_hot, ds, rows, n);
+    if (s == NMZ_OK && (sel.inputs || sel.targets)) s = set_input_names(&v, ic, ni, ds);
 done:
     if (s == NMZ_OK) *out = ds;
     else nmz_dataset_free(ds);
@@ -1390,6 +1403,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     ds->sample_rank = 2;
     ds->sample_shape[0] = w.window;
     ds->sample_shape[1] = ni;
+    if ((s = set_input_names(&v, ic, ni, ds)) != NMZ_OK) goto done;
     ds->x = malloc((size_t)n_win * (size_t)ds->n_inputs * sizeof(float) + 1);
     if (!ds->x) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");

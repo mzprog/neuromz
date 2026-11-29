@@ -736,6 +736,10 @@ typedef struct nmz_dataset {
     size_t n_tokens;    /* characters in the text after normalisation */
     size_t invalid_utf8; /* bytes replaced by U+FFFD while decoding */
     size_t n_removed;    /* characters removed by the text normalisation */
+    /* the inputs' names (from a table's columns), or NULL: one per input,
+     * or one per feature (the last dimension) of [T, F] samples */
+    char **input_names;
+    int n_input_names;
 } nmz_dataset;
 
 typedef struct nmz_text_opts {
@@ -941,6 +945,50 @@ nmz_status nmz_quick_train_defaults(nmz_loss loss, nmz_quick *out);
  * `quick` (may be NULL) receives the choices that were made. */
 nmz_status nmz_net_create_quick(nmz_net **out, int n_sizes, const int *sizes,
                                 uint64_t seed, nmz_quick *quick);
+
+/* ----------------------------------------------------- batch prediction */
+
+/* The outputs of n samples: x [n × inputs] -> y [n × outputs], in
+ * evaluation mode, a chunk of rows at a time (on a device, chunks there). */
+nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y);
+
+/* ------------------------------------------------------------ importance */
+
+/* Which inputs belong together, from a spec:
+ *   NULL, "" or "inputs"  one group per input value
+ *   "features"            [T, F] samples: one group per feature (every time
+ *                         step); flat samples: one per input
+ *   "ages[:N]"            [T, F] samples: N time steps per group (default 1),
+ *                         counted from the end (age 0 = the last row)
+ *   "NAME=COLS;NAME=COLS" explicit groups: COLS is a comma list of input
+ *                         indices, ranges A-B, or input (feature) names
+ * group_of[e] is the group of input value e (-1: in none). */
+nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
+                                 int *n_groups);
+typedef struct nmz_importance_opts {
+    int repeats;   /* permutations per group (default 5) */
+    uint64_t seed; /* their generator */
+    int limit;     /* > 0: only the first `limit` samples */
+} nmz_importance_opts;
+nmz_importance_opts nmz_importance_defaults(void);
+typedef struct nmz_importance {
+    int n_groups;
+    char **names;
+    int *size;          /* inputs in each group */
+    double base_loss;   /* the loss with nothing permuted */
+    double *delta;      /* mean loss increase when the group's columns are permuted together */
+    double *ci;         /* the half-width of its 95% interval over the repeats (t), NaN with one repeat */
+    double *weight;     /* the first layer's weight RMS over the group's inputs, NaN when not known */
+    double scale_ratio; /* largest / smallest standard deviation of the inputs as the first layer sees
+                           them (after the normalization); weights compare only when this is near 1 */
+    int repeats, samples;
+} nmz_importance;
+/* Permutation importance: for each group and repeat, the rows of the
+ * group's columns are shuffled together and the loss over the data set is
+ * measured again. The net's generator is not used. */
+nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *ds, const int *group_of, char *const *names,
+                              int n_groups, const nmz_importance_opts *opts, nmz_importance **out);
+void nmz_importance_free(nmz_importance *imp);
 
 /* ---------------------------------------------------------------- file I/O */
 
