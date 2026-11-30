@@ -380,7 +380,7 @@ static void tile(micro_fn mk, int kc, const float *ap, const float *bp, float *C
 
 static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, const float *A, int lda, const float *B,
                               int ldb, float *C, int ldc, const epilogue *e) {
-    typedef void (*row_fn)(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
+    typedef void (*row_fn)(int, const float *, const float *, size_t, int, float *, int);
     row_fn row = tb ? row_t_c : row_nt_c;
     const int tasks = (N + SKINNY_NB - 1) / SKINNY_NB, store = !acc;
     const float *ar = A;
