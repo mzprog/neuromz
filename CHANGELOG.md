@@ -13,6 +13,13 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### 2.0.0 items — 2026-11-30
 
+- **Generation: streaming, top-p, stop texts, a repetition penalty, sessions**
+  (decision 216): `nmz_gen_opts` gains `on_text` (each final piece of the
+  output; a stop text is never streamed), `top_p`, `stops`/`n_stops` and
+  `repetition_penalty`, all off by default (then every text is what it
+  was, bit for bit). `nmz_gen_session_*` keeps a Transformer's KV cache
+  between calls and feeds only the part of a prime that the cache does
+  not hold.
 - **Float64 columns** (decision 215): a table keeps a column in double
   precision where float32 cannot hold its values exactly (a CSV's prices)
   or where a `.nmzd` stores it so, and window scaling is computed from

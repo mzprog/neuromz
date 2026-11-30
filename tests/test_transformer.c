@@ -894,6 +894,225 @@ static void test_attention_trace(void) {
     nmz_net_free(net);
 }
 
+/* ------------------------------------------------ generation (decision 216) */
+
+int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsigned char *seen, nmz_rng *rng,
+                      double *probs); /* generate.c (internal) */
+
+/* top-p and the repetition penalty against distributions computed by hand */
+static void test_gen_sampler_by_hand(void) {
+    const double p0[5] = {0.15, 0.5, 0.05, 0.2, 0.1}; /* sorted: 1 (.5), 3 (.2), 0 (.15), 4 (.1), 2 (.05) */
+    float z[5];
+    double probs[5], want[5], cnt[5] = {0};
+    nmz_gen_opts o = nmz_gen_defaults();
+    nmz_rng r;
+    unsigned char seen[5] = {0, 1, 0, 0, 0};
+    int k, n;
+    for (k = 0; k < 5; k++) z[k] = (float)log(p0[k]);
+    /* top-p 0.8: .5 + .2 = .7 < .8, + .15 = .85: tokens 1, 3, 0 kept, renormalised over .85 */
+    o.top_p = 0.8f;
+    nmz_rng_seed(&r, 5, 0);
+    nmz__sample_token(z, 5, &o, NULL, &r, probs);
+    for (k = 0; k < 5; k++) want[k] = (k == 1 || k == 3 || k == 0) ? p0[k] / 0.85 : 0.0;
+    for (k = 0; k < 5; k++) CHECK(fabs(probs[k] - want[k]) < 1e-6);
+    /* and drawn as often as that, over 200,000 draws (within 4.5 standard deviations) */
+    for (n = 0; n < 200000; n++) cnt[nmz__sample_token(z, 5, &o, NULL, &r, probs)] += 1.0;
+    for (k = 0; k < 5; k++) CHECK(fabs(cnt[k] / 200000.0 - want[k]) < 4.5 * sqrt(want[k] * (1 - want[k]) / 200000.0) + 1e-9);
+    /* top-p exactly at a boundary (.7): the token that reaches it is the last one kept */
+    o.top_p = 0.7f;
+    nmz__sample_token(z, 5, &o, NULL, &r, probs);
+    CHECK(probs[1] > 0 && probs[3] > 0 && probs[0] == 0.0 && fabs(probs[1] - 0.5 / 0.7) < 1e-6);
+    /* top-k 3 then top-p 0.9: of .5, .2, .15 (sum .85), 90% is .765: all three */
+    o.top_k = 3;
+    o.top_p = 0.9f;
+    nmz__sample_token(z, 5, &o, NULL, &r, probs);
+    CHECK(probs[4] == 0.0 && probs[2] == 0.0 && fabs(probs[0] - 0.15 / 0.85) < 1e-6);
+    /* the penalty: token 1 (logit log .5 < 0) is multiplied by 2: exp(2 log .5) = .25 before normalising */
+    o.top_k = 0;
+    o.top_p = 0.0f;
+    o.repetition_penalty = 2.0f;
+    nmz__sample_token(z, 5, &o, seen, &r, probs);
+    {
+        double t = 0.15 + 0.25 + 0.05 + 0.2 + 0.1;
+        CHECK(fabs(probs[1] - 0.25 / t) < 1e-6 && fabs(probs[3] - 0.2 / t) < 1e-6);
+    }
+    /* a positive logit is divided: z = 2 → 1 */
+    {
+        float z2[3] = {2.0f, 0.0f, 1.0f};
+        unsigned char s2[3] = {1, 0, 0};
+        double t = exp(1.0) + 1.0 + exp(1.0);
+        nmz__sample_token(z2, 3, &o, s2, &r, probs);
+        CHECK(fabs(probs[0] - exp(1.0) / t) < 1e-9 && fabs(probs[1] - 1.0 / t) < 1e-9);
+    }
+}
+
+typedef struct capture {
+    char buf[4096];
+    size_t n;
+    int pieces;
+} capture;
+
+static int on_piece(void *user, const char *p, size_t n) {
+    capture *c = user;
+    if (c->n + n < sizeof c->buf) {
+        memcpy(c->buf + c->n, p, n);
+        c->n += n;
+        c->buf[c->n] = '\0';
+    }
+    c->pieces++;
+    return 0;
+}
+
+/* stop texts: the output ends before the first of them; streaming gives the same text in pieces, never a
+ * stop text; the same seed gives the same text */
+static void test_gen_stops_stream(void) {
+    nmz_vocab *v = NULL;
+    nmz_net *net = gpt_with_vocab("the cat sat on the mat. a bat ate a rat.\n", 0, 64, &v);
+    nmz_gen_opts g = nmz_gen_defaults();
+    char *full = NULL, *cut = NULL, *again = NULL, a[3] = "", b[4] = "";
+    const char *stops[2];
+    size_t first, at;
+    capture c;
+    CHECK(net != NULL);
+    if (!net) {
+        nmz_vocab_free(v);
+        return;
+    }
+    g.prime = "the ";
+    g.length = 60;
+    g.seed = 9;
+    g.top_p = 0.9f;
+    g.repetition_penalty = 1.3f;
+    CHECK_OK(nmz_net_generate(net, &g, &full, NULL));
+    CHECK_OK(nmz_net_generate(net, &g, &again, NULL));
+    CHECK(full && again && !strcmp(full, again)); /* the seed decides */
+    if (full && strlen(full) > 20) { /* two texts from its middle: the earlier one ends the output */
+        memcpy(a, full + 12, 2);
+        memcpy(b, full + 6, 3);
+        stops[0] = a;
+        stops[1] = b;
+        g.stops = stops;
+        g.n_stops = 2;
+        memset(&c, 0, sizeof c);
+        g.on_text = on_piece;
+        g.user = &c;
+        CHECK_OK(nmz_net_generate(net, &g, &cut, NULL));
+        first = strlen(full);
+        if ((at = (size_t)(strstr(full, a) ? strstr(full, a) - full : (long)first)) < first) first = at;
+        if ((at = (size_t)(strstr(full, b) ? strstr(full, b) - full : (long)first)) < first) first = at;
+        CHECK(cut && strlen(cut) == first && !strncmp(cut, full, first));
+        CHECK(cut && !strcmp(c.buf, cut) && c.pieces >= 1);   /* streamed: the same text */
+        CHECK(!strstr(c.buf, a) && !strstr(c.buf, b));      /* never a stop text */
+    }
+    free(full);
+    free(again);
+    free(cut);
+    nmz_net_free(net);
+    nmz_vocab_free(v);
+}
+
+/* the penalty steers away from what the text already holds: over 50 short texts of a 30-character
+ * vocabulary, more of the characters drawn are new to their text */
+static void test_gen_penalty_effect(void) {
+    nmz_vocab *v = NULL;
+    nmz_net *net = gpt_with_vocab("abcdefghijklmnopqrstuvwxyz .,\n", 0, 64, &v);
+    int pen, r, fresh[2] = {0, 0};
+    if (!net) {
+        nmz_vocab_free(v);
+        return;
+    }
+    for (pen = 0; pen < 2; pen++)
+        for (r = 0; r < 50; r++) {
+            nmz_gen_opts g = nmz_gen_defaults();
+            char *out = NULL;
+            int seenc[256] = {0};
+            size_t i;
+            g.prime = "a";
+            g.length = 12;
+            g.seed = 100 + (uint64_t)r;
+            g.repetition_penalty = pen ? 5.0f : 1.0f;
+            seenc['a'] = 1;
+            CHECK_OK(nmz_net_generate(net, &g, &out, NULL));
+            for (i = 0; out && out[i]; i++) fresh[pen] += !seenc[(unsigned char)out[i]]++;
+            free(out);
+        }
+    printf("(characters new to their text: %d of 600 -> %d with penalty 5) ", fresh[0], fresh[1]);
+    CHECK(fresh[1] > fresh[0]);
+    nmz_net_free(net);
+    nmz_vocab_free(v);
+}
+
+/* sessions: the cache kept between calls; with the reference kernels the text equals a fresh run's */
+static void test_gen_session(void) {
+    nmz_vocab *v = NULL, *v2 = NULL;
+    nmz_net *net = gpt_with_vocab("the cat sat on the mat. a bat ate a rat.\n", 0, 64, &v);
+    nmz_net *twin = gpt_with_vocab("the cat sat on the mat. a bat ate a rat.\n", 0, 64, &v2); /* the same weights */
+    nmz_gen_session *ss = NULL;
+    nmz_gen_opts g = nmz_gen_defaults();
+    char *o1 = NULL, *o2 = NULL, *f2 = NULL, *o3 = NULL, *f3 = NULL, *o4 = NULL, prime2[256], prime3[256];
+    if (!net || !twin) {
+        nmz_net_free(net);
+        nmz_net_free(twin);
+        nmz_vocab_free(v);
+        nmz_vocab_free(v2);
+        return;
+    }
+    CHECK_OK(nmz_gen_session_new(net, &ss));
+    if (!ss) return;
+    g.length = 12;
+    g.seed = 3;
+    g.prime = "the cat ";
+    CHECK_OK(nmz_gen_session_generate(ss, &g, &o1, NULL));
+    CHECK(nmz_gen_session_reused(ss) == 0 && nmz_gen_session_cached(ss) == 8 + 12 - 1); /* the last token is not fed */
+    /* the next prime extends the text: only the new part is fed */
+    snprintf(prime2, sizeof prime2, "the cat %s on the ", o1 ? o1 : "");
+    g.prime = prime2;
+    g.seed = 4;
+    CHECK_OK(nmz_gen_session_generate(ss, &g, &o2, NULL));
+    CHECK(nmz_gen_session_reused(ss) == 8 + 12 - 1);
+    CHECK_OK(nmz_net_generate(twin, &g, &f2, NULL)); /* from scratch, on the twin: the session's net stays its own */
+    CHECK(o2 && f2 && !strcmp(o2, f2)); /* the reference kernels: the same text as from scratch */
+    /* a prime that leaves the text halfway: the cache is cut back to the common part */
+    snprintf(prime3, sizeof prime3, "the cat %.4s on a rat", o1 ? o1 : "");
+    g.prime = prime3;
+    CHECK_OK(nmz_gen_session_generate(ss, &g, &o3, NULL));
+    CHECK(nmz_gen_session_reused(ss) > 8 && nmz_gen_session_reused(ss) < (int)strlen(prime3));
+    CHECK_OK(nmz_net_generate(twin, &g, &f3, NULL));
+    CHECK(o3 && f3 && !strcmp(o3, f3));
+    /* after training (the weights changed), nothing is reused */
+    { /* one step of training on a few tokens */
+        nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+        const nmz_tensor *y = NULL;
+        int xs[2] = {1, 4}, ts[3] = {1, 4, v->size}, k;
+        double loss = 0;
+        nmz_tensor_init(&x, 2, xs);
+        nmz_tensor_init(&t, 3, ts);
+        for (k = 0; k < 4; k++) {
+            x.data[k] = (float)(k % v->size);
+            t.data[(size_t)k * v->size + (size_t)((k + 1) % v->size)] = 1.0f;
+        }
+        nmz_gen_session_reset(ss); /* the net is used for something else: the session lets its state go */
+        CHECK_OK(nmz_net_forward(net, &x, &y));
+        CHECK_OK(nmz_net_backward(net, &t, &loss));
+        CHECK_OK(nmz_net_update(net, 0.1f, 0.0f));
+        nmz_tensor_free(&x);
+        nmz_tensor_free(&t);
+        CHECK_OK(nmz_gen_session_generate(ss, &g, &o4, NULL));
+        CHECK(nmz_gen_session_reused(ss) == 0);
+    }
+    nmz_gen_session_free(ss);
+    free(o1);
+    free(o2);
+    free(f2);
+    free(o3);
+    free(f3);
+    free(o4);
+    nmz_net_free(net);
+    nmz_net_free(twin);
+    nmz_vocab_free(v);
+    nmz_vocab_free(v2);
+}
+
 const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/tied_output_without_bias", test_tied_nobias},{"tf/matmul_blocked_equals_naive", test_matmul},
                                        {"tf/layernorm_by_hand", test_layernorm_by_hand},
@@ -909,4 +1128,8 @@ const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/save_load", test_gpt_save_load},
                                        {"tf/phase4_file_loads", test_phase4_file_loads},
                                        {"tf/attention_trace", test_attention_trace},
+                                       {"tf/gen_sampler_by_hand", test_gen_sampler_by_hand},
+                                       {"tf/gen_stops_stream", test_gen_stops_stream},
+                                       {"tf/gen_penalty_effect", test_gen_penalty_effect},
+                                       {"tf/gen_session", test_gen_session},
                                        {NULL, NULL}};

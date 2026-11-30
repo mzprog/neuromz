@@ -3217,6 +3217,63 @@ the existing paths: every addition is a field that is zero by default.
      out-of-range float64 refused, every byte flipped and every truncation
      of two version-2 files.
 
+216. **Generation for a demo: streaming, top-p, stop texts, a penalty, a
+     session that keeps the cache.** The chat demo on GPT-2 printed
+     nothing until a reply was whole, reloaded 500 MB per message (the
+     shell could not take a prompt with newlines) and re-encoded the whole
+     conversation each turn. `nmz_gen_opts` gains, all off by default:
+     - **`on_text`**: each piece of the output when it is final. Bytes that
+       could still begin a stop text wait (`stop_holdback`: the longest end
+       of the text that is a beginning of one), so a stop text is never
+       streamed; the pieces add up to the returned text exactly.
+     - **`top_p`** (nucleus sampling, Holtzman et al. 2020), after the
+       temperature and `top_k`: the tokens in order of probability (ties:
+       the lower id first) until their mass reaches `top_p` of the total,
+       the one that crosses it kept; then one uniform draw over the ids in
+       order, as before.
+     - **`stops` / `n_stops`** (up to 16) beside `stop`: the output ends
+       before the earliest of them.
+     - **`repetition_penalty`** (CTRL, Keskar et al. 2019): a token already
+       in the text (the prime and the output) has its logit divided by
+       `r` when positive and multiplied when negative.
+
+     With top-p and the penalty off the sampler is `nmz__sample_next`,
+     untouched: every text of before is the same, bit for bit (the golden
+     probe; GPT-2's greedy continuations, below).
+
+     **Sessions** (`nmz_gen_session_*`): a session keeps the net's carried
+     state after a call, with the token ids it holds (the prime and what
+     was fed of the output, from position 0). The next call finds the
+     longest common prefix of those ids and its own prime's, cuts every KV
+     cache back to it (`[1, Tc, 2E]` → `[1, m, 2E]`; the first positions
+     stay in place) and sets the position encodings' counters to `m`, then
+     feeds only the rest: a chat that sends the whole conversation each
+     turn encodes the new turn only. At least one token is always fed (its
+     logits choose the next). Nothing is reused when the window slides
+     (the cache no longer starts at position 0), with `no_cache`, when the
+     net's step or optimizer counters moved (training), when a cache does
+     not have the length the session recorded (the net was used
+     otherwise), or for models with other recurrent state, which cannot be
+     cut back. With the reference kernels a reused cache gives the text a
+     fresh run gives, bit for bit (each position's arithmetic does not
+     depend on how many are fed together, decision 98); the fast kernels
+     round products of other sizes differently.
+
+     Tested: `gen_sampler_by_hand` (top-p 0.8, 0.7 at a boundary, top-k 3
+     then top-p 0.9, the penalty on a negative and a positive logit,
+     against values computed by hand; 200,000 draws within 4.5 standard
+     deviations of the nucleus distribution), `gen_stops_stream` (two stop
+     texts from a text's middle: the output is the text cut before the
+     earlier, streamed in pieces that add up to it and contain neither;
+     the same seed twice), `gen_penalty_effect` (characters new to their
+     text: 457 of 600 without, 538 with a penalty of 5), `gen_session`
+     (a prime that extends the text reuses 19 positions and equals a fresh
+     run on a twin net; one that leaves it halfway is cut back and equals
+     too; after a training step nothing is reused). GPT-2 124M: five
+     prompts' 40-token greedy continuations equal an independent PyTorch
+     implementation's (the checkpoint read directly, no transformers) with
+     both kernel sets, and NeuroMZ's of before, bit for bit.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

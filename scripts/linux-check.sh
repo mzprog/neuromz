@@ -11,6 +11,8 @@
 #   server    unit, integration (with the conformance suite), the example
 #             configuration; the GPU test skips without a GPU
 #   program   the smoke test, its remote section against the server just built
+#             (and, in the plain builds, GPT-2's greedy text against PyTorch's
+#             when ../gpt2.nmz exists: NEUROMZ_GPT2)
 #   conformance  the protocol's own nmz-conformance against that server
 # The server and the program are built from the local checkouts
 # (-DNMZ_LOCAL_PATH, -DNMZP_LOCAL_PATH), so a change is checked against its
@@ -160,12 +162,16 @@ for cc in $ccs; do
             fi
         fi
 
-        # the program, its smoke test's remote section against that server
+        # the program, its smoke test's remote section against that server; in the plain builds also GPT-2's
+        # greedy continuations against PyTorch's, when gpt2.nmz (import-gpt2) lies beside the checkouts
+        if [ "$mode" = plain ] && [ -f "$ws/gpt2.nmz" ]; then NEUROMZ_GPT2=$ws/gpt2.nmz; export NEUROMZ_GPT2
+        else unset NEUROMZ_GPT2; fi
         if build "$tag/cli" "$ws/neuromz-cli" "$b/cli" $common $lsan -DNMZ_CLI_WERROR=ON -DNMZ_OPENMP=ON $local_paths \
             -DNMZ_SERVER="$b/server/neuromz-server"; then
             test_dir "$tag/cli" "$b/cli" &&
                 step "$tag/cli: remote section ran" "$log/$tag-cli.remote.log" remote_ran "$b/cli"
         fi
+        unset NEUROMZ_GPT2
     done
 done
 

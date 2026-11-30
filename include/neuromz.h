@@ -773,7 +773,21 @@ typedef struct nmz_gen_opts {
                            reference; the text is bit-identical)         */
     const char *stop;   /* NULL, or text that ends the output when it
                            appears in it (not included), e.g. "\nUser:"    */
+    /* decision 216 (all off by default; with them off the text is what it was, bit for bit) */
+    float top_p;        /* nucleus sampling: only the most likely tokens whose probabilities (after
+                           temperature and top_k) add up to top_p; 0 or 1 = off                   */
+    const char *const *stops; /* n_stops more stop texts: the output ends where the first of them, or
+                           `stop`, appears (not included); at most NMZ_GEN_MAX_STOPS          */
+    int n_stops;
+    float repetition_penalty; /* > 1: a token already in the text (the prime and the output) has its
+                           logit divided by it when positive, multiplied when negative (CTRL);
+                           1 (or 0) = off; at most 100                                         */
+    /* streaming (count 1): each piece of the output as soon as it is final (bytes that might begin
+     * a stop text wait until they cannot); a non-zero return ends the output there */
+    int (*on_text)(void *user, const char *text, size_t n);
+    void *user;
 } nmz_gen_opts;
+#define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
  * included. *n_chars (may be NULL) = characters generated. */
@@ -782,6 +796,26 @@ nmz_status nmz_net_generate(nmz_net *net, const nmz_gen_opts *opts, char **out, 
  * Text r uses seed opts->seed + r and equals nmz_net_generate with that
  * seed. outs[0..count) receive malloc'd strings; n_chars may be NULL. */
 nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars);
+/* A generation session (decision 216): generate again and again with the
+ * model loaded, keeping a Transformer's KV cache between calls. A call whose
+ * prime's tokens begin with the tokens the cache holds (the last prime and
+ * what was generated, as fed) feeds only the rest: a chat that sends the
+ * whole conversation each turn encodes only the new part. The cache is cut
+ * back to the common prefix when the text diverges, and dropped when the
+ * window slides, with no_cache, after the weights change (training), or
+ * for models with other recurrent state. With the reference kernels the
+ * text equals a fresh nmz_net_generate's, bit for bit; the fast kernels'
+ * products of other sizes round differently (decision 208's tolerances).
+ * The net's carried state belongs to the session between calls: use the
+ * net for nothing else meanwhile, or reset the session first. */
+typedef struct nmz_gen_session nmz_gen_session;
+nmz_status nmz_gen_session_new(nmz_net *net, nmz_gen_session **out);
+nmz_status nmz_gen_session_generate(nmz_gen_session *s, const nmz_gen_opts *opts, char **out, size_t *n_chars);
+int nmz_gen_session_reused(const nmz_gen_session *s); /* positions the last call took from the cache */
+int nmz_gen_session_cached(const nmz_gen_session *s); /* positions the cache holds now (0: none) */
+void nmz_gen_session_reset(nmz_gen_session *s);       /* forget the cache (the net's state is cleared) */
+void nmz_gen_session_free(nmz_gen_session *s);
+#define NMZ_HAVE_GEN_SESSION 1
 
 /* Text models: the character vocabulary, saved with the model (copied). */
 nmz_status nmz_net_set_vocab(nmz_net *net, const nmz_vocab *v);

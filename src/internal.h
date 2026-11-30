@@ -279,6 +279,8 @@ typedef struct nmz__csv_row {
 nmz_status nmz__csv_read_all(const char *path, char **out);
 nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n);
 void nmz__csv_free_rows(nmz__csv_row *rows, int n);
+/* the generator's sampler with top-p and the repetition penalty (decision 216; seen: VS flags, or NULL) */
+int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsigned char *seen, nmz_rng *rng, double *probs);
 int nmz__csv_number(const char *s, float *out);
 int nmz__csv_number_d(const char *s, double *out); /* the same field in double precision (decision 215) */
 
