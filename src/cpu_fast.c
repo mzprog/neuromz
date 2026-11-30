@@ -403,7 +403,7 @@ static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, cons
 #ifdef _OPENMP
     {
         const double work = (double)M * N * K;
-        team = omp_get_max_threads();
+        team = nmz_threads();
         if (work < (double)FAST_SKINNY_PAR * team) team = (int)(work / FAST_SKINNY_PAR);
         if (team > tasks) team = tasks;
         if (team < 1) team = 1;
@@ -458,7 +458,7 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
         const double work = (double)M * N * K;
         int team = 1;
 #ifdef _OPENMP
-        team = omp_get_max_threads();
+        team = nmz_threads();
         if (work < (double)FAST_PAR_FLOPS * team) team = (int)(work / FAST_PAR_FLOPS);
         if (team < 1) team = 1;
 #endif

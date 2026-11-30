@@ -1359,8 +1359,16 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
 #define NMZ_MM_ACCUMULATE 4u
 nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags);
 nmz_status nmz_matmul_naive(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags);
-/* Threads the library computes with (1 unless built with OpenMP). */
+/* Threads the library computes with (1 unless built with OpenMP): the number
+ * nmz_threads_set gave, else OpenMP's (OMP_NUM_THREADS, or every core). */
 int nmz_threads(void);
+/* The threads of every product and parallel loop of the library, process-wide
+ * (decision 214): n > 0, or 0 for OpenMP's own default. OMP_NUM_THREADS is
+ * read once, when the OpenMP runtime loads with the program, so a program
+ * that sets it from its own configuration is too late; this is not. No
+ * effect on the results (each output is computed by one thread, in a fixed
+ * order), nor without OpenMP. NMZ_ERR_ARG unless 0 <= n <= 4096. */
+nmz_status nmz_threads_set(int n);
 
 /* ----------------------------------------------------------------- summary */
 

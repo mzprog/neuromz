@@ -666,7 +666,7 @@ nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E
     const nmz_fast_ops *op = nmz__fast_ops();
     int bh;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
 #endif
     for (bh = 0; bh < B * H; bh++) op->attend(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, ctx, bh / H, bh % H);
     return NMZ_OK;
@@ -677,7 +677,7 @@ nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, 
     const nmz_fast_ops *op = nmz__fast_ops();
     int bh;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
 #endif
     for (bh = 0; bh < B * H; bh++) op->attend_back(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, dctx, dP, dqkv, dkv, bh / H, bh % H);
     return NMZ_OK;

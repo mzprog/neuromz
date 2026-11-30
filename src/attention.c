@@ -166,7 +166,7 @@ nmz_status nmz__cpu_attention_forward(const nmz_backend *be, int B, int H, int T
     a.H = H, a.T = T, a.Tk = Tk, a.Tp = Tp, a.d = d, a.E = E;
     a.qkv = qkv, a.kv = kv, a.Pw = P, a.S = S, a.cv = ctx;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (B * H > 1 && (double)T * Tk * d > 2e4)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)T * Tk * d > 2e4)
 #endif
     for (bh = 0; bh < B * H; bh++) attend(&a, bh / H, bh % H);
     return NMZ_OK;
@@ -219,7 +219,7 @@ nmz_status nmz__cpu_attention_backward(const nmz_backend *be, int B, int H, int 
     a.H = H, a.T = T, a.Tk = Tk, a.Tp = Tp, a.d = d, a.E = E;
     a.qkv = qkv, a.kv = kv, a.P = P, a.dcv = dctx, a.dP = dP, a.dqkv = dqkv, a.dkv = dkv;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (B * H > 1 && (double)T * Tk * d > 2e4)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)T * Tk * d > 2e4)
 #endif
     for (bh = 0; bh < B * H; bh++) attend_back(&a, bh / H, bh % H);
     return NMZ_OK;

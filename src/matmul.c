@@ -61,9 +61,22 @@
 #define SMALL_M 8 /* up to this many rows: shared by columns, Bᵀ read in place */
 #endif
 
+/* nmz_threads_set's number (decision 214); 0: OpenMP's default. Read without the lock, as the CPU
+ * kernels' choice is: an int, set at start-up. */
+static int g_threads;
+
+nmz_status nmz_threads_set(int n) {
+    if (n < 0 || n > 4096) return nmz__fail(NMZ_ERR_ARG, "threads: %d is not 0..4096", n);
+    nmz__lock();
+    g_threads = n;
+    nmz__unlock();
+    return NMZ_OK;
+}
+
 int nmz_threads(void) {
 #ifdef _OPENMP
-    return omp_get_max_threads();
+    const int n = g_threads;
+    return n > 0 ? n : omp_get_max_threads();
 #else
     return 1;
 #endif
@@ -191,7 +204,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
         const int tb = (flags & NMZ_MM_TRANS_B) != 0, nch = (N + NB - 1) / NB;
         int jc;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if ((double)M * N * K > 2e5 && nch > 1)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)M * N * K > 2e5 && nch > 1)
 #endif
         for (jc = 0; jc < nch; jc++) {
             const int jlo = jc * NB, jhi = jlo + NB < N ? jlo + NB : N;
@@ -228,7 +241,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
     }
     nblocks = (M + MB - 1) / MB;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if ((double)M * N * K > 2e5 && nblocks > 1)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)M * N * K > 2e5 && nblocks > 1)
 #endif
     for (ib = 0; ib < nblocks; ib++) {
         int i0 = ib * MB, i1 = i0 + MB < M ? i0 + MB : M;

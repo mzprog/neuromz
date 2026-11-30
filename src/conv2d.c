@@ -130,7 +130,7 @@ static void im2col(const nmz_conv_shape *c, const float *xs, float *col) {
     const size_t P = (size_t)c->OH * c->OW;
     int k;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if ((double)K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)K * P > CONV_PAR_MIN)
 #endif
     for (k = 0; k < K; k++) { /* row k = (channel, ky, kx) */
         const int ch = k / (c->kh * c->kw), ky = (k / c->kw) % c->kh, kx = k % c->kw;
@@ -151,7 +151,7 @@ static void col2im_add(const nmz_conv_shape *c, const float *dcol, float *dxs) {
     const size_t P = (size_t)c->OH * c->OW;
     int ch;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (c->C > 1 && (double)c->C * c->kh * c->kw * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->C > 1 && (double)c->C * c->kh * c->kw * P > CONV_PAR_MIN)
 #endif
     for (ch = 0; ch < c->C; ch++) { /* a channel's pixels get only its own rows of dcol */
         size_t k = (size_t)ch * c->kh * c->kw;
@@ -180,7 +180,7 @@ static void forward_im2col(const nmz_conv_shape *c, const float *x, const float 
     for (bi = 0; bi < B; bi++) {
         im2col(c, x + bi * in_sample, col);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
 #endif
         for (f = 0; f < c->F; f++) {
             const float *wf = Wt + (size_t)f * K;
@@ -205,7 +205,7 @@ static void backward_im2col(const nmz_conv_shape *c, const float *x, const float
         im2col(c, x + bi * in_sample, col);
         /* db and dW: filter f belongs to one thread */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
 #endif
         for (f = 0; f < c->F; f++) {
             const float *gf = gs + (size_t)f * P;
@@ -229,7 +229,7 @@ static void backward_im2col(const nmz_conv_shape *c, const float *x, const float
         if (!dx) continue;
         /* dcol = Wᵀ·dz: row k belongs to one thread, each element sums the filters in order from 0 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if ((double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)c->F * K * P > CONV_PAR_MIN)
 #endif
         for (kk = 0; kk < (int)K; kk++) {
             float *dk = dcol + (size_t)kk * P;

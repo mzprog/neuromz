@@ -244,11 +244,47 @@ static void test_fast_selection(void) {
     CHECK_OK(nmz_cpu_kernels_set(NMZ_CPU_REFERENCE));
 }
 
+/* nmz_threads_set (decision 214): the count the library's parallel regions use, set in the program (a
+ * server's configuration); the same numbers at any count, with the fast kernels and the reference */
+static void test_threads_set(void) {
+    const int M = 200, N = 300, K = 400, t0 = nmz_threads();
+    float *A = malloc((size_t)M * K * sizeof *A), *B = malloc((size_t)K * N * sizeof *B);
+    float *C[2], *R[2];
+    size_t i;
+    int k;
+    for (k = 0; k < 2; k++) {
+        C[k] = malloc((size_t)M * N * sizeof *C[k]);
+        R[k] = malloc((size_t)M * N * sizeof *R[k]);
+    }
+    for (i = 0; i < (size_t)M * K; i++) A[i] = r01();
+    for (i = 0; i < (size_t)K * N; i++) B[i] = r01();
+    CHECK_STATUS(nmz_threads_set(-1), NMZ_ERR_ARG);
+    CHECK_STATUS(nmz_threads_set(4097), NMZ_ERR_ARG);
+    for (k = 0; k < 2; k++) {
+        const int n = k == 0 ? 1 : 3;
+        CHECK_OK(nmz_threads_set(n));
+#ifdef _OPENMP
+        CHECK(nmz_threads() == n);
+#else
+        CHECK(nmz_threads() == 1); /* no OpenMP: one thread whatever is set */
+#endif
+        CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C[k], 0));
+        CHECK_OK(nmz_matmul(M, N, K, A, B, R[k], 0));
+    }
+    CHECK(!memcmp(C[0], C[1], (size_t)M * N * sizeof *C[0])); /* the fast kernels: 1 thread == 3 */
+    CHECK(!memcmp(R[0], R[1], (size_t)M * N * sizeof *R[0])); /* the reference too */
+    CHECK_OK(nmz_threads_set(0));
+    CHECK(nmz_threads() == t0); /* OpenMP's own default again */
+    free(A), free(B);
+    for (k = 0; k < 2; k++) free(C[k]), free(R[k]);
+}
+
 const test_case cpu_fast_tests[] = {
     {"fast_gemm_matches", test_fast_gemm_matches},
     {"fast_gemm_strides", test_fast_gemm_strides},
     {"fast_gemm_deterministic", test_fast_gemm_deterministic},
     {"fast_nets", test_fast_nets},
     {"fast_selection", test_fast_selection},
+    {"threads_set", test_threads_set},
     {NULL, NULL},
 };
