@@ -11,6 +11,18 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### 2.0.0 items — 2026-11-30
+
+- **Float64 columns** (decision 215): a table keeps a column in double
+  precision where float32 cannot hold its values exactly (a CSV's prices)
+  or where a `.nmzd` stores it so, and window scaling is computed from
+  those values: a CSV's windows are now exact to its text, and equal to
+  the windows of its float64 `.nmzd`. `nmz_table_save_nmzd_f64` writes
+  chosen columns (or `"auto"`) as float64, in `.nmzd` version 2; a file
+  without float64 columns stays version 1. `nmz_table_col_f64` says which
+  columns are kept. Plain (non-windowed) datasets are unchanged, bit for
+  bit.
+
 ### The Linux check of the Windows commits — 2026-11-30
 
 - **The build id of a tree inside another repository** (decision 209): a

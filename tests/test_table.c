@@ -405,11 +405,210 @@ static void test_table_windows_study(void) {
     nmz_table_free(t);
 }
 
+/* the u32 version of a .nmzd file in memory */
+static uint32_t nmzd_version(const unsigned char *b) {
+    return (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
+}
+
+/* every byte of a file flipped (CRC fixed) and every truncation: refused or a usable table, never a crash */
+static void fuzz_nmzd(const char *path) {
+    unsigned char *b, *c;
+    size_t n = 0, i;
+    b = slurp(path, &n);
+    CHECK(b != NULL && n > 40);
+    if (!b) return;
+    c = malloc(n);
+    if (!c) {
+        free(b);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        nmz_table *u = NULL;
+        uint32_t crc;
+        memcpy(c, b, n);
+        c[i] ^= 0xA5;
+        if (i < n - 4) {
+            crc = nmz__crc32(0, c, n - 4);
+            c[n - 4] = (unsigned char)crc;
+            c[n - 3] = (unsigned char)(crc >> 8);
+            c[n - 2] = (unsigned char)(crc >> 16);
+            c[n - 1] = (unsigned char)(crc >> 24);
+        }
+        if (nmz_table_load_nmzd_mem(&u, c, n) == NMZ_OK) {
+            nmz_dataset *d = NULL;
+            nmz_select sel = nmz_select_defaults();
+            sel.n_inputs = 2;
+            nmz_table_dataset(u, &sel, &d);
+            nmz_dataset_free(d);
+        }
+        nmz_table_free(u);
+    }
+    for (i = 0; i < n; i++) {
+        nmz_table *u = NULL;
+        CHECK(nmz_table_load_nmzd_mem(&u, b, i) != NMZ_OK);
+        nmz_table_free(u);
+    }
+    free(c);
+    free(b);
+}
+
+static int same_windows(const nmz_dataset *a, const nmz_dataset *b) {
+    return a && b && a->n_samples == b->n_samples && a->n_inputs == b->n_inputs && a->n_outputs == b->n_outputs &&
+           !memcmp(a->x, b->x, (size_t)a->n_samples * a->n_inputs * sizeof(float)) &&
+           !memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float));
+}
+
+/* float64 columns (decision 215): kept from a CSV where float32 is not exact, written as .nmzd version 2,
+ * read back exactly; windows scaled from them in double equal the CSV's */
+static void test_table_f64(void) {
+    static const char *csv = "time,open,high,low,close,vol,dir,next\n"
+                             "1,2650.123,2651.987,2649.501,2651.004,120,up,2651.311\n"
+                             "2,2651.004,2652.250,2650.875,2651.311,98,up,2650.777\n"
+                             "3,2651.311,2651.500,2650.102,2650.777,143,down,2652.019\n"
+                             "4,2650.777,2652.333,2650.700,2652.019,77,up,2651.468\n"
+                             "5,2652.019,2652.020,2651.111,2651.468,210,down,2651.999\n"
+                             "6,2651.468,2652.444,2651.400,2651.999,64,up,2652.5\n";
+    nmz_table *t = NULL, *u = NULL, *v32 = NULL, *u2 = NULL, *cache = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *a = NULL, *b = NULL, *c = NULL;
+    unsigned char *f1 = NULL, *f2 = NULL;
+    size_t n1 = 0, n2 = 0;
+    int k, differs = 0;
+    write_file(test_path("t_gold.csv"), csv);
+    CHECK_OK(nmz_table_load(&t, test_path("t_gold.csv"), NULL));
+    if (!t) return;
+    /* the prices are kept in double; time, the volume (whole numbers) and the labels are not */
+    CHECK(nmz_table_col_f64(t, 1) && nmz_table_col_f64(t, 2) && nmz_table_col_f64(t, 3) && nmz_table_col_f64(t, 4));
+    CHECK(nmz_table_col_f64(t, 7) && !nmz_table_col_f64(t, 0) && !nmz_table_col_f64(t, 5) && !nmz_table_col_f64(t, 6));
+    /* "auto": version 2, the float64 columns as the table holds them; read back the same */
+    CHECK_OK(nmz_table_save_nmzd_f64(t, -1, "auto", test_path("t_gold64.nmzd")));
+    CHECK_OK(nmz_table_load(&u, test_path("t_gold64.nmzd"), NULL));
+    f1 = slurp(test_path("t_gold64.nmzd"), &n1);
+    CHECK(f1 && nmzd_version(f1) == 2);
+    if (u)
+        for (k = 0; k < 8; k++) CHECK(nmz_table_col_f64(u, k) == nmz_table_col_f64(t, k));
+    /* a round trip writes the same bytes */
+    if (u) CHECK_OK(nmz_table_save_nmzd_f64(u, -1, "auto", test_path("t_gold64b.nmzd")));
+    f2 = slurp(test_path("t_gold64b.nmzd"), &n2);
+    CHECK(f1 && f2 && n1 == n2 && !memcmp(f1, f2, n1));
+    free(f2);
+    f2 = NULL;
+    /* without float64 columns: version 1, as before (older readers keep reading it) */
+    CHECK_OK(nmz_table_save_nmzd(t, -1, test_path("t_gold32.nmzd")));
+    CHECK_OK(nmz_table_load(&v32, test_path("t_gold32.nmzd"), NULL));
+    f2 = slurp(test_path("t_gold32.nmzd"), &n2);
+    CHECK(f2 && nmzd_version(f2) == 1 && n2 < n1);
+    if (v32) CHECK(!nmz_table_col_f64(v32, 1));
+    free(f2);
+    f2 = NULL;
+    /* plain datasets: (float) of the double, the same float32 as the CSV always gave */
+    sel.inputs = "open..vol";
+    sel.targets = "next";
+    CHECK_OK(nmz_table_dataset(t, &sel, &a));
+    if (u) CHECK_OK(nmz_table_dataset(u, &sel, &b));
+    if (v32) CHECK_OK(nmz_table_dataset(v32, &sel, &c));
+    CHECK(a && b && c && same_dataset(a, b) && same_dataset(a, c));
+    if (a) CHECK(a->x[0] == (float)2650.123 && a->y[0] == (float)2651.311);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+    a = b = c = NULL;
+    /* windows scaled in double: the float64 bars give exactly the CSV's windows; float32 bars do not */
+    sel.inputs = "open..close";
+    sel.targets = "next";
+    w.window = 3;
+    w.scale = NMZ_WSCALE_MINMAX;
+    w.target_modes = "same";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+    if (u) CHECK_OK(nmz_table_windows(u, &sel, &w, &b));
+    if (v32) CHECK_OK(nmz_table_windows(v32, &sel, &w, &c));
+    CHECK(same_windows(a, b));
+    if (a && c) {
+        for (k = 0; k < a->n_samples * a->n_inputs; k++) differs |= a->x[k] != c->x[k];
+        CHECK(differs); /* float32 prices lose digits before the scaling */
+    }
+    if (a) { /* window 0, by hand in double: min 2649.501, max 2652.250; open of row 1 = 2650.123 */
+        const double lo = 2649.501, hi = 2652.250;
+        CHECK(a->x[0] == (float)((2650.123 - lo) * (1.0 / (hi - lo))));
+        CHECK(a->y[0] == (float)((2652.019 - lo) * (1.0 / (hi - lo))));
+    }
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+    a = b = c = NULL;
+    /* the server's cache form (the first row undecided) keeps them too */
+    CHECK_OK(nmz_table_save_nmzd_f64(t, -2, "auto", test_path("t_gold_cache.nmzd")));
+    CHECK_OK(nmz_table_load(&cache, test_path("t_gold_cache.nmzd"), NULL));
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+    if (cache) CHECK_OK(nmz_table_windows(cache, &sel, &w, &b));
+    CHECK(same_windows(a, b));
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    a = b = NULL;
+    /* chosen columns: only those; labels cannot be float64 */
+    CHECK_OK(nmz_table_save_nmzd_f64(t, -1, "open,close", test_path("t_gold_oc.nmzd")));
+    CHECK_OK(nmz_table_load(&u2, test_path("t_gold_oc.nmzd"), NULL));
+    if (u2) CHECK(nmz_table_col_f64(u2, 1) && nmz_table_col_f64(u2, 4) && !nmz_table_col_f64(u2, 2));
+    CHECK_STATUS(nmz_table_save_nmzd_f64(t, -1, "dir", test_path("t_gold_bad.nmzd")), NMZ_ERR_ARG);
+    CHECK(strstr(nmz_last_error(), "class labels") != NULL);
+    /* a later version is refused by name */
+    if (f1) {
+        unsigned char *g = malloc(n1);
+        nmz_table *x = NULL;
+        uint32_t crc;
+        if (g) {
+            memcpy(g, f1, n1);
+            g[8] = 3;
+            crc = nmz__crc32(0, g, n1 - 4);
+            g[n1 - 4] = (unsigned char)crc;
+            g[n1 - 3] = (unsigned char)(crc >> 8);
+            g[n1 - 2] = (unsigned char)(crc >> 16);
+            g[n1 - 1] = (unsigned char)(crc >> 24);
+            CHECK_STATUS(nmz_table_load_nmzd_mem(&x, g, n1), NMZ_ERR_FORMAT);
+            CHECK(strstr(nmz_last_error(), "version 3") != NULL);
+            nmz_table_free(x);
+            free(g);
+        }
+    }
+    /* a float64 value outside float32's range is refused (as in a CSV) */
+    if (f1) {
+        unsigned char *g = malloc(n1);
+        nmz_table *x = NULL;
+        uint32_t crc;
+        size_t at = n1 - 4 - 8; /* the last value of the last row: next, a float64 */
+        if (g) {
+            memcpy(g, f1, n1);
+            memset(g + at, 0, 8);
+            g[at + 7] = 0x7f; /* 2^1024: +inf */
+            g[at + 6] = 0xf0;
+            crc = nmz__crc32(0, g, n1 - 4);
+            g[n1 - 4] = (unsigned char)crc;
+            g[n1 - 3] = (unsigned char)(crc >> 8);
+            g[n1 - 2] = (unsigned char)(crc >> 16);
+            g[n1 - 1] = (unsigned char)(crc >> 24);
+            CHECK_STATUS(nmz_table_load_nmzd_mem(&x, g, n1), NMZ_ERR_FORMAT);
+            CHECK(strstr(nmz_last_error(), "outside float32") != NULL);
+            nmz_table_free(x);
+            free(g);
+        }
+    }
+    fuzz_nmzd(test_path("t_gold64.nmzd"));
+    fuzz_nmzd(test_path("t_gold_cache.nmzd"));
+    free(f1);
+    nmz_table_free(t);
+    nmz_table_free(u);
+    nmz_table_free(u2);
+    nmz_table_free(v32);
+    nmz_table_free(cache);
+}
+
 const test_case table_tests[] = {
     {"table_like_csv", test_table_like_csv},
     {"table_nmzd", test_table_nmzd},
     {"table_corrupt", test_table_corrupt},
     {"table_windows", test_table_windows},
     {"table_windows_study", test_table_windows_study},
+    {"table_f64", test_table_f64},
     {NULL, NULL},
 };

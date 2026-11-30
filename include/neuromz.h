@@ -1004,8 +1004,23 @@ const char *nmz_table_class_name(const nmz_table *t, int col, int k);
 /* the bytes the table takes in memory */
 size_t nmz_table_bytes(const nmz_table *t);
 /* Write .nmzd (header: 1, 0 or -1 = the auto rule over every column, for
- * a CSV's undecided first row). Atomic (a temporary file, then rename). */
+ * a CSV's undecided first row). Atomic (a temporary file, then rename).
+ * Every column as float32: a version-1 file. */
 nmz_status nmz_table_save_nmzd(const nmz_table *t, int header, const char *path);
+/* Float64 columns (decision 215). A table keeps a column's values in double
+ * precision too when it has them: a CSV's numeric column holding a value
+ * float32 cannot represent exactly (a price such as 2650.123), or a .nmzd
+ * column stored as float64. A dataset takes (float) of each value, the same
+ * float32 as always; window scaling (nmz_table_windows) is computed from the
+ * double values, so nothing is lost before it. */
+#define NMZ_HAVE_TABLE_F64 1
+int nmz_table_col_f64(const nmz_table *t, int col); /* 1: column col holds float64 values */
+/* nmz_table_save_nmzd with float64 columns: f64_columns is a column spec,
+ * "auto" (the columns the table holds in double precision), or NULL / ""
+ * (none: version 1). With any float64 column the file is .nmzd version 2,
+ * which readers before decision 215 refuse ("version 2"); label columns
+ * cannot be float64. */
+nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f64_columns, const char *path);
 
 /* Which columns are inputs and which are targets. A column spec is a
  * comma-separated list of items: an index (0-based), a range A-B of

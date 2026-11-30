@@ -280,6 +280,7 @@ nmz_status nmz__csv_read_all(const char *path, char **out);
 nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n);
 void nmz__csv_free_rows(nmz__csv_row *rows, int n);
 int nmz__csv_number(const char *s, float *out);
+int nmz__csv_number_d(const char *s, double *out); /* the same field in double precision (decision 215) */
 
 /* ----- built-in layer ops */
 extern const nmz_layer_ops nmz__dense_ops;

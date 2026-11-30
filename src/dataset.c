@@ -79,13 +79,21 @@ static char *trim(char *s) {
     return s;
 }
 
-int nmz__csv_number(const char *s, float *out) {
+/* a CSV field as a number in double precision (the float32 value is (float) of it) */
+int nmz__csv_number_d(const char *s, double *out) {
     char *end;
     double v;
     if (!*s) return 0;
     errno = 0;
     v = strtod(s, &end);
     if (*end != '\0' || errno == ERANGE || !isfinite(v) || fabs(v) > 3.0e38) return 0;
+    *out = v;
+    return 1;
+}
+
+int nmz__csv_number(const char *s, float *out) {
+    double v;
+    if (!nmz__csv_number_d(s, &v)) return 0;
     *out = (float)v;
     return 1;
 }

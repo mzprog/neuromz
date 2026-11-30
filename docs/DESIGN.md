@@ -639,7 +639,7 @@ byte as before.
 
 ---
 
-### 7.1 Tables in binary (`.nmzd`, version 1)
+### 7.1 Tables in binary (`.nmzd`, versions 1 and 2)
 
 A data file as a table (decisions 196–198): what `nmz_table_save_nmzd`
 writes and `nmz_table_load` reads (by the magic, whatever the name).
@@ -648,21 +648,24 @@ Little-endian; strings are `u32 length` + bytes (at most 4096, no NUL).
 ```
 offset  field
 0       magic        8 bytes: 89 4E 4D 5A 44 0D 0A 1A  ("\x89NMZD\r\n\x1a")
-8       u32          version = 1
+8       u32          version = 1, or 2 with float64 columns (decision 215)
 12      u32          flags: bit 0 = row 0 is a CSV's undecided first row
 16      u64          rows (1 .. 2^31-1)
 24      u32          columns C (1 .. 1 000 000)
-28      u32          dtype = 1 (float32; the only one)
-32      per column:  string name, u32 class count K (0 = numbers, <= 10000),
-                     K × string class name (its values are class ids)
+28      u32          dtype = 1 (float32; version 1), 3 (one per column; version 2)
+32      per column:  string name, [version 2: u32 dtype, 1 = float32 or
+                     2 = float64], u32 class count K (0 = numbers,
+                     <= 10000; a float64 column has none), K × string
+                     class name (its values are class ids)
         u32          section count (<= 64), then per section: string tag,
                      u32 length, bytes (unknown tags skipped). With flag
                      bit 0: "row0" (C strings: the first row's texts),
                      "csv_lines" (u32 per row), "csv_bad" (per column u32
                      line of the first field that is no number, u32 line
                      of the first empty label, string that field)
-        rows × C × f32   the values, row-major (row 0 of an undecided table:
-                     NaN where its field is no number)
+        rows × C values  row-major, each column in its width (f32, or f64
+                     in version 2: finite, within ±3·10^38); row 0 of an
+                     undecided table: NaN where its field is no number
 end     u32          CRC-32 of every byte above
 ```
 
@@ -3173,6 +3176,46 @@ the existing paths: every addition is a field that is zero by default.
      4.2 at the default. Tested: `threads_set` (the count read back, 1 and 3
      threads giving the same bits, the reference's and the fast kernels'
      products, 0 restoring the default, the bounds).
+
+215. **Float64 columns: prices are not rounded before the scaling.** A
+     table held every number as float32, so a gold price of 2650.123 became
+     2650.1230469 (float32's step there is 0.000244) before a window was
+     scaled from it; on a window whose range is a few dollars that is noise
+     of about 1e-5 in the scaled input, and the CSV's digits were lost.
+     A table now keeps a column's values in double precision too
+     (`v64[c]`) when it has them:
+     - **from a CSV**, every numeric column holding a value float32 cannot
+       represent exactly (`(double)(float)x != x`; whole numbers, flags and
+       volumes stay float32 only, labels are class ids);
+     - **from a `.nmzd`**, every column stored as float64.
+
+     A dataset takes `(float)` of each value: the same float32 a CSV always
+     gave, so every non-windowed dataset is bit for bit what it was.
+     `nmz_table_windows` scales from the double values (the statistics, the
+     inputs and the targets), then rounds once; for float32-only columns
+     that is the same arithmetic as before. So a CSV's windows change by
+     that last rounding error and are now as exact as its text; a float32
+     `.nmzd` packed from it keeps the old values.
+
+     **`.nmzd` version 2** (§7.1): the header's dtype is 3 (per column) and
+     every column has a u32 dtype after its name, 1 = float32 or 2 =
+     float64; the values stay row-major, each column in its width. Labels
+     are float32 class ids, and a float64 value must be finite and within
+     ±3·10^38, as a CSV's numbers. `nmz_table_save_nmzd_f64(t, header,
+     spec, path)` chooses the columns by a spec (as `--inputs`), `"auto"`
+     (those the table holds in double), or none; a file without float64
+     columns is still version 1, so older readers keep reading everything
+     else, and refuse a version-2 file by name (".nmzd version 2 (this
+     library reads 1)"). Memory: a float64 column takes 12 bytes per value
+     in a table (its float32 copy stays, which every other path reads).
+     Tested (`table_f64`): which CSV columns are kept, a version-2 round
+     trip byte for byte, plain datasets equal from the CSV, the float64
+     and the float32 files, windows (minmax, targets `same`) bit for bit
+     equal from the CSV and the float64 file (also in the server's cache
+     form) and different from the float32 file, one window value computed
+     by hand in double, chosen columns, labels refused, version 3 and an
+     out-of-range float64 refused, every byte flipped and every truncation
+     of two version-2 files.
 
 ## 11. Device backends (release 2.1)
 
