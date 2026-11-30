@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
     nmz_dataset *ds = NULL;
     nmz_model_env env;
     nmz_train_opts o;
-    nmz_train_result res;
+    nmz_train_result res = {0}; /* printed after the loop: MSVC cannot see that it runs (C4701) */
     nmz_cpu_kernels k;
     char *margs[24];
     int nargs = 0;

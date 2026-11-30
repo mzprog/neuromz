@@ -27,6 +27,8 @@
 /* the scalar helpers are inlined into the loops, or those loops cannot be vectorised */
 #if defined(__GNUC__) || defined(__clang__)
 #define FINLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define FINLINE static __forceinline
 #else
 #define FINLINE static __inline
 #endif

@@ -15,7 +15,8 @@
  * FMAs (192 flops) for 22 floats read from L1. */
 #include "internal.h"
 
-#if defined(__AVX2__) && defined(__FMA__)
+/* MSVC's /arch:AVX2 enables FMA3 too but defines no __FMA__ (only __AVX2__) */
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 
 void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ldc, int store) {
