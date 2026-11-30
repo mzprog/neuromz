@@ -90,6 +90,57 @@ void nmz__reference_end(void) {
     if (t_reference_only > 0) t_reference_only--;
 }
 
+/* the GPU driver (decision 210): process-wide and this thread's (-1: the process's); a device backend asks
+ * nmz__gpu_driver() per call. Tracing and gradient checks do not change it: they check the GPU's own code */
+static int g_gpu_driver = NMZ_GPU_NATIVE;
+static NMZ_THREAD_LOCAL int t_gpu_driver = -1;
+static char g_cudnn_path[1024];
+
+const char *nmz_gpu_driver_name(nmz_gpu_driver d) { return d == NMZ_GPU_CUDNN ? "cudnn" : "native"; }
+
+nmz_status nmz_gpu_driver_parse(const char *s, nmz_gpu_driver *out) {
+    if (!s || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (!strcmp(s, "native")) *out = NMZ_GPU_NATIVE;
+    else if (!strcmp(s, "cudnn")) *out = NMZ_GPU_CUDNN;
+    else return nmz__fail(NMZ_ERR_ARG, "gpu_driver is native or cudnn, not '%s'", s);
+    return NMZ_OK;
+}
+
+nmz_status nmz_gpu_driver_set(nmz_gpu_driver d) {
+    if (d != NMZ_GPU_NATIVE && d != NMZ_GPU_CUDNN) return nmz__fail(NMZ_ERR_ARG, "unknown GPU driver %d", (int)d);
+    nmz__lock();
+    g_gpu_driver = d;
+    nmz__unlock();
+    return NMZ_OK;
+}
+
+nmz_status nmz_gpu_driver_set_thread(int d) {
+    if (d != -1 && d != NMZ_GPU_NATIVE && d != NMZ_GPU_CUDNN) return nmz__fail(NMZ_ERR_ARG, "unknown GPU driver %d", d);
+    t_gpu_driver = d;
+    return NMZ_OK;
+}
+
+nmz_gpu_driver nmz_gpu_driver_get(void) { return (nmz_gpu_driver)(t_gpu_driver >= 0 ? t_gpu_driver : g_gpu_driver); }
+
+int nmz__gpu_driver(void) { return (int)nmz_gpu_driver_get(); }
+
+/* set once before cuDNN's first use (it is loaded once per process). Not under the registry's lock: the
+ * device's info, which may load cuDNN, is asked for with that lock held */
+nmz_status nmz_cudnn_path_set(const char *dir) {
+    if (dir && strlen(dir) >= sizeof g_cudnn_path) return nmz__fail(NMZ_ERR_ARG, "the cuDNN directory's name is too long");
+    snprintf(g_cudnn_path, sizeof g_cudnn_path, "%s", dir ? dir : "");
+    return NMZ_OK;
+}
+
+/* the directory to load cuDNN from: nmz_cudnn_path_set's, else NMZ_CUDNN_PATH, else "" (the system's search) */
+const char *nmz__cudnn_path(char *buf, size_t n) {
+    snprintf(buf, n, "%s", g_cudnn_path);
+#if defined(NMZ_HAVE_CUDA)
+    if (!buf[0]) nmz__env_utf8("NMZ_CUDNN_PATH", buf, n);
+#endif
+    return buf;
+}
+
 /* everything below that touches g_* runs with the lock held */
 static void add_slot(const nmz_backend *be) {
     int i;

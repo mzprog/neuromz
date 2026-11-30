@@ -360,9 +360,10 @@ static nmz_status conv_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     float *py = nmz__w(be, y);
     nmz_status s;
     if (!px || !pW || !pb || !py) return nmz__op_failed();
-    if (NMZ_FUSED(be, conv_forward)) {
-        s = be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col);
-    } else {
+    /* a device may decline (the CUDA backend without cuDNN as its driver, decision 210): the generic ops then */
+    s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col)
+                                    : NMZ_ERR_UNSUPPORTED;
+    if (s == NMZ_ERR_UNSUPPORTED) {
         int K = c->C * c->kh * c->kw, N = sh.B * c->OH * c->OW, cs[2], zs[2];
         float *pcol, *pz;
         cs[0] = K;
@@ -399,10 +400,10 @@ static nmz_status conv_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     nmz_status s;
     (void)y;
     if (!px || !pW || !pdy || !pdW || !pdb || (dx && !pdx)) return nmz__op_failed();
-    if (NMZ_FUSED(be, conv_backward)) {
-        s = be->conv_backward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pdy, pdW, pdb, pdx, c->acc, c->col,
-                              c->dcol);
-    } else {
+    s = NMZ_FUSED(be, conv_backward) ? be->conv_backward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pdy, pdW, pdb, pdx,
+                                                         c->acc, c->col, c->dcol)
+                                     : NMZ_ERR_UNSUPPORTED;
+    if (s == NMZ_ERR_UNSUPPORTED) {
         int K = c->C * c->kh * c->kw, P = c->OH * c->OW, N = sh.B * P, cs[2], zs[2];
         float *pcol, *pz, *pdc = NULL;
         cs[0] = K;

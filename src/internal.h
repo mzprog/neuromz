@@ -217,8 +217,14 @@ float nmz__bf16_to_f32(uint16_t h);
 #ifdef NMZ_HAVE_CUDA
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
 void *nmz__cuda_lib_open(const char *file);
+void *nmz__cuda_lib_open_in(const char *dir, const char *file); /* in dir (cuDNN), or by the system's search */
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
+const char *nmz__env_utf8(const char *name, char *buf, size_t n);
 #endif
+/* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN; decision 210) and where
+ * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
+int nmz__gpu_driver(void);
+const char *nmz__cudnn_path(char *buf, size_t n);
 /* the "bpe" section of model files (bpe.c, read and written by io.c) */
 nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
 nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t));

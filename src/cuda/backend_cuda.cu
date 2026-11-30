@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <math.h>
+#include <atomic>
 #include <mutex>
 #include <new>
 #include <stdint.h>
@@ -69,6 +70,78 @@ typedef int cublasOperation_t;
 #ifndef NMZ_CUDA_MIN_CC
 #define NMZ_CUDA_MIN_CC 75 /* the lowest architecture compiled (CMake passes the real value) */
 #endif
+
+/* The few cuDNN 9 declarations used here (the legacy convolution API of
+ * cudnn_cnn.h and cudnn_ops.h, ABI values from cuDNN 9's headers), so that
+ * building needs nothing of cuDNN: the library is loaded at run time when the
+ * "cudnn" GPU driver first asks for it (decision 210). */
+typedef struct nmz_cudnn_context *cudnnHandle_t;
+typedef struct nmz_cudnn_tensor *cudnnTensorDescriptor_t;
+typedef struct nmz_cudnn_filter *cudnnFilterDescriptor_t;
+typedef struct nmz_cudnn_conv *cudnnConvolutionDescriptor_t;
+typedef int cudnnStatus_t;
+#define DNN_OK 0
+#define DNN_FLOAT 0              /* CUDNN_DATA_FLOAT */
+#define DNN_NCHW 0               /* CUDNN_TENSOR_NCHW */
+#define DNN_CROSS_CORRELATION 1  /* CUDNN_CROSS_CORRELATION: what conv2d computes */
+#define DNN_FMA_MATH 3           /* CUDNN_FMA_MATH: float32 FMA only, no tensor-core conversions */
+#define DNN_DETERMINISTIC 1      /* CUDNN_DETERMINISTIC */
+#define DNN_MAJOR 9
+typedef struct dnn_perf {        /* cudnnConvolution{Fwd,BwdData,BwdFilter}AlgoPerf_t: one layout */
+    int algo;
+    cudnnStatus_t status;
+    float time;
+    size_t memory;
+    int determinism;
+    int math;
+    int reserved[3];
+} dnn_perf;
+#define DNNAPI CUBLASWINAPI
+typedef cudnnStatus_t(DNNAPI *pd_create)(cudnnHandle_t *);
+typedef cudnnStatus_t(DNNAPI *pd_destroy)(cudnnHandle_t);
+typedef cudnnStatus_t(DNNAPI *pd_set_stream)(cudnnHandle_t, cudaStream_t);
+typedef size_t(DNNAPI *pd_version)(void);
+typedef const char *(DNNAPI *pd_error)(cudnnStatus_t);
+typedef cudnnStatus_t(DNNAPI *pd_new)(void **);
+typedef cudnnStatus_t(DNNAPI *pd_free)(void *);
+typedef cudnnStatus_t(DNNAPI *pd_tensor4d)(cudnnTensorDescriptor_t, int, int, int, int, int, int);
+typedef cudnnStatus_t(DNNAPI *pd_filter4d)(cudnnFilterDescriptor_t, int, int, int, int, int, int);
+typedef cudnnStatus_t(DNNAPI *pd_conv2d)(cudnnConvolutionDescriptor_t, int, int, int, int, int, int, int, int);
+typedef cudnnStatus_t(DNNAPI *pd_math)(cudnnConvolutionDescriptor_t, int);
+typedef cudnnStatus_t(DNNAPI *pd_fwd_algos)(cudnnHandle_t, cudnnTensorDescriptor_t, cudnnFilterDescriptor_t,
+                                            cudnnConvolutionDescriptor_t, cudnnTensorDescriptor_t, int, int *, dnn_perf *);
+typedef cudnnStatus_t(DNNAPI *pd_bwd_data_algos)(cudnnHandle_t, cudnnFilterDescriptor_t, cudnnTensorDescriptor_t,
+                                                 cudnnConvolutionDescriptor_t, cudnnTensorDescriptor_t, int, int *,
+                                                 dnn_perf *);
+typedef cudnnStatus_t(DNNAPI *pd_bwd_filter_algos)(cudnnHandle_t, cudnnTensorDescriptor_t, cudnnTensorDescriptor_t,
+                                                   cudnnConvolutionDescriptor_t, cudnnFilterDescriptor_t, int, int *,
+                                                   dnn_perf *);
+typedef cudnnStatus_t(DNNAPI *pd_fwd)(cudnnHandle_t, const void *, cudnnTensorDescriptor_t, const void *,
+                                      cudnnFilterDescriptor_t, const void *, cudnnConvolutionDescriptor_t, int, void *,
+                                      size_t, const void *, cudnnTensorDescriptor_t, void *);
+typedef cudnnStatus_t(DNNAPI *pd_bwd_data)(cudnnHandle_t, const void *, cudnnFilterDescriptor_t, const void *,
+                                           cudnnTensorDescriptor_t, const void *, cudnnConvolutionDescriptor_t, int, void *,
+                                           size_t, const void *, cudnnTensorDescriptor_t, void *);
+typedef cudnnStatus_t(DNNAPI *pd_bwd_filter)(cudnnHandle_t, const void *, cudnnTensorDescriptor_t, const void *,
+                                             cudnnTensorDescriptor_t, const void *, cudnnConvolutionDescriptor_t, int,
+                                             void *, size_t, const void *, cudnnFilterDescriptor_t, void *);
+typedef cudnnStatus_t(DNNAPI *pd_bwd_bias)(cudnnHandle_t, const void *, cudnnTensorDescriptor_t, const void *,
+                                           const void *, cudnnTensorDescriptor_t, void *);
+typedef cudnnStatus_t(DNNAPI *pd_add)(cudnnHandle_t, const void *, cudnnTensorDescriptor_t, const void *, const void *,
+                                      cudnnTensorDescriptor_t, void *);
+
+/* one convolution shape's descriptors and algorithms, in a thread's state */
+struct dnn_conv {
+    nmz_conv_shape s;
+    cudnnTensorDescriptor_t x, y, b;
+    cudnnFilterDescriptor_t w;
+    cudnnConvolutionDescriptor_t c;
+    int fwd, bwd_data, bwd_filter; /* -1: none deterministic fits: the native code */
+    size_t ws_fwd, ws_data, ws_filter;
+    unsigned long long used;       /* when it was last used: the least recent is replaced */
+};
+#define DNN_CACHE 24
+#define DNN_WS_MAX ((size_t)256 << 20) /* an algorithm's workspace at most (and at most a quarter of what is free) */
 
 /* ------------------------------------------------------------------ state */
 
@@ -133,6 +206,12 @@ struct cu_thread {
     size_t scratch_cap = 0;
     float *work[4] = {};              /* the fused sequences' buffers (grow only)    */
     size_t work_cap[4] = {};
+    /* cuDNN (decision 210): this thread's handle, its workspace (counted), one entry per convolution shape */
+    struct nmz_cudnn_context *dnn = NULL;
+    void *dnn_ws = NULL;
+    size_t dnn_ws_cap = 0;
+    struct dnn_conv *convs = NULL;
+    int n_convs = 0;
 };
 /* the calling thread's claim on a state: its end gives the state back */
 struct cu_claim {
@@ -141,6 +220,7 @@ struct cu_claim {
 };
 static thread_local cu_claim t_claim;
 static cu_thread *thread_state(void);
+static void dnn_thread_free(cu_thread *t);
 #define TS (thread_state())
 
 static nmz_backend g_be;
@@ -303,6 +383,7 @@ static void teardown(cu_thread *t) {
     t->scratch_cap = 0;
     if (t->dscal) cu_release(&g_be, t->dscal);
     t->dscal = NULL;
+    dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace (decision 210) */
     if (t->pinned) cudaFreeHost(t->pinned);
     t->pinned = NULL;
     if (t->blas && g.destroy) g.destroy(t->blas);
@@ -2243,6 +2324,247 @@ static const char *cublas_lib(void) {
 }
 #define CUBLAS_LIB cublas_lib()
 
+/* ---------------------------------------------------- cuDNN (decision 210) */
+
+/* cuDNN, loaded once per process when the "cudnn" driver first asks for it (or show device does) */
+static struct {
+    int tried, ok;
+    void *lib;
+    size_t version;
+    char reason[192];
+    pd_create create;
+    pd_destroy destroy;
+    pd_set_stream set_stream;
+    pd_error err;
+    pd_new new_tensor, new_filter, new_conv;
+    pd_free free_tensor, free_filter, free_conv;
+    pd_tensor4d tensor4d;
+    pd_filter4d filter4d;
+    pd_conv2d conv2d;
+    pd_math math;
+    pd_fwd_algos fwd_algos;
+    pd_bwd_data_algos data_algos;
+    pd_bwd_filter_algos filter_algos;
+    pd_fwd fwd;
+    pd_bwd_data bwd_data;
+    pd_bwd_filter bwd_filter;
+    pd_bwd_bias bwd_bias;
+    pd_add add;
+} g_dnn;
+static std::mutex d_mu;
+static std::atomic<unsigned long long> g_dnn_calls(0); /* convolution calls cuDNN computed */
+extern "C" int nmz__gpu_driver(void);
+extern "C" const char *nmz__cudnn_path(char *buf, size_t n);
+extern "C" void *nmz__cuda_lib_open_in(const char *dir, const char *file);
+
+/* 1 = cuDNN is loaded and usable; else g_dnn.reason says why */
+static int dnn_load(void) {
+    std::lock_guard<std::mutex> lock(d_mu);
+    char dir[1024], file[64];
+    if (g_dnn.tried) return g_dnn.ok;
+    g_dnn.tried = 1;
+    nmz__cudnn_path(dir, sizeof dir);
+    nmz__cuda_lib_file("cudnn", DNN_MAJOR, file, sizeof file);
+    if (!(g_dnn.lib = nmz__cuda_lib_open_in(dir, file))) {
+        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: "
+                 "NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
+                 CUBLAS_VER_MAJOR);
+        return 0;
+    }
+#define SYM(field, type, name) (g_dnn.field = (type)nmz__cuda_lib_symbol(g_dnn.lib, name)) != NULL
+    if (!(SYM(create, pd_create, "cudnnCreate") && SYM(destroy, pd_destroy, "cudnnDestroy") &&
+          SYM(set_stream, pd_set_stream, "cudnnSetStream") && SYM(err, pd_error, "cudnnGetErrorString") &&
+          SYM(new_tensor, pd_new, "cudnnCreateTensorDescriptor") && SYM(new_filter, pd_new, "cudnnCreateFilterDescriptor") &&
+          SYM(new_conv, pd_new, "cudnnCreateConvolutionDescriptor") &&
+          SYM(free_tensor, pd_free, "cudnnDestroyTensorDescriptor") &&
+          SYM(free_filter, pd_free, "cudnnDestroyFilterDescriptor") &&
+          SYM(free_conv, pd_free, "cudnnDestroyConvolutionDescriptor") &&
+          SYM(tensor4d, pd_tensor4d, "cudnnSetTensor4dDescriptor") &&
+          SYM(filter4d, pd_filter4d, "cudnnSetFilter4dDescriptor") &&
+          SYM(conv2d, pd_conv2d, "cudnnSetConvolution2dDescriptor") && SYM(math, pd_math, "cudnnSetConvolutionMathType") &&
+          SYM(fwd_algos, pd_fwd_algos, "cudnnGetConvolutionForwardAlgorithm_v7") &&
+          SYM(data_algos, pd_bwd_data_algos, "cudnnGetConvolutionBackwardDataAlgorithm_v7") &&
+          SYM(filter_algos, pd_bwd_filter_algos, "cudnnGetConvolutionBackwardFilterAlgorithm_v7") &&
+          SYM(fwd, pd_fwd, "cudnnConvolutionForward") && SYM(bwd_data, pd_bwd_data, "cudnnConvolutionBackwardData") &&
+          SYM(bwd_filter, pd_bwd_filter, "cudnnConvolutionBackwardFilter") &&
+          SYM(bwd_bias, pd_bwd_bias, "cudnnConvolutionBackwardBias") && SYM(add, pd_add, "cudnnAddTensor"))) {
+        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s lacks the convolution functions of cuDNN %d (another major version?)", file,
+                 DNN_MAJOR);
+        return 0;
+    }
+#undef SYM
+    {
+        pd_version ver = (pd_version)nmz__cuda_lib_symbol(g_dnn.lib, "cudnnGetVersion");
+        g_dnn.version = ver ? ver() : 0;
+        if (g_dnn.version / 10000 != DNN_MAJOR) {
+            snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s is cuDNN %zu.%zu, not %d", file, g_dnn.version / 10000,
+                     g_dnn.version % 10000 / 100, DNN_MAJOR);
+            return 0;
+        }
+    }
+    g_dnn.ok = 1;
+    return 1;
+}
+
+static nmz_status dnn_fail(const char *what, cudnnStatus_t st) {
+    return nmz_backend_error(NMZ_ERR_STATE, "cuDNN: %s failed: %s", what, g_dnn.err ? g_dnn.err(st) : "?");
+}
+
+/* this thread's cuDNN handle, on its stream (NULL: cuDNN cannot start here) */
+static cudnnHandle_t dnn_handle(cu_thread *t) {
+    if (!t->dnn && t->stream) {
+        cudnnHandle_t h = NULL;
+        if (g_dnn.create(&h) != DNN_OK || g_dnn.set_stream(h, t->stream) != DNN_OK) {
+            if (h) g_dnn.destroy(h);
+            (void)cudaGetLastError();
+            return NULL;
+        }
+        t->dnn = h;
+    }
+    return t->dnn;
+}
+
+static void dnn_conv_free(dnn_conv *c) {
+    if (c->x) g_dnn.free_tensor(c->x);
+    if (c->y) g_dnn.free_tensor(c->y);
+    if (c->b) g_dnn.free_tensor(c->b);
+    if (c->w) g_dnn.free_filter(c->w);
+    if (c->c) g_dnn.free_conv(c->c);
+    memset(c, 0, sizeof *c);
+}
+
+/* a state's cuDNN objects go (teardown: its stream is idle) */
+static void dnn_thread_free(cu_thread *t) {
+    int i;
+    for (i = 0; i < t->n_convs; i++) dnn_conv_free(&t->convs[i]);
+    free(t->convs);
+    t->convs = NULL;
+    t->n_convs = 0;
+    if (t->dnn) g_dnn.destroy(t->dnn);
+    t->dnn = NULL;
+    if (t->dnn_ws) cu_release(&g_be, t->dnn_ws);
+    t->dnn_ws = NULL;
+    t->dnn_ws_cap = 0;
+}
+
+/* a deterministic algorithm whose workspace fits (cuDNN's heuristics rank them; -1: none) */
+static int dnn_pick(const dnn_perf *p, int n, size_t ws_max, size_t *ws) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (p[i].status == DNN_OK && p[i].determinism == DNN_DETERMINISTIC && p[i].memory <= ws_max) {
+            *ws = p[i].memory;
+            return p[i].algo;
+        }
+    return -1;
+}
+
+/* a shape's descriptors and algorithms, made on its first use in this thread (NULL: cuDNN cannot) */
+static dnn_conv *dnn_entry(cu_thread *t, const nmz_conv_shape *s) {
+    static std::atomic<unsigned long long> tick(0);
+    dnn_conv *c = NULL;
+    dnn_perf p[16];
+    int i, n = 0;
+    size_t fr = 0, tot = 0, ws_max;
+    if (!t->convs && !(t->convs = (dnn_conv *)calloc(DNN_CACHE, sizeof *t->convs))) return NULL;
+    for (i = 0; i < t->n_convs; i++)
+        if (!memcmp(&t->convs[i].s, s, sizeof *s)) {
+            t->convs[i].used = ++tick;
+            return &t->convs[i];
+        }
+    if (t->n_convs < DNN_CACHE) c = &t->convs[t->n_convs++];
+    else { /* the least recently used shape makes room */
+        c = &t->convs[0];
+        for (i = 1; i < DNN_CACHE; i++)
+            if (t->convs[i].used < c->used) c = &t->convs[i];
+        dnn_conv_free(c);
+    }
+    c->s = *s;
+    c->used = ++tick;
+    c->fwd = c->bwd_data = c->bwd_filter = -1;
+    if (g_dnn.new_tensor((void **)&c->x) != DNN_OK || g_dnn.new_tensor((void **)&c->y) != DNN_OK ||
+        g_dnn.new_tensor((void **)&c->b) != DNN_OK || g_dnn.new_filter((void **)&c->w) != DNN_OK ||
+        g_dnn.new_conv((void **)&c->c) != DNN_OK || g_dnn.tensor4d(c->x, DNN_NCHW, DNN_FLOAT, s->B, s->C, s->H, s->W) != DNN_OK ||
+        g_dnn.tensor4d(c->y, DNN_NCHW, DNN_FLOAT, s->B, s->F, s->OH, s->OW) != DNN_OK ||
+        g_dnn.tensor4d(c->b, DNN_NCHW, DNN_FLOAT, 1, s->F, 1, 1) != DNN_OK ||
+        g_dnn.filter4d(c->w, DNN_FLOAT, DNN_NCHW, s->F, s->C, s->kh, s->kw) != DNN_OK ||
+        g_dnn.conv2d(c->c, s->pad, s->pad, s->stride, s->stride, 1, 1, DNN_CROSS_CORRELATION, DNN_FLOAT) != DNN_OK ||
+        g_dnn.math(c->c, DNN_FMA_MATH) != DNN_OK)
+        return c; /* every algorithm -1: the native code runs this shape */
+    cudaMemGetInfo(&fr, &tot);
+    ws_max = fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX;
+    if (g_dnn.fwd_algos(t->dnn, c->x, c->w, c->c, c->y, 16, &n, p) == DNN_OK) c->fwd = dnn_pick(p, n, ws_max, &c->ws_fwd);
+    if (g_dnn.data_algos(t->dnn, c->w, c->y, c->c, c->x, 16, &n, p) == DNN_OK)
+        c->bwd_data = dnn_pick(p, n, ws_max, &c->ws_data);
+    if (g_dnn.filter_algos(t->dnn, c->x, c->y, c->c, c->w, 16, &n, p) == DNN_OK)
+        c->bwd_filter = dnn_pick(p, n, ws_max, &c->ws_filter);
+    return c;
+}
+
+/* this thread's cuDNN workspace, at least bytes (grow only; counted and under the cap) */
+static void *dnn_workspace(cu_thread *t, size_t bytes) {
+    if (bytes <= t->dnn_ws_cap) return t->dnn_ws;
+    if (t->dnn_ws) {
+        cudaStreamSynchronize(t->stream); /* the last call that used it */
+        cu_release(&g_be, t->dnn_ws);
+    }
+    t->dnn_ws_cap = 0;
+    if (!(t->dnn_ws = cu_alloc(&g_be, bytes))) return NULL;
+    t->dnn_ws_cap = bytes;
+    return t->dnn_ws;
+}
+
+/* the convolution and its gradients by cuDNN when the thread's driver is "cudnn" and cuDNN has a
+ * deterministic algorithm for the shape; otherwise NMZ_ERR_UNSUPPORTED before anything is touched,
+ * and conv2d composes the native ops (im2col, cuBLAS) */
+static cu_thread *dnn_ready(const nmz_conv_shape *s, dnn_conv **c) {
+    cu_thread *t;
+    if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load()) return NULL;
+    t = TS;
+    if (!t->stream || !dnn_handle(t) || !(*c = dnn_entry(t, s))) return NULL;
+    return t;
+}
+
+static nmz_status cu_conv_fwd(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x, const float *W,
+                              const float *b, float *y, float *col) {
+    const float one = 1.0f, zero = 0.0f;
+    dnn_conv *c = NULL;
+    cu_thread *t = dnn_ready(s, &c);
+    void *ws = NULL;
+    cudnnStatus_t st;
+    (void)be, (void)naive, (void)col;
+    if (!t || c->fwd < 0 || (c->ws_fwd && !(ws = dnn_workspace(t, c->ws_fwd)))) return NMZ_ERR_UNSUPPORTED;
+    if ((st = g_dnn.fwd(t->dnn, &one, c->x, x, c->w, W, c->c, c->fwd, ws, c->ws_fwd, &zero, c->y, y)) != DNN_OK)
+        return dnn_fail("cudnnConvolutionForward", st);
+    if ((st = g_dnn.add(t->dnn, &one, c->b, b, &one, c->y, y)) != DNN_OK) return dnn_fail("cudnnAddTensor (the bias)", st);
+    g_dnn_calls++;
+    return check("conv2d forward (cuDNN)");
+}
+
+/* db += Σ dy, dW += the filters' gradient, dx = the input's (when asked) */
+static nmz_status cu_conv_bwd(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x, const float *W,
+                              const float *dy, float *dW, float *db, float *dx, double *acc, float *col, float *dcol) {
+    const float one = 1.0f, zero = 0.0f;
+    dnn_conv *c = NULL;
+    cu_thread *t = dnn_ready(s, &c);
+    size_t need;
+    void *ws = NULL;
+    cudnnStatus_t st;
+    (void)be, (void)naive, (void)acc, (void)col, (void)dcol;
+    if (!t || c->bwd_filter < 0 || (dx && c->bwd_data < 0)) return NMZ_ERR_UNSUPPORTED;
+    need = c->ws_filter > (dx ? c->ws_data : 0) ? c->ws_filter : (dx ? c->ws_data : 0);
+    if (need && !(ws = dnn_workspace(t, need))) return NMZ_ERR_UNSUPPORTED;
+    if ((st = g_dnn.bwd_bias(t->dnn, &one, c->y, dy, &one, c->b, db)) != DNN_OK)
+        return dnn_fail("cudnnConvolutionBackwardBias", st);
+    if ((st = g_dnn.bwd_filter(t->dnn, &one, c->x, x, c->y, dy, c->c, c->bwd_filter, ws, c->ws_filter, &one, c->w, dW)) !=
+        DNN_OK)
+        return dnn_fail("cudnnConvolutionBackwardFilter", st);
+    if (dx && (st = g_dnn.bwd_data(t->dnn, &one, c->w, W, c->y, dy, c->c, c->bwd_data, ws, c->ws_data, &zero, c->x, dx)) !=
+                  DNN_OK)
+        return dnn_fail("cudnnConvolutionBackwardData", st);
+    g_dnn_calls++;
+    return check("conv2d backward (cuDNN)");
+}
+
 static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     int count = 0, *probe = NULL, got = 0, runtime = 0, driver = 0;
     cudaError_t e;
@@ -2353,10 +2675,18 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
             out->thread_states++;
             if (s->busy) out->thread_states_busy++;
             out->mem_thread_states += (s->blas_ws ? BLAS_WS_BYTES : 0) + (s->dscal ? MAX_PENDING * sizeof(double) : 0) +
-                                      (s->scratch ? s->scratch_cap : 0);
+                                      (s->scratch ? s->scratch_cap : 0) + (s->dnn_ws ? s->dnn_ws_cap : 0);
             for (j = 0; j < 4; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
         }
     }
+    /* the GPU driver of the calling thread, and whether cuDNN is there (decision 210) */
+    snprintf(out->gpu_driver, sizeof out->gpu_driver, "%s", nmz_gpu_driver_name(nmz_gpu_driver_get()));
+    if (dnn_load())
+        snprintf(out->cudnn, sizeof out->cudnn, "%zu.%zu.%zu", g_dnn.version / 10000, g_dnn.version % 10000 / 100,
+                 g_dnn.version % 100);
+    else
+        snprintf(out->cudnn_reason, sizeof out->cudnn_reason, "%s", g_dnn.reason);
+    out->cudnn_convs = g_dnn_calls;
     std::lock_guard<std::mutex> lock(g_mu);
     out->mem_used = g.used;
     out->mem_peak = g.peak;
@@ -2641,6 +2971,8 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->batchnorm_backward = cu_bn_bwd;
     b->steps_forward = cu_steps_fwd;
     b->steps_backward = cu_steps_bwd;
+    b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined (decision 210) */
+    b->conv_backward = cu_conv_bwd;
     b->fill = cu_fill;
     b->copy = cu_copy;
     b->add = cu_add;

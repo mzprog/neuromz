@@ -1556,6 +1556,183 @@ static void test_thread_state_released(void) {
     CHECK_MSG(grew < 64.0, "%.1f MiB of device memory were not given back by %d threads", grew, WAVE * WAVES);
 }
 
+/* ------------------------------------------------- cuDNN (decision 210) */
+
+/* convolution shapes for the cuDNN driver: kernels 1, 2×3, 3, 5; strides 1, 2; padding 0, 1, 2, "same";
+ * odd and non-square inputs; batches 1 to 6 */
+typedef struct cshape {
+    int B, C, H, W, F, kh, kw, S, P;
+} cshape;
+static const cshape k_cshapes[] = {{4, 1, 28, 28, 8, 3, 3, 1, 0}, {3, 2, 7, 6, 3, 3, 3, 1, NMZ_PAD_SAME},
+                                   {2, 3, 9, 11, 5, 2, 3, 1, 0},  {5, 4, 13, 13, 6, 5, 5, 2, 2},
+                                   {2, 8, 6, 6, 4, 1, 1, 1, 0},   {1, 3, 17, 15, 7, 3, 3, 2, 1},
+                                   {6, 16, 8, 8, 16, 3, 3, 1, 1}};
+#define N_CSHAPES ((int)(sizeof k_cshapes / sizeof k_cshapes[0]))
+
+/* conv → tanh → conv 1×1 → flatten → dense 3 → softmax/CE on random inputs (the second convolution
+ * makes the first's input gradient count) */
+static int cmake(const cshape *s, model *m) {
+    nmz_rng r;
+    int shape[3], i;
+    memset(m, 0, sizeof *m);
+    nmz_rng_seed(&r, 91 + (uint64_t)s->C * 7 + (uint64_t)s->H, 5);
+    shape[0] = s->C, shape[1] = s->H, shape[2] = s->W;
+    if (nmz_net_create(&m->net, 3, shape, 13) != NMZ_OK) return 0;
+    nmz_net_add(m->net, nmz_layer_conv2d(s->F, s->kh, s->kw, s->S, s->P, NMZ_INIT_AUTO));
+    nmz_net_add(m->net, nmz_layer_activation(NMZ_ACT_TANH, 0));
+    nmz_net_add(m->net, nmz_layer_conv2d(2, 1, 1, 1, 0, NMZ_INIT_AUTO));
+    nmz_net_add(m->net, nmz_layer_flatten());
+    nmz_net_add_dense(m->net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+    nmz_net_set_loss(m->net, NMZ_LOSS_CROSS_ENTROPY);
+    {
+        int xs[4] = {s->B, s->C, s->H, s->W}, ts[2] = {s->B, 3};
+        if (nmz_tensor_init(&m->x, 4, xs) != NMZ_OK || nmz_tensor_init(&m->t, 2, ts) != NMZ_OK) return 0;
+    }
+    fill_r(&m->x, &r, -1.0, 1.0);
+    for (i = 0; i < s->B; i++) m->t.data[i * 3 + i % 3] = 1.0f;
+    return 1;
+}
+
+/* forward (evaluation) + backward of the shape's net on backend with GPU driver d: outputs, every gradient */
+static int cpass(const cshape *s, const char *backend, int d, result *out) {
+    model m;
+    const nmz_tensor *y;
+    int i, j;
+    memset(out, 0, sizeof *out);
+    if (nmz_backend_select(backend) != NMZ_OK || nmz_gpu_driver_set_thread(d) != NMZ_OK || !cmake(s, &m)) return 0;
+    if (nmz_net_forward_mode(m.net, &m.x, 0, &y) != NMZ_OK) return 0;
+    push(out, y);
+    if (nmz_net_backward(m.net, &m.t, &out->loss) != NMZ_OK) return 0;
+    for (i = 0; i < nmz_net_layer_count(m.net); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(m.net, i)); j++)
+            push(out, nmz_layer_param_grad(nmz_net_layer(m.net, i), j));
+    push(out, nmz_net_input_grad(m.net));
+    unmake(&m);
+    nmz_gpu_driver_set_thread(-1);
+    nmz_backend_select("cpu");
+    return 1;
+}
+
+/* cuDNN here? (a test notes and skips without it: the driver is optional) */
+static int cudnn_here(void) {
+    nmz_device_info di;
+    memset(&di, 0, sizeof di);
+    nmz_backend_select("cuda");
+    nmz_backend_info(&di);
+    nmz_backend_select("cpu");
+    if (!di.cudnn[0]) test_note("cuDNN is not available (%s): skipped", di.cudnn_reason);
+    else test_note("cuDNN %s", di.cudnn);
+    return di.cudnn[0] != 0;
+}
+
+static unsigned long long cudnn_calls(void) {
+    nmz_device_info di;
+    memset(&di, 0, sizeof di);
+    nmz_backend_select("cuda");
+    nmz_backend_info(&di);
+    nmz_backend_select("cpu");
+    return di.cudnn_convs;
+}
+
+/* the cuDNN driver against the CPU's reference and the native GPU code: the same tolerance as every
+ * GPU layer (1e-4 of the largest value, the loss 1e-5), and cuDNN did compute them */
+static void test_cudnn_convs(void) {
+    int k;
+    if (!cudnn_here()) return;
+    for (k = 0; k < N_CSHAPES; k++) {
+        const cshape *s = &k_cshapes[k];
+        result a, b, c;
+        double dc, dn;
+        unsigned long long before = cudnn_calls();
+        CHECK_MSG(cpass(s, "cpu", NMZ_GPU_NATIVE, &a), "shape %d on the CPU", k);
+        CHECK_MSG(cpass(s, "cuda", NMZ_GPU_NATIVE, &b), "shape %d on the GPU (native): %s", k, nmz_last_error());
+        CHECK_MSG(cpass(s, "cuda", NMZ_GPU_CUDNN, &c), "shape %d on the GPU (cuDNN): %s", k, nmz_last_error());
+        dc = rel(a.v, c.v, a.n < c.n ? a.n : c.n);
+        dn = rel(b.v, c.v, b.n < c.n ? b.n : c.n);
+        CHECK_MSG(a.n == c.n && dc < 1e-4 && fabs(a.loss - c.loss) < 1e-5 * (1 + fabs(a.loss)),
+                  "shape %d: cuDNN vs CPU relative difference %.3g, loss %.9g vs %.9g", k, dc, a.loss, c.loss);
+        CHECK_MSG(cudnn_calls() >= before + 4, "shape %d: cuDNN computed %llu convolution calls (expected 4)", k,
+                  cudnn_calls() - before);
+        test_note("%dx%dx%dx%d -> %d %dx%d s%d p%-2d %6zu numbers: cuDNN vs CPU %.1e, vs native GPU %.1e", s->B, s->C, s->H,
+                  s->W, s->F, s->kh, s->kw, s->S, s->P, a.n, dc, dn);
+        free(a.v), free(b.v), free(c.v);
+    }
+}
+
+/* the gradient checks with cuDNN computing the convolutions, evaluation and training mode */
+static void test_cudnn_gradcheck(void) {
+    int k, training;
+    if (!cudnn_here()) return;
+    for (k = 0; k < N_CSHAPES; k++)
+        for (training = 0; training < 2; training++) {
+            const cshape *s = &k_cshapes[k];
+            model m;
+            nmz_gradcheck_result res;
+            memset(&res, 0, sizeof res);
+            nmz_backend_select("cuda");
+            nmz_gpu_driver_set_thread(NMZ_GPU_CUDNN);
+            if (!cmake(s, &m)) {
+                CHECK_MSG(0, "shape %d: %s", k, nmz_last_error());
+                continue;
+            }
+            CHECK_OK(nmz_net_gradcheck_mode(m.net, &m.x, &m.t, 1e-3, 3e-4, 3e-2, training, &res));
+            CHECK_MSG(res.failures == 0 && res.checked > 0, "shape %d (%s): %zu/%zu mismatches; worst layer %d %s[%zu]",
+                      k, training ? "training" : "evaluation", res.failures, res.checked, res.worst_layer,
+                      res.worst_param, res.worst_index);
+            if (training) test_note("shape %d: %5zu grads, max |err| %.2e", k, res.checked, res.max_abs_err);
+            unmake(&m);
+            nmz_gpu_driver_set_thread(-1);
+        }
+    nmz_backend_select("cpu");
+}
+
+/* two runs of 6 Adam steps with cuDNN: the same weights bit for bit (its deterministic algorithms) */
+static void test_cudnn_deterministic(void) {
+    const cshape s = {32, 3, 16, 16, 16, 3, 3, 1, 1};
+    float *w[2] = {NULL, NULL};
+    size_t n[2] = {0, 0};
+    int run;
+    if (!cudnn_here()) return;
+    for (run = 0; run < 2; run++) {
+        model m;
+        nmz_dataset *ds = NULL;
+        nmz_train_opts o = nmz_train_defaults();
+        nmz_train_result r;
+        int i, j;
+        nmz_backend_select("cuda");
+        nmz_gpu_driver_set_thread(NMZ_GPU_CUDNN);
+        CHECK(cmake(&s, &m));
+        CHECK_OK(nmz_dataset_create(&ds, s.B, s.C * s.H * s.W, 3, m.x.data, m.t.data));
+        if (ds) {
+            ds->sample_rank = 3;
+            ds->sample_shape[0] = s.C, ds->sample_shape[1] = s.H, ds->sample_shape[2] = s.W;
+        }
+        o.optimizer = NMZ_OPT_ADAM;
+        o.learning_rate = 0.01f;
+        o.batch_size = 8;
+        o.max_epochs = 2;
+        o.target_loss = 0;
+        o.val_fraction = 0;
+        o.patience = 0;
+        CHECK_OK(nmz_net_train(m.net, ds, &o, &r));
+        for (i = 0; i < nmz_net_layer_count(m.net); i++)
+            for (j = 0; j < nmz_layer_param_count(nmz_net_layer(m.net, i)); j++) {
+                const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(m.net, i), j);
+                w[run] = realloc(w[run], (n[run] + p->size) * sizeof(float));
+                memcpy(w[run] + n[run], p->data, p->size * sizeof(float));
+                n[run] += p->size;
+            }
+        nmz_dataset_free(ds);
+        unmake(&m);
+        nmz_gpu_driver_set_thread(-1);
+    }
+    CHECK_MSG(n[0] == n[1] && n[0] > 0 && !memcmp(w[0], w[1], n[0] * sizeof(float)),
+              "two cuDNN runs give the same %zu weights bit for bit", n[0]);
+    test_note("%zu weights after 8 Adam steps: identical in both runs", n[0]);
+    free(w[0]), free(w[1]);
+    nmz_backend_select("cpu");
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -1574,6 +1751,9 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},
+                               {"gpu/cudnn_convs_match_cpu", test_cudnn_convs},
+                               {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
+                               {"gpu/cudnn_deterministic", test_cudnn_deterministic},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */
@@ -1706,6 +1886,14 @@ static void test_parity_mnist(void) {
     nmz_dataset_free(te);
 }
 
+/* the same with cuDNN computing the convolutions (decision 210) */
+static void test_parity_mnist_cudnn(void) {
+    if (!cudnn_here()) return;
+    nmz_gpu_driver_set_thread(NMZ_GPU_CUDNN);
+    test_parity_mnist();
+    nmz_gpu_driver_set_thread(-1);
+}
+
 static int g_text_kind;
 static nmz_status b_text(nmz_net **net, const nmz_dataset *ds) {
     int shape[1] = {NMZ_ANY_LENGTH}, V = ds->vocab->size, b;
@@ -1772,6 +1960,7 @@ static void test_parity_alice_gpt(void) { parity_text(2); }
 const test_case gpu_parity_tests[] = {{"parity/xor", test_parity_xor},
                                       {"parity/iris", test_parity_iris},
                                       {"parity/mnist_cnn", test_parity_mnist},
+                                      {"parity/mnist_cnn_cudnn", test_parity_mnist_cudnn},
                                       {"parity/names_rnn", test_parity_names},
                                       {"parity/alice_lstm", test_parity_alice_lstm},
                                       {"parity/alice_transformer", test_parity_alice_gpt},

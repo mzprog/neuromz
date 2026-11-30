@@ -138,7 +138,35 @@ typedef struct nmz_device_info {
     int thread_states;
     int thread_states_busy;
     size_t mem_thread_states;
+    /* the GPU driver in force on the calling thread (decision 210): "native"
+     * or "cudnn" ("" for the CPU); cudnn: cuDNN's version when it loaded
+     * ("9.28.1"), else "" with the reason in cudnn_reason */
+    char gpu_driver[16];
+    char cudnn[32];
+    char cudnn_reason[192];
+    unsigned long long cudnn_convs; /* convolution calls cuDNN computed in this process (forward or backward) */
 } nmz_device_info;
+
+/* Which code the CUDA backend runs for the layers cuDNN has (decision 210):
+ * "native", its own kernels and cuBLAS (the default), or "cudnn", NVIDIA's
+ * cuDNN 9 for the convolutions (forward, the gradients of the input, the
+ * filters and the bias), where cuDNN is installed. cuDNN is loaded at run
+ * time (cudnn64_9.dll / libcudnn.so.9, from nmz_cudnn_path_set's directory,
+ * the variable NMZ_CUDNN_PATH, or the system's search), so a build needs
+ * nothing of it; where it is missing, "cudnn" runs the native code and the
+ * device info says why. Results agree with the native code within float
+ * rounding (another summation order); cuDNN's algorithms are chosen among
+ * its deterministic ones, so a run repeats bit for bit too. */
+#define NMZ_HAVE_GPU_DRIVER 1
+typedef enum nmz_gpu_driver { NMZ_GPU_NATIVE = 0, NMZ_GPU_CUDNN = 1 } nmz_gpu_driver;
+const char *nmz_gpu_driver_name(nmz_gpu_driver d); /* "native", "cudnn" */
+nmz_status nmz_gpu_driver_parse(const char *s, nmz_gpu_driver *out);
+nmz_status nmz_gpu_driver_set(nmz_gpu_driver d);  /* process-wide */
+nmz_status nmz_gpu_driver_set_thread(int d);      /* this thread; -1 = the process-wide again */
+nmz_gpu_driver nmz_gpu_driver_get(void);          /* in force on this thread */
+/* the directory of cuDNN's libraries (NULL or "": NMZ_CUDNN_PATH, else the system's search); before the
+ * first use of cuDNN (it is loaded once per process) */
+nmz_status nmz_cudnn_path_set(const char *dir);
 
 /* Select the backend by name: "cpu", "cuda", or "auto" (CUDA when a usable
  * GPU is present, otherwise the CPU; the info's note says which and why).

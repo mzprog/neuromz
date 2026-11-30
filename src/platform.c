@@ -160,6 +160,62 @@ void *nmz__cuda_lib_open(const char *file) {
 #endif
 }
 
+/* a library in a directory (cuDNN, decision 210), or by the system's search (dir NULL or ""). On
+ * Windows the directory goes first in this process's PATH too: cudnn64_9.dll loads its parts
+ * (cudnn_cnn64_9.dll, ...) by name when it first needs them, and finds them there. */
+void *nmz__cuda_lib_open_in(const char *dir, const char *file) {
+    char path[1200];
+    if (!dir || !dir[0]) return nmz__cuda_lib_open(file);
+    if (snprintf(path, sizeof path, "%s/%s", dir, file) >= (int)sizeof path) return NULL;
+#if defined(_WIN32)
+    {
+        wchar_t *wd = widen(dir), *wp = widen(path), *old;
+        HMODULE h = NULL;
+        DWORD n;
+        if (wd && wp) {
+            n = GetEnvironmentVariableW(L"PATH", NULL, 0);
+            old = malloc(((size_t)n + 1) * sizeof *old);
+            if (old) {
+                size_t ld = wcslen(wd);
+                wchar_t *nw;
+                old[0] = 0;
+                if (n) GetEnvironmentVariableW(L"PATH", old, n);
+                nw = malloc((ld + wcslen(old) + 2) * sizeof *nw);
+                if (nw) {
+                    memcpy(nw, wd, ld * sizeof *nw);
+                    nw[ld] = L';';
+                    memcpy(nw + ld + 1, old, (wcslen(old) + 1) * sizeof *nw);
+                    SetEnvironmentVariableW(L"PATH", nw);
+                    free(nw);
+                }
+                free(old);
+            }
+            h = LoadLibraryExW(wp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+        free(wd);
+        free(wp);
+        return (void *)h;
+    }
+#else
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+/* an environment variable's value in UTF-8 ("" when unset): Windows' getenv gives the ANSI code page's bytes */
+const char *nmz__env_utf8(const char *name, char *buf, size_t n) {
+#if defined(_WIN32)
+    wchar_t *wn = widen(name), *v;
+    buf[0] = '\0';
+    v = wn ? _wgetenv(wn) : NULL;
+    if (v && WideCharToMultiByte(CP_UTF8, 0, v, -1, buf, (int)n, NULL, NULL) <= 0) buf[0] = '\0';
+    free(wn);
+#else
+    const char *v = getenv(name);
+    snprintf(buf, n, "%s", v ? v : "");
+#endif
+    return buf;
+}
+
 void *nmz__cuda_lib_symbol(void *lib, const char *name) {
 #if defined(_WIN32)
     return (void *)GetProcAddress((HMODULE)lib, name);
