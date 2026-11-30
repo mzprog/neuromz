@@ -123,8 +123,18 @@ static int on_batch(const nmz_batch_info *b, void *u) {
     return 0;
 }
 
+/* the largest |a − b| over max |b| */
+static double rel(const float *a, const float *b, size_t n) {
+    double w = 0.0, sc = 0.0;
+    size_t i;
+    for (i = 0; i < n; i++) sc = fmax(sc, fabs(b[i]));
+    for (i = 0; i < n; i++) w = fmax(w, fabs((double)a[i] - b[i]));
+    return sc > 0 ? w / sc : w;
+}
+
 int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : "gemm", *kern = "reference";
+    int agree = 0;
     int epochs = 3, reps = 5, i, n, in, out, batch, e, classes = 0;
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
@@ -141,6 +151,11 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kernels") && i + 1 < argc) kern = argv[++i];
         else if (!strcmp(argv[i], "--epochs") && i + 1 < argc) epochs = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
+    }
+    if (!strcmp(model, "agree") && argc > 2) { /* bench_cpu agree MODEL: the fast kernels against the reference */
+        agree = 1;
+        model = argv[2];
+        epochs = 3;
     }
     TRY(nmz_cpu_kernels_parse(kern, &k));
     TRY(nmz_cpu_kernels_set(k));
@@ -200,6 +215,53 @@ int main(int argc, char **argv) {
         ds->sample_rank = 2;
         ds->sample_shape[0] = 32;
         ds->sample_shape[1] = 16;
+    }
+    if (agree) { /* the same net twice: forward and 1 and 3 epochs, the reference against the fast kernels */
+        nmz_net *f = NULL;
+        nmz_tensor xb = NMZ_TENSOR_EMPTY;
+        const nmz_tensor *yr, *yf;
+        int shp[4], r, ep;
+        double lr_[2] = {0, 0}, lf_[2] = {0, 0}, fwd;
+        float *keep;
+        TRY(nmz_model_new(nargs, margs, &env, &f));
+        shp[0] = 64;
+        for (r = 0; r < ds->sample_rank; r++) shp[r + 1] = ds->sample_shape[r];
+        TRY(nmz_tensor_init(&xb, ds->sample_rank + 1, shp));
+        memcpy(xb.data, ds->x, (size_t)64 * in * sizeof(float));
+        if (nmz_net_normalization(net, NULL, NULL, NULL, NULL) != NMZ_NORM_NONE) { /* fitted first, as training would */
+            TRY(nmz_net_fit_normalization(net, ds));
+            TRY(nmz_net_fit_normalization(f, ds));
+        }
+        TRY(nmz_cpu_kernels_set(NMZ_CPU_REFERENCE));
+        TRY(nmz_net_forward(net, &xb, &yr));
+        keep = malloc(yr->size * sizeof *keep);
+        memcpy(keep, yr->data, yr->size * sizeof *keep);
+        TRY(nmz_cpu_kernels_set(NMZ_CPU_FAST));
+        TRY(nmz_net_forward(f, &xb, &yf));
+        fwd = rel(yf->data, keep, yr->size);
+        o = *nmz_net_train_config(net);
+        o.optimizer = NMZ_OPT_ADAM, o.learning_rate = 1e-3f, o.batch_size = batch, o.max_epochs = 1, o.target_loss = 0;
+        o.val_fraction = 0, o.patience = 0;
+        for (ep = 1; ep <= 3; ep++) {
+            TRY(nmz_cpu_kernels_set(NMZ_CPU_REFERENCE));
+            TRY(nmz_net_train(net, ds, &o, &res));
+            if (ep == 1 || ep == 3) lr_[ep == 3] = res.loss;
+            TRY(nmz_cpu_kernels_set(NMZ_CPU_FAST));
+            TRY(nmz_net_train(f, ds, &o, &res));
+            if (ep == 1 || ep == 3) lf_[ep == 3] = res.loss;
+        }
+        printf("%s (%s, threads %d): forward max rel. diff %.2e; loss after 1 epoch %.9g ref, %.9g fast (rel. %.2e); "
+               "after 3 epochs %.9g ref, %.9g fast (rel. %.2e)\n",
+               model, nmz_cpu_fast_isa(), nmz_threads(), fwd, lr_[0], lf_[0], fabs(lr_[0] - lf_[0]) / fabs(lr_[0]), lr_[1],
+               lf_[1], fabs(lr_[1] - lf_[1]) / fabs(lr_[1]));
+        printf("RESULT agree %s %s %d %.3e %.3e %.3e\n", model, nmz_cpu_fast_isa(), nmz_threads(), fwd,
+               fabs(lr_[0] - lf_[0]) / fabs(lr_[0]), fabs(lr_[1] - lf_[1]) / fabs(lr_[1]));
+        free(keep);
+        nmz_tensor_free(&xb);
+        nmz_net_free(f);
+        nmz_net_free(net);
+        nmz_dataset_free(ds);
+        return 0;
     }
     o = *nmz_net_train_config(net);
     o.optimizer = NMZ_OPT_ADAM;

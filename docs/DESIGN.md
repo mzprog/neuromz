@@ -2761,6 +2761,99 @@ the existing paths: every addition is a field that is zero by default.
      a [0, 1] range gives plain minmax bit for bit. Tested by
      `table/table_windows_study` against values computed by hand.
 
+### Fast CPU kernels beside the reference (2026-11-30)
+
+208. **Two CPU paths: the reference, kept bit for bit, and fast kernels by
+     choice.** NeuroMZ trained 4–9× slower than PyTorch on the CPU (an
+     i7-7500U: an MLP 8.7×, an LSTM 6×). The reference loops are worth
+     keeping as they are — every result so far was checked against them,
+     the golden probe pins them, and they are the arithmetic `trace`,
+     `step` and `gradcheck` show — so the speed is a second table of CPU
+     ops, `nmz__cpu_fast_backend`, which "the CPU" device runs when
+     `nmz_cpu_kernels_set(NMZ_CPU_FAST)` (process-wide) or
+     `nmz_cpu_kernels_set_thread` (a server's job thread) says so. The
+     library's own default stays the reference; the CLI and the server
+     choose fast (`cpu_kernels`). A traced pass (`net->trace` set) and a
+     gradient check always use the reference (`nmz__reference_begin`).
+     What makes the fast path fast, each explained in its source:
+     - **The GEMM** (cpu_fast.c, after Goto & van de Geijn): A and B packed
+       into panels in the order the inner loop reads them, blocks sized for
+       L1/L2/L3 (KC 256, MC 72, NC 1024), a 6 × 16 register tile updated with
+       fused multiply-adds by an AVX2 micro-kernel (cpu_fast_avx2.c, the only
+       file built with -mavx2 -mfma, called after a run-time CPU check; a
+       portable micro-kernel elsewhere). 3–9× the reference on one core
+       (~80 GFLOP/s at 512³). Products of up to 2²¹ multiply-adds with B not
+       transposed skip packing (the recurrent step's 32 × 64 × 256 cost more
+       to pack than to multiply). One OpenMP region per product, with as many
+       threads as the work keeps busy (2²² multiply-adds each).
+     - **Fusion:** the bias, and the activation of an activation layer that
+       follows a dense layer, are applied to each C tile while it is in L1
+       (the GEMM's epilogue); the net skips that activation layer's forward.
+     - **Vectorised element-wise kernels** (cpu_fast_ops.h, compiled twice,
+       portable and AVX2): a branch-free exp (Cody–Waite reduction, Cephes
+       polynomial, ~1 ulp) and tanh, logistic and erf (A&S 7.1.26, 1.5e-7)
+       built on it; sums in 8 partial lanes; float throughout. The
+       activations, the LSTM gates (in separate passes: the fused loop did not
+       vectorise), LayerNorm, the attention core, softmax, Adam and the input
+       normalization. -fno-trapping-math on these two files lets the compiler
+       turn selects into vector blends (it changes no value).
+     - **Memory:** the attention core reads keys and values in place in the
+       projection (row stride 3E) instead of copying them into kv (and dkv
+       back); the per-epoch evaluation runs in chunks of the training batch,
+       not 256 rows, so no buffer is sized 8× larger than training needs. The
+       Transformer below: 134.5 MiB peak with the reference, 33.9 fast.
+     - **No allocation in the batch loop:** the GEMM's packing buffers come
+       from a pool (8 allocations per epoch, all in the run's setup, against
+       1,608 for the reference Transformer's per-product transposes).
+     **Determinism and agreement.** Each element of C is computed by one
+     thread from the same packed data, in a fixed order, so a result does not
+     depend on the thread count (tested: 1 thread = many, bit for bit); it
+     depends on the machine (FMA, or the portable kernel) and the build.
+     Against the reference (tests/test_cpu_fast.c tests the first three; the
+     rest measured with `bench_cpu agree`):
+
+     | what | tolerance (tested) | measured |
+     |---|---|---|
+     | a GEMM, max \|fast − ref\| / max \|ref\| | 1e-5 (K ≤ 1030, every transpose, accumulate, strides, edges) | 1.4e-7 … 2.6e-6 (K up to 4096) |
+     | a forward pass of a whole net (MLP, CNN, LSTM+GRU, Transformer) | 1e-5 | 7.5e-8 … 4.9e-7 |
+     | one training step (loss, every weight) | 1e-5 | passes |
+     | the loss after 1 epoch (Adam, 100–200 batches) | documented, not a bound | 6e-10 (MLP, CNN, LSTM) … 1.8e-4 (Transformer) |
+     | the loss after 3 epochs | documented, not a bound | 3e-10 (MLP) … 1.7e-4 (CNN), 7.6e-5 (Transformer) |
+
+     Training is chaotic: the differences of the first steps grow, as two
+     PyTorch builds' would; they stay at the level of float rounding in the
+     loss. The portable kernel differs from the AVX2 one by the same amounts.
+     **Speed** (bench/, `bench/run.sh`: the same models, data, batch sizes,
+     Adam lr 1e-3 in `bench/torch_bench.py`, PyTorch 2.15.0 CPU with oneDNN;
+     the updates of one epoch, best of two after a warm-up, seconds; peak
+     resident memory, PyTorch's including its ~210 MiB of libraries):
+
+     | model | threads | reference | fast | PyTorch | fast / PyTorch | MiB ref / fast / torch |
+     |---|---|---|---|---|---|---|
+     | MLP 784-256-128-10, 12 800 × batch 64 | 1 | 4.96 | 0.48 | 0.59 | 0.82× | 48 / 47 / 348 |
+     |  | 2 | 5.29 | 0.68 | 0.81 | 0.84× | |
+     |  | 4 | 6.07 | 0.62 | 0.57 | 1.08× | |
+     | CNN conv8-pool-conv16-pool-64-10, 3 200 × 32 | 1 | 1.11 | 0.50 | 0.54 | 0.92× | 35 / 23 / 340 |
+     |  | 2 | 1.32 | 0.49 | 0.52 | 0.95× | |
+     |  | 4 | 1.29 | 0.39 | 0.41 | 0.95× | |
+     | LSTM 32×16 → 64 → last → 1, 3 200 × 32 | 1 | 2.45 | 0.38 | 0.40 | 0.94× | 23 / 14 / 325 |
+     |  | 2 | 2.44 | 0.36 | 0.31 | 1.17× | |
+     |  | 4 | 2.44 | 0.47 | 0.37 | 1.26× | |
+     | Transformer 32×16 → 64, 2 blocks of 4 heads, 3 200 × 32 | 1 | 5.62 | 1.95 | 1.83 | 1.07× | 135 / 34 / 376 |
+     |  | 2 | 4.75 | 1.50 | 1.42 | 1.05× | |
+     |  | 4 | 6.12 | 1.76 | 1.63 | 1.08× | |
+
+     From 4–9× slower to 0.8–1.3× PyTorch's time, with a quarter to a seventh
+     of its memory. The laptop has 2 cores with 2 hyper-threads each, and
+     another program used about half a core during these runs: the numbers
+     move by ±15 % between runs, and 4 threads gain little or nothing over 2
+     for either library (hyper-threads share a core's FMA units). Not done:
+     convolutions and recurrences as one batched product per layer
+     (PyTorch's LSTM batches its input projection the same way; its small
+     lead at 2–4 threads is its threading of the recurrent step), packed
+     weights kept between batches, an AVX-512 kernel, and the GRU and RNN
+     cells (they run the reference cell loops on the fast path).
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

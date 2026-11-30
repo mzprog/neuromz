@@ -11,6 +11,22 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Fast CPU kernels — 2026-11-30
+
+- **A fast CPU path beside the reference** (decision 208):
+  `nmz_cpu_kernels_set(NMZ_CPU_FAST)` (or per thread) makes "the CPU" run a
+  packed, cache-blocked GEMM with an AVX2/FMA micro-kernel chosen at run
+  time (a portable one elsewhere), OpenMP threads over the products, the
+  bias and activation fused into the GEMM, and vectorised element-wise
+  kernels. Deterministic for a machine at any thread count; within 1e-5 of
+  the reference per pass (tested). Training is 0.8–1.3× PyTorch's CPU time
+  on the benchmarks (was 4–9×), with far less memory. The default is still
+  the reference, bit for bit; tracing and gradient checks always use it.
+- `nmz_matmul_fast`, `nmz_cpu_fast_isa`, `nmz_cpu_kernels_get/parse/name`.
+- **bench/**: `bench_cpu` (GEMM GFLOP/s, epochs of four models, `agree`),
+  `torch_bench.py`, `run.sh` (the table against PyTorch).
+- `scripts/linux-check.sh` builds the server and the program with OpenMP.
+
 ### The remaining gaps of a study — 2026-11-29
 
 - **Importance over overlapping groups** (decision 206):
