@@ -2951,6 +2951,63 @@ the existing paths: every addition is a field that is zero by default.
      default: most jobs here (MLPs, recurrent nets, Transformers) have no
      convolution, and cuDNN is a 1 GB dependency outside the library.
 
+211. **A small net's GPU step: Adam in float, and the step as two graphs.**
+     Measured first (bench_gpu, Nsight Systems; GTX 1660 Ti): a step of an
+     MLP of 0.98 M weights (2000-480-32-5, batch 32) took 1.21 ms, against
+     PyTorch's 1.88 ms, and three quarters of the GPU's time in it was the Adam
+     kernel — 118 µs a call — because it computed in double, which this GPU
+     runs at 1/32 of float. So, first, **the device's Adam is float**: m and v
+     are stored as float anyway; the coefficients are rounded to float once on
+     the host (lr, β, ε, 1 − β, the bias corrections 1 − β^t); the update
+     keeps its order of operations (`--fmad=false`). The CPU's fast kernels'
+     Adam was float already (decision 208). The GPU now differs from the CPU's
+     double reference by float rounding (the op test's tolerance, 1e-6 of the
+     largest value, holds; every parity run's loss is unchanged to the digits
+     it prints). The MLP's step: 1.21 → 0.49 ms. Then the remaining cost of a
+     small step is the host's: 40–50 ops, each a launch (WDDM), against
+     0.10 ms of device work for a 64-64-64-1 MLP. **CUDA graphs** (backend ABI
+     4: `graph_begin`, `graph_end`, `graph_run`, `graph_free`): per epoch and
+     part, the first full mini-batch runs op by op (it sizes every buffer),
+     the second is recorded as two graphs — the forward and backward pass,
+     then the optimizer step, with the loss read and checked between them, so
+     a step whose loss is not finite is still never applied — and the epoch's
+     other full batches run them: the batch's indices are copied where the
+     recorded gather reads them, and the optimizer ops read the step's numbers
+     ([lr, bc1, bc2]) from a device block that each run fills (`k_adam_dev`,
+     `k_sgd_dev`: the same arithmetic as by value). The host state the skipped
+     calls would change is changed by the loop (the net's step, the
+     optimizer's t). The ops and arguments are the recorded ones, so a run
+     with graphs is the run without, bit for bit (tested). Graphs are dropped
+     at each part's start (an epoch's evaluation may reallocate buffers) and
+     recorded again. Not for a step that depends on the host between ops:
+     data not resident on the device, dropout (a new mask every step), carried
+     state, gradient clipping (its norm is read on the host), a loss the host
+     computes, a trace; and the backend discards a recording that used the
+     host after all — an upload, a download, a sync, the PRNG, more queued
+     scalars than its slots — and that run trains op by op (relaxed capture:
+     nothing is prohibited, the record just is not used). The last, partial
+     batch always runs op by op. `nmz_cuda_graphs_set` / `NMZ_CUDA_GRAPHS=0`
+     turn them off; `nmz_device_info.graph_runs` counts the runs. Tested
+     (`gpu/graphs_bit_identical`): an MLP with Adam, one with SGD + momentum
+     and a step schedule, a CNN with batchnorm, an LSTM with AdamW, a
+     Transformer block — 3 epochs with graphs on and off, the same weights,
+     loss and step bit for bit, and exactly the 36 graph runs expected; a
+     dropout net trains without any. cuDNN's convolutions record too.
+
+     | step, ms (bench_gpu, median of 60) | before | float Adam | + graphs | PyTorch |
+     |---|---|---|---|---|
+     | MLP 64-64-64-1, batch 32 | 0.41 | 0.41 | **0.12** | 1.90 |
+     | MLP 784-256-128-10, batch 64 | 0.55 | 0.44 | **0.24** | 1.95 |
+     | MLP 2000-480-32-5, batch 32 | 1.21 | 0.49 | **0.39** | 1.88 |
+     | MLP 2000-480-32-5, batch 256 | 1.68 | 0.99 | **0.97** | 2.48 |
+     | MLP 784-1024-1024-10, batch 128 | 2.56 | 1.09 | **0.98** | 1.85 |
+     | conv block 32 × 1×28×28 → 8, native | 0.79 | 0.76 | **0.57** | 1.78 |
+     | the same, cuDNN | 0.53 | 0.52 | **0.34** | |
+     | conv block 64 × 64×32×32 → 64, cuDNN | 4.02 | 4.04 | **3.91** | 3.03 |
+
+     Where the device's work dominates (large batches, large layers) graphs
+     change little; for the small nets the jobs here train they are 1.3–3.5×.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

@@ -13,6 +13,15 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### The Windows check, a field report, the GPU — 2026-11-30
 
+- **A small net's GPU step 1.3–3.5× faster** (decision 211): the device's
+  Adam computes in float (in double it was 3/4 of a small MLP's step on a
+  GPU with slow float64: 1.21 → 0.49 ms), and full mini-batches of a
+  resident data set run as two CUDA graphs per step (forward + backward,
+  then the optimizer), recorded once per epoch — bit for bit the run without
+  them; not with dropout, carried state, gradient clipping, a host loss or
+  a trace, and any recording that used the host is discarded.
+  `nmz_cuda_graphs_set`, `NMZ_CUDA_GRAPHS=0`, `nmz_device_info.graph_runs`.
+  Backend ABI 4 (`graph_begin`, `graph_end`, `graph_run`, `graph_free`).
 - **cuDNN as a GPU driver** (decision 210): `nmz_gpu_driver_set` /
   `nmz_gpu_driver_set_thread` choose `native` (the default) or `cudnn`, which
   computes the convolutions (forward, input, filter and bias gradients) with
