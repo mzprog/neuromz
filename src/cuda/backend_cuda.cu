@@ -212,6 +212,11 @@ struct cu_thread {
     size_t dnn_ws_cap = 0;
     struct dnn_conv *convs = NULL;
     int n_convs = 0;
+    /* graphs of a training step (decision 211): recording now, and the optimizer's step numbers */
+    int capturing = 0;
+    int capture_unsafe = 0;           /* the recording used the host (an upload, a download, the PRNG): discard it */
+    float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read */
+    float *gscal_h = NULL;            /* pinned: what graph_run copies there                            */
 };
 /* the calling thread's claim on a state: its end gives the state back */
 struct cu_claim {
@@ -384,6 +389,10 @@ static void teardown(cu_thread *t) {
     if (t->dscal) cu_release(&g_be, t->dscal);
     t->dscal = NULL;
     dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace (decision 210) */
+    if (t->gscal) cu_release(&g_be, t->gscal); /* a graph's step numbers (decision 211) */
+    t->gscal = NULL;
+    if (t->gscal_h) cudaFreeHost(t->gscal_h);
+    t->gscal_h = NULL;
     if (t->pinned) cudaFreeHost(t->pinned);
     t->pinned = NULL;
     if (t->blas && g.destroy) g.destroy(t->blas);
@@ -562,6 +571,7 @@ static float *work(int i, size_t floats) {
 static nmz_status cu_upload(const nmz_backend *be, void *dev, const void *host, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
+    if (TS->capturing) TS->capture_unsafe = 1; /* host data in a graph: the step does not repeat (decision 211) */
     if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         return cuda_fail(cudaGetLastError(), "copy to the device");
     return NMZ_OK;
@@ -572,6 +582,10 @@ static nmz_status cu_sync(const nmz_backend *be);
 static nmz_status cu_download(const nmz_backend *be, void *host, const void *dev, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
+    if (TS->capturing) { /* the host needs a value in the middle of the step: no graph (decision 211) */
+        TS->capture_unsafe = 1;
+        return NMZ_OK;
+    }
     if (cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, TS->stream) != cudaSuccess)
         return cuda_fail(cudaGetLastError(), "copy to the host");
     return cu_sync(&g_be);
@@ -581,6 +595,10 @@ static nmz_status cu_sync(const nmz_backend *be) {
     cudaError_t e;
     int i;
     (void)be;
+    if (TS->capturing) { /* a sync inside a recording: the step is not one graph (its record is discarded) */
+        TS->capture_unsafe = 1;
+        return NMZ_OK;
+    }
     e = cudaStreamSynchronize(TS->stream);
     if (e != cudaSuccess) return cuda_fail(e, "a kernel failed");
     for (i = 0; i < TS->n_pending; i++) *TS->pend_dst[i] = TS->pinned[i];
@@ -591,6 +609,10 @@ static nmz_status cu_sync(const nmz_backend *be) {
 /* the device slot an op's scalar goes to; it reaches *dst at the next sync */
 static double *scalar_slot(double *dst) {
     if (!TS->dscal || !TS->pinned) return NULL;
+    if (TS->n_pending == MAX_PENDING && TS->capturing) { /* a recording that queues so many is not a step's */
+        TS->capture_unsafe = 1;
+        TS->n_pending = 0;
+    }
     if (TS->n_pending == MAX_PENDING && cu_sync(&g_be) != NMZ_OK) return NULL;
     TS->pend_dst[TS->n_pending] = dst;
     return TS->dscal + TS->n_pending;
@@ -1505,15 +1527,36 @@ __global__ void k_gru_seq_bwd(int T, int H, const float *y, const float *h0, con
 __global__ void k_sgd(size_t n, float lr, float mu, int fresh, const float *g, const float *vp, float *vo) {
     GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
 }
-__global__ void k_adam(size_t n, double lr, double b1, double b2, double eps, double bc1, double bc2, double decay,
-                       float *w, const float *g, float *m, float *v) {
+/* Adam in float (decision 211): in double it was most of a small net's step on a GPU whose float64 runs
+ * at 1/32 of float32 (a GTX 1660 Ti: 0.7 of 1.2 ms for an MLP of 0.98 M weights); m and v are stored as
+ * float either way, so float math moves the results by float rounding only (the CPU's fast Adam is float
+ * too). The coefficients are rounded to float once, on the host. */
+__global__ void k_adam(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float b1c, float b2c,
+                       float decay, float *w, const float *g, float *m, float *v) {
     GRID_STRIDE(i, n) {
-        double gi = g[i];
-        double mi = b1 * m[i] + (1.0 - b1) * gi, vi = b2 * v[i] + (1.0 - b2) * gi * gi;
-        m[i] = (float)mi;
-        v[i] = (float)vi;
-        w[i] += (float)(-lr * ((mi / bc1) / (sqrt(vi / bc2) + eps) + decay * w[i]));
+        float gi = g[i];
+        float mi = b1 * m[i] + b1c * gi, vi = b2 * v[i] + b2c * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        w[i] += -lr * ((mi / bc1) / (sqrtf(vi / bc2) + eps) + decay * w[i]);
     }
+}
+/* the same with the step's numbers read from the device (a graph's recording, decision 211): sc = [lr, bc1,
+ * bc2], the values k_adam takes by value, so a graph's step is the same step bit for bit */
+__global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float eps, float b1c, float b2c, float decay,
+                           float *w, const float *g, float *m, float *v) {
+    const float lr = sc[0], bc1 = sc[1], bc2 = sc[2];
+    GRID_STRIDE(i, n) {
+        float gi = g[i];
+        float mi = b1 * m[i] + b1c * gi, vi = b2 * v[i] + b2c * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        w[i] += -lr * ((mi / bc1) / (sqrtf(vi / bc2) + eps) + decay * w[i]);
+    }
+}
+__global__ void k_sgd_dev(size_t n, const float *sc, float mu, int fresh, const float *g, const float *vp, float *vo) {
+    const float lr = sc[0];
+    GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
 }
 __global__ void k_adam_preview(size_t n, double lr, double b1, double b2, double eps, double bc1, double bc2,
                                double decay, int fresh, const float *w, const float *g, const float *m, const float *v,
@@ -1818,6 +1861,7 @@ static nmz_status cu_dropout_mask(const nmz_backend *be, size_t n, float rate, n
     if (!n) return NMZ_OK;
     NEED(mask);
     key = ((uint64_t)nmz_rng_u32(rng) << 32) | nmz_rng_u32(rng); /* the net's PRNG decides the mask */
+    if (TS->capturing) TS->capture_unsafe = 1;                   /* a new mask every step: not a graph (decision 211) */
     k_dropout<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rate, 1.0f / (1.0f - rate), key, mask);
     return check("dropout");
 }
@@ -1856,6 +1900,7 @@ static int *offsets(int B, const int *off, int *off0, nmz_status *s) {
         *s = nmz__op_failed();
         return NULL;
     }
+    if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph (decision 211) */
     if (cudaMemcpyAsync(d, off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         *s = check("offsets");
     return d;
@@ -2209,7 +2254,8 @@ static nmz_status cu_sgd_velocity(const nmz_backend *be, size_t n, float lr, flo
     (void)be;
     if (!n) return NMZ_OK;
     NEED(gr && v_prev && v_out);
-    k_sgd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, lr, mu, fresh, gr, v_prev, v_out);
+    if (TS->capturing) k_sgd_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, mu, fresh, gr, v_prev, v_out);
+    else k_sgd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, lr, mu, fresh, gr, v_prev, v_out);
     return check("sgd");
 }
 
@@ -2218,7 +2264,12 @@ static nmz_status cu_adam_update(const nmz_backend *be, size_t n, double lr, dou
     (void)be;
     if (!n) return NMZ_OK;
     NEED(w && gr && m && v);
-    k_adam<<<blocks_for(n), TPB, 0, TS->stream>>>(n, lr, b1, b2, eps, bc1, bc2, decay, w, gr, m, v);
+    if (TS->capturing) /* a graph's recording: the step's numbers come from graph_run (decision 211) */
+        k_adam_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, (float)b1, (float)b2, (float)eps, (float)(1.0 - b1),
+                                                      (float)(1.0 - b2), (float)decay, w, gr, m, v);
+    else
+        k_adam<<<blocks_for(n), TPB, 0, TS->stream>>>(n, (float)lr, (float)b1, (float)b2, (float)eps, (float)bc1, (float)bc2,
+                                                      (float)(1.0 - b1), (float)(1.0 - b2), (float)decay, w, gr, m, v);
     return check("adam");
 }
 
@@ -2565,6 +2616,93 @@ static nmz_status cu_conv_bwd(const nmz_backend *be, const nmz_conv_shape *s, in
     return check("conv2d backward (cuDNN)");
 }
 
+/* ------------------------------------------- graphs of a step (decision 211) */
+
+/* a recorded graph and the scalars its ops return (their slots are the recording's) */
+struct cu_graph {
+    cudaGraphExec_t exec;
+    int n_pending;
+    double *pend_dst[MAX_PENDING];
+};
+static std::atomic<unsigned long long> g_graph_runs(0); /* steps run as graphs (the device info's graph_runs) */
+
+static nmz_status cu_graph_begin(const nmz_backend *be) {
+    cu_thread *t = TS;
+    (void)be;
+    if (!t->stream || t->capturing) return NMZ_ERR_UNSUPPORTED;
+    if (t->n_pending && cu_sync(&g_be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED; /* the slots start at 0 in a graph */
+    if (!t->gscal && !(t->gscal = (float *)cu_alloc(&g_be, 4 * sizeof(float)))) return NMZ_ERR_UNSUPPORTED;
+    if (!t->gscal_h && cudaMallocHost((void **)&t->gscal_h, 4 * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        t->gscal_h = NULL;
+        return NMZ_ERR_UNSUPPORTED;
+    }
+    /* relaxed: an op that allocates (it should not, after a warm step) does not break the recording */
+    if (cudaStreamBeginCapture(t->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return NMZ_ERR_UNSUPPORTED;
+    }
+    t->capturing = 1;
+    t->capture_unsafe = 0;
+    return NMZ_OK;
+}
+
+static nmz_status cu_graph_end(const nmz_backend *be, void **out) {
+    cu_thread *t = TS;
+    cudaGraph_t gr = NULL;
+    cudaGraphExec_t ex = NULL;
+    cudaError_t e;
+    cu_graph *cg;
+    (void)be;
+    *out = NULL;
+    if (!t->capturing) return NMZ_ERR_UNSUPPORTED;
+    t->capturing = 0;
+    e = cudaStreamEndCapture(t->stream, &gr);
+    if (e == cudaSuccess && gr && !t->capture_unsafe) e = cudaGraphInstantiate(&ex, gr, 0);
+    if (gr) cudaGraphDestroy(gr);
+    if (e != cudaSuccess || !ex || !(cg = new (std::nothrow) cu_graph)) {
+        (void)cudaGetLastError();
+        if (ex) cudaGraphExecDestroy(ex);
+        t->n_pending = 0; /* what the recording queued never ran */
+        return NMZ_ERR_UNSUPPORTED;
+    }
+    cg->exec = ex;
+    cg->n_pending = t->n_pending;
+    memcpy(cg->pend_dst, t->pend_dst, sizeof cg->pend_dst);
+    t->n_pending = 0;
+    *out = cg;
+    return NMZ_OK;
+}
+
+static nmz_status cu_graph_run(const nmz_backend *be, void *gp, const float *sc, int n_sc) {
+    cu_thread *t = TS;
+    cu_graph *cg = (cu_graph *)gp;
+    nmz_status s;
+    (void)be;
+    if (!cg || !t->stream) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: no graph to run");
+    if (t->n_pending && (s = cu_sync(&g_be)) != NMZ_OK) return s; /* its scalars use the slots from 0 */
+    if (n_sc > 0) {
+        if (n_sc > 4 || !t->gscal || !t->gscal_h) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: graph scalars");
+        memcpy(t->gscal_h, sc, (size_t)n_sc * sizeof(float)); /* the last copy from it ended at the last sync */
+        if (cudaMemcpyAsync(t->gscal, t->gscal_h, (size_t)n_sc * sizeof(float), cudaMemcpyHostToDevice, t->stream) !=
+            cudaSuccess)
+            return cuda_fail(cudaGetLastError(), "the graph's step numbers");
+    }
+    if (cudaGraphLaunch(cg->exec, t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a graph");
+    memcpy(t->pend_dst, cg->pend_dst, sizeof cg->pend_dst);
+    t->n_pending = cg->n_pending;
+    g_graph_runs++;
+    return NMZ_OK;
+}
+
+static void cu_graph_free(const nmz_backend *be, void *gp) {
+    cu_graph *cg = (cu_graph *)gp;
+    (void)be;
+    if (!cg) return;
+    cudaGraphExecDestroy(cg->exec);
+    delete cg;
+}
+
 static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     int count = 0, *probe = NULL, got = 0, runtime = 0, driver = 0;
     cudaError_t e;
@@ -2687,6 +2825,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     else
         snprintf(out->cudnn_reason, sizeof out->cudnn_reason, "%s", g_dnn.reason);
     out->cudnn_convs = g_dnn_calls;
+    out->graph_runs = g_graph_runs;
     std::lock_guard<std::mutex> lock(g_mu);
     out->mem_used = g.used;
     out->mem_peak = g.peak;
@@ -2973,6 +3112,10 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->steps_backward = cu_steps_bwd;
     b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined (decision 210) */
     b->conv_backward = cu_conv_bwd;
+    b->graph_begin = cu_graph_begin; /* ABI 4 (decision 211) */
+    b->graph_end = cu_graph_end;
+    b->graph_run = cu_graph_run;
+    b->graph_free = cu_graph_free;
     b->fill = cu_fill;
     b->copy = cu_copy;
     b->add = cu_add;

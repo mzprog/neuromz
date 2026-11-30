@@ -124,6 +124,22 @@ nmz_gpu_driver nmz_gpu_driver_get(void) { return (nmz_gpu_driver)(t_gpu_driver >
 
 int nmz__gpu_driver(void) { return (int)nmz_gpu_driver_get(); }
 
+/* graphs of a training step (decision 211): -1 = not decided yet (NMZ_CUDA_GRAPHS, else on) */
+static int g_graphs = -1;
+
+nmz_status nmz_cuda_graphs_set(int on) {
+    g_graphs = on ? 1 : 0;
+    return NMZ_OK;
+}
+
+int nmz_cuda_graphs_get(void) {
+    if (g_graphs < 0) {
+        const char *e = getenv("NMZ_CUDA_GRAPHS");
+        g_graphs = e && e[0] == '0' ? 0 : 1;
+    }
+    return g_graphs;
+}
+
 /* set once before cuDNN's first use (it is loaded once per process). Not under the registry's lock: the
  * device's info, which may load cuDNN, is asked for with that lock held */
 nmz_status nmz_cudnn_path_set(const char *dir) {

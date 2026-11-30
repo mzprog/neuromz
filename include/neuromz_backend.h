@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 3 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps) */
+#define NMZ_BACKEND_ABI 4 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -319,6 +319,17 @@ struct nmz_backend {
     nmz_status (*steps_forward)(const nmz_backend *be, int B, int T, int H, int mean, const float *x, float *y);
     /* dx = ∂L/∂x [B, T, H] */
     nmz_status (*steps_backward)(const nmz_backend *be, int B, int T, int H, int mean, const float *dy, float *dx);
+
+    /* ---- ABI 4: graphs of a training step (decision 211). NULL: none. graph_begin records the calling
+     * thread's later ops instead of running them, until graph_end makes them a graph (*graph; failure:
+     * NULL and NMZ_ERR_UNSUPPORTED, and nothing ran). While recording, the optimizer ops read their
+     * step-dependent numbers (the learning rate, Adam's two bias corrections) from a block graph_run
+     * fills with scalars [lr, bc1, bc2]; graph_run runs a graph, and the scalars its ops return reach
+     * their places at the next sync, as they would have without it. */
+    nmz_status (*graph_begin)(const nmz_backend *be);
+    nmz_status (*graph_end)(const nmz_backend *be, void **graph);
+    nmz_status (*graph_run)(const nmz_backend *be, void *graph, const float *scalars, int n_scalars);
+    void (*graph_free)(const nmz_backend *be, void *graph);
 };
 
 /* Add a backend to the registry (selectable by name with

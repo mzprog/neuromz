@@ -186,9 +186,10 @@ static nmz_status resident_order(resident *r, const int *perm, int n) {
     return s;
 }
 
-/* samples idx[start …] (in order) or start … (perm = 0) into xb, tb */
-static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordered, int start, int b, nmz_tensor *xb,
-                                  nmz_tensor *tb) {
+/* samples idx[start …] (in order) or start … (perm = 0) into xb, tb; idx (not NULL): the b indices to
+ * read, wherever they are (a recorded step reads them from one place, decision 211) */
+static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const float *idx, int ordered, int start,
+                                      int b, nmz_tensor *xb, nmz_tensor *tb) {
     const nmz_backend *be = r->be;
     float *px = nmz__w(be, xb), *pt = nmz__w(be, tb), *py;
     size_t yw = y_width(ds);
@@ -204,8 +205,9 @@ static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordere
         py = pt;
     }
     if (ordered) {
-        if ((s = be->gather_rows(be, b, (size_t)ds->n_inputs, r->idx + start, r->x, px)) != NMZ_OK ||
-            (s = be->gather_rows(be, b, yw, r->idx + start, r->y, py)) != NMZ_OK)
+        if (!idx) idx = r->idx + start;
+        if ((s = be->gather_rows(be, b, (size_t)ds->n_inputs, idx, r->x, px)) != NMZ_OK ||
+            (s = be->gather_rows(be, b, yw, idx, r->y, py)) != NMZ_OK)
             return s;
     } else {
         if ((s = be->copy(be, 1, (size_t)b * ds->n_inputs, r->x + (size_t)start * ds->n_inputs, (size_t)b * ds->n_inputs,
@@ -214,6 +216,11 @@ static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordere
             return s;
     }
     return ds->y_index ? be->onehot(be, (size_t)b * yw, ds->n_outputs, py, pt) : NMZ_OK;
+}
+
+static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordered, int start, int b, nmz_tensor *xb,
+                                  nmz_tensor *tb) {
+    return resident_gather_idx(ds, r, NULL, ordered, start, b, xb, tb);
 }
 
 static int argmax(const float *v, int n) {
@@ -450,6 +457,115 @@ typedef struct part {
     resident rd;
 } part;
 
+/* --------------------------------------- graphs of a step (decision 211)
+ *
+ * A full mini-batch of a resident data set is one forward and backward pass
+ * and one optimizer step whose ops, launched one by one, cost the host more
+ * than the device needs for a small net. Per epoch and part, the first full
+ * batch runs as usual (it sizes every buffer); the second is recorded as two
+ * graphs (the pass, the optimizer: the loss is checked between them, so a
+ * step whose loss is not finite is never applied, as before) and run; the
+ * epoch's other full batches run the graphs, with the batch's indices copied
+ * where the recorded gather reads them and the optimizer's step numbers
+ * (learning rate, Adam's bias corrections) given to the run. The ops and their
+ * arguments are the recorded ones, so the numbers are the same bit for bit.
+ * The host state the skipped calls would have changed is changed here
+ * (the net's step, the optimizer's t). Not for a step that depends on the
+ * host between ops (see graphable), and the backend discards a recording
+ * that used the host after all (an upload, a download, a sync, the PRNG):
+ * the step then runs op by op, and so does the rest of the run. */
+typedef struct step_graphs {
+    void *fb, *opt; /* the forward + backward pass; the optimizer step */
+    nmz_tensor idx; /* the batch's indices, where the recorded gather reads them */
+    int warm;       /* full batches since the graphs were dropped */
+    int failed;     /* a recording failed: op by op for the rest of the run */
+} step_graphs;
+
+static void graphs_drop(const nmz_backend *be, step_graphs *g) {
+    if (be && be->graph_free) {
+        if (g->fb) be->graph_free(be, g->fb);
+        if (g->opt) be->graph_free(be, g->opt);
+    }
+    g->fb = g->opt = NULL;
+    g->warm = 0;
+}
+
+static int graphable(const nmz_net *net, const nmz_train_opts *o, const part *p) {
+    const nmz_backend *be = net->be;
+    int i;
+    if (!nmz_cuda_graphs_get() || !be || be->host_memory || !be->graph_begin || !be->graph_end || !be->graph_run ||
+        !be->graph_free || !p->rd.x)
+        return 0;
+    if (o->clip_norm > 0.0f || o->carry_state || net->trace || NMZ__HOST_LOSS(net->loss)) return 0;
+    for (i = 0; i < net->n_layers; i++) /* dropout draws every step; a host layer moves data */
+        if (net->layers[i]->ops == &nmz__dropout_ops || !(net->layers[i]->ops->flags & NMZ_LAYER_BACKEND)) return 0;
+    return 1;
+}
+
+/* the optimizer's numbers for its next step, as optimize() computes them: [lr, 1 − β1^t, 1 − β2^t] */
+static void step_numbers(const nmz_net *net, const nmz_train_opts *o, float lr, float sc[3]) {
+    long t = net->opt_t + 1;
+    sc[0] = lr;
+    sc[1] = (float)(1.0 - pow(o->beta1, (double)t));
+    sc[2] = (float)(1.0 - pow(o->beta2, (double)t));
+}
+
+/* one full batch (start, b) as the graphs, recording them first when there are none; *bl its loss.
+ * NMZ_ERR_UNSUPPORTED: the recording failed before anything ran; the caller runs the batch op by op */
+static nmz_status graph_step(nmz_net *net, const nmz_train_opts *o, float lr, const nmz_dataset *ds, resident *rd,
+                             int start, int b, step_graphs *g, nmz_tensor *xb, nmz_tensor *tb, double *bl) {
+    const nmz_backend *be = net->be;
+    long step0 = net->step;
+    nmz_rng rng0 = net->rng;
+    float sc[3], *gi;
+    nmz_status s;
+    if ((s = nmz_tensor_reshape(&g->idx, 1, &b)) != NMZ_OK) return s;
+    if (!(gi = nmz__w(be, &g->idx))) return nmz__op_failed();
+    if ((s = be->copy(be, 1, (size_t)b, rd->idx + start, (size_t)b, gi, (size_t)b)) != NMZ_OK) return s;
+    if (!g->fb) { /* record the pass */
+        nmz_status r;
+        if (be->graph_begin(be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED;
+        net->recording = 1;
+        r = resident_gather_idx(ds, rd, gi, 1, start, b, xb, tb);
+        if (r == NMZ_OK) r = nmz__net_forward(net, xb, 1, NULL);
+        if (r == NMZ_OK) r = nmz_net_backward(net, tb, NULL);
+        net->recording = 0;
+        if (be->graph_end(be, &g->fb) != NMZ_OK || r != NMZ_OK) {
+            graphs_drop(be, g);
+            net->step = step0; /* what the recording's calls changed on the host */
+            net->rng = rng0;
+            return NMZ_ERR_UNSUPPORTED;
+        }
+    } else {
+        net->step++; /* as nmz_net_backward does */
+        net->have_forward = 1;
+    }
+    if ((s = be->graph_run(be, g->fb, NULL, 0)) != NMZ_OK || (s = be->sync(be)) != NMZ_OK) return s;
+    net->have_grads = 1;
+    *bl = net->loss_pending;
+    if (!isfinite(*bl)) return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", *bl);
+    step_numbers(net, o, lr, sc);
+    if (!g->opt) { /* record the optimizer step (its host part runs now: the optimizer's t) */
+        long t0 = net->opt_t;
+        if (be->graph_begin(be) != NMZ_OK) {
+            g->failed = 1;
+            return nmz_net_optimizer_step(net, o, lr);
+        }
+        s = nmz_net_optimizer_step(net, o, lr);
+        if (be->graph_end(be, &g->opt) != NMZ_OK || s != NMZ_OK) {
+            if (g->opt) be->graph_free(be, g->opt);
+            g->opt = NULL;
+            g->failed = 1; /* this step's update op by op, then the rest of the run */
+            net->opt_t = t0;
+            return s != NMZ_OK ? s : nmz_net_optimizer_step(net, o, lr);
+        }
+    } else { /* as optimize() does on the host */
+        if (o->optimizer != NMZ_OPT_SGD) net->opt_t++;
+        net->have_forward = 0;
+    }
+    return be->graph_run(be, g->opt, sc, 3);
+}
+
 /* the loss and accuracy over the parts' training (val 0) or validation (1)
  * samples, weighted by their counts; one part is evaluate_range itself */
 static nmz_status evaluate_parts(nmz_net *net, part *pt, int np, int val, int carry, double *loss, double *accuracy) {
@@ -496,6 +612,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     resident rv;
     nmz_rng prng;
     nmz_status s;
+    step_graphs sg; /* decision 211 */
+    memset(&sg, 0, sizeof sg); /* (NMZ_TENSOR_EMPTY is all zeros) */
     memset(&rv, 0, sizeof rv);
     memset(&res, 0, sizeof res);
     res.loss = res.accuracy = res.val_loss = res.val_accuracy = NAN;
@@ -588,7 +706,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if (shuffle_parts) nmz_rng_seed(&prng, po->seed, 0x9a27u); /* its own stream: the net's is untouched */
 
     for (epoch = 1; epoch <= o.max_epochs; epoch++) {
-        int batch = 0, clipped = 0, kk;
+        int batch = 0, clipped = 0, kk, use_graphs = 0;
         long seen = 0, total_steps = (long)n_batches * o.max_epochs;
         float lr = nmz_schedule_lr(&o, epoch);
         nmz_epoch_info info;
@@ -622,13 +740,30 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             net->training = 1;
             net->carry = o.carry_state != 0;
             net->train_batch = bs;
+            graphs_drop(net->be, &sg); /* a part's graphs are recorded in each epoch (decision 211) */
+            use_graphs = !sg.failed && graphable(net, &o, p);
             for (start = 0; start < used; start += bs) {
-                int b = used - start < bs ? used - start : bs;
+                int b = used - start < bs ? used - start : bs, ran = 0;
                 double gnorm = NAN, scale = 1.0;
                 if (o.schedule == NMZ_SCHED_WARMUP_COSINE) /* per batch */
                     lr = nmz_schedule_lr_step(&o, (long)(epoch - 1) * n_batches + seen + 1, total_steps, n_batches);
                 seen++;
                 if ((s = batch_shapes(net, ds, b, &xb, &tb)) != NMZ_OK) goto done;
+                if (use_graphs && !sg.failed && b == bs && sg.warm >= 1) { /* the graphs (decision 211) */
+                    s = graph_step(net, &o, lr, ds, &p->rd, start, b, &sg, &xb, &tb, &bl);
+                    if (s == NMZ_ERR_UNSUPPORTED) {
+                        sg.failed = 1; /* this batch, and the rest of the run, op by op */
+                    } else if (s != NMZ_OK) {
+                        if (s == NMZ_ERR_NUMERIC)
+                            nmz__fail(s, "loss became NaN/Inf in epoch %d — the learning rate (%g) is probably too high",
+                                      epoch, (double)o.learning_rate);
+                        goto done;
+                    } else {
+                        ran = 1;
+                    }
+                }
+                if (use_graphs && b == bs) sg.warm++;
+                if (!ran) {
                 if (p->rd.x)
                     s = resident_gather(ds, &p->rd, 1, start, b, &xb, &tb);
                 else
@@ -646,6 +781,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     clipped += scale < 1.0;
                 }
                 if ((s = nmz_net_optimizer_step(net, &o, lr)) != NMZ_OK) goto done;
+                }
                 if (o.on_batch) {
                     nmz_batch_info bi;
                     bi.epoch = epoch;
@@ -723,6 +859,8 @@ done:
     net->training = 0;
     net->carry = 0;
     nmz_net_reset_state(net);
+    graphs_drop(net->be, &sg);
+    nmz_tensor_free(&sg.idx);
     for (k = 0; pt && k < n_parts; k++) resident_free(&pt[k].rd);
     resident_free(&rv);
     if (s == NMZ_ERR_NOMEM) nmz__net_drop_buffers(net); /* a retry with a smaller batch starts from nothing */

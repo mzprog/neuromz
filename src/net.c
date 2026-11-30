@@ -782,10 +782,14 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
             if ((s = nmz__zero_on(net->be, layer_param(net->layers[net->param_refs[i].layer], net->param_refs[i].index)
                                           .grad)) != NMZ_OK)
                 return s;
-        /* 2. loss and its gradient */
-        if ((s = nmz__loss_value(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL, &L)) !=
-            NMZ_OK)
-            return s;
+        /* 2. loss and its gradient (while a graph is recorded, decision 211, the value is queued: it arrives
+         * at the sync after the graph ran) */
+        if (net->recording)
+            s = nmz__loss_value_queued(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL,
+                                       &net->loss_pending);
+        else
+            s = nmz__loss_value(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL, &L);
+        if (s != NMZ_OK) return s;
         t = net->trace ? user_t : t; /* trace items: the caller's own tensor */
     }
     if (net->trace) {
@@ -836,6 +840,7 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
     }
     if ((s = norm_apply(net, net->be, &net->dacts[0], 1)) != NMZ_OK) return s; /* ∂L/∂(raw input) */
     net->have_grads = 1;
+    if (net->recording) return NMZ_OK; /* the value is not known yet: the caller checks it after the run */
     if (loss) *loss = L;
     if (!isfinite(L)) return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", L);
     return NMZ_OK;

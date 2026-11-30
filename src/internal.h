@@ -406,6 +406,8 @@ typedef struct nmz__param_ref {
 
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
+    int recording;       /* a training step is being recorded as a graph (decision 211): the loss is queued */
+    double loss_pending; /* ... into here, delivered at the sync after the graph ran */
     int in_rank;
     int in_shape[NMZ_MAX_RANK];
 

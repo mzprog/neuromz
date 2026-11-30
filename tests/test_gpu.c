@@ -12,7 +12,8 @@
  *   0      data movement, element-wise +, ×, one-hot, gathers, im2col,
  *          max-pool winners, normalisation, counts (the same float ops)
  *   1e-6   reductions summed in double on both sides (column/row sums,
- *          squared norms), the optimizers (double math on both)
+ *          squared norms), the optimizers (SGD and, since decision 211,
+ *          Adam in float on the GPU, in double on the reference CPU)
  *   2e-6   transcendental functions (expf/tanhf/erff in float on the GPU,
  *          the double versions rounded on the CPU), softmax, losses,
  *          LayerNorm, recurrent cells, col2im (another summation order)
@@ -1733,6 +1734,165 @@ static void test_cudnn_deterministic(void) {
     nmz_backend_select("cpu");
 }
 
+/* ------------------------------------- graphs of a step (decision 211) */
+
+enum { G_MLP_ADAM, G_MLP_SGD, G_CNN_BN, G_LSTM, G_BLOCK, G_DROPOUT, G_COUNT };
+static const char *const k_gname[G_COUNT] = {"mlp (adam)", "mlp (sgd + momentum, step schedule)", "cnn + batchnorm",
+                                              "lstm + last (adamw)", "transformer block", "dropout (no graphs)"};
+
+/* a net of kind k and its data (8 × 7 samples: 7 full batches of 8 per epoch, then none partial) */
+static int gmake(int k, nmz_net **net, nmz_dataset **ds, nmz_train_opts *o) {
+    nmz_rng r;
+    int shape[3], n = 56, nin, nout, i;
+    float *x, *y;
+    nmz_rng_seed(&r, 300 + (uint64_t)k, 9);
+    *o = nmz_train_defaults();
+    o->optimizer = NMZ_OPT_ADAM;
+    o->learning_rate = 0.01f;
+    o->batch_size = 8;
+    o->max_epochs = 3;
+    o->target_loss = 0;
+    o->val_fraction = 0;
+    o->patience = 0;
+    switch (k) {
+    case G_MLP_ADAM:
+    case G_MLP_SGD:
+    case G_DROPOUT:
+        shape[0] = 10;
+        if (nmz_net_create(net, 1, shape, 4) != NMZ_OK) return 0;
+        nmz_net_add_dense(*net, 16, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+        if (k == G_DROPOUT) nmz_net_add(*net, nmz_layer_dropout(0.2f));
+        nmz_net_add_dense(*net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+        nmz_net_set_loss(*net, NMZ_LOSS_CROSS_ENTROPY);
+        if (k == G_MLP_SGD) {
+            o->optimizer = NMZ_OPT_SGD;
+            o->momentum = 0.9f;
+            o->learning_rate = 0.05f;
+        }
+        nin = 10, nout = 3;
+        break;
+    case G_CNN_BN:
+        shape[0] = 2, shape[1] = 8, shape[2] = 8;
+        if (nmz_net_create(net, 3, shape, 4) != NMZ_OK) return 0;
+        nmz_net_add(*net, nmz_layer_conv2d(4, 3, 3, 1, 1, NMZ_INIT_AUTO));
+        nmz_net_add(*net, nmz_layer_batchnorm(0.1f, 1e-5f));
+        nmz_net_add(*net, nmz_layer_activation(NMZ_ACT_RELU, 0));
+        nmz_net_add(*net, nmz_layer_maxpool2d(2, 2));
+        nmz_net_add(*net, nmz_layer_flatten());
+        nmz_net_add_dense(*net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+        nmz_net_set_loss(*net, NMZ_LOSS_CROSS_ENTROPY);
+        nin = 2 * 8 * 8, nout = 3;
+        break;
+    case G_LSTM:
+        shape[0] = 6, shape[1] = 4;
+        if (nmz_net_create(net, 2, shape, 4) != NMZ_OK) return 0;
+        nmz_net_add(*net, nmz_layer_lstm(8, NMZ_INIT_AUTO, 1.0f));
+        nmz_net_add(*net, nmz_layer_last_step());
+        nmz_net_add_dense(*net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+        nmz_net_set_loss(*net, NMZ_LOSS_MSE);
+        o->optimizer = NMZ_OPT_ADAMW;
+        o->weight_decay = 0.01f;
+        nin = 24, nout = 2;
+        break;
+    default: /* a Transformer block over 6 steps of 8 */
+        shape[0] = 6, shape[1] = 8;
+        if (nmz_net_create(net, 2, shape, 4) != NMZ_OK) return 0;
+        nmz_net_add(*net, nmz_layer_block(2, 4, 16, NMZ_ACT_GELU, 0.0f));
+        nmz_net_add(*net, nmz_layer_time_mean());
+        nmz_net_add_dense(*net, 2, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+        nmz_net_set_loss(*net, NMZ_LOSS_MSE);
+        nin = 48, nout = 2;
+        break;
+    }
+    x = malloc((size_t)n * nin * sizeof *x);
+    y = calloc((size_t)n * nout, sizeof *y);
+    if (!x || !y) return 0;
+    for (i = 0; i < n * nin; i++) x[i] = (float)(2.0 * nmz_rng_uniform(&r) - 1.0);
+    for (i = 0; i < n; i++) {
+        if (nout == 3) y[i * 3 + i % 3] = 1.0f;
+        else y[i * 2] = x[i * nin], y[i * 2 + 1] = -x[i * nin + 1];
+    }
+    if (nmz_dataset_create(ds, n, nin, nout, x, y) != NMZ_OK) return 0;
+    free(x), free(y);
+    if (k == G_CNN_BN) {
+        (*ds)->sample_rank = 3;
+        (*ds)->sample_shape[0] = 2, (*ds)->sample_shape[1] = 8, (*ds)->sample_shape[2] = 8;
+    } else if (k == G_LSTM || k == G_BLOCK) {
+        (*ds)->sample_rank = 2;
+        (*ds)->sample_shape[0] = 6, (*ds)->sample_shape[1] = nin / 6;
+    }
+    return 1;
+}
+
+static unsigned long long graph_runs(void) {
+    nmz_device_info di;
+    memset(&di, 0, sizeof di);
+    nmz_backend_select("cuda");
+    nmz_backend_info(&di);
+    return di.graph_runs;
+}
+
+/* every weight (and the batchnorm statistics, the net's step) after 3 epochs, graphs off and on: the same
+ * bits; the graphs ran (2 per batch after the first of each epoch); dropout trains without them */
+static void test_graphs_bit_identical(void) {
+    int k;
+    for (k = 0; k < G_COUNT; k++) {
+        float *w[2] = {NULL, NULL};
+        size_t n[2] = {0, 0};
+        long step[2] = {0, 0};
+        double loss[2] = {0, 0};
+        unsigned long long runs[2] = {0, 0};
+        int g;
+        for (g = 0; g < 2; g++) {
+            nmz_net *net = NULL;
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o;
+            nmz_train_result r;
+            unsigned long long before;
+            int i, j;
+            nmz_cuda_graphs_set(g);
+            nmz_backend_select("cuda");
+            if (!gmake(k, &net, &ds, &o)) {
+                CHECK_MSG(0, "%s: %s", k_gname[k], nmz_last_error());
+                break;
+            }
+            if (k == G_MLP_SGD) {
+                o.schedule = NMZ_SCHED_STEP;
+                o.step_size = 1;
+                o.gamma = 0.5f;
+            }
+            before = graph_runs();
+            nmz_backend_select("cuda");
+            CHECK_OK(nmz_net_train(net, ds, &o, &r));
+            runs[g] = graph_runs() - before;
+            loss[g] = r.loss;
+            step[g] = nmz_net_step(net);
+            for (i = 0; i < nmz_net_layer_count(net); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
+                    const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(net, i), j);
+                    w[g] = realloc(w[g], (n[g] + p->size) * sizeof(float));
+                    memcpy(w[g] + n[g], p->data, p->size * sizeof(float));
+                    n[g] += p->size;
+                }
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+        }
+        CHECK_MSG(n[0] == n[1] && n[0] > 0 && !memcmp(w[0], w[1], n[0] * sizeof(float)) && step[0] == step[1] &&
+                      loss[0] == loss[1],
+                  "%s: graphs on and off give the same %zu weights bit for bit (loss %.9g vs %.9g, step %ld vs %ld)",
+                  k_gname[k], n[0], loss[0], loss[1], step[0], step[1]);
+        if (k == G_DROPOUT)
+            CHECK_MSG(runs[1] == 0, "%s: no graph ran (%llu)", k_gname[k], runs[1]);
+        else /* 7 full batches, 3 epochs: the first of each runs op by op, the other 6 as 2 graphs each */
+            CHECK_MSG(runs[0] == 0 && runs[1] == 36, "%s: %llu graph runs with graphs on (expected 36), %llu off",
+                      k_gname[k], runs[1], runs[0]);
+        test_note("%-36s %5zu weights identical; %llu graph runs", k_gname[k], n[0], runs[1]);
+        free(w[0]), free(w[1]);
+    }
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -1754,6 +1914,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/cudnn_convs_match_cpu", test_cudnn_convs},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},
+                               {"gpu/graphs_bit_identical", test_graphs_bit_identical},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */
