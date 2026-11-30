@@ -3075,6 +3075,45 @@ the existing paths: every addition is a field that is zero by default.
      `backend/fake_device_bits` (a device without the workspace), and the
      CPU's golden traces and model files, identical.
 
+213. **The fast kernels' products of a few rows: no packing, one row of C
+     at a time.** The rerun of the PyTorch comparison on this machine
+     (i5-8500, 6 cores) found GPT-2's generation *slower* on the fast
+     kernels than on the reference: 8.9 against 15.2 tokens/s on one thread,
+     12.2 against 24.1 on six. Generation multiplies one row (the next
+     token) by every weight of the model, and the GEMM of decision 208 is
+     built for many rows. Its register tile computed 6 rows and kept one,
+     and the tied output layer (logits = x·Eᵀ, E of 50,257 × 768) has B
+     transposed, which always took the packed path: every token gathered all
+     of E into panels with a stride of 768 floats before multiplying.
+     A product of fewer than MR (6) rows now takes its own path
+     (`gemm_skinny`): each row of C is computed from B in place. With B
+     transposed each value is one dot product (the rows of B are
+     contiguous; 4 at a time, each load of A serving 4 rows of B); with B
+     not transposed, 64 values of a row of C stay in 8 AVX2 registers while
+     all of K streams past. op(A)'s few rows are copied contiguous first when
+     A is transposed. The columns go to the threads in fixed chunks of 64,
+     and each value is the same chain of fused multiply-adds whichever chunk
+     or thread computes it, so the result still does not depend on the
+     thread count. These products are bound by memory (B is read once per
+     row of A, which is all a product this thin can do), so threads join
+     sooner: from 2^18 multiply-adds each, about 1 MiB of B. Products of 6
+     rows or more are unchanged.
+
+     | GPT-2 124M, 100 new tokens, tokens/s | 1 thread | 6 threads |
+     |---|---|---|
+     | reference | 15.3 | 24.6 |
+     | fast, before | 8.9 | 12.2 |
+     | fast, now | **24.9** | **24.0** |
+     | PyTorch eager 2.14 (CPU, oneDNN) | 24.6 | 25.5 |
+
+     One thread reads the weights about as fast as the memory delivers
+     them: neither library gains from more threads here. Tested: the
+     tolerance test's new shapes (1–5 rows; whole and partial chunks, K not
+     a multiple of 8, every transpose, accumulate, the threaded size) and
+     `fast_gemm_deterministic` (1 thread = many, bit for bit, with B either
+     way), with the AVX2 and the portable kernels. The reference path is
+     untouched.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

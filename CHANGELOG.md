@@ -13,6 +13,13 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### The Windows check, a field report, the GPU — 2026-11-30
 
+- **Generation on the fast CPU kernels 2–2.8× faster** (decision 213;
+  GPT-2 124M on one thread: 8.9 → 24.9 tokens/s, the reference 15.3,
+  PyTorch 24.6): a product of fewer than 6 rows computes each row of C from
+  B in place, with no packing. The register tile used to compute 6 rows and
+  keep one, and a tied output layer (B transposed) gathered the whole
+  embedding into panels on every token. Still deterministic at any thread
+  count; the reference path is unchanged.
 - **The Transformer on the GPU 1.3× faster in 35% less memory** (decision
   212; the comparison's GPT: 38,775 → 50,338 tokens/s, 3888.6 → 2536.6 MB;
   PyTorch 52,600 in 2022): per-element math in float with row sums in
