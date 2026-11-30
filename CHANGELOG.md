@@ -11,6 +11,16 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The Windows check, a field report, the GPU — 2026-11-30
+
+- **`nmz_build_id()`** (decision 209): "SHA DATE", the git short SHA of the
+  library's source and its build date, stamped at every build
+  (`cmake/build_id.cmake`); `NMZ_HAVE_BUILD_ID`.
+- MSVC: the fast kernels' AVX2 micro-kernel is built (`/arch:AVX2` defines
+  no `__FMA__`, so the file compiled to nothing and nothing linked); the
+  element-wise kernels are `__forceinline`; `bench_cpu` builds under
+  `/W4 /WX`.
+
 ### Fast CPU kernels — 2026-11-30
 
 - **A fast CPU path beside the reference** (decision 208):

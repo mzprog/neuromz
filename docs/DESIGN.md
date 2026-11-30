@@ -2854,6 +2854,22 @@ the existing paths: every addition is a field that is zero by default.
      weights kept between batches, an AVX-512 kernel, and the GRU and RNN
      cells (they run the reference cell loops on the fast path).
 
+### The Windows check, a field report, the GPU (2026-11-30)
+
+209. **The library says which build it is: `nmz_build_id()`.** A field
+     report could not tell which build of a server it was talking to; the
+     version strings of every component were `2.0.0-dev`. Each repository
+     stamps a build id at every build: `cmake/build_id.cmake` (a custom
+     target, run by every build) writes `nmz_build_id.h` with the git short
+     SHA of the source tree (`-dirty` when tracked files differ from it) and
+     the build date in UTC, rewriting it only when the id changed, so an
+     unchanged tree rebuilds nothing; `SOURCE_DATE_EPOCH` gives a
+     reproducible date, and outside a checkout (a source archive) the SHA is
+     `unknown`. `nmz_build_id()` returns "SHA DATE" — the id of the library
+     linked in, not of the header a program was compiled against
+     (`NMZ_HAVE_BUILD_ID`). Only `src/build_id.c` includes the generated
+     header. No result of any computation depends on it.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer
