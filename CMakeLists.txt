@@ -83,7 +83,7 @@ set(NMZ_LIB_SOURCES
     src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
     src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform.c src/bpe.c
     src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c
-    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c)
+    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/build_id.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel (decision 208): only its own
 # file is compiled for AVX2, and it is called only on a CPU that has it
@@ -120,6 +120,17 @@ set_target_properties(neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_
                                          POSITION_INDEPENDENT_CODE ON)
 target_include_directories(neuromz PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
                                           $<INSTALL_INTERFACE:include>)
+# The build id (nmz_build_id): the source's git short SHA and the build date,
+# written at every build into a generated header (rewritten only when it
+# changes); "unknown" without git or outside a checkout.
+find_package(Git QUIET)
+set(NMZ_BUILD_ID_H ${CMAKE_CURRENT_BINARY_DIR}/generated/nmz_build_id.h)
+add_custom_target(nmz_build_id
+  COMMAND ${CMAKE_COMMAND} -DSRC=${PROJECT_SOURCE_DIR} -DOUT=${NMZ_BUILD_ID_H} -DPREFIX=NMZ "-DGIT=${GIT_EXECUTABLE}"
+          -P ${PROJECT_SOURCE_DIR}/cmake/build_id.cmake
+  BYPRODUCTS ${NMZ_BUILD_ID_H} VERBATIM)
+add_dependencies(neuromz nmz_build_id)
+target_include_directories(neuromz PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(neuromz PRIVATE $<BUILD_INTERFACE:nmz_warnings>)
 if(NOT WIN32)
   target_link_libraries(neuromz PUBLIC m) # libm (part of the C runtime on Windows)

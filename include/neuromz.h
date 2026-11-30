@@ -39,6 +39,11 @@ extern "C" {
 #define NMZ_VERSION_MINOR 0
 #define NMZ_VERSION_PATCH 0
 #define NMZ_VERSION_STRING "2.0.0-dev"
+/* the build of the library linked in: "SHA DATE", the git short SHA of its
+ * source (with "-dirty" when the tree differed from it) and the build date
+ * (UTC), e.g. "a8828e3 2026-11-30"; "unknown DATE" outside a git checkout */
+#define NMZ_HAVE_BUILD_ID 1
+const char *nmz_build_id(void);
 
 /* this library has nmz_backend_select & co. (the device backends) */
 #define NMZ_HAVE_BACKENDS 1
