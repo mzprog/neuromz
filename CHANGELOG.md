@@ -13,6 +13,16 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### The Windows check, a field report, the GPU — 2026-11-30
 
+- **The Transformer on the GPU 1.3× faster in 35% less memory** (decision
+  212; the comparison's GPT: 38,775 → 50,338 tokens/s, 3888.6 → 2536.6 MB;
+  PyTorch 52,600 in 2022): per-element math in float with row sums in
+  double; attention reads keys and values in place and shares one
+  score-gradient buffer; no residual copies without dropout; the layers'
+  backward-only buffers live in per-thread workspace slots, one set for a
+  whole stack of blocks; and text targets stay class ids on the device (no
+  one-hot batch: the same numbers bit for bit, `NMZ_CE_IDS=0` for
+  comparisons). The CPU's numbers are unchanged. Backend ABI 4 adds
+  `workspace`, `ce_ids_value`, `ce_ids_grad` and `ce_ids_correct`.
 - **A small net's GPU step 1.3–3.5× faster** (decision 211): the device's
   Adam computes in float (in double it was 3/4 of a small MLP's step on a
   GPU with slow float64: 1.21 → 0.49 ms), and full mini-batches of a

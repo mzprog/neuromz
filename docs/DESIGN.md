@@ -3008,6 +3008,73 @@ the existing paths: every addition is a field that is zero by default.
      Where the device's work dominates (large batches, large layers) graphs
      change little; for the small nets the jobs here train they are 1.3–3.5×.
 
+212. **The Transformer on the GPU: float per-element math, attention in
+     place, one set of backward buffers, class ids as targets.** The GPT of
+     the PyTorch comparison (6 blocks, width 256, 8 heads, 256 positions,
+     batch 32, 8192 tokens, tied output; GTX 1660 Ti) trained at 38,775
+     tokens/s in 3888.6 MB against PyTorch's 52,600 in 2022 MB: 1.36×
+     slower, 1.92× the memory. Five changes, each measured:
+
+     1. *Per-element math in float.* The softmax, cross-entropy, layer
+        norm and attention-softmax kernels computed every value in double;
+        on a GPU with float64 at 1/32 of the float rate (Turing and most
+        consumer cards) they were a quarter of the step. Each value is now
+        float, the sums over a row stay double. The CPU reference is
+        untouched; the GPU stays within the parity tests' tolerances.
+     2. *Attention in place.* On a device the keys and values are read
+        where the projection put them (qkv's columns E…3E, rows of 3E) and
+        their gradients written into dqkv's columns, as the fast CPU kernels
+        do (208): no kv and dkv tensors and two copies fewer per layer. The
+        score gradients dP [B, H, T, Tk] are one backend buffer for every
+        layer instead of one per layer.
+     3. *No residual copies without dropout.* A block kept the sub-layers'
+        outputs twice (o and the residual r = o or o ⊙ mask) and copied the
+        gradient into d_o; without dropout (rate 0, or not training) it adds
+        o itself and passes the gradient on as it is. On every backend: a
+        copy is exact, so the CPU's numbers stay bit for bit.
+     4. *One set of backward buffers.* The buffers a layer needs only inside
+        its backward (a block's d_a, d_h, d_x, d_o; the FFN's dz; attention's
+        dcv, dqkv, dkv) live in per-thread workspace slots (backend ABI 4,
+        `workspace`; `nmz__transient`), one slot per kind, which every layer
+        of that kind uses in turn: a stack of N blocks holds one set instead
+        of N. The tensor borrows the slot's memory (`nmz_tensor_dev.borrowed`:
+        never released, the contents dead once the backward returns). Off
+        while tracing (the trace reads them) and on the CPU. A device
+        backend that has the op also takes item 2's conventions (kv == qkv +
+        E, dP == NULL); one without it (a third party's) keeps the copies.
+     5. *Class ids as the targets.* Text data holds one class id per
+        position; training made a one-hot batch [B·T, V] of them on the
+        device for the cross-entropy to read (256 MiB here, 400 MiB at GPT-2's
+        50,257 tokens and batch 8). With a resident data set, a softmax
+        trained with cross-entropy and a backend with the ops (ABI 4
+        `ce_ids_value`, `ce_ids_grad`, `ce_ids_correct`), training and
+        evaluation pass the ids instead; the kernels do the one-hot path's
+        arithmetic in its order, so the numbers are the same bits
+        (`NMZ_CE_IDS=0` keeps the one-hot rows, for comparisons).
+
+     | GPT, GTX 1660 Ti | tokens/s | peak MB |
+     |---|---|---|
+     | before (decisions 210–211) | 38,775 | 3888.6 |
+     | 1. float per-element math | 47,189 | 3888.6 |
+     | 2. attention in place, one dP | 47,808 | 3376.6 |
+     | 3. no residual copies without dropout | 48,304 | 3232.6 |
+     | 4. one set of backward buffers | 48,329 | 2792.6 |
+     | 5. class ids as targets | **50,338** | **2536.6** |
+     | PyTorch 2.x (the same model, AdamW, fp32) | 52,600 | 2022 |
+
+     1.04× PyTorch's time (was 1.36×), 1.25× its memory (was 1.92×). What is
+     left is mostly attention's weights P [B, H, T, T], kept for the backward
+     (64 MiB per block here): PyTorch's memory-efficient attention keeps
+     none and recomputes them. A fused attention that recomputes P (flash
+     attention) is the next step and a decision of its own. Tested:
+     `gpu/class_ids_and_workspace` (with and without dropout, graphs on and
+     off: the same weights, losses and accuracies bit for bit with ids and
+     with one-hot rows, and less memory held), the parity suite (the
+     Transformer's validation loss 2.4199 on the CPU and the GPU), the GPU
+     gradchecks of every layer, `gpu/graphs_bit_identical`,
+     `backend/fake_device_bits` (a device without the workspace), and the
+     CPU's golden traces and model files, identical.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer
