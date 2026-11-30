@@ -15,7 +15,8 @@
  *       (first batch to last, as PyTorch's loop does them), and the whole
  *       epoch as the library runs it (with its evaluation of the training
  *       set); the first epoch is a warm-up, the best of the others counts.
- *       Peak memory: the process's maximum resident set (one model per run).
+ *       Peak memory: the process's maximum resident set (one model per run;
+ *       on Windows its peak working set).
  * Threads: OMP_NUM_THREADS (a build with NMZ_OPENMP). The last line of each
  * run is machine-readable: RESULT ... */
 #include "neuromz.h"
@@ -27,6 +28,11 @@
 #include <time.h>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h> /* GetProcessMemoryInfo: K32GetProcessMemoryInfo in kernel32 (PSAPI_VERSION 2) */
 #endif
 
 static double now(void) {
@@ -44,6 +50,10 @@ static double peak_mib(void) {
 #else
     return ru.ru_maxrss / 1024.0;
 #endif
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS c; /* the peak working set: Windows' maximum resident set */
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c)) return 0.0;
+    return (double)c.PeakWorkingSetSize / 1048576.0;
 #else
     return 0.0;
 #endif

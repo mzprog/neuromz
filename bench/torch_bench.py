@@ -7,20 +7,42 @@ as bench_cpu.c (DESIGN decision 208). Two times, like bench_cpu: the updates
 of an epoch (the training loop over shuffled mini-batches) and the whole
 epoch with an evaluation of the training set, as NeuroMZ's training loop
 does after every epoch. The first epoch is a warm-up; the best of the others
-counts. Peak memory: the process's maximum resident set, which includes
-PyTorch's own libraries (printed apart as the baseline after `import torch`).
+counts. Peak memory: the process's maximum resident set (on Windows its
+peak working set), which includes PyTorch's own libraries (printed apart as
+the baseline after `import torch`).
 The last line is machine-readable: RESULT ...
 """
 import argparse
-import resource
+import sys
 import time
 
 import torch
 from torch import nn
 
+if sys.platform == 'win32':  # no resource module: the peak working set, which is the same measure
+    import ctypes
+    from ctypes import wintypes
 
-def peak_mib():
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    class _Counters(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),
+                    ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t)]
+
+    def peak_mib():
+        c = _Counters()
+        c.cb = ctypes.sizeof(c)
+        k32 = ctypes.WinDLL('kernel32')
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+        k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb)
+        return c.PeakWorkingSetSize / 1048576.0
+else:
+    import resource
+
+    def peak_mib():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
 class Block(nn.Module):
