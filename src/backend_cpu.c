@@ -806,6 +806,7 @@ static int batch_team(int parts, double work) {
     if (work * parts < 2e5) team = 1;
 #endif
     (void)work;
+    (void)parts;
     return team < 1 ? 1 : team;
 }
 
