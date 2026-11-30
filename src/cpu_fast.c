@@ -335,6 +335,17 @@ static void ws_give(ws *w) {
     nmz__unlock();
 }
 
+/* the pool for the fused ops' buffers (decision 217): *p gets n floats; the handle goes back with give */
+void *nmz__fast_scratch_take(size_t n, float **p) {
+    ws *w = ws_take(n ? n : 1, 0);
+    *p = w ? w->a : NULL;
+    return w;
+}
+
+void nmz__fast_scratch_give(void *h) {
+    if (h) ws_give((ws *)h);
+}
+
 /* -------------------------------------------------------------- the GEMM */
 
 /* the fused epilogue (decision 208): after the last depth block a tile is

@@ -3274,6 +3274,62 @@ the existing paths: every addition is a field that is zero by default.
      implementation's (the checkpoint read directly, no transformers) with
      both kernel sets, and NeuroMZ's of before, bit for bit.
 
+217. **The fast path completed: explicit vectors, the batch on the
+     threads.** Decision 208's element-wise kernels were plain C left to the
+     compiler's vectoriser: GCC and Clang vectorised them, MSVC did not (the
+     LSTM and the Transformer 1.6–2.5× PyTorch's time on Windows against
+     ~1.0× with GCC), and the CNN's and the LSTM's work outside the large
+     products ran on one thread.
+
+     **Explicit vectors.** `cpu_fast_ops.h` is written once on `v8`, eight
+     floats: in `cpu_fast_ops_avx2.c` a `__m256` with AVX2 intrinsics, in
+     `cpu_fast_ops_c.c` a struct of eight floats with loops (the run-time
+     choice is 208's). `fexp8`, `ftanh8`, `fsigm8` and `ferf8` are the
+     scalar functions operation for operation (selects for the clamps and
+     the switch points, the exponent built in the bits); every kernel runs
+     eight elements at a time and the rest with the scalar helpers. Both
+     compilations do the same float operations in the same order (no fused
+     multiply-add outside the GEMM's micro-kernel; MSVC does not contract
+     intrinsics), so they give the same bits, which is now tested rather
+     than hoped for. Covered: the activations and their derivatives, the
+     LSTM's and (new) the GRU's gates, LayerNorm, the softmax, attention's
+     dot products and weighted sums, Adam and (new) SGD's velocity, the
+     input normalisation and (new) the MSE and cross-entropy losses' values
+     and gradients (other losses stay on the reference).
+
+     **The batch on the threads**, in a partition fixed by the batch alone,
+     so the result does not depend on the thread count:
+     - the convolution (fused fast ops): each sample's im2col, product,
+       bias and, backward, col2im on a thread with its own columns (pooled
+       buffers: no allocation once the first batch has run); the weight and
+       bias gradients summed per group of 4 samples and the groups added in
+       order;
+     - the LSTM (fused fast ops): parts of 8 rows (a remainder of fewer
+       than 6 joins the last part, so a part never drops below the GEMM's
+       6-row tile and takes another path), each part through all the steps
+       on its own thread, forward and backward (rows never meet in an LSTM
+       except in the weight gradients, which are then computed over all
+       rows at once, threaded inside the GEMM). The backward pass uses W_hᵀ
+       transposed once per call: a transposed B is packed on every product,
+       and per part and per step that cost more than the product (the first
+       version was 40% slower on one thread).
+
+     Tested: `fast_ops_avx2_equals_c` (18 kernels, lengths 1–41 for the
+     vector body and the tail, values past the clamps and at tanh's switch:
+     the same bits), `fast_batch_threads` (a CNN and an LSTM of 29 rows: a
+     forward pass and an SGD step with momentum the same bits at 1 and 3
+     threads), `fast_nets` (every net, the GRU, SGD and both losses within
+     1e-5 of the reference). The reference path is untouched.
+
+     Measured on this laptop (GCC, 2 cores with hyper-threads, a noisy
+     machine; seconds of updates per epoch, the median of 3 interleaved
+     runs; `bench_cpu`): CNN 0.442 → 0.437 at 1 thread, **0.416 → 0.293**
+     at 2; LSTM 0.414 → 0.390 at 1, **0.427 → 0.363** at 2. On GCC the
+     element-wise kernels were vectorised already, so the gain here is the
+     threads; the explicit vectors are for MSVC, where the full table
+     against PyTorch (`bench/run.sh`, 1, 2, 4 and 6 threads) is to be
+     measured.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

@@ -81,9 +81,21 @@ typedef struct nmz_fast_ops {
     void (*norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,
                        int grad);
     void (*softmax)(size_t rows, int cols, const float *z, float *p);
+    /* decision 217: the GRU's gates, SGD, the losses (0 MSE, 1 cross-entropy) */
+    void (*gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh);
+    void (*gru_forward2)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows h);
+    void (*gru_backward1)(int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows da,
+                          nmz_rows direct, nmz_rows rh);
+    void (*gru_backward2)(int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows drh, nmz_rows direct, nmz_rows da,
+                          nmz_rows dh_next);
+    void (*sgd_velocity)(size_t n, float lr, float mu, int fresh, const float *g, const float *v_prev, float *v_out);
+    double (*loss_value)(int kind, size_t rows, int cols, const float *y, const float *t, const float *z);
+    void (*loss_grad)(int kind, size_t rows, int cols, const float *y, const float *t, float *g);
 } nmz_fast_ops;
 extern const nmz_fast_ops nmz__fast_ops_table_c, nmz__fast_ops_table_avx2;
 const nmz_fast_ops *nmz__fast_ops(void);
+void *nmz__fast_scratch_take(size_t n, float **p); /* a pooled buffer of n floats (decision 217) */
+void nmz__fast_scratch_give(void *h);
 #ifdef NMZ_HAVE_CUDA
 const nmz_backend *nmz__cuda_backend(void);        /* src/cuda/backend_cuda.cu           */
 #endif

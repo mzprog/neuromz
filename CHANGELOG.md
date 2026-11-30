@@ -13,6 +13,14 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### 2.0.0 items — 2026-11-30
 
+- **The fast CPU path completed** (decision 217): the element-wise kernels
+  are written on an eight-float vector (AVX2 intrinsics, or a portable
+  struct), so their speed no longer depends on the compiler's vectoriser
+  (MSVC's left them scalar), and both builds give the same bits (tested);
+  the GRU's gates, SGD and the MSE and cross-entropy losses join them. The
+  convolution's samples and the LSTM's rows run on the threads in a fixed
+  partition (the same result at any thread count): the CNN 1.4× and the
+  LSTM 1.2× faster at 2 threads on the laptop.
 - **Generation: streaming, top-p, stop texts, a repetition penalty, sessions**
   (decision 216): `nmz_gen_opts` gains `on_text` (each final piece of the
   output; a stop text is never streamed), `top_p`, `stops`/`n_stops` and

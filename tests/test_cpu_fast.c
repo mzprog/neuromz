@@ -279,6 +279,266 @@ static void test_threads_set(void) {
     for (k = 0; k < 2; k++) free(C[k]), free(R[k]);
 }
 
+/* decision 217: the AVX2 kernels (intrinsics) and the portable ones (eight-float structs) do the same float
+ * operations in the same order: the same bits, for every kernel, at every length (the vector body and the
+ * scalar tail), on values that reach the clamps and the polynomials' switch points */
+static void fill_vals(float *v, size_t n, int k) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        float x = (r01() - 0.5f) * 8.0f;
+        if (i % 11 == 3) x = (float)k * 13.0f - 100.0f; /* far out: exp's clamps, tanh's and erf's tails */
+        if (i % 13 == 5) x = 0.6249f + 0.0002f * (float)(i % 3); /* tanh's switch at 0.625 */
+        if (i % 17 == 7) x = 0.0f;
+        v[i] = x;
+    }
+}
+
+static void test_fast_ops_avx2_equals_c(void) {
+    const nmz_fast_ops *c = &nmz__fast_ops_table_c, *a = &nmz__fast_ops_table_avx2;
+    static const nmz_act acts[] = {NMZ_ACT_SIGMOID, NMZ_ACT_TANH, NMZ_ACT_RELU, NMZ_ACT_LEAKY_RELU, NMZ_ACT_GELU,
+                                   NMZ_ACT_GELU_TANH};
+    enum { MAXN = 41 * 4 * 3 };
+    float x[MAXN], y[MAXN], z[MAXN], w[MAXN], o1[MAXN], o2[MAXN], p1[MAXN], p2[MAXN], q1[MAXN], q2[MAXN];
+    float r1[MAXN], r2[MAXN];
+    int n, k, same = 1, kernels = 0;
+    if (strcmp(nmz_cpu_fast_isa(), "avx2+fma")) {
+        printf("(no AVX2 here: skipped) ");
+        return;
+    }
+#define SAME(p, q, m) (same &= !memcmp((p), (q), (size_t)(m) * sizeof(float)))
+    for (n = 1; n <= 41; n++) {
+        fill_vals(x, MAXN, n);
+        fill_vals(y, MAXN, n + 1);
+        for (k = 0; k < (int)(sizeof acts / sizeof acts[0]); k++) {
+            c->act_forward(acts[k], 0.01f, (size_t)n, x, o1);
+            a->act_forward(acts[k], 0.01f, (size_t)n, x, o2);
+            SAME(o1, o2, n);
+            c->act_backward(acts[k], 0.01f, (size_t)n, x, y, o1);
+            a->act_backward(acts[k], 0.01f, (size_t)n, x, y, o2);
+            SAME(o1, o2, n);
+        }
+        { /* LSTM: 2 rows of H = n cells */
+            nmz_rows ga, gb, cp, cc1, cc2, h1, h2, d, hn, cn1, cn2, da1, da2;
+            const int H = n, G = 4 * n;
+            memcpy(p1, x, sizeof(float) * (size_t)(2 * G));
+            memcpy(p2, x, sizeof(float) * (size_t)(2 * G));
+            ga.p = p1, ga.ld = G;
+            gb.p = p2, gb.ld = G;
+            cp.p = y, cp.ld = H;
+            cc1.p = q1, cc1.ld = H;
+            cc2.p = q2, cc2.ld = H;
+            h1.p = r1, h1.ld = H;
+            h2.p = r2, h2.ld = H;
+            c->lstm_forward(2, H, ga, cp, cc1, h1);
+            a->lstm_forward(2, H, gb, cp, cc2, h2);
+            SAME(p1, p2, 2 * G);
+            SAME(q1, q2, 2 * H);
+            SAME(r1, r2, 2 * H);
+            d.p = y + 5, d.ld = H;
+            hn.p = x + 3, hn.ld = H;
+            memcpy(o1, x + 7, sizeof(float) * (size_t)(2 * H));
+            memcpy(o2, x + 7, sizeof(float) * (size_t)(2 * H));
+            cn1.p = o1, cn1.ld = H;
+            cn2.p = o2, cn2.ld = H;
+            da1.p = z, da1.ld = G;
+            da2.p = w, da2.ld = G;
+            c->lstm_backward(2, H, ga, cc1, cp, d, hn, cn1, da1);
+            a->lstm_backward(2, H, ga, cc1, cp, d, hn, cn2, da2);
+            SAME(z, w, 2 * G);
+            SAME(o1, o2, 2 * H);
+        }
+        { /* GRU: 2 rows, 3H gates */
+            nmz_rows ga, gb, hp, rh1, rh2, h1, h2, d, hn, da1, da2, dr1, dr2, drh, dn1, dn2;
+            const int H = n, G = 3 * n;
+            memcpy(p1, x, sizeof(float) * (size_t)(2 * G));
+            memcpy(p2, x, sizeof(float) * (size_t)(2 * G));
+            ga.p = p1, ga.ld = G;
+            gb.p = p2, gb.ld = G;
+            hp.p = y, hp.ld = H;
+            rh1.p = q1, rh1.ld = H;
+            rh2.p = q2, rh2.ld = H;
+            c->gru_forward1(2, H, ga, hp, rh1);
+            a->gru_forward1(2, H, gb, hp, rh2);
+            h1.p = r1, h1.ld = H;
+            h2.p = r2, h2.ld = H;
+            c->gru_forward2(2, H, ga, hp, h1);
+            a->gru_forward2(2, H, gb, hp, h2);
+            SAME(p1, p2, 2 * G);
+            SAME(q1, q2, 2 * H);
+            SAME(r1, r2, 2 * H);
+            d.p = y + 3, d.ld = H;
+            hn.p = x + 5, hn.ld = H;
+            da1.p = z, da1.ld = G;
+            da2.p = w, da2.ld = G;
+            dr1.p = o1, dr1.ld = H;
+            dr2.p = o2, dr2.ld = H;
+            c->gru_backward1(2, H, ga, hp, d, hn, da1, dr1, rh1);
+            a->gru_backward1(2, H, ga, hp, d, hn, da2, dr2, rh2);
+            SAME(z, w, 2 * G);
+            SAME(o1, o2, 2 * H);
+            SAME(q1, q2, 2 * H);
+            drh.p = x + 9, drh.ld = H;
+            dn1.p = r1, dn1.ld = H;
+            dn2.p = r2, dn2.ld = H;
+            c->gru_backward2(2, H, ga, hp, drh, dr1, da1, dn1);
+            a->gru_backward2(2, H, ga, hp, drh, dr1, da2, dn2);
+            SAME(z, w, 2 * G);
+            SAME(r1, r2, 2 * H);
+        }
+        { /* LayerNorm, 3 rows of D = n */
+            float m1[3], m2[3], s1[3], s2[3];
+            c->layernorm_forward(3, n, 1e-5f, x, y, y + 7, o1, p1, m1, s1);
+            a->layernorm_forward(3, n, 1e-5f, x, y, y + 7, o2, p2, m2, s2);
+            SAME(o1, o2, 3 * n);
+            SAME(p1, p2, 3 * n);
+            SAME(m1, m2, 3);
+            SAME(s1, s2, 3);
+            memset(q1, 0, sizeof(float) * (size_t)(2 * n));
+            memset(q2, 0, sizeof(float) * (size_t)(2 * n));
+            c->layernorm_backward(3, n, y, p1, s1, x, r1, q1, q1 + n);
+            a->layernorm_backward(3, n, y, p1, s1, x, r2, q2, q2 + n);
+            SAME(r1, r2, 3 * n);
+            SAME(q1, q2, 2 * n);
+        }
+        { /* attention: one batch row, 2 heads of d = n, T = 5 */
+            const int Hh = 2, T = 5, E = Hh * n;
+            static float qkv[5 * 3 * 2 * 41], P1[2 * 5 * 5], P2[2 * 5 * 5], c1[5 * 2 * 41], c2[5 * 2 * 41];
+            static float dq1[5 * 3 * 2 * 41], dq2[5 * 3 * 2 * 41], dP1[2 * 5 * 5], dP2[2 * 5 * 5];
+            int hh;
+            fill_vals(qkv, (size_t)(T * 3 * E), n + 2);
+            memset(dq1, 0, sizeof dq1);
+            memset(dq2, 0, sizeof dq2);
+            for (hh = 0; hh < Hh; hh++) {
+                c->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, 0, hh);
+                a->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P2, c2, 0, hh);
+            }
+            SAME(P1, P2, Hh * T * T);
+            SAME(c1, c2, T * E);
+            for (hh = 0; hh < Hh; hh++) {
+                c->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh);
+                a->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh);
+            }
+            SAME(dP1, dP2, Hh * T * T);
+            SAME(dq1, dq2, T * 3 * E);
+        }
+        { /* Adam, SGD, the normalization, softmax, the losses */
+            double l1, l2;
+            memcpy(o1, x, sizeof(float) * (size_t)n);
+            memcpy(o2, x, sizeof(float) * (size_t)n);
+            memcpy(p1, y, sizeof(float) * (size_t)n);
+            memcpy(p2, y, sizeof(float) * (size_t)n);
+            for (k = 0; k < n; k++) q1[k] = q2[k] = y[k] * y[k];
+            c->adam((size_t)n, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.1f, 0.001f, 0.01f, o1, x + 3, p1, q1);
+            a->adam((size_t)n, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.1f, 0.001f, 0.01f, o2, x + 3, p2, q2);
+            SAME(o1, o2, n);
+            SAME(p1, p2, n);
+            SAME(q1, q2, n);
+            for (k = 0; k < 2; k++) {
+                c->sgd_velocity((size_t)n, 0.1f, 0.9f, k, x, y, o1);
+                a->sgd_velocity((size_t)n, 0.1f, 0.9f, k, x, y, o2);
+                SAME(o1, o2, n);
+            }
+            {
+                float off[2] = {0.5f, -1.0f}, sc[2] = {2.0f, 0.25f};
+                memcpy(o1, x, sizeof(float) * (size_t)(4 * n));
+                memcpy(o2, x, sizeof(float) * (size_t)(4 * n));
+                c->norm_apply((size_t)(4 * n), (size_t)(2 * n), (size_t)n, 2, off, sc, o1, 0);
+                a->norm_apply((size_t)(4 * n), (size_t)(2 * n), (size_t)n, 2, off, sc, o2, 0);
+                SAME(o1, o2, 4 * n);
+            }
+            c->softmax(3, n, x, o1);
+            a->softmax(3, n, x, o2);
+            SAME(o1, o2, 3 * n);
+            for (k = 0; k < 2; k++) {
+                l1 = c->loss_value(k, 3, n, o1, y, k ? x : NULL);
+                l2 = a->loss_value(k, 3, n, o1, y, k ? x : NULL);
+                same &= l1 == l2;
+                c->loss_grad(k, 3, n, o1, y, p1);
+                a->loss_grad(k, 3, n, o1, y, p2);
+                SAME(p1, p2, 3 * n);
+            }
+        }
+    }
+#undef SAME
+    kernels = 18;
+    CHECK_MSG(same, "the AVX2 and the portable kernels differ%s", "");
+    printf("(%d kernels, lengths 1..41: the same bits) ", kernels);
+}
+
+/* decision 217: the convolution's and the LSTM's batch on the threads, in a fixed partition: a forward pass and a
+ * training step give the same bits at 1 and at 3 threads (29 rows: groups of 4 with a remainder, LSTM parts of
+ * 8, 8 and 13) */
+static void step_at(int threads, int argc, char **argv, int n_in, int rank, int s0, int s1, int s2, float **out,
+                    size_t *n_out_vals, float **wts, size_t *n_w) {
+    nmz_net *net = NULL;
+    nmz_model_env env;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    int shape[4], n_out, i, B = 29, k, q;
+    double loss = 0;
+    size_t at = 0;
+    unsigned saved = g_seed;
+    memset(&env, 0, sizeof env);
+    g_seed = 1234;
+    CHECK_OK(nmz_threads_set(threads));
+    CHECK_OK(nmz_model_new(argc, argv, &env, &net));
+    if (!net) return;
+    shape[0] = B, shape[1] = s0, shape[2] = s1, shape[3] = s2;
+    CHECK_OK(nmz_tensor_init(&x, rank + 1, shape));
+    for (i = 0; i < B * n_in; i++) x.data[i] = r01() + 0.5f;
+    n_out = nmz_net_output_size(net);
+    shape[1] = n_out;
+    CHECK_OK(nmz_tensor_init(&t, 2, shape));
+    for (i = 0; i < B * n_out; i++) t.data[i] = i % 3 == 0 ? 1.0f : 0.0f;
+    CHECK_OK(nmz_cpu_kernels_set_thread(NMZ_CPU_FAST));
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    *n_out_vals = y->size;
+    *out = malloc(y->size * sizeof **out);
+    memcpy(*out, nmz__hr(y), y->size * sizeof **out);
+    CHECK_OK(nmz_net_backward(net, &t, &loss));
+    CHECK_OK(nmz_net_update(net, 0.05f, 0.9f));
+    *n_w = 0;
+    for (k = 0; k < nmz_net_layer_count(net); k++)
+        for (q = 0; q < nmz_layer_param_count(nmz_net_layer(net, k)); q++)
+            *n_w += nmz_layer_param_value(nmz_net_layer(net, k), q)->size;
+    *wts = malloc(*n_w * sizeof **wts);
+    for (k = 0; k < nmz_net_layer_count(net); k++)
+        for (q = 0; q < nmz_layer_param_count(nmz_net_layer(net, k)); q++) {
+            const nmz_tensor *w = nmz_layer_param_value(nmz_net_layer(net, k), q);
+            memcpy(*wts + at, nmz__hr(w), w->size * sizeof **wts);
+            at += w->size;
+        }
+    CHECK_OK(nmz_cpu_kernels_set_thread(-1));
+    CHECK_OK(nmz_threads_set(0));
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+    g_seed = saved;
+}
+
+static void test_fast_batch_threads(void) {
+    char *cnn[] = {"1x12x12", "conv:6:3:relu", "pool:2", "conv:8:3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
+                   "--normalize", "none", "--seed", "4"};
+    char *lstm[] = {"9x5", "lstm:16", "last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
+    int c;
+    for (c = 0; c < 2; c++) {
+        float *o1 = NULL, *o3 = NULL, *w1 = NULL, *w3 = NULL;
+        size_t n1 = 0, n3 = 0, m1 = 0, m3 = 0;
+        if (c == 0) {
+            step_at(1, 12, cnn, 144, 3, 1, 12, 12, &o1, &n1, &w1, &m1);
+            step_at(3, 12, cnn, 144, 3, 1, 12, 12, &o3, &n3, &w3, &m3);
+        } else {
+            step_at(1, 10, lstm, 45, 2, 9, 5, 1, &o1, &n1, &w1, &m1);
+            step_at(3, 10, lstm, 45, 2, 9, 5, 1, &o3, &n3, &w3, &m3);
+        }
+        CHECK_MSG(o1 && o3 && n1 == n3 && !memcmp(o1, o3, n1 * sizeof *o1), "%s: the forward pass differs at 3 threads",
+                  c ? "lstm" : "cnn");
+        CHECK_MSG(w1 && w3 && m1 == m3 && !memcmp(w1, w3, m1 * sizeof *w1), "%s: the weights after a step differ at 3 threads",
+                  c ? "lstm" : "cnn");
+        free(o1), free(o3), free(w1), free(w3);
+    }
+}
+
 const test_case cpu_fast_tests[] = {
     {"fast_gemm_matches", test_fast_gemm_matches},
     {"fast_gemm_strides", test_fast_gemm_strides},
@@ -286,5 +546,7 @@ const test_case cpu_fast_tests[] = {
     {"fast_nets", test_fast_nets},
     {"fast_selection", test_fast_selection},
     {"threads_set", test_threads_set},
+    {"fast_ops_avx2_equals_c", test_fast_ops_avx2_equals_c},
+    {"fast_batch_threads", test_fast_batch_threads},
     {NULL, NULL},
 };
