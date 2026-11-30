@@ -3146,6 +3146,31 @@ the existing paths: every addition is a field that is zero by default.
      (intrinsics, or selects it vectorizes), each checked to give the same
      numbers in both compilations.
 
+214. **The thread count is the library's to set: `nmz_threads_set`.** A
+     server's `[compute] cpu_threads` set `OMP_NUM_THREADS` in its own
+     `main`, as the configuration was read. That was too late, every time:
+     the OpenMP runtime (GCC's libgomp, MSVC's vcomp) reads the variable
+     once, when it loads with the program, before `main`. A server
+     configured for 5 threads reported, and used, 6. Only a variable set
+     before the process starts counted. And `omp_set_num_threads` would not
+     do either: it sets the calling thread's count, not that of the job
+     threads the server starts later.
+     So the count is now a process-wide setting of the library's own, like
+     the CPU kernels' choice. `nmz_threads_set(n)` (0 = OpenMP's default,
+     that is `OMP_NUM_THREADS` or every core), and `nmz_threads()` returns
+     it. Every parallel region of the library names it:
+     `num_threads(nmz_threads())` on the reference's loops (the matrix
+     product, convolutions, attention), and the fast GEMM's team is at most
+     `nmz_threads()`. Nothing else changes: each output is still computed
+     by one thread, in a fixed order, so results are the same at any count.
+     The reference is pinned bit for bit, and the fast kernels'
+     determinism test covers them.
+     Measured (an OpenMP build, nothing in the environment): a 1024³ fast
+     product takes 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, and
+     4.2 at the default. Tested: `threads_set` (the count read back, 1 and 3
+     threads giving the same bits, the reference's and the fast kernels'
+     products, 0 restoring the default, the bounds).
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

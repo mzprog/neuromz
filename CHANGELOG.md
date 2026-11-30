@@ -13,6 +13,11 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### The Windows check, a field report, the GPU — 2026-11-30
 
+- **`nmz_threads_set(n)`: the library's thread count, set by the program**
+  (decision 214). `OMP_NUM_THREADS` is read once, when the OpenMP runtime
+  loads, so a server that set it from its configuration changed nothing.
+  Every parallel region now uses `nmz_threads()`, which is this count or
+  OpenMP's default (0). The results are the same at any count.
 - **Generation on the fast CPU kernels 2–2.8× faster** (decision 213;
   GPT-2 124M on one thread: 8.9 → 24.9 tokens/s, the reference 15.3,
   PyTorch 24.6): a product of fewer than 6 rows computes each row of C from
