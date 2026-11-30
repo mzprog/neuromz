@@ -3330,6 +3330,33 @@ the existing paths: every addition is a field that is zero by default.
      against PyTorch (`bench/run.sh`, 1, 2, 4 and 6 threads) is to be
      measured.
 
+     **Measured on Windows** (MSVC 19.52 `/O2`, the AVX2 compilation with
+     `/arch:AVX2`; Core i5-8500, 6 cores without hyper-threads; PyTorch
+     2.14.1 eager, oneDNN; `bench/run.sh`, 3 epochs, seconds of updates per
+     epoch; the same machine and script as decision 213's Windows table):
+     fast ÷ PyTorch at 1 / 2 / 4 / 6 threads.
+
+     | model | before (213) | now | fast, s at 1 / 6 threads | PyTorch, s at 1 / 6 | MiB fast / torch |
+     |---|---|---|---|---|---|
+     | MLP | 0.73 / 0.57 / 0.51 / 0.50× | 0.64 / 0.51 / 0.45 / 0.52× | 0.287 / 0.171 | 0.449 / 0.328 | 49 / 750 |
+     | CNN | 0.79 / 1.07 / 1.27 / 1.31× | **0.80 / 0.67 / 0.54 / 0.55×** | 0.397 / 0.156 | 0.493 / 0.285 | 20–23 / 732 |
+     | LSTM | 1.61 / 2.07 / 2.46 / 2.35× | **0.74 / 0.62 / 0.52 / 0.53×** | 0.284 / 0.136 | 0.386 / 0.259 | 17 / 728 |
+     | Transformer | 1.74 / 1.96 / 2.22 / 2.36× | **0.86 / 0.83 / 0.91 / 1.02×** | 1.570 / 1.052 | 1.819 / 1.036 | 34 / 756 |
+
+     So with MSVC the LSTM and the Transformer now run at or below
+     PyTorch's time at every thread count, as with GCC (decision 208's
+     table: 0.94–1.26× and 1.05–1.08× on the laptop), where they took 1.6–2.5
+     times as long; the LSTM went from 0.625 to 0.284 s at one thread (the
+     gates in vectors), the Transformer from 3.17 to 1.57 s, and both and
+     the CNN now gain from threads (the batch partition). The MLP was
+     already vectorised in its GEMMs; its 1-thread figure is the median of
+     three interleaved runs (the table's first run, 0.410 s, was a cold
+     start; decision 213's build gives 0.290 s the same way). The
+     reference kernels' times are unchanged (2.33 s LSTM, 6.73 s
+     Transformer at one thread). Every result is the same at 1, 3 and 6
+     threads: the CNN's and the LSTM's model files after an epoch, byte for
+     byte, with MSVC's OpenMP too.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

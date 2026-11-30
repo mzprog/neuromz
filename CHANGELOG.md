@@ -20,7 +20,9 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   the GRU's gates, SGD and the MSE and cross-entropy losses join them. The
   convolution's samples and the LSTM's rows run on the threads in a fixed
   partition (the same result at any thread count): the CNN 1.4× and the
-  LSTM 1.2× faster at 2 threads on the laptop.
+  LSTM 1.2× faster at 2 threads on the laptop. With MSVC on Windows the
+  LSTM now takes 0.52–0.74× PyTorch's time and the Transformer 0.83–1.02×
+  at 1–6 threads (they took 1.6–2.5×; decision 217's table).
 - **Generation: streaming, top-p, stop texts, a repetition penalty, sessions**
   (decision 216): `nmz_gen_opts` gains `on_text` (each final piece of the
   output; a stop text is never streamed), `top_p`, `stops`/`n_stops` and
