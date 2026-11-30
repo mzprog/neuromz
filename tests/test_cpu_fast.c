@@ -30,8 +30,12 @@ static double rel_diff(const float *a, const float *b, size_t n) {
 #define GEMM_TOL 1e-5
 
 static void test_fast_gemm_matches(void) {
-    static const int shapes[][3] = {{1, 1, 1},   {5, 7, 3},    {6, 16, 1},   {7, 17, 300}, {13, 33, 257},
-                                    {64, 64, 64}, {100, 3, 513}, {3, 100, 40}, {130, 1030, 70}, {200, 50, 600}};
+    static const int shapes[][3] = {{1, 1, 1},     {5, 7, 3},    {6, 16, 1},    {7, 17, 300},  {13, 33, 257},
+                                    {64, 64, 64},   {100, 3, 513}, {3, 100, 40},  {130, 1030, 70}, {200, 50, 600},
+                                    /* fewer rows than the tile (one row of C at a time): whole and partial chunks of
+                                     * columns, K not a multiple of 8, and one large enough to be split over threads */
+                                    {1, 64, 7},     {1, 203, 1030}, {2, 130, 17},  {4, 67, 9},     {5, 1000, 300},
+                                    {1, 5003, 768}};
     size_t k;
     int f;
     for (k = 0; k < sizeof shapes / sizeof shapes[0]; k++)
@@ -77,30 +81,36 @@ static void test_fast_gemm_strides(void) {
     free(A), free(B), free(Ac), free(Bc), free(C), free(Cc);
 }
 
-/* deterministic: the same bits again, and at any thread count */
+/* deterministic: the same bits again, and at any thread count (the tiles, and the few-row products, B either way) */
 static void test_fast_gemm_deterministic(void) {
-    const int M = 300, N = 700, K = 900;
-    float *A = malloc((size_t)M * K * sizeof *A), *B = malloc((size_t)K * N * sizeof *B);
-    float *C0 = malloc((size_t)M * N * sizeof *C0), *C1 = malloc((size_t)M * N * sizeof *C1);
-    size_t i;
-    for (i = 0; i < (size_t)M * K; i++) A[i] = r01();
-    for (i = 0; i < (size_t)K * N; i++) B[i] = r01();
-    CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C0, 0));
-    CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, 0));
-    CHECK(!memcmp(C0, C1, (size_t)M * N * sizeof *C0));
-#ifdef _OPENMP
-    {
-        int t0 = omp_get_max_threads();
-        omp_set_num_threads(1);
-        CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, 0));
-        omp_set_num_threads(t0 > 1 ? t0 : 3);
-        CHECK(!memcmp(C0, C1, (size_t)M * N * sizeof *C0)); /* 1 thread == many */
-        CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, 0));
-        omp_set_num_threads(t0);
+    static const int shapes[][4] = {{300, 700, 900, 0}, {1, 5003, 768, 0}, {1, 5003, 768, NMZ_MM_TRANS_B},
+                                    {3, 2000, 999, NMZ_MM_TRANS_B}};
+    size_t q;
+    for (q = 0; q < sizeof shapes / sizeof shapes[0]; q++) {
+        const int M = shapes[q][0], N = shapes[q][1], K = shapes[q][2];
+        const unsigned fl = (unsigned)shapes[q][3];
+        float *A = malloc((size_t)M * K * sizeof *A), *B = malloc((size_t)K * N * sizeof *B);
+        float *C0 = malloc((size_t)M * N * sizeof *C0), *C1 = malloc((size_t)M * N * sizeof *C1);
+        size_t i;
+        for (i = 0; i < (size_t)M * K; i++) A[i] = r01();
+        for (i = 0; i < (size_t)K * N; i++) B[i] = r01();
+        CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C0, fl));
+        CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, fl));
         CHECK(!memcmp(C0, C1, (size_t)M * N * sizeof *C0));
-    }
+#ifdef _OPENMP
+        {
+            int t0 = omp_get_max_threads();
+            omp_set_num_threads(1);
+            CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, fl));
+            omp_set_num_threads(t0 > 1 ? t0 : 3);
+            CHECK(!memcmp(C0, C1, (size_t)M * N * sizeof *C0)); /* 1 thread == many */
+            CHECK_OK(nmz_matmul_fast(M, N, K, A, B, C1, fl));
+            omp_set_num_threads(t0);
+            CHECK(!memcmp(C0, C1, (size_t)M * N * sizeof *C0));
+        }
 #endif
-    free(A), free(B), free(C0), free(C1);
+        free(A), free(B), free(C0), free(C1);
+    }
 }
 
 /* a net of each kind: the fast forward within tolerance of the reference, one training step too */

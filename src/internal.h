@@ -47,6 +47,8 @@ void nmz__reference_end(void);
 void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ldc, int store);
 void nmz__micro_avx2_direct(int kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c, size_t ldc,
                             int store);
+void nmz__row_nt_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
+void nmz__row_t_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
 nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
                           float *C, int ldc);
 /* the attention core on the fast kernels with keys | values at row stride kvs (attention.c reads them in place) */

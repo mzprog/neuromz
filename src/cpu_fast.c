@@ -207,6 +207,48 @@ static void gemm_direct(int ta, int acc, int M, int N, int K, const float *A, in
     }
 }
 
+/* ------------------------------------------------------ a few rows of C */
+
+/* Fewer than MR rows: generation's next token (one row through every weight
+ * of the model), a prediction of a few samples. The register tile would
+ * compute MR rows and keep m, and with B transposed (a tied output layer:
+ * logits = x·Eᵀ, E of 50,257 × 768 in GPT-2) packing gathered all of B with
+ * a stride on every call: the fast kernels generated half as fast as the
+ * reference. Here each row of C is computed on its own from B in place:
+ * B transposed, one dot product per value (rows of B are contiguous); B not
+ * transposed, SKINNY_NB values of a row of C kept in registers while all of
+ * K streams past. B is read once per row of A, which is all a product this
+ * thin can do, and the columns are split over the threads in fixed chunks
+ * (each value is computed the same way at any thread count). */
+#define SKINNY_NB 64
+/* these products are bound by memory, not arithmetic: threads pay off sooner (2^18 multiply-adds ≈ 1 MiB of B) */
+#define FAST_SKINNY_PAR (1 << 18)
+
+static void row_nt_c(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
+    float acc[SKINNY_NB];
+    int j, k;
+    for (j = 0; j < n; j++) acc[j] = 0.0f;
+    for (k = 0; k < K; k++) {
+        const float av = a[k], *bk = b + (size_t)k * ldb;
+        for (j = 0; j < n; j++) acc[j] += av * bk[j];
+    }
+    for (j = 0; j < n; j++) c[j] = store ? acc[j] : c[j] + acc[j];
+}
+
+static void row_t_c(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
+    int j, k, l;
+    for (j = 0; j < n; j++) {
+        const float *bj = b + (size_t)j * ldb;
+        float s[8], r;
+        for (l = 0; l < 8; l++) s[l] = 0.0f;
+        for (k = 0; k + 8 <= K; k += 8) /* 8 partial sums: the compiler can keep them in one vector */
+            for (l = 0; l < 8; l++) s[l] += a[k + l] * bj[k + l];
+        r = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+        for (; k < K; k++) r += a[k] * bj[k];
+        c[j] = store ? r : c[j] + r;
+    }
+}
+
 /* ------------------------------------------------------------- packing */
 
 /* A(i, k) of op(A): rows [i0, i0+mc), depth [p0, p0+kc) into MR-row panels:
@@ -336,6 +378,50 @@ static void tile(micro_fn mk, int kc, const float *ap, const float *bp, float *C
     if (e) epi_apply(e, C, ldc, i, j, m, n);
 }
 
+static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, const float *A, int lda, const float *B,
+                              int ldb, float *C, int ldc, const epilogue *e) {
+    typedef void (*row_fn)(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
+    row_fn row = tb ? row_t_c : row_nt_c;
+    const int tasks = (N + SKINNY_NB - 1) / SKINNY_NB, store = !acc;
+    const float *ar = A;
+    size_t sa = (size_t)lda;
+    ws *w = NULL;
+    int team = 1, t;
+#ifdef NMZ_FAST_AVX2
+    if (micro() != micro_c) row = tb ? nmz__row_t_avx2 : nmz__row_nt_avx2;
+#endif
+    if (ta) { /* op(A)'s few rows are columns of A: made contiguous first (M·K values) */
+        int r, k;
+        float *d;
+        if (!(w = ws_take((size_t)M * K, 0))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
+        d = w->a;
+        for (r = 0; r < M; r++)
+            for (k = 0; k < K; k++) d[(size_t)r * K + k] = A[(size_t)k * lda + r];
+        ar = d;
+        sa = (size_t)K;
+    }
+#ifdef _OPENMP
+    {
+        const double work = (double)M * N * K;
+        team = omp_get_max_threads();
+        if (work < (double)FAST_SKINNY_PAR * team) team = (int)(work / FAST_SKINNY_PAR);
+        if (team > tasks) team = tasks;
+        if (team < 1) team = 1;
+    }
+#pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
+#endif
+    for (t = 0; t < tasks; t++) {
+        const int j0 = t * SKINNY_NB, n = N - j0 < SKINNY_NB ? N - j0 : SKINNY_NB;
+        const float *b = tb ? B + (size_t)j0 * ldb : B + j0;
+        int r;
+        for (r = 0; r < M; r++) row(K, ar + (size_t)r * sa, b, (size_t)ldb, n, C + (size_t)r * ldc + j0, store);
+        if (e) epi_apply(e, C, ldc, 0, j0, M, n); /* these values are final, and still in cache */
+    }
+    (void)team;
+    if (w) ws_give(w);
+    return NMZ_OK;
+}
+
 static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C,
                           int ldc, const epilogue *epi) {
     const int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
@@ -352,6 +438,8 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
         if (epi) epi_apply(epi, C, ldc, 0, 0, M, N);
         return NMZ_OK;
     }
+    /* fewer rows than the register tile: one row of C at a time, B in place (above) */
+    if (M < MR) return gemm_skinny(ta, tb, acc, M, N, K, A, lda, B, ldb, C, ldc, epi);
     /* small products with B in place: no packing (above); one thread, as they are too small to share */
     if (!tb && N >= NR && (double)M * N * K <= FAST_DIRECT_FLOPS) {
         gemm_direct(ta, acc, M, N, K, A, lda, B, ldb, C, ldc);
