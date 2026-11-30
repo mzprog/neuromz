@@ -91,6 +91,8 @@ struct nmz_tensor_dev {
     float *ptr;            /* device memory (NULL until first needed)    */
     size_t cap;            /* floats at ptr                               */
     int where;             /* NMZ__HOST / NMZ__DEVICE: that copy is newer */
+    int borrowed;          /* ptr is a backend workspace (212): never released, contents dead
+                            * once the layer's backward returns */
 };
 /* the slow path of the accessors below: binds t to a device backend,
  * allocates and moves data as needed; NULL on failure (message set) */
@@ -125,6 +127,20 @@ static inline int nmz__list(nmz_tensor **out, int max, int n, nmz_tensor *const 
 /* give a tensor's device memory back; keep = bring its newest data to the
  * host first (else the contents are dropped: caches) */
 void nmz__tensor_drop_device(nmz_tensor *t, int keep);
+/* t shaped [rank, shape] for a buffer a layer needs only inside its backward (decision 212): on a device
+ * backend with a workspace, untraced, its device memory is the shared slot's; else t is the layer's own
+ * tensor as before. The contents are written before they are read and are dead after the backward. */
+nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int slot);
+enum { /* the workspace slots of the layers' backward-only buffers (212) */
+    NMZ__WS_BLOCK_DA,
+    NMZ__WS_BLOCK_DH,
+    NMZ__WS_BLOCK_DX,
+    NMZ__WS_BLOCK_DO,
+    NMZ__WS_FFN_DZ,
+    NMZ__WS_ATTN_DCV,
+    NMZ__WS_ATTN_DQKV,
+    NMZ__WS_ATTN_DKV
+};
 /* t = 0 in be's memory */
 nmz_status nmz__zero_on(const nmz_backend *be, nmz_tensor *t);
 /* host access from engine code (read / overwrite / update) */
@@ -361,6 +377,12 @@ nmz_status nmz__loss_value_queued(const nmz_backend *be, nmz_loss kind, const nm
  * CE (fused with softmax): g = ∂L/∂z = (p·Σt − t)/rows. */
 nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor *y, const nmz_tensor *t,
                           nmz_tensor *g);
+/* cross-entropy against class ids (decision 212): `ids` holds one class per row of y (be's ce_ids ops,
+ * which a caller checks for first); the numbers of the two above on the one-hot rows */
+int nmz__ce_ids_ok(const nmz_backend *be);
+nmz_status nmz__ce_ids_value_queued(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids,
+                                    const nmz_tensor *z, double *out);
+nmz_status nmz__ce_ids_grad(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids, nmz_tensor *g);
 
 /* ----- losses for forecasting (loss_heads.c, decisions 190-195). They are
  * computed on the host whatever the backend: the outputs are read with
@@ -482,6 +504,9 @@ int nmz__net_fused_ce_possible(const nmz_net *net);
 /* Forward with explicit training flag. */
 nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
                             const nmz_tensor **y);
+/* nmz_net_backward with class ids as the targets (decision 212): one per output row, on the device; the
+ * net ends in a softmax trained with cross-entropy and the backend has the ce_ids ops */
+nmz_status nmz__net_backward_ids(nmz_net *net, const nmz_tensor *ids, double *loss);
 /* Allocate optimizer state etc. after layers exist and params are allocated. */
 nmz_status nmz__net_finish_build(nmz_net *net);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);

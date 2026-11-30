@@ -614,7 +614,7 @@ static nmz_status ffn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
     nmz_status s;
     (void)y;
     if (f->z.size != (size_t)rows * f->F) return nmz__fail(NMZ_ERR_STATE, "ffn: backward without a matching forward");
-    if ((s = shape_like(&f->dz, &f->z)) != NMZ_OK) return s;
+    if ((s = nmz__transient(ctx, &f->dz, f->z.rank, f->z.shape, NMZ__WS_FFN_DZ)) != NMZ_OK) return s; /* 212 */
     px = nmz__r(be, x);
     pdy = nmz__r(be, dy);
     pa = nmz__r(be, &f->a);
@@ -836,28 +836,40 @@ static nmz_status masked(const nmz_backend *be, const nmz_tensor *a, const nmz_t
 
 static nmz_status block_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     block_layer *k = l->self;
-    nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->r1, &k->h, &k->a2, &k->o2, &k->r2, &k->m1, &k->m2};
+    /* without dropout (rate 0, or not training) the residual adds the sub-layers' outputs as they are: no
+     * copies r1, r2 to keep and no masks (decision 212; the same numbers: a copy is exact) */
+    const int drop = ctx->training && k->rate > 0.0f;
+    nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
     relay rl;
     nmz_ctx c;
     size_t i;
     nmz_status s;
-    for (i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
+    for (i = 0; i < (drop ? 9u : 5u); i++) /* the last four only with dropout */
         if ((s = shape_like(bufs[i], x)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_LN1);
     if ((s = k->sub[SUB_LN1]->ops->forward(k->sub[SUB_LN1], x, &k->a1, &c)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_ATTN);
     if ((s = k->sub[SUB_ATTN]->ops->forward(k->sub[SUB_ATTN], &k->a1, &k->o1, &c)) != NMZ_OK) return s;
-    if ((s = residual_dropout(&k->o1, &k->m1, &k->r1, k->rate, ctx)) != NMZ_OK) return s;
-    if ((s = add_t(ctx->backend, x, &k->r1, &k->h)) != NMZ_OK) return s;
+    if (drop && (s = residual_dropout(&k->o1, &k->m1, &k->r1, k->rate, ctx)) != NMZ_OK) return s;
+    if (!drop) { /* an empty m1 marks "no mask" for backward */
+        nmz_tensor_free(&k->m1);
+        nmz_tensor_free(&k->r1);
+    }
+    if ((s = add_t(ctx->backend, x, drop ? &k->r1 : &k->o1, &k->h)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_LN2);
     if ((s = k->sub[SUB_LN2]->ops->forward(k->sub[SUB_LN2], &k->h, &k->a2, &c)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_FFN);
     if ((s = k->sub[SUB_FFN]->ops->forward(k->sub[SUB_FFN], &k->a2, &k->o2, &c)) != NMZ_OK) return s;
-    if ((s = residual_dropout(&k->o2, &k->m2, &k->r2, k->rate, ctx)) != NMZ_OK) return s;
-    if ((s = add_t(ctx->backend, &k->h, &k->r2, y)) != NMZ_OK) return s;
+    if (drop && (s = residual_dropout(&k->o2, &k->m2, &k->r2, k->rate, ctx)) != NMZ_OK) return s;
+    if (!drop) {
+        nmz_tensor_free(&k->m2);
+        nmz_tensor_free(&k->r2);
+    }
+    if ((s = add_t(ctx->backend, &k->h, drop ? &k->r2 : &k->o2, y)) != NMZ_OK) return s;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_scalar sc[1] = {{"dropout", k->rate}};
-        nmz_trace_item it[5] = {{"x", x}, {"attn_out", &k->r1}, {"h", &k->h}, {"ffn_out", &k->r2}, {"y", y}};
+        nmz_trace_item it[5] = {{"x", x}, {"attn_out", drop ? &k->r1 : &k->o1}, {"h", &k->h},
+                                {"ffn_out", drop ? &k->r2 : &k->o2}, {"y", y}};
         nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "block", NULL, 1, sc, 5, it);
     }
     return NMZ_OK;
@@ -867,26 +879,39 @@ static nmz_status block_backward(nmz_layer *l, const nmz_tensor *x, const nmz_te
                                  nmz_tensor *dx, const nmz_ctx *ctx) {
     block_layer *k = l->self;
     const nmz_backend *be = ctx->backend;
-    nmz_tensor *bufs[] = {&k->d_o, &k->d_a, &k->d_h, &k->d_x};
+    /* without masks (no dropout in the forward) the gradients reach the sub-layers as they are: no copy d_o */
+    const int masks = k->m1.size || k->m2.size;
+    /* backward-only: on a device, the shared workspace (bufs[i] in slot NMZ__WS_BLOCK_DA + i; decision 212) */
+    nmz_tensor *bufs[] = {&k->d_a, &k->d_h, &k->d_x, &k->d_o};
+    const nmz_tensor *g;
     relay rl;
     nmz_ctx c;
     size_t i;
     nmz_status s;
     (void)y;
     if (k->h.size != x->size) return nmz__fail(NMZ_ERR_STATE, "block: backward without a matching forward");
-    for (i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
-        if ((s = shape_like(bufs[i], x)) != NMZ_OK) return s;
+    for (i = 0; i < (masks ? 4u : 3u); i++)
+        if ((s = nmz__transient(ctx, bufs[i], x->rank, x->shape, NMZ__WS_BLOCK_DA + (int)i)) != NMZ_OK) return s;
+    if (!masks) nmz_tensor_free(&k->d_o);
     /* y = h + drop(ffn(LN2(h))) */
-    if ((s = masked(be, dy, &k->m2, &k->d_o)) != NMZ_OK) return s;
+    g = dy;
+    if (k->m2.size) {
+        if ((s = masked(be, dy, &k->m2, &k->d_o)) != NMZ_OK) return s;
+        g = &k->d_o;
+    }
     c = sub_ctx(ctx, &rl, SUB_FFN);
-    if ((s = k->sub[SUB_FFN]->ops->backward(k->sub[SUB_FFN], &k->a2, &k->o2, &k->d_o, &k->d_a, &c)) != NMZ_OK) return s;
+    if ((s = k->sub[SUB_FFN]->ops->backward(k->sub[SUB_FFN], &k->a2, &k->o2, g, &k->d_a, &c)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_LN2);
     if ((s = k->sub[SUB_LN2]->ops->backward(k->sub[SUB_LN2], &k->h, &k->a2, &k->d_a, &k->d_h, &c)) != NMZ_OK) return s;
     if ((s = add_t(be, &k->d_h, dy, &k->d_h)) != NMZ_OK) return s; /* + the residual path */
     /* h = x + drop(attention(LN1(x))) */
-    if ((s = masked(be, &k->d_h, &k->m1, &k->d_o)) != NMZ_OK) return s;
+    g = &k->d_h;
+    if (k->m1.size) {
+        if ((s = masked(be, &k->d_h, &k->m1, &k->d_o)) != NMZ_OK) return s;
+        g = &k->d_o;
+    }
     c = sub_ctx(ctx, &rl, SUB_ATTN);
-    if ((s = k->sub[SUB_ATTN]->ops->backward(k->sub[SUB_ATTN], &k->a1, &k->o1, &k->d_o, &k->d_a, &c)) != NMZ_OK) return s;
+    if ((s = k->sub[SUB_ATTN]->ops->backward(k->sub[SUB_ATTN], &k->a1, &k->o1, g, &k->d_a, &c)) != NMZ_OK) return s;
     c = sub_ctx(ctx, &rl, SUB_LN1);
     if ((s = k->sub[SUB_LN1]->ops->backward(k->sub[SUB_LN1], x, &k->a1, &k->d_a, &k->d_x, &c)) != NMZ_OK) return s;
     if (dx && (s = add_t(be, &k->d_h, &k->d_x, dx)) != NMZ_OK) return s;

@@ -27,7 +27,7 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     }
     if (t->dev && n > t->dev->cap && t->dev->ptr) { /* the device buffer is reallocated when next needed */
         if (t->dev->where == NMZ__DEVICE) t->dev->where = NMZ__HOST;
-        t->dev->be->release(t->dev->be, t->dev->ptr);
+        if (!t->dev->borrowed) t->dev->be->release(t->dev->be, t->dev->ptr);
         t->dev->ptr = NULL;
         t->dev->cap = 0;
     }
@@ -80,7 +80,7 @@ void nmz_tensor_zero(nmz_tensor *t) {
 void nmz_tensor_free(nmz_tensor *t) {
     if (!t) return;
     if (t->dev) {
-        if (t->dev->ptr) t->dev->be->release(t->dev->be, t->dev->ptr);
+        if (t->dev->ptr && !t->dev->borrowed) t->dev->be->release(t->dev->be, t->dev->ptr);
         free(t->dev);
     }
     free(t->data);

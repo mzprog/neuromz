@@ -153,3 +153,39 @@ nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor
     if (!py || !pt || !pg) return nmz__op_failed();
     return be->loss_grad(be, kind, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pt, pg);
 }
+
+int nmz__ce_ids_ok(const nmz_backend *be) {
+    return be && !be->host_memory && be->ce_ids_value && be->ce_ids_grad && be->ce_ids_correct;
+}
+
+static nmz_status check_ids(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids) {
+    if (!y || !ids) return nmz__fail(NMZ_ERR_ARG, "NULL tensor");
+    if (!nmz__ce_ids_ok(be)) return nmz__fail(NMZ_ERR_UNSUPPORTED, "this backend has no class-id cross-entropy");
+    if (ids->size != nmz_tensor_rows(y)) return nmz__fail(NMZ_ERR_SHAPE, "one class id per output row expected");
+    return NMZ_OK;
+}
+
+nmz_status nmz__ce_ids_value_queued(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids,
+                                    const nmz_tensor *z, double *out) {
+    const float *py, *pi, *pz = NULL;
+    nmz_status s = check_ids(be, y, ids);
+    if (s != NMZ_OK) return s;
+    py = nmz__r(be, y);
+    pi = nmz__r(be, ids);
+    if (z && !(pz = nmz__r(be, z))) return nmz__op_failed();
+    if (!py || !pi) return nmz__op_failed();
+    return be->ce_ids_value(be, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pz, out);
+}
+
+nmz_status nmz__ce_ids_grad(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids, nmz_tensor *g) {
+    const float *py, *pi;
+    float *pg;
+    nmz_status s = check_ids(be, y, ids);
+    if (s != NMZ_OK) return s;
+    if ((s = nmz_tensor_reshape(g, y->rank, y->shape)) != NMZ_OK) return s;
+    py = nmz__r(be, y);
+    pi = nmz__r(be, ids);
+    pg = nmz__w(be, g);
+    if (!py || !pi || !pg) return nmz__op_failed();
+    return be->ce_ids_grad(be, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pg);
+}

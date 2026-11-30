@@ -1038,10 +1038,11 @@ static nmz_net *text_net(const nmz_dataset *ds, int kind) {
         nmz_net_add(net, nmz_layer_dropout(0.1f));
         nmz_net_add(net, nmz_layer_gru(16, NMZ_INIT_AUTO));
         nmz_net_add_dense(net, V, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
-    } else {
+    } else { /* 1: a transformer; 2: the same without dropout */
+        const float rate = kind == 2 ? 0.0f : 0.1f;
         nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, 16));
-        nmz_net_add(net, nmz_layer_block(4, 0, 0, NMZ_ACT_GELU, 0.1f));
-        nmz_net_add(net, nmz_layer_block(4, 0, 0, NMZ_ACT_RELU, 0.1f));
+        nmz_net_add(net, nmz_layer_block(4, 0, 0, NMZ_ACT_GELU, rate));
+        nmz_net_add(net, nmz_layer_block(4, 0, 0, NMZ_ACT_RELU, rate));
         nmz_net_add(net, nmz_layer_layernorm());
         nmz_net_add(net, nmz_layer_tied_output(V));
         nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
@@ -1893,6 +1894,80 @@ static void test_graphs_bit_identical(void) {
     nmz_backend_select("cpu");
 }
 
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s=%s", name, value);
+    _putenv(buf);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+/* the most device memory the library held at the end of a batch */
+static int most_used(const nmz_batch_info *bi, void *user) {
+    nmz_device_info di;
+    (void)bi;
+    memset(&di, 0, sizeof di);
+    nmz_backend_info(&di);
+    if (di.mem_used > *(size_t *)user) *(size_t *)user = di.mem_used;
+    return 0;
+}
+
+/* decision 212: class ids as the cross-entropy targets give the same bits as the one-hot rows (training
+ * and evaluation, graphs on and off, with and without dropout), with less memory held while training; the
+ * backward buffers in the shared workspace keep the stacked blocks' numbers */
+static void test_class_ids_and_workspace(void) {
+    nmz_dataset *ds = names(600);
+    int kind;
+    if (!ds) {
+        CHECK_MSG(0, "examples/names_en.txt: %s", nmz_last_error());
+        return;
+    }
+    for (kind = 0; kind < 4; kind++) { /* bit 0: dropout off; bit 1: graphs off */
+        float *w[2] = {NULL, NULL};
+        size_t n[2] = {0, 0};
+        nmz_train_result r[2];
+        size_t used[2] = {0, 0};
+        int ids;
+        nmz_cuda_graphs_set(!(kind & 2));
+        for (ids = 0; ids < 2; ids++) {
+            nmz_net *net;
+            nmz_train_opts o = text_opts(1);
+            int i, j;
+            set_env("NMZ_CE_IDS", ids ? "1" : "0");
+            nmz_backend_select("cuda");
+            net = text_net(ds, kind & 1 ? 2 : 1); /* 2: the blocks without dropout (no masks, no copies) */
+            o.on_batch = most_used;
+            o.user = &used[ids];
+            CHECK_OK(nmz_net_train(net, ds, &o, &r[ids]));
+            for (i = 0; i < nmz_net_layer_count(net); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
+                    const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(net, i), j);
+                    w[ids] = realloc(w[ids], (n[ids] + p->size) * sizeof(float));
+                    memcpy(w[ids] + n[ids], p->data, p->size * sizeof(float));
+                    n[ids] += p->size;
+                }
+            nmz_net_free(net);
+        }
+        CHECK_MSG(n[0] == n[1] && n[0] > 0 && !memcmp(w[0], w[1], n[0] * sizeof(float)) && r[0].loss == r[1].loss &&
+                      r[0].val_loss == r[1].val_loss && r[0].accuracy == r[1].accuracy &&
+                      r[0].val_accuracy == r[1].val_accuracy,
+                  "kind %d: class ids and one-hot rows give the same %zu weights bit for bit (val loss %.9g vs %.9g, "
+                  "accuracy %.9g vs %.9g)",
+                  kind, n[0], r[0].val_loss, r[1].val_loss, r[0].accuracy, r[1].accuracy);
+        CHECK_MSG(used[1] < used[0], "kind %d: class ids hold less device memory while training (%zu vs %zu bytes)",
+                  kind, used[1], used[0]);
+        test_note("%s, graphs %s: %zu weights identical; %zu bytes held while training (one-hot %zu)",
+                  kind & 1 ? "no dropout " : "dropout 0.1", kind & 2 ? "off" : "on ", n[0], used[1], used[0]);
+        free(w[0]), free(w[1]);
+    }
+    set_env("NMZ_CE_IDS", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+    nmz_dataset_free(ds);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -1915,6 +1990,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},
                                {"gpu/graphs_bit_identical", test_graphs_bit_identical},
+                               {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

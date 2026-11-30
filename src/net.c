@@ -758,14 +758,21 @@ static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *
     return NMZ_OK;
 }
 
-nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
+/* ids: t holds one class id per output row on the device (the training loop's, decision 212) */
+static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
     int i, start, fused;
     double L = 0.0;
     nmz_status s;
     const nmz_tensor *y;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if (!net->have_forward) return nmz__fail(NMZ_ERR_STATE, "call forward before backward");
-    if ((s = check_target(net, t)) != NMZ_OK) return s;
+    if (ids) {
+        if (!t || !t->dev || !nmz__net_fused_ce(net) || t->size != nmz_tensor_rows(&net->acts[net->n_layers]))
+            return nmz__fail(NMZ_ERR_ARG, "class-id targets need one id per output row on the device and "
+                                          "cross-entropy after a softmax");
+    } else if ((s = check_target(net, t)) != NMZ_OK) {
+        return s;
+    }
     y = &net->acts[net->n_layers];
     fused = nmz__net_fused_ce(net);
     if (NMZ__HOST_LOSS(net->loss)) { /* huber, gaussian_nll, heads: on the host (loss_heads.c) */
@@ -784,11 +791,16 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
                 return s;
         /* 2. loss and its gradient (while a graph is recorded, decision 211, the value is queued: it arrives
          * at the sync after the graph ran) */
-        if (net->recording)
+        if (ids) {
+            s = nmz__ce_ids_value_queued(net->be, y, t, &net->acts[net->n_layers - 1],
+                                         net->recording ? &net->loss_pending : &L);
+            if (s == NMZ_OK && !net->recording) s = net->be->sync(net->be);
+        } else if (net->recording) {
             s = nmz__loss_value_queued(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL,
                                        &net->loss_pending);
-        else
+        } else {
             s = nmz__loss_value(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL, &L);
+        }
         if (s != NMZ_OK) return s;
         t = net->trace ? user_t : t; /* trace items: the caller's own tensor */
     }
@@ -801,7 +813,8 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
     if (fused) {
         /* ∂L/∂z for the softmax input; the softmax layer itself is skipped */
         start = net->n_layers - 2;
-        if ((s = nmz__loss_grad(net->be, net->loss, y, target_on(net, t, &s), &net->dacts[net->n_layers - 1])) !=
+        if ((s = ids ? nmz__ce_ids_grad(net->be, y, t, &net->dacts[net->n_layers - 1])
+                     : nmz__loss_grad(net->be, net->loss, y, target_on(net, t, &s), &net->dacts[net->n_layers - 1])) !=
             NMZ_OK)
             return s;
         if (net->trace) {
@@ -844,6 +857,12 @@ nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) {
     if (loss) *loss = L;
     if (!isfinite(L)) return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", L);
     return NMZ_OK;
+}
+
+nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) { return net_backward(net, t, loss, 0); }
+
+nmz_status nmz__net_backward_ids(nmz_net *net, const nmz_tensor *ids, double *loss) {
+    return net_backward(net, ids, loss, 1);
 }
 
 /* --------------------------------------------------------------- optimizers

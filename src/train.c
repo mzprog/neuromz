@@ -91,13 +91,19 @@ nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds) {
     return NMZ_OK;
 }
 
-static nmz_status batch_shapes(const nmz_net *net, const nmz_dataset *ds, int b, nmz_tensor *xb, nmz_tensor *tb) {
+/* ids: tb holds the class ids [b, T] instead of one-hot rows (decision 212) */
+static nmz_status batch_shapes(const nmz_net *net, const nmz_dataset *ds, int b, int ids, nmz_tensor *xb,
+                               nmz_tensor *tb) {
     int shape[NMZ_MAX_RANK], i, T = steps_of(ds);
     nmz_status s;
     const nmz_layer *last = net->layers[net->n_layers - 1];
     shape[0] = b;
     for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i] == NMZ_ANY_LENGTH ? T : net->in_shape[i];
     if ((s = nmz_tensor_reshape(xb, net->in_rank + 1, shape)) != NMZ_OK) return s;
+    if (ids) {
+        shape[1] = T;
+        return nmz_tensor_reshape(tb, 2, shape);
+    }
     for (i = 0; i < last->out_rank; i++) shape[i + 1] = last->out_shape[i] == NMZ_ANY_LENGTH ? T : last->out_shape[i];
     if (NMZ__HOST_LOSS(net->loss)) shape[last->out_rank] = nmz__net_target_cols(net); /* targets per row */
     return nmz_tensor_reshape(tb, last->out_rank + 1, shape);
@@ -189,13 +195,13 @@ static nmz_status resident_order(resident *r, const int *perm, int n) {
 /* samples idx[start …] (in order) or start … (perm = 0) into xb, tb; idx (not NULL): the b indices to
  * read, wherever they are (a recorded step reads them from one place, decision 211) */
 static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const float *idx, int ordered, int start,
-                                      int b, nmz_tensor *xb, nmz_tensor *tb) {
+                                      int b, int ids, nmz_tensor *xb, nmz_tensor *tb) {
     const nmz_backend *be = r->be;
     float *px = nmz__w(be, xb), *pt = nmz__w(be, tb), *py;
     size_t yw = y_width(ds);
     nmz_status s;
     if (!px || !pt) return nmz__op_failed();
-    if (ds->y_index) {
+    if (ds->y_index && !ids) { /* the ids, then their one-hot rows into tb */
         int shape[2];
         shape[0] = b;
         shape[1] = (int)yw;
@@ -215,12 +221,21 @@ static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const 
             (s = be->copy(be, 1, (size_t)b * yw, r->y + (size_t)start * yw, (size_t)b * yw, py, (size_t)b * yw)) != NMZ_OK)
             return s;
     }
-    return ds->y_index ? be->onehot(be, (size_t)b * yw, ds->n_outputs, py, pt) : NMZ_OK;
+    return ds->y_index && !ids ? be->onehot(be, (size_t)b * yw, ds->n_outputs, py, pt) : NMZ_OK;
 }
 
-static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordered, int start, int b, nmz_tensor *xb,
-                                  nmz_tensor *tb) {
-    return resident_gather_idx(ds, r, NULL, ordered, start, b, xb, tb);
+static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordered, int start, int b, int ids,
+                                  nmz_tensor *xb, nmz_tensor *tb) {
+    return resident_gather_idx(ds, r, NULL, ordered, start, b, ids, xb, tb);
+}
+
+/* class ids as the cross-entropy targets of a data set on the device (decision 212): no [rows, classes]
+ * one-hot batch. NMZ_CE_IDS=0 keeps the one-hot rows (the same numbers, for comparisons) */
+static int ids_targets(const nmz_net *net, const nmz_dataset *ds, const resident *r) {
+    const char *e;
+    if (!ds->y_index || !r || !r->x || !nmz__ce_ids_ok(r->be) || !nmz__net_fused_ce(net) || net->trace) return 0;
+    e = getenv("NMZ_CE_IDS");
+    return !(e && e[0] == '0');
 }
 
 static int argmax(const float *v, int n) {
@@ -257,7 +272,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     double h_sum[NMZ_MAX_LOSS_HEADS]; /* huber, gaussian_nll, heads: each head's loss × samples, rows right */
     long h_right[NMZ_MAX_LOSS_HEADS];
     int host = NMZ__HOST_LOSS(net->loss);
-    int start, mode = accuracy_mode(net, ds), T = steps_of(ds), c = 0;
+    int start, mode = accuracy_mode(net, ds), T = steps_of(ds), c = 0, ids;
     int chunk = carry ? 1 : ds->time_steps > 0 ? 64 : 256;
     /* on a device no larger than the training batch, whose activations fit (the
      * CPU keeps the reference chunks: they decide the order the losses are summed in) */
@@ -273,16 +288,17 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     net->trace = NULL; /* evaluation is not part of the traced math */
     net->carry = carry != 0;
     nmz_net_reset_state(net);
+    ids = ids_targets(net, ds, rd);
     for (start = first; start < first + count; start += chunk) {
         int b = first + count - start < chunk ? first + count - start : chunk, r, k;
         const nmz_tensor *y;
         double L, right = 0.0;
-        if ((s = batch_shapes(net, ds, b, &xb, &tb)) != NMZ_OK) break;
+        if ((s = batch_shapes(net, ds, b, ids, &xb, &tb)) != NMZ_OK) break;
         if (host) { /* the losses computed on the host (loss_heads.c), on any backend */
             double per[NMZ_MAX_LOSS_HEADS];
             const float *py, *pt;
             int h;
-            if ((s = rd && rd->x ? resident_gather(ds, rd, 0, start, b, &xb, &tb) : gather(ds, NULL, start, b, &xb, &tb)) !=
+            if ((s = rd && rd->x ? resident_gather(ds, rd, 0, start, b, 0, &xb, &tb) : gather(ds, NULL, start, b, &xb, &tb)) !=
                 NMZ_OK)
                 break;
             if ((s = nmz__net_forward(net, &xb, 0, &y)) != NMZ_OK) break;
@@ -299,7 +315,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
             const nmz_tensor *z = nmz__net_fused_ce(net) ? &net->acts[net->n_layers - 1] : NULL;
             const float *py, *pt;
             (void)right;
-            if ((s = resident_gather(ds, rd, 0, start, b, &xb, &tb)) != NMZ_OK) break;
+            if ((s = resident_gather(ds, rd, 0, start, b, ids, &xb, &tb)) != NMZ_OK) break;
             if ((s = nmz__net_forward(net, &xb, 0, &y)) != NMZ_OK) break;
             py = nmz__r(be, y);
             pt = nmz__r(be, &tb);
@@ -307,9 +323,13 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
                 s = nmz__op_failed();
                 break;
             }
-            if (mode && (s = be->count_correct(be, mode, (size_t)b * T, ds->n_outputs, py, pt, &q[2 * c + 1])) != NMZ_OK)
+            if (mode && (s = ids ? be->ce_ids_correct(be, (size_t)b * T, ds->n_outputs, py, pt, &q[2 * c + 1])
+                                 : be->count_correct(be, mode, (size_t)b * T, ds->n_outputs, py, pt, &q[2 * c + 1])) !=
+                            NMZ_OK)
                 break;
-            if ((s = nmz__loss_value_queued(be, net->loss, y, &tb, z, &q[2 * c])) != NMZ_OK) break;
+            if ((s = ids ? nmz__ce_ids_value_queued(be, y, &tb, z, &q[2 * c])
+                         : nmz__loss_value_queued(be, net->loss, y, &tb, z, &q[2 * c])) != NMZ_OK)
+                break;
             c++;
             continue;
         }
@@ -513,7 +533,7 @@ static void step_numbers(const nmz_net *net, const nmz_train_opts *o, float lr, 
 /* one full batch (start, b) as the graphs, recording them first when there are none; *bl its loss.
  * NMZ_ERR_UNSUPPORTED: the recording failed before anything ran; the caller runs the batch op by op */
 static nmz_status graph_step(nmz_net *net, const nmz_train_opts *o, float lr, const nmz_dataset *ds, resident *rd,
-                             int start, int b, step_graphs *g, nmz_tensor *xb, nmz_tensor *tb, double *bl) {
+                             int start, int b, int ids, step_graphs *g, nmz_tensor *xb, nmz_tensor *tb, double *bl) {
     const nmz_backend *be = net->be;
     long step0 = net->step;
     nmz_rng rng0 = net->rng;
@@ -526,9 +546,9 @@ static nmz_status graph_step(nmz_net *net, const nmz_train_opts *o, float lr, co
         nmz_status r;
         if (be->graph_begin(be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED;
         net->recording = 1;
-        r = resident_gather_idx(ds, rd, gi, 1, start, b, xb, tb);
+        r = resident_gather_idx(ds, rd, gi, 1, start, b, ids, xb, tb);
         if (r == NMZ_OK) r = nmz__net_forward(net, xb, 1, NULL);
-        if (r == NMZ_OK) r = nmz_net_backward(net, tb, NULL);
+        if (r == NMZ_OK) r = ids ? nmz__net_backward_ids(net, tb, NULL) : nmz_net_backward(net, tb, NULL);
         net->recording = 0;
         if (be->graph_end(be, &g->fb) != NMZ_OK || r != NMZ_OK) {
             graphs_drop(be, g);
@@ -706,7 +726,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if (shuffle_parts) nmz_rng_seed(&prng, po->seed, 0x9a27u); /* its own stream: the net's is untouched */
 
     for (epoch = 1; epoch <= o.max_epochs; epoch++) {
-        int batch = 0, clipped = 0, kk, use_graphs = 0;
+        int batch = 0, clipped = 0, kk, use_graphs = 0, ids = 0;
         long seen = 0, total_steps = (long)n_batches * o.max_epochs;
         float lr = nmz_schedule_lr(&o, epoch);
         nmz_epoch_info info;
@@ -742,15 +762,16 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             net->train_batch = bs;
             graphs_drop(net->be, &sg); /* a part's graphs are recorded in each epoch (decision 211) */
             use_graphs = !sg.failed && graphable(net, &o, p);
+            ids = ids_targets(net, ds, &p->rd);
             for (start = 0; start < used; start += bs) {
                 int b = used - start < bs ? used - start : bs, ran = 0;
                 double gnorm = NAN, scale = 1.0;
                 if (o.schedule == NMZ_SCHED_WARMUP_COSINE) /* per batch */
                     lr = nmz_schedule_lr_step(&o, (long)(epoch - 1) * n_batches + seen + 1, total_steps, n_batches);
                 seen++;
-                if ((s = batch_shapes(net, ds, b, &xb, &tb)) != NMZ_OK) goto done;
+                if ((s = batch_shapes(net, ds, b, ids, &xb, &tb)) != NMZ_OK) goto done;
                 if (use_graphs && !sg.failed && b == bs && sg.warm >= 1) { /* the graphs (decision 211) */
-                    s = graph_step(net, &o, lr, ds, &p->rd, start, b, &sg, &xb, &tb, &bl);
+                    s = graph_step(net, &o, lr, ds, &p->rd, start, b, ids, &sg, &xb, &tb, &bl);
                     if (s == NMZ_ERR_UNSUPPORTED) {
                         sg.failed = 1; /* this batch, and the rest of the run, op by op */
                     } else if (s != NMZ_OK) {
@@ -765,12 +786,12 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                 if (use_graphs && b == bs) sg.warm++;
                 if (!ran) {
                 if (p->rd.x)
-                    s = resident_gather(ds, &p->rd, 1, start, b, &xb, &tb);
+                    s = resident_gather(ds, &p->rd, 1, start, b, ids, &xb, &tb);
                 else
                     s = gather(ds, perm, start, b, &xb, &tb);
                 if (s != NMZ_OK) goto done;
                 if ((s = nmz__net_forward(net, &xb, 1, NULL)) != NMZ_OK) goto done;
-                if ((s = nmz_net_backward(net, &tb, &bl)) != NMZ_OK) {
+                if ((s = ids ? nmz__net_backward_ids(net, &tb, &bl) : nmz_net_backward(net, &tb, &bl)) != NMZ_OK) {
                     if (s == NMZ_ERR_NUMERIC)
                         nmz__fail(s, "loss became NaN/Inf in epoch %d — the learning rate (%g) is probably too high",
                                   epoch, (double)o.learning_rate);

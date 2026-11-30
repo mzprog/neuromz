@@ -421,7 +421,7 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
         size_t n = t->size ? t->size : 1;
         float *p;
         if (d->ptr) {
-            be->release(be, d->ptr);
+            if (!d->borrowed) be->release(be, d->ptr);
             d->ptr = NULL;
             d->cap = 0;
         }
@@ -476,8 +476,37 @@ nmz_status nmz__zero_on(const nmz_backend *be, nmz_tensor *t) {
 void nmz__tensor_drop_device(nmz_tensor *t, int keep) {
     struct nmz_tensor_dev *d;
     if (!t || !(d = t->dev)) return;
+    if (d->borrowed) { /* a workspace: dead contents, and not its memory */
+        free(d);
+        t->dev = NULL;
+        return;
+    }
     if (keep) download_now(t);
     if (d->ptr) d->be->release(d->be, d->ptr);
     free(d);
     t->dev = NULL;
+}
+
+nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int slot) {
+    const nmz_backend *be = ctx->backend;
+    struct nmz_tensor_dev *d = t->dev;
+    float *p;
+    nmz_status s;
+    if (be->host_memory || !be->workspace || NMZ_TRACING(ctx) || slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) {
+        if (d && d->borrowed) nmz__tensor_drop_device(t, 0); /* back to memory of its own */
+        return nmz_tensor_reshape(t, rank, shape);
+    }
+    if (d && !d->borrowed) nmz__tensor_drop_device(t, 0); /* its own device memory goes */
+    if ((s = nmz_tensor_reshape(t, rank, shape)) != NMZ_OK) return s;
+    if (!(p = be->workspace(be, slot, t->size ? t->size : 1))) return nmz__op_failed();
+    if (!(d = t->dev)) {
+        if (!(d = calloc(1, sizeof *d))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        d->borrowed = 1;
+        t->dev = d;
+    }
+    d->be = be;
+    d->ptr = p;
+    d->cap = t->size ? t->size : 1;
+    d->where = NMZ__DEVICE; /* the host copy is stale; the layer writes the device one first */
+    return NMZ_OK;
 }

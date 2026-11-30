@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 4 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs) */
+#define NMZ_BACKEND_ABI 4 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -330,7 +330,26 @@ struct nmz_backend {
     nmz_status (*graph_end)(const nmz_backend *be, void **graph);
     nmz_status (*graph_run)(const nmz_backend *be, void *graph, const float *scalars, int n_scalars);
     void (*graph_free)(const nmz_backend *be, void *graph);
+    /* A grow-only buffer of at least `floats` floats in the calling thread's state, by slot
+     * (0 <= slot < NMZ_WORKSPACE_SLOTS; decision 212): every layer of one kind puts a buffer it needs only
+     * during its backward there, so a stack of blocks holds one set instead of one per block. Valid until
+     * the next call for that slot asks for more. NULL (the op or the result): each layer keeps its own.
+     * A device backend that has this op also takes two conventions of attention_forward/backward
+     * (decision 212): kv == qkv + E means the keys and values are qkv's columns E…3E (rows of 3E; dkv
+     * likewise in dqkv), and dP == NULL means a buffer of its own for the score gradients. */
+    float *(*workspace)(const nmz_backend *be, int slot, size_t floats);
+    /* Cross-entropy against class ids (decision 212): ids[r], an integer held in a float, is row r's class;
+     * one outside [0, cols) marks a row without one (its one-hot row would be all zeros). The same numbers
+     * as loss_value, loss_grad and count_correct (mode 1) on the one-hot rows, without a [rows, cols]
+     * target in memory. NULL (any of the three): the one-hot rows. */
+    nmz_status (*ce_ids_value)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                               const float *z, double *out);
+    nmz_status (*ce_ids_grad)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                              float *g);
+    nmz_status (*ce_ids_correct)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                                 double *out);
 };
+#define NMZ_WORKSPACE_SLOTS 8
 
 /* Add a backend to the registry (selectable by name with
  * nmz_backend_select). `be` must stay valid for the life of the program.

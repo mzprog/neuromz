@@ -192,6 +192,7 @@ static std::mutex g_mu; /* the allocation table, used/peak/limit */
  * CUDA objects did not give the memory back (a server's thread per request
  * left ~8 MiB on the device each, until Windows paged the card to the host
  * and every kernel crawled). */
+#define N_WORK (5 + NMZ_WORKSPACE_SLOTS)
 struct cu_thread {
     int started = 0;                  /* the CUDA objects below exist             */
     int busy = 0;                     /* a thread holds it (g_tmu)                */
@@ -204,8 +205,8 @@ struct cu_thread {
     int n_pending = 0;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
-    float *work[4] = {};              /* the fused sequences' buffers (grow only)    */
-    size_t work_cap[4] = {};
+    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots (212) */
+    size_t work_cap[N_WORK] = {};
     /* cuDNN (decision 210): this thread's handle, its workspace (counted), one entry per convolution shape */
     struct nmz_cudnn_context *dnn = NULL;
     void *dnn_ws = NULL;
@@ -378,7 +379,7 @@ static void teardown(cu_thread *t) {
     int i;
     if (!t->started) return;
     if (t->stream) cudaStreamSynchronize(t->stream);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < N_WORK; i++) {
         if (t->work[i]) cu_release(&g_be, t->work[i]);
         t->work[i] = NULL;
         t->work_cap[i] = 0;
@@ -566,6 +567,13 @@ static float *work(int i, size_t floats) {
         TS->work_cap[i] = floats;
     }
     return TS->work[i];
+}
+
+/* the layers' shared backward buffers (decision 212): slot k is work[5 + k] */
+static float *cu_workspace(const nmz_backend *be, int slot, size_t floats) {
+    (void)be;
+    if (slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) return NULL;
+    return work(5 + slot, floats ? floats : 1);
 }
 
 static nmz_status cu_upload(const nmz_backend *be, void *dev, const void *host, size_t bytes) {
@@ -845,7 +853,8 @@ __global__ void k_softmax(size_t rows, int cols, const float *z, float *p) {
         mx = warp_max(mx);
         for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx);
         sum = warp_sumd(sum);
-        for (int k = lane; k < cols; k += 32) pr[k] = (float)(expf(zr[k] - mx) / sum);
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row, not a float64 division per value (212) */
+        for (int k = lane; k < cols; k += 32) pr[k] = expf(zr[k] - mx) * inv;
     }
 }
 __global__ void k_softmax_bwd(size_t rows, int cols, const float *p, const float *dy, float *dz) {
@@ -872,7 +881,7 @@ __global__ void k_ce_rows(size_t rows, int cols, const float *y, const float *t,
             double sum = 0, lse;
             for (int k = lane; k < cols; k += 32) mx = fmaxf(mx, zr[k]);
             mx = warp_max(mx);
-            for (int k = lane; k < cols; k += 32) sum += exp((double)zr[k] - mx);
+            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx); /* float exp, float64 sum (212) */
             sum = warp_sumd(sum);
             lse = mx + log(sum);
             for (int k = lane; k < cols; k += 32)
@@ -897,7 +906,8 @@ __global__ void k_ce_grad(size_t rows, int cols, double inv, const float *p, con
         double tsum = 0;
         for (int k = lane; k < cols; k += 32) tsum += tr[k];
         tsum = warp_sumd(tsum);
-        for (int k = lane; k < cols; k += 32) gr[k] = (float)(((double)pr[k] * tsum - tr[k]) * inv);
+        const float ts = (float)tsum, fi = (float)inv; /* per value in float (212) */
+        for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - tr[k]) * fi;
     }
 }
 /* mode 1: argmax(y) = argmax(t); 2: every output on the same side of 0.5 */
@@ -921,6 +931,58 @@ __global__ void k_correct(int mode, size_t rows, int cols, const float *y, const
             ok = !__any_sync(0xffffffffu, bad);
         }
         if (lane == 0) out[r] = ok;
+    }
+}
+
+/* the three above against class ids (decision 212): row r's one-hot row is t[k] = (k == id), so these do the
+ * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit */
+__device__ __forceinline__ int row_class(const float *ids, size_t r, int cols) {
+    int id = (int)ids[r];
+    return id >= 0 && id < cols ? id : -1;
+}
+__global__ void k_ce_rows_ids(size_t rows, int cols, const float *y, const float *ids, const float *z, double *out) {
+    for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
+        const int id = row_class(ids, r, cols);
+        int lane = threadIdx.x & 31;
+        double total = 0;
+        if (z) {
+            const float *zr = z + r * cols;
+            float mx = -INFINITY;
+            double sum = 0, lse;
+            for (int k = lane; k < cols; k += 32) mx = fmaxf(mx, zr[k]);
+            mx = warp_max(mx);
+            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx);
+            sum = warp_sumd(sum);
+            lse = mx + log(sum);
+            if (id >= 0 && (id & 31) == lane) total -= 1.0f * ((double)zr[id] - lse);
+        } else if (id >= 0 && (id & 31) == lane) {
+            total -= 1.0f * log(fmax((double)y[r * cols + id], 1e-300));
+        }
+        total = warp_sumd(total);
+        if (lane == 0) out[r] = total;
+    }
+}
+__global__ void k_ce_grad_ids(size_t rows, int cols, double inv, const float *p, const float *ids, float *g) {
+    for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
+        const float *pr = p + r * cols;
+        float *gr = g + r * cols;
+        const int id = row_class(ids, r, cols);
+        int lane = threadIdx.x & 31;
+        const float ts = id >= 0 ? 1.0f : 0.0f, fi = (float)inv;
+        for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - (k == id ? 1.0f : 0.0f)) * fi;
+    }
+}
+__global__ void k_correct_ids(size_t rows, int cols, const float *y, const float *ids, double *out) {
+    for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
+        const float *yr = y + r * cols;
+        const int id = row_class(ids, r, cols);
+        int lane = threadIdx.x & 31;
+        float vy = -INFINITY;
+        int iy = cols;
+        for (int k = lane; k < cols; k += 32)
+            if (yr[k] > vy) vy = yr[k], iy = k;
+        warp_argmax(vy, iy);
+        if (lane == 0) out[r] = iy == (id >= 0 ? id : 0); /* an all-zero row's argmax is its first column */
     }
 }
 
@@ -1064,15 +1126,23 @@ __global__ void k_ln_fwd(size_t rows, int D, float eps, const float *x, const fl
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *xr = x + r * D;
         int lane = threadIdx.x & 31;
+        /* the row's sums in float64, each value's arithmetic in float (decision 212: float64 per value
+         * was most of a Transformer's LayerNorm time on a GPU with slow float64) */
         double mu = 0, var = 0, rs;
+        float mf, rf;
         for (int k = lane; k < D; k += 32) mu += xr[k];
         mu = warp_sumd(mu) / D;
-        for (int k = lane; k < D; k += 32) var += ((double)xr[k] - mu) * ((double)xr[k] - mu);
+        mf = (float)mu;
+        for (int k = lane; k < D; k += 32) {
+            float dl = xr[k] - mf;
+            var += dl * dl;
+        }
         var = warp_sumd(var) / D;
         rs = 1.0 / sqrt(var + eps);
-        if (lane == 0) mean[r] = (float)mu, rstd[r] = (float)rs;
+        rf = (float)rs;
+        if (lane == 0) mean[r] = mf, rstd[r] = rf;
         for (int k = lane; k < D; k += 32) {
-            float h = (float)(((double)xr[k] - mu) * rs);
+            float h = (xr[k] - mf) * rf;
             xh[r * D + k] = h;
             y[r * D + k] = g[k] * h + b[k];
         }
@@ -1083,17 +1153,18 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *g = dy + r * D, *h = xh + r * D;
         int lane = threadIdx.x & 31;
-        double m1 = 0, m2 = 0, rs = rstd[r];
+        double m1 = 0, m2 = 0; /* sums in float64, values in float (212) */
+        float rs = rstd[r], f1, f2;
         for (int k = lane; k < D; k += 32) {
-            double d = (double)g[k] * gain[k];
+            float d = g[k] * gain[k];
             m1 += d;
             m2 += d * h[k];
-            if (dxhat) dxhat[r * D + k] = (float)d;
+            if (dxhat) dxhat[r * D + k] = d;
         }
-        m1 = warp_sumd(m1) / D;
-        m2 = warp_sumd(m2) / D;
+        f1 = (float)(warp_sumd(m1) / D);
+        f2 = (float)(warp_sumd(m2) / D);
         if (dx)
-            for (int k = lane; k < D; k += 32) dx[r * D + k] = (float)(rs * ((double)g[k] * gain[k] - m1 - h[k] * m2));
+            for (int k = lane; k < D; k += 32) dx[r * D + k] = rs * (g[k] * gain[k] - f1 - h[k] * f2);
     }
 }
 
@@ -1101,7 +1172,7 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
 
 /* one warp per query row (b, h, t): scores, softmax over keys 0 … Tp+t, context */
 __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                           const float *kv, float *P, float *S, float *ctx) {
+                           const float *kv, float *P, float *S, float *ctx, int kvs) {
     for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
         int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
         int lane = threadIdx.x & 31;
@@ -1109,7 +1180,7 @@ __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, fl
         float *p = P + (((size_t)b * H + h) * T + t) * Tk;
         float mx = -INFINITY, sum = 0.0f;
         for (int j = lane; j <= last; j += 32) {
-            const float *k = kv + ((size_t)b * Tk + j) * 2 * E + (size_t)h * d;
+            const float *k = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
             float s = 0.0f;
             for (int c = 0; c < d; c++) s += q[c] * k[c];
             s *= scale;
@@ -1128,16 +1199,16 @@ __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, fl
         for (int j = last + 1 + lane; j < Tk; j += 32) p[j] = 0.0f; /* masked: the future */
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
-            const float *v = kv + (size_t)b * Tk * 2 * E + E + (size_t)h * d + c;
+            const float *v = kv + (size_t)b * Tk * kvs + E + (size_t)h * d + c;
             float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * 2 * E];
+            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * kvs];
             ctx[((size_t)b * T + t) * E + (size_t)h * d + c] = acc;
         }
     }
 }
 /* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into the q columns) */
 __global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                             const float *kv, const float *P, const float *dctx, float *dP, float *dqkv) {
+                             const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, int kvs) {
     for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
         int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
         int lane = threadIdx.x & 31;
@@ -1146,7 +1217,7 @@ __global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, 
         float *dp = dP + (((size_t)b * H + h) * T + t) * Tk;
         float dot = 0.0f;
         for (int j = lane; j <= last; j += 32) {
-            const float *v = kv + ((size_t)b * Tk + j) * 2 * E + E + (size_t)h * d;
+            const float *v = kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
             float g = 0.0f;
             for (int c = 0; c < d; c++) g += dc[c] * v[c];
             dp[j] = g;
@@ -1157,16 +1228,16 @@ __global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, 
         for (int j = last + 1 + lane; j < Tk; j += 32) dp[j] = 0.0f;
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
-            const float *k = kv + (size_t)b * Tk * 2 * E + (size_t)h * d + c;
+            const float *k = kv + (size_t)b * Tk * kvs + (size_t)h * d + c;
             float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * 2 * E];
+            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * kvs];
             dqkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c] += acc * scale;
         }
     }
 }
 /* per key row (b, h, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it */
 __global__ void k_attn_bwd_kv(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                              const float *P, const float *dctx, const float *dP, float *dkv) {
+                              const float *P, const float *dctx, const float *dP, float *dkv, int dkvs) {
     for (size_t w = WARP_ID(); w < (size_t)B * H * Tk; w += WARP_STRIDE()) {
         int j = (int)(w % Tk), h = (int)((w / Tk) % H), b = (int)(w / ((size_t)Tk * H));
         int lane = threadIdx.x & 31, t0 = j - Tp > 0 ? j - Tp : 0;
@@ -1177,8 +1248,8 @@ __global__ void k_attn_bwd_kv(int B, int H, int T, int Tk, int Tp, int d, int E,
                 dv += P[pi] * dctx[((size_t)b * T + t) * E + (size_t)h * d + c];
                 dk += dP[pi] * qkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c];
             }
-            dkv[((size_t)b * Tk + j) * 2 * E + (size_t)h * d + c] += dk * scale;
-            dkv[((size_t)b * Tk + j) * 2 * E + E + (size_t)h * d + c] += dv;
+            dkv[((size_t)b * Tk + j) * dkvs + (size_t)h * d + c] += dk * scale;
+            dkv[((size_t)b * Tk + j) * dkvs + E + (size_t)h * d + c] += dv;
         }
     }
 }
@@ -1195,9 +1266,10 @@ __global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, float *S, flo
         mx = warp_max(mx);
         for (int j = lane; j <= last; j += 32) sum += expf(sr[j] - mx);
         sum = warp_sumd(sum);
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row (212) */
         for (int j = lane; j < Tk; j += 32) {
             if (j <= last) {
-                pr[j] = (float)(expf(sr[j] - mx) / sum);
+                pr[j] = expf(sr[j] - mx) * inv;
             } else {
                 pr[j] = 0.0f; /* masked: the future */
                 if (S != P) sr[j] = 0.0f;
@@ -1211,10 +1283,10 @@ __global__ void k_attn_softmax_bwd(size_t rows, int T, int Tk, int Tp, const flo
         int lane = threadIdx.x & 31, last = Tp + (int)(r % T);
         const float *pr = P + r * Tk;
         float *dr = dP + r * Tk;
-        double dot = 0;
-        for (int j = lane; j <= last; j += 32) dot += (double)pr[j] * dr[j];
-        dot = warp_sumd(dot);
-        for (int j = lane; j < Tk; j += 32) dr[j] = j <= last ? (float)(pr[j] * ((double)dr[j] - dot)) : 0.0f;
+        double dot = 0; /* the sum in float64, each value in float (212) */
+        for (int j = lane; j <= last; j += 32) dot += pr[j] * dr[j];
+        const float df = (float)warp_sumd(dot);
+        for (int j = lane; j < Tk; j += 32) dr[j] = j <= last ? pr[j] * (dr[j] - df) : 0.0f;
     }
 }
 
@@ -1805,6 +1877,51 @@ static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows
     return check("loss gradient");
 }
 
+/* cross-entropy against class ids (decision 212): cu_loss_value / cu_loss_grad / cu_count_correct's numbers */
+static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                                  const float *z, double *out) {
+    unsigned nb = blocks_for(rows);
+    double *part, *row_loss, *slot;
+    (void)be;
+    NEED(y && ids && out);
+    if (!rows) return nmz_backend_error(NMZ_ERR_ARG, "loss of an empty batch");
+    if (!(part = (double *)scratch((size_t)nb * sizeof(double) + rows * sizeof(double)))) return nmz__op_failed();
+    row_loss = part + nb;
+    k_ce_rows_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, y, ids, z, row_loss);
+    k_sum_rows<<<nb, TPB, 0, TS->stream>>>(rows, row_loss, part);
+    if (!(slot = scalar_slot(out))) return nmz__op_failed();
+    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0 / (double)rows, slot, 0);
+    return scalar_send();
+}
+
+static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                                 float *gr) {
+    (void)be;
+    if (!rows) return NMZ_OK;
+    NEED(y && ids && gr);
+    k_ce_grad_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, 1.0 / (double)rows, y, ids, gr);
+    return check("loss gradient");
+}
+
+static nmz_status cu_ce_ids_correct(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+                                    double *out) {
+    unsigned nb = blocks_for(rows);
+    double *part, *ok, *slot;
+    (void)be;
+    NEED(y && ids && out);
+    if (!rows) {
+        *out = 0;
+        return NMZ_OK;
+    }
+    if (!(part = (double *)scratch((size_t)nb * sizeof(double) + rows * sizeof(double)))) return nmz__op_failed();
+    ok = part + nb;
+    k_correct_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, y, ids, ok);
+    k_sum_rows<<<nb, TPB, 0, TS->stream>>>(rows, ok, part);
+    if (!(slot = scalar_slot(out))) return nmz__op_failed();
+    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0, slot, 0);
+    return scalar_send();
+}
+
 static nmz_status cu_im2col(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col) {
     size_t n = (size_t)s->C * s->kh * s->kw * s->B * s->OH * s->OW;
     (void)be;
@@ -2000,10 +2117,14 @@ static nmz_status gemm_bh(int B, int H, int ta, int tb, int M, int N, int K, flo
     return NMZ_OK;
 }
 
+/* Keys and values are rows of 2E (kv, a copy), or read in place in the projection (kv == qkv + E: rows of 3E,
+ * no copy; dkv == dqkv + E likewise), as the CPU's fast kernels read them (decisions 208, 212). dP NULL: the
+ * thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for every layer) */
 static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
                                   const float *qkv, const float *kv, float *P, float *S, float *ctx) {
     const float scale = (float)(1.0 / sqrt((double)d));
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * 2 * E, (size_t)d},
+    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E;
+    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
                     sp = {(size_t)H * T * Tk, (size_t)T * Tk}, sc = {(size_t)T * E, (size_t)d};
     nmz_status s;
     (void)be;
@@ -2011,44 +2132,47 @@ static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, in
     NEED(qkv && kv && P && ctx);
     if (T < ATTN_GEMM_MIN_T) {
         k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P, S,
-                                                                           ctx);
+                                                                           ctx, kvs);
         return check("attention");
     }
     /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, scale, qkv, 3 * E, sq, kv, 2 * E, skv, 0.0f, S ? S : P, Tk, sp)) != NMZ_OK)
+    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, scale, qkv, 3 * E, sq, kv, kvs, skv, 0.0f, S ? S : P, Tk, sp)) != NMZ_OK)
         return s;
     k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, S ? S : P, P);
     if ((s = check("attention softmax")) != NMZ_OK) return s;
     /* context = weights · values, the heads side by side */
-    return gemm_bh(B, H, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + E, 2 * E, skv, 0.0f, ctx, E, sc);
+    return gemm_bh(B, H, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + E, kvs, skv, 0.0f, ctx, E, sc);
 }
 
 static nmz_status cu_attn_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
                                    const float *qkv, const float *kv, const float *P, const float *dctx, float *dP,
                                    float *dqkv, float *dkv) {
     const float scale = (float)(1.0 / sqrt((double)d));
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * 2 * E, (size_t)d},
-                    sp = {(size_t)H * T * Tk, (size_t)T * Tk}, sc = {(size_t)T * E, (size_t)d};
+    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E, dkvs = dkv == dqkv + E && Tk == T ? 3 * E : 2 * E;
+    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
+                    sdkv = {(size_t)Tk * dkvs, (size_t)d}, sp = {(size_t)H * T * Tk, (size_t)T * Tk},
+                    sc = {(size_t)T * E, (size_t)d};
     nmz_status s;
     (void)be;
     if (!B || !T) return NMZ_OK;
-    NEED(qkv && kv && P && dctx && dP && dqkv && dkv);
+    if (!dP && !(dP = work(4, (size_t)B * H * T * Tk))) return nmz__op_failed();
+    NEED(qkv && kv && P && dctx && dqkv && dkv);
     if (T < ATTN_GEMM_MIN_T) {
         k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P,
-                                                                             dctx, dP, dqkv);
+                                                                             dctx, dP, dqkv, kvs);
         k_attn_bwd_kv<<<warps_blocks((size_t)B * H * Tk), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, P,
-                                                                               dctx, dP, dkv);
+                                                                               dctx, dP, dkv, dkvs);
         return check("attention backward");
     }
     /* ∂L/∂weights = ∂L/∂context · Vᵀ, then through the softmax: ∂L/∂S */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, 1.0f, dctx, E, sc, kv + E, 2 * E, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
+    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, 1.0f, dctx, E, sc, kv + E, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
     k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, P, dP);
     if ((s = check("attention softmax backward")) != NMZ_OK) return s;
     /* ∂L/∂q += ∂L/∂S · K/√d   ∂L/∂k += ∂L/∂Sᵀ · Q/√d   ∂L/∂v += Pᵀ · ∂L/∂context */
-    if ((s = gemm_bh(B, H, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, 2 * E, skv, 1.0f, dqkv, 3 * E, sq)) != NMZ_OK ||
-        (s = gemm_bh(B, H, 1, 0, Tk, d, T, scale, dP, Tk, sp, qkv, 3 * E, sq, 1.0f, dkv, 2 * E, skv)) != NMZ_OK)
+    if ((s = gemm_bh(B, H, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dqkv, 3 * E, sq)) != NMZ_OK ||
+        (s = gemm_bh(B, H, 1, 0, Tk, d, T, scale, dP, Tk, sp, qkv, 3 * E, sq, 1.0f, dkv, dkvs, sdkv)) != NMZ_OK)
         return s;
-    return gemm_bh(B, H, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, E, sc, 1.0f, dkv + E, 2 * E, skv);
+    return gemm_bh(B, H, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, E, sc, 1.0f, dkv + E, dkvs, sdkv);
 }
 
 static nmz_seq_record rec_of(const nmz_seq_record *r) {
@@ -2814,7 +2938,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
             if (s->busy) out->thread_states_busy++;
             out->mem_thread_states += (s->blas_ws ? BLAS_WS_BYTES : 0) + (s->dscal ? MAX_PENDING * sizeof(double) : 0) +
                                       (s->scratch ? s->scratch_cap : 0) + (s->dnn_ws ? s->dnn_ws_cap : 0);
-            for (j = 0; j < 4; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
+            for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
         }
     }
     /* the GPU driver of the calling thread, and whether cuDNN is there (decision 210) */
@@ -3116,6 +3240,10 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->graph_end = cu_graph_end;
     b->graph_run = cu_graph_run;
     b->graph_free = cu_graph_free;
+    b->workspace = cu_workspace;
+    b->ce_ids_value = cu_ce_ids_value;
+    b->ce_ids_grad = cu_ce_ids_grad;
+    b->ce_ids_correct = cu_ce_ids_correct;
     b->fill = cu_fill;
     b->copy = cu_copy;
     b->add = cu_add;
