@@ -3114,6 +3114,38 @@ the existing paths: every addition is a field that is zero by default.
      way), with the AVX2 and the portable kernels. The reference path is
      untouched.
 
+     **Decision 208's table on this machine** (`bench/run.sh`, MSVC 19.52
+     Release, an i5-8500 with 6 cores and no hyper-threads, PyTorch 2.14.1;
+     the updates of one epoch, seconds; fast ÷ PyTorch at 1 / 2 / 4 / 6
+     threads; peak working set, PyTorch's with its 506 MiB after `import
+     torch`):
+
+     | model | reference, 1 thread | fast, 1 thread | PyTorch, 1 thread | fast ÷ PyTorch | MiB ref / fast / torch |
+     |---|---|---|---|---|---|
+     | MLP | 4.29 | 0.31 | 0.42 | 0.73 / 0.57 / 0.51 / 0.50× | 50 / 49 / 746 |
+     | CNN | 1.00 | 0.37 | 0.47 | 0.79 / 1.07 / 1.27 / 1.31× | 37 / 24 / 728 |
+     | LSTM | 2.32 | 0.63 | 0.39 | 1.61 / 2.07 / 2.46 / 2.35× | 25 / 16 / 724 |
+     | Transformer | 6.75 | 3.17 | 1.82 | 1.74 / 1.96 / 2.22 / 2.36× | 128 / 34 / 748 |
+
+     The laptop's 0.8–1.3× holds for the MLP and the CNN on one thread, not
+     for the LSTM and the Transformer. The reason is the compiler, not the
+     machine. The reference runs as fast here as on the laptop or faster,
+     but the fast LSTM takes 0.63 s where the laptop's GCC build took 0.38,
+     and the Transformer 3.17 s where it took 1.95. MSVC's vectorizer report
+     (`/Qvec-report:2`) on cpu_fast_ops_avx2.c leaves most of the
+     element-wise loops scalar:
+     - the activations and the LSTM gates, for "control flow" (the clamps
+       and selects of fexp and ftanh, which GCC and Clang turn into blends);
+     - LayerNorm's and attention's partial sums, as reductions and strided
+       accesses.
+
+     Only the GEMM, written with intrinsics, is as fast as with GCC. Beyond
+     one thread, the fast kernels' small products stay on one thread: the
+     CNN's per-sample convolutions and the LSTM's recurrent step, where
+     PyTorch threads more. Not done here: those kernels written for MSVC
+     (intrinsics, or selects it vectorizes), each checked to give the same
+     numbers in both compilations.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer
