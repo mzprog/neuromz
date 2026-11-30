@@ -11,6 +11,15 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The Linux check of the Windows commits — 2026-11-30
+
+- **The build id of a tree inside another repository** (decision 209): a
+  source tree without its own `.git` (an archive unpacked inside another
+  checkout) was stamped with the enclosing repository's commit. Its SHA is
+  now `unknown`, as outside any checkout.
+- **GCC `-Wshadow`**: `nmz__transient`'s parameter `slot` shadowed the
+  backend registry's type `slot`; renamed `ws_slot`. No change in behaviour.
+
 ### The Windows check, a field report, the GPU — 2026-11-30
 
 - **`nmz_threads_set(n)`: the library's thread count, set by the program**

@@ -2865,7 +2865,10 @@ the existing paths: every addition is a field that is zero by default.
      the build date in UTC, rewriting it only when the id changed, so an
      unchanged tree rebuilds nothing; `SOURCE_DATE_EPOCH` gives a
      reproducible date, and outside a checkout (a source archive) the SHA is
-     `unknown`. `nmz_build_id()` returns "SHA DATE" — the id of the library
+     `unknown`. A tree that is not the top of its own checkout (an archive unpacked inside
+     another repository, a subdirectory) is `unknown` too, not the enclosing
+     repository's commit: the SHA counts only when `git rev-parse
+     --show-toplevel` is the source directory itself (the Linux check). `nmz_build_id()` returns "SHA DATE" — the id of the library
      linked in, not of the header a program was compiled against
      (`NMZ_HAVE_BUILD_ID`). Only `src/build_id.c` includes the generated
      header. No result of any computation depends on it.

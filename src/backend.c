@@ -487,18 +487,18 @@ void nmz__tensor_drop_device(nmz_tensor *t, int keep) {
     t->dev = NULL;
 }
 
-nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int slot) {
+nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int ws_slot) {
     const nmz_backend *be = ctx->backend;
     struct nmz_tensor_dev *d = t->dev;
     float *p;
     nmz_status s;
-    if (be->host_memory || !be->workspace || NMZ_TRACING(ctx) || slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) {
+    if (be->host_memory || !be->workspace || NMZ_TRACING(ctx) || ws_slot < 0 || ws_slot >= NMZ_WORKSPACE_SLOTS) {
         if (d && d->borrowed) nmz__tensor_drop_device(t, 0); /* back to memory of its own */
         return nmz_tensor_reshape(t, rank, shape);
     }
     if (d && !d->borrowed) nmz__tensor_drop_device(t, 0); /* its own device memory goes */
     if ((s = nmz_tensor_reshape(t, rank, shape)) != NMZ_OK) return s;
-    if (!(p = be->workspace(be, slot, t->size ? t->size : 1))) return nmz__op_failed();
+    if (!(p = be->workspace(be, ws_slot, t->size ? t->size : 1))) return nmz__op_failed();
     if (!(d = t->dev)) {
         if (!(d = calloc(1, sizeof *d))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         d->borrowed = 1;
