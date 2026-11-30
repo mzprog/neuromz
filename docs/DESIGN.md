@@ -2870,6 +2870,87 @@ the existing paths: every addition is a field that is zero by default.
      (`NMZ_HAVE_BUILD_ID`). Only `src/build_id.c` includes the generated
      header. No result of any computation depends on it.
 
+210. **A second GPU driver: cuDNN for the convolutions, chosen per
+     thread, loaded at run time.** The CUDA backend's convolution is
+     im2col + cuBLAS: on a VGG-sized layer it is 3–4× slower than PyTorch
+     (cuDNN) and holds a column buffer per layer (151 MiB for 64 images of
+     64×32×32 with 3×3 filters). `nmz_gpu_driver_set` (process) and
+     `nmz_gpu_driver_set_thread` (a server's job) choose `native` (the
+     default, unchanged) or `cudnn`; the backend's optional `conv_forward`
+     and `conv_backward` ops (the fused ops of the CPU backend, now on the
+     device too) compute with cuDNN 9's convolution API when the calling
+     thread's driver is `cudnn`, and otherwise decline (`NMZ_ERR_UNSUPPORTED`
+     before touching anything), so `conv2d` composes the native ops as
+     before. cuDNN is optional at build and at run time, like cuBLAS: the
+     few declarations used are in `backend_cuda.cu`, the library is loaded on
+     first use (`cudnn64_9.dll` / `libcudnn.so.9`) from
+     `nmz_cudnn_path_set`'s directory, `NMZ_CUDNN_PATH`, or the system's
+     search (on Windows the directory also goes first in the process's PATH,
+     where cuDNN finds its parts); where it is missing or another major
+     version, `cudnn` runs the native code and `nmz_device_info` says why
+     (`gpu_driver`, `cudnn`, `cudnn_reason`, and `cudnn_convs`: the calls
+     cuDNN computed). Per thread state: a cuDNN handle on the thread's
+     stream, a workspace from the backend's counted allocator (under the cap,
+     at most 256 MiB and a quarter of what is free), and up to 24
+     convolution shapes with their descriptors and algorithms (least recently
+     used replaced). The algorithms come from cuDNN's heuristics
+     (`cudnnGetConvolution*Algorithm_v7`, as PyTorch without
+     `cudnn.benchmark`), the first that is **deterministic** and fits the
+     workspace, with `CUDNN_FMA_MATH` (float32, no tensor-core
+     conversions): a run repeats bit for bit; a shape with no such algorithm
+     runs natively. The bias is `cudnnAddTensor`; the gradients accumulate
+     (`dW`, `db` with β = 1) as the native ops do; `dx` is written. cuDNN's
+     own handle memory is outside the counted bytes (the device-free check of
+     decision 203 still guards). Tested (ctest label `gpu`): seven shapes —
+     kernels 1, 2×3, 3, 5, strides 1 and 2, paddings 0, 1, 2 and "same", odd
+     and non-square inputs, batches 1 to 6 — cuDNN against the CPU's
+     reference within 3.3e-7 (the tolerance is the GPU layers' 1e-4) and
+     against the native GPU code within 3.3e-7; gradient checks with cuDNN
+     in both modes; two training runs identical bit for bit; the MNIST CNN's
+     parity (96.56 % on both devices); and cuDNN's call count, so a test that
+     silently fell back would fail.
+     **When each wins** (bench/bench_gpu.c: one block conv → relu → global
+     average pool → dense 10 → softmax/CE, Adam; a training step's median,
+     ms, GTX 1660 Ti, cuDNN 9.28.1; PyTorch 2.14.1 with cuDNN 9.24 the same
+     block, `cudnn.benchmark` off/on; multiply-adds of the convolution per
+     step in the second column):
+
+     | batch × input → filters, kernel, stride, pad | conv MACs | native | cuDNN | PyTorch off / on | peak MiB native / cuDNN / PyTorch |
+     |---|---|---|---|---|---|
+     | 32 × 1×28×28 → 8, 3×3, s1 p0 | 1.6 M | 0.79 | **0.53** | 1.78 / 2.28 | 14 / 12 / 23 |
+     | 32 × 8×13×13 → 16, 3×3, s1 p0 | 4.5 M | **0.39** | 0.49 | 1.69 / 2.30 | 16 / 13 / 24 |
+     | 1 × 3×32×32 → 16, 3×3 | 0.4 M | **0.39** | 0.55 | 1.78 / 1.31 | 5 / 5 / 17 |
+     | 32 × 3×32×32 → 32, 3×3 | 28 M | 1.49 | **1.15** | 1.32 / 1.41 | 49 / 39 / 45 |
+     | 32 × 32×16×16 → 64, 3×3 | 151 M | 1.25 | **1.09** | 1.83 / 1.86 | 82 / 96 / 72 |
+     | 64 × 3×32×32 → 64, 3×3 | 113 M | 2.90 | 2.02 | **1.60** / 1.65 | 135 / 105 / 98 |
+     | 64 × 64×32×32 → 64, 3×3 | 2.4 G | 13.53 | 4.02 | 3.03 / **3.01** | 1157 / 925 / 825 |
+     | 64 × 128×16×16 → 128, 3×3 | 2.4 G | 9.41 | 2.76 | **2.11** / 2.13 | 583 / 469 / 425 |
+     | 64 × 256×8×8 → 256, 3×3 | 2.4 G | 5.94 | 2.44 | **1.92** / 2.12 | 302 / 253 / 236 |
+     | 64 × 512×4×4 → 512, 3×3 | 2.4 G | 6.05 | 4.04 | 2.87 / **2.50** | 185 / 192 / 190 |
+     | 64 × 32×32×32 → 64, 5×5, p2 | 3.4 G | 18.09 | 4.84 | 3.56 / **3.04** | 877 / 526 / 458 |
+     | 64 × 256×16×16 → 64, 1×1 | 268 M | 2.18 | **1.37** | 1.74 / 1.78 | 841 / 809 / 749 |
+     | 64 × 64×32×32 → 128, 3×3, s2 | 1.2 G | 6.07 | 3.55 | **2.30** / 2.30 | 902 / 822 / 761 |
+     | 32 × 64×64×64 → 64, 3×3 | 4.8 G | 27.40 | 8.16 | 5.78 / **5.52** | 2309 / 1845 / 1633 |
+
+     The guide: below about 5 M multiply-adds per step (a batch of 1, or
+     small planes with few channels — the MNIST CNN's second layer) the
+     native code is a little faster (0.1–0.16 ms a step: cuDNN's own launch
+     and descriptor work); from about 30 M on cuDNN is faster, 2–4× from a
+     few hundred million (VGG-sized layers: 13.5 → 4.0 ms), and it holds
+     less memory (no column buffers). A single-channel input (MNIST's first
+     layer) is cuDNN's even when small. PyTorch keeps a 25–60 % lead on the
+     large shapes (its other ops are faster too: this table times the whole
+     block). Whole nets (CLI, cifar10-vgg, 3 200 images, Nsight Systems): the
+     GPU's kernel time 2 482 ms native, 902 ms with cuDNN — im2col, col2im
+     and the transposes were 616 ms of it. **Pooling stays native**: it is
+     1.7 % of the native run's kernel time and 4.8 % of cuDNN's (43 ms in
+     both), so cuDNN's pooling could not clearly win, and its backward needs
+     the input and the output where ours reads the forward's winners (the
+     interface of decision 204). The losses, normalizations and the other
+     layers are the native kernels in both drivers. Native stays the
+     default: most jobs here (MLPs, recurrent nets, Transformers) have no
+     convolution, and cuDNN is a 1 GB dependency outside the library.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

@@ -13,6 +13,16 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
 ### The Windows check, a field report, the GPU — 2026-11-30
 
+- **cuDNN as a GPU driver** (decision 210): `nmz_gpu_driver_set` /
+  `nmz_gpu_driver_set_thread` choose `native` (the default) or `cudnn`, which
+  computes the convolutions (forward, input, filter and bias gradients) with
+  cuDNN 9 where it is installed — 2–4× faster on VGG-sized layers, less
+  memory; loaded at run time (`nmz_cudnn_path_set`, `NMZ_CUDNN_PATH`), never
+  needed to build; deterministic algorithms only. `nmz_device_info` says
+  which driver runs, cuDNN's version or why it is missing, and how many
+  convolution calls it computed. Pooling stays native (measured). The guide
+  of when each wins is in the decision. `bench/bench_gpu.c` times training
+  steps on the GPU.
 - **`nmz_build_id()`** (decision 209): "SHA DATE", the git short SHA of the
   library's source and its build date, stamped at every build
   (`cmake/build_id.cmake`); `NMZ_HAVE_BUILD_ID`.
