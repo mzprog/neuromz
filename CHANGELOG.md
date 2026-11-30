@@ -11,6 +11,16 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The model cache — 2026-11-30
+
+- **A net kept between uses** (decision 218, for the server's model
+  cache): `nmz_net_release_device` gives a net's device memory back (its
+  parameters to the host first), `nmz_net_drop_training_state` frees its
+  gradients and optimizer state for a net that only infers (GPT-2 small:
+  1.9 GiB → 475 MiB, the same output bit for bit; training it then fails
+  with `NMZ_ERR_STATE`), and `nmz_net_host_bytes` says what its tensors
+  hold.
+
 ### 2.0.0 items — 2026-11-30
 
 - **The fast CPU path completed** (decision 217): the element-wise kernels

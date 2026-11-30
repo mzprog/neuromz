@@ -754,6 +754,23 @@ int nmz_net_is_sequence(const nmz_net *net);
 /* Context window (positions) of a Transformer: the smallest max_len of its
  * position-encoding layers; 0 if it has none (no limit). */
 int nmz_net_context_length(const nmz_net *net);
+/* A net kept between uses (a server's model cache; decision 218). Neither
+ * computes; call them only while no thread computes on the net.
+ * nmz_net_release_device: the net's device memory back (its parameters
+ * and optimizer state to the host first; activations and caches are
+ * dropped). The next use on a device uploads again. Call it before
+ * nmz_backend_release_idle, so no tensor of this net holds the context.
+ * nmz_net_host_bytes: the host memory its tensors hold now (parameters,
+ * gradients, optimizer state, activations, the layers' buffers). */
+nmz_status nmz_net_release_device(nmz_net *net);
+size_t nmz_net_host_bytes(const nmz_net *net);
+/* Free the gradients and the optimizer state of a net that will only infer
+ * (forward, predict, evaluate, generate): a loaded model then holds its
+ * parameters alone (GPT-2 small: 475 MiB instead of 1.9 GiB). Its
+ * inference is unchanged, bit for bit. Training it (backward, an
+ * optimizer step, clipping) fails with NMZ_ERR_STATE, and so does saving
+ * it with its optimizer state (NMZ_SAVE_NO_OPTIMIZER saves it). */
+nmz_status nmz_net_drop_training_state(nmz_net *net);
 /* Text generation from a character model (embedding input + vocabulary). */
 typedef struct nmz_gen_opts {
     const char *prime;  /* UTF-8 text fed first; NULL/"" = the end-of-item

@@ -509,6 +509,8 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   nmz_dataset_truncate; nmz_dataset_free
 /* io */          nmz_net_save(net, path); nmz_net_save_ex(net, path, flags);
                   nmz_net_load(&net, path)
+/* serving */     nmz_net_drop_training_state(net); nmz_net_release_device(net);
+                  nmz_net_host_bytes(net)  /* a net kept between uses (218) */
 /* trace */       nmz_net_set_trace; nmz_trace_recorder_*; nmz_trace_event_write_json
 /* inspect */     nmz_net_activation_grad(net, i); nmz_layer_param_decays(l, i, all)
 /* matmul */      nmz_matmul / nmz_matmul_naive(M, N, K, A, B, C, TRANS_A|TRANS_B|
@@ -3356,6 +3358,45 @@ the existing paths: every addition is a field that is zero by default.
      Transformer at one thread). Every result is the same at 1, 3 and 6
      threads: the CNN's and the LSTM's model files after an epoch, byte for
      byte, with MSVC's OpenMP too.
+
+218. **A net kept between uses: its device memory back, its training
+     state dropped, its size.** For a server's model cache (the server's
+     S55), three calls, all additive (nothing else changes, the reference
+     path included):
+     - `nmz_net_release_device(net)`: the net's device memory back — the
+       activations and the layers' caches dropped (their contents are not
+       needed between uses), the parameters, gradients, optimizer state
+       and normalization copied to the host first where the device copy is
+       newer. The net stays on its backend; its next use there uploads
+       again. It is what moving a net to a host backend already did
+       (`release_device`), made public so a caller can empty the device
+       before `nmz_backend_release_idle`, which keeps the context while any
+       tensor holds device memory.
+     - `nmz_net_drop_training_state(net)`: frees every parameter's
+       gradient, the optimizer's moments and the activation gradients, and
+       marks the net inference-only. A loaded model holds four copies of
+       its parameters (values, gradients, Adam's two moments, allocated
+       when it is built, used or not); a net that only infers needs one:
+       GPT-2 small goes from 1.9 GiB to 475 MiB (482.6 with its
+       activations). Forward, predict, evaluate and generate never touch
+       what was freed, so their output is the same, bit for bit (tested).
+       Training it fails cleanly with `NMZ_ERR_STATE` and a message naming
+       the call: `nmz_net_train*`, backward, any optimizer step or preview,
+       clipping; saving it with its optimizer state too
+       (`NMZ_SAVE_NO_OPTIMIZER` saves it). There is no way back short of
+       loading the file again: a net trimmed for serving is not trained.
+     - `nmz_net_host_bytes(net)`: the host memory its tensors hold now
+       (`capacity`, not `size`: what is allocated), parameters, gradients,
+       optimizer state, activations and the layers' buffers; the
+       vocabulary, the tokenizer and small bookkeeping are not counted. A
+       cache bounds its memory with it.
+     Tested on the fake device (`backend/release_device`): a names model
+     generates the same text on the host and on the fake device, its
+     device memory returns to what it was after the release, it generates
+     the same again (uploaded afresh), and after the drop its host bytes
+     fall and its text is still the same on both, while backward and an
+     update fail with the message. A CUDA build runs the same calls; the
+     GPU check of the server's cache is on the Windows machine.
 
 ## 11. Device backends (release 2.1)
 

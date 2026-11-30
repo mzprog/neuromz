@@ -638,6 +638,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     memset(&res, 0, sizeof res);
     res.loss = res.accuracy = res.val_loss = res.val_accuracy = NAN;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     if (!parts || n_parts < 1) return nmz__fail(NMZ_ERR_ARG, "no training data");
     o = opts ? *opts : net->train;
     if ((s = nmz__train_opts_validate(&o)) != NMZ_OK) return s;

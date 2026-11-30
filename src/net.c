@@ -521,6 +521,56 @@ static void release_device(nmz_net *net, int only_buffers, int keep) {
 /* Moving to a host backend: every tensor comes back to the host. */
 static void to_host(nmz_net *net) { release_device(net, 0, 1); }
 
+nmz_status nmz_net_release_device(nmz_net *net) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    release_device(net, 1, 0); /* activations and caches: their contents are not needed */
+    release_device(net, 0, 1); /* parameters, gradients, optimizer state: the newest to the host */
+    return NMZ_OK;
+}
+
+nmz_status nmz_net_drop_training_state(nmz_net *net) {
+    int i, j;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
+    for (i = 0; i < net->n_layers; i++)
+        for (j = 0; j < nmz_layer_param_count(net->layers[i]); j++) nmz_tensor_free(layer_param(net->layers[i], j).grad);
+    for (i = 0; i < net->n_params; i++) {
+        nmz_tensor_free(&net->opt_m[i]);
+        nmz_tensor_free(&net->opt_v[i]);
+    }
+    for (i = 0; net->dacts && i <= net->n_layers; i++) nmz_tensor_free(&net->dacts[i]);
+    net->have_grads = 0;
+    net->inference_only = 1;
+    return NMZ_OK;
+}
+
+static size_t tensor_bytes(const nmz_tensor *t) { return t ? t->capacity * sizeof(float) : 0; }
+
+size_t nmz_net_host_bytes(const nmz_net *net) {
+    size_t b = 0;
+    int i, j, n;
+    if (!net) return 0;
+    for (i = 0; net->acts && i <= net->n_layers; i++) b += tensor_bytes(&net->acts[i]) + tensor_bytes(&net->dacts[i]);
+    for (i = 0; i < net->n_params; i++) {
+        if (net->opt_m) b += tensor_bytes(&net->opt_m[i]);
+        if (net->opt_v) b += tensor_bytes(&net->opt_v[i]);
+    }
+    for (i = 0; i < 6; i++) b += tensor_bytes(&net->scratch[i]);
+    b += tensor_bytes(&net->norm_t) + tensor_bytes(&net->in1) + tensor_bytes(&net->out1) + tensor_bytes(&net->tgt);
+    for (i = 0; i < net->n_layers; i++) {
+        nmz_layer *l = net->layers[i];
+        nmz_tensor *buf[64];
+        for (j = 0; j < nmz_layer_param_count(l); j++) {
+            nmz_param p = layer_param(l, j);
+            b += tensor_bytes(p.value) + tensor_bytes(p.grad);
+        }
+        if (!l->ops->buffers) continue;
+        n = l->ops->buffers(l, buf, 64);
+        for (j = 0; j < n && j < 64; j++) b += tensor_bytes(buf[j]);
+    }
+    return b;
+}
+
 void nmz__net_drop_buffers(nmz_net *net) {
     if (net && !net->be->host_memory) release_device(net, 1, 0);
 }
@@ -765,6 +815,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
     nmz_status s;
     const nmz_tensor *y;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     if (!net->have_forward) return nmz__fail(NMZ_ERR_STATE, "call forward before backward");
     if (ids) {
         if (!t || !t->dev || !nmz__net_fused_ce(net) || t->size != nmz_tensor_rows(&net->acts[net->n_layers]))
@@ -984,6 +1035,7 @@ static nmz_status optimize(nmz_net *net, const nmz_train_opts *o, float lr, int 
     nmz_status s;
     if (!net || !o) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     nmz__net_backend(net);
     if (!(lr > 0.0f) || !isfinite(lr)) return nmz__fail(NMZ_ERR_ARG, "learning rate must be > 0");
     if ((int)o->optimizer < 0 || o->optimizer >= NMZ_OPT_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid optimizer");
@@ -1065,6 +1117,7 @@ nmz_status nmz_net_clip_gradients(nmz_net *net, double max_norm, double *norm, d
     int k;
     if (!net || !(max_norm > 0)) return nmz__fail(NMZ_ERR_ARG, "clip norm must be > 0");
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     be = nmz__net_backend(net);
     if (net->n_params > 64) {
         gp = malloc((size_t)net->n_params * sizeof *gp);

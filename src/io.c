@@ -421,6 +421,8 @@ nmz_status nmz_net_save_ex(nmz_net *net, const char *path, unsigned flags) {
     nmz_status s;
     if (!net || !path || !*path) return nmz__fail(NMZ_ERR_ARG, "net or path is NULL/empty");
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    if (net->inference_only && net->opt_kind >= 0 && !(flags & NMZ_SAVE_NO_OPTIMIZER))
+        return nmz__fail(NMZ_ERR_STATE, "%s (save it with NMZ_SAVE_NO_OPTIMIZER)", NMZ__INFERENCE_ONLY);
     n = strlen(path);
     tmp = malloc(n + 5);
     if (!tmp) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");

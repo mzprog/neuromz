@@ -506,6 +506,72 @@ static void test_fake_device_generate(void) {
     nmz_backend_select("cpu");
 }
 
+/* a net kept between uses (decision 218): its device memory given back and its size on the host */
+static void test_release_device(void) {
+    char *a = NULL, *b = NULL, *c = NULL;
+    nmz_net *net = NULL;
+    nmz_gen_opts g = nmz_gen_defaults();
+    size_t before, held;
+    if (!use_fake()) return;
+    nmz_backend_select("cpu");
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    if (!net) return;
+    before = nmz_net_host_bytes(net);
+    CHECK_MSG(before >= nmz_net_param_count(net) * sizeof(float), "%zu bytes for %zu parameters", before,
+              nmz_net_param_count(net));
+    CHECK_OK(nmz_net_release_device(net)); /* on the host: nothing to give back */
+    g.length = 30;
+    g.seed = 5;
+    g.temperature = 0.9f;
+    CHECK_OK(nmz_backend_select("cpu-generic")); /* the fake device's arithmetic */
+    CHECK_OK(nmz_net_generate(net, &g, &a, NULL));
+    CHECK(nmz_net_host_bytes(net) >= before); /* activations now */
+    held = g_fake_used;
+    use_fake();
+    CHECK_OK(nmz_net_generate(net, &g, &b, NULL));
+    CHECK(g_fake_used > held);
+    CHECK_OK(nmz_net_release_device(net));
+    CHECK_MSG(g_fake_used == held, "the device holds %zu bytes after the release (%zu before the net used it)",
+              g_fake_used, held);
+    CHECK_OK(nmz_net_generate(net, &g, &c, NULL)); /* on the device again: uploaded afresh */
+    CHECK(a && b && c && strcmp(a, b) == 0 && strcmp(b, c) == 0);
+    CHECK_OK(nmz_net_release_device(net));
+    { /* inference only: the gradients and the optimizer state go, the text stays */
+        char *d = NULL;
+        size_t full = nmz_net_host_bytes(net);
+        nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+        int sh[2] = {1, 3};
+        const nmz_tensor *y;
+        CHECK_OK(nmz_backend_select("cpu-generic"));
+        CHECK_OK(nmz_net_drop_training_state(net));
+        CHECK_MSG(nmz_net_host_bytes(net) < full, "%zu bytes after the drop, %zu before", nmz_net_host_bytes(net), full);
+        CHECK_OK(nmz_net_generate(net, &g, &d, NULL));
+        CHECK(a && d && strcmp(a, d) == 0);
+        use_fake();
+        free(d);
+        d = NULL;
+        CHECK_OK(nmz_net_generate(net, &g, &d, NULL));
+        CHECK(a && d && strcmp(a, d) == 0);
+        CHECK_OK(nmz_net_release_device(net));
+        CHECK_MSG(g_fake_used == held, "the device holds %zu bytes", g_fake_used);
+        free(d);
+        nmz_backend_select("cpu");
+        nmz_tensor_init(&x, 2, sh);
+        nmz_tensor_init(&t, 2, sh);
+        CHECK_OK(nmz_net_forward(net, &x, &y));
+        CHECK_STATUS(nmz_net_backward(net, &t, NULL), NMZ_ERR_STATE);
+        CHECK(strstr(nmz_last_error(), "nmz_net_drop_training_state") != NULL);
+        CHECK_STATUS(nmz_net_update(net, 0.1f, 0.0f), NMZ_ERR_STATE);
+        nmz_tensor_free(&x);
+        nmz_tensor_free(&t);
+    }
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    free(a);
+    free(b);
+    free(c);
+}
+
 /* traced numbers on the device = traced numbers on the host */
 static void trace_hash(const nmz_trace_event *ev, void *user) {
     unsigned long long *h = user;
@@ -695,6 +761,7 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_gradcheck", test_fake_device_gradcheck},
                                    {"backend/fake_device_training", test_fake_device_training},
                                    {"backend/fake_device_generate", test_fake_device_generate},
+                                   {"backend/release_device", test_release_device},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},
                                    {"backend/fake_device_oom", test_fake_device_oom},
