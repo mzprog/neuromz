@@ -516,6 +516,32 @@ const nmz_backend *nmz__net_backend(nmz_net *net);
  * caches on the device (they are rebuilt at the size the next call needs) */
 void nmz__net_drop_buffers(nmz_net *net);
 #define NMZ__INFERENCE_ONLY "this net's training state was dropped (nmz_net_drop_training_state): it only infers"
+/* windows cut from a series (decision 223; io/table.c): the columns they read, copied once; a lazy dataset
+ * (ds->lazy) holds one and fills each window's inputs when a batch needs them */
+typedef struct nmz__wsrc {
+    int rows, window, ni, ns, ncol;
+    float **cf;               /* per needed column: its values as float ... */
+    double **cd;              /* ... or as double (a float64 column) */
+    int *ic, *sc, ref;        /* inputs, scale columns, the reference: indices of needed columns */
+    unsigned char *in_mode;   /* per input: 0 plain, 1 a scale column, 2 scale only */
+    nmz_wscale scale;
+    int has_range;
+    double range_lo, range_hi, add;
+    int *starts, n_win;       /* window k starts at row starts[k] */
+    int owned;                /* freed with its dataset (a view's copy is not) */
+    const int *perm;          /* permutation importance's view: the columns of pmask come from row perm[k] */
+    const unsigned char *pmask;
+} nmz__wsrc;
+static inline double nmz__wsrc_val(const nmz__wsrc *w, int k, int r) {
+    return w->cd[k] ? w->cd[k][r] : (double)w->cf[k][r];
+}
+size_t nmz__wsrc_bytes(const nmz__wsrc *x);
+void nmz__wsrc_free(nmz__wsrc *x);
+void nmz__wsrc_scale(const nmz__wsrc *w, int p, double *off, double *mul);
+void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs);
+/* rows of a dataset's inputs, materialized or lazy (idx NULL: first..first+n) */
+nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *out);
+
 /* a device allocation and its release, counted per thread (decision 222; backend.c) */
 void *nmz__dev_alloc(const nmz_backend *be, size_t bytes);
 void nmz__dev_release(const nmz_backend *be, void *p, size_t bytes);

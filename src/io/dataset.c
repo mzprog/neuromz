@@ -24,9 +24,57 @@ nmz_csv_opts nmz_csv_defaults(void) {
     return o;
 }
 
+nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *out) {
+    size_t ni = (size_t)ds->n_inputs;
+    const nmz__wsrc *w = ds->lazy;
+    float *tmp = NULL;
+    int i;
+    if (!w) {
+        for (i = 0; i < n; i++) {
+            int k = idx ? idx[first + i] : first + i;
+            memcpy(out + (size_t)i * ni, ds->x + (size_t)k * ni, ni * sizeof(float));
+        }
+        return NMZ_OK;
+    }
+    if (w->perm && !(tmp = malloc(ni * sizeof *tmp + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < n; i++) { /* each window cut from the series now (decision 223) */
+        int k = idx ? idx[first + i] : first + i;
+        size_t e;
+        float *o = out + (size_t)i * ni;
+        nmz__wsrc_fill(w, k, o);
+        if (w->perm) { /* permutation importance: the group's inputs from row perm[k] */
+            nmz__wsrc_fill(w, w->perm[k], tmp);
+            for (e = 0; e < ni; e++)
+                if (w->pmask[e]) o[e] = tmp[e];
+        }
+    }
+    free(tmp);
+    return NMZ_OK;
+}
+
+nmz_status nmz_dataset_inputs(const nmz_dataset *ds, const int *idx, int first, int n, float *out) {
+    int i;
+    if (!ds || !out || first < 0 || n < 0 || (!idx && first + n > ds->n_samples) || (!ds->x && !ds->lazy))
+        return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_inputs: bad arguments");
+    for (i = 0; idx && i < n; i++)
+        if (idx[first + i] < 0 || idx[first + i] >= ds->n_samples) return nmz__fail(NMZ_ERR_ARG, "row %d is out of range", idx[first + i]);
+    return nmz__dataset_rows(ds, idx, first, n, out);
+}
+
+int nmz_dataset_is_lazy(const nmz_dataset *ds) { return ds && ds->lazy != NULL; }
+
+size_t nmz_dataset_bytes(const nmz_dataset *ds) {
+    size_t per_y;
+    if (!ds) return 0;
+    per_y = ds->y_index ? (size_t)(ds->time_steps > 0 ? ds->time_steps : 1) : (size_t)ds->n_outputs;
+    return (ds->lazy ? nmz__wsrc_bytes(ds->lazy) : (size_t)ds->n_samples * (size_t)ds->n_inputs * sizeof(float)) +
+           (size_t)ds->n_samples * per_y * sizeof(float);
+}
+
 void nmz_dataset_free(nmz_dataset *ds) {
     int i;
     if (!ds) return;
+    nmz__wsrc_free(ds->lazy);
     free(ds->x);
     free(ds->y);
     for (i = 0; i < ds->n_classes; i++) free(ds->class_names ? ds->class_names[i] : NULL);

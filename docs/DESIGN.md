@@ -3638,6 +3638,49 @@ the existing paths: every addition is a field that is zero by default.
      parameters, survives the release, and a reset starts from what is
      held).
 
+223. **Windows are cut from the series when a batch needs them.**
+     `nmz_table_windows` built every window of a series in memory: 200
+     bars × 72 features are 57.6 KB a window, so a server's 4 GiB held
+     about 74,000 windows, and an M5 series of 2,000,000 bars (107 GiB of
+     windows) could not be used. With `nmz_window_opts.lazy`, the dataset
+     keeps one copy of the columns its windows read (inputs, scale
+     columns, the reference; a float64 column as double, the rest as
+     float), the window starts (from the stride or the column of window
+     ends) and the targets; its `x` is NULL and `lazy` points to that
+     series. Every reader cuts the windows it needs: `nmz_dataset_inputs`
+     (public; rows by index or a range), the training batches (shuffled by
+     permuting indices, as before), evaluation, prediction, fitting the
+     input normalization (a chunk at a time, summed in the same order) and
+     permutation importance (the permutation is applied while cutting: row
+     i's group columns from row perm[i], no copy of the inputs). The
+     windows made at once are now computed by the same function
+     (`nmz__wsrc_fill`, from the same copy), so the two are equal by
+     construction, and tested bit for bit (`table_lazy_windows`: five
+     configurations, every scaling, a float64 column, a series column, a
+     column of window ends; the inputs, the targets, training with a
+     shuffle, a validation split and a fitted normalization, evaluation,
+     prediction and importance). On a device a lazy dataset is never
+     resident: each batch is cut on the host and uploaded through the
+     existing path (`backend/lazy_windows_device`: the same weights as
+     resident windows on the fake device). `max_bytes` limits a lazy
+     dataset's series and targets; `nmz_dataset_bytes` says what a dataset
+     holds. Measured on the laptop (`bench/bench_windows`, 2 threads,
+     200-bar windows of 72 features, stride 1, z-scored, a net of 16
+     hidden units, batch 64):
+
+     | bars | windows | dataset | resident after / at most | epoch |
+     |---|---|---|---|---|
+     | 30,000, at once | 29,801 | 1,637 MiB | 1,648 / 1,704 MiB | 16.5 s |
+     | 30,000, lazy | 29,801 | 8.5 MiB | 13 / 75 MiB | 21.8 s |
+     | 2,000,000, lazy | 1,999,801 | 565 MiB | 569 / 1,132 MiB | 1,159 s |
+     | 2,000,000, at once | — | 107 GiB: does not fit | | |
+
+     The same loss both ways. Cutting costs time: 32% more per epoch here,
+     where the net is small (the copy of 14,400 values and the window's
+     statistics per sample against a net of 230,000 weights); a larger net
+     hides it. The "at most" of the long series is the table and the copy
+     together while the dataset is made; the table is freed after.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

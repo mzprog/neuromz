@@ -370,6 +370,8 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     nmz_dataset ds;
     float *x = NULL, *saved = NULL;
     double *w2 = NULL, *sum = NULL, *sq = NULL;
+    nmz__wsrc view;
+    int lazy;
     int *perm = NULL, *cols = NULL, g, r, i, k, n_in;
     nmz_rng rng;
     nmz_status s = NMZ_OK;
@@ -382,8 +384,9 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     if (ds.time_steps > 0) return nmz__fail(NMZ_ERR_UNSUPPORTED, "permutation importance is for numeric inputs, not text");
     n_in = ds.n_inputs;
     imp = calloc(1, sizeof *imp);
-    x = malloc((size_t)ds.n_samples * n_in * sizeof *x + 1);
-    saved = malloc((size_t)ds.n_samples * n_in * sizeof *saved + 1);
+    lazy = ds.lazy != NULL; /* lazy windows (223): no copy of the inputs; the permutation is the view's */
+    x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
+    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     cols = malloc((size_t)n_in * sizeof *cols + 1);
@@ -420,8 +423,17 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
         } else if (group_of[i] >= 0) {
             imp->size[group_of[i]]++;
         }
-    memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
-    ds.x = x;
+    if (lazy) { /* the series' own view: perm and pmask set for each pass (saved holds the mask) */
+        view = *(const nmz__wsrc *)dsp->lazy;
+        view.owned = 0;
+        view.perm = NULL;
+        view.pmask = (const unsigned char *)saved;
+        memset(saved, 0, (size_t)n_in);
+        ds.lazy = &view;
+    } else {
+        memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
+        ds.x = x;
+    }
     if ((s = nmz_net_evaluate(net, &ds, &imp->base_loss, NULL)) != NMZ_OK) goto done;
     nmz_rng_seed(&rng, o.seed, 0x1a2bu);
     for (g = 0; g < n_groups; g++) {
@@ -440,17 +452,25 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
                 perm[i] = perm[j];
                 perm[j] = t;
             }
-            for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
-                for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
-            for (i = 0; i < ds.n_samples; i++)
-                for (k = 0; k < nc; k++) {
-                    float t = x[(size_t)i * n_in + cols[k]];
-                    x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
-                    saved[(size_t)i * nc + k] = t; /* the original, to put back */
-                }
-            s = nmz_net_evaluate(net, &ds, &L, NULL);
-            for (i = 0; i < ds.n_samples; i++)
-                for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+            if (lazy) { /* the same values: row i's group columns from row perm[i] */
+                for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 1;
+                view.perm = perm;
+                s = nmz_net_evaluate(net, &ds, &L, NULL);
+                view.perm = NULL;
+                for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 0;
+            } else {
+                for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
+                    for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
+                for (i = 0; i < ds.n_samples; i++)
+                    for (k = 0; k < nc; k++) {
+                        float t = x[(size_t)i * n_in + cols[k]];
+                        x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+                        saved[(size_t)i * nc + k] = t; /* the original, to put back */
+                    }
+                s = nmz_net_evaluate(net, &ds, &L, NULL);
+                for (i = 0; i < ds.n_samples; i++)
+                    for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+            }
             if (s != NMZ_OK) goto done;
             sum[g] += L - imp->base_loss;
             sq[g] += (L - imp->base_loss) * (L - imp->base_loss);
@@ -664,7 +684,8 @@ static nmz_status loss_terms(nmz_net *net, const nmz_dataset *ds, const float *x
         shape[0] = b;
         for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
-        memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
+        if (x) memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
+        else if ((s = nmz__dataset_rows(ds, NULL, start, b, nmz__hw(&in))) != NMZ_OK) break; /* lazy (223) */
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
         target_terms(net, (size_t)b, nmz__hr(out), ds->y + (size_t)start * tcols, terms);
     }
@@ -684,6 +705,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     nmz_dataset ds;
     float *x = NULL, *saved = NULL;
     double *w2 = NULL, *terms = NULL, *sq = NULL;
+    nmz__wsrc view;
+    int lazy;
     int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes;
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !set || !out || set->n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
@@ -707,8 +730,9 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
                 return nmz__fail(NMZ_ERR_ARG, "group %d names input %d of %d", g + 1, set->members[k], n_in);
     total_passes = 1 + n_groups * o.repeats;
     imp = calloc(1, sizeof *imp);
-    x = malloc((size_t)ds.n_samples * n_in * sizeof *x + 1);
-    saved = malloc((size_t)ds.n_samples * n_in * sizeof *saved + 1);
+    lazy = ds.lazy != NULL; /* lazy windows (223): no copy of the inputs; the permutation is the view's */
+    x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
+    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     terms = malloc((size_t)tcols * sizeof *terms + 1);
@@ -744,9 +768,18 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         }
         imp->size[g] = set->start[g + 1] - set->start[g];
     }
-    memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
-    ds.x = x;
-    if ((s = loss_terms(net, &ds, x, imp->target_base, tcols, &imp->base_loss)) != NMZ_OK) goto done;
+    if (lazy) { /* the series' own view: perm and pmask set for each pass (saved holds the mask) */
+        view = *(const nmz__wsrc *)dsp->lazy;
+        view.owned = 0;
+        view.perm = NULL;
+        view.pmask = (const unsigned char *)saved;
+        memset(saved, 0, (size_t)n_in);
+        ds.lazy = &view;
+    } else {
+        memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
+        ds.x = x;
+    }
+    if ((s = loss_terms(net, &ds, lazy ? NULL : x, imp->target_base, tcols, &imp->base_loss)) != NMZ_OK) goto done;
     if (o.on_pass && o.on_pass(++done, total_passes, o.user)) {
         s = nmz__fail(NMZ_ERR_ARG, "stopped");
         goto done;
@@ -765,17 +798,25 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             const int *cols = set->members + set->start[g];
             int nc = set->start[g + 1] - set->start[g];
             double L = 0.0, d;
-            for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
-                for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
-            for (i = 0; i < ds.n_samples; i++)
-                for (k = 0; k < nc; k++) {
-                    float t = x[(size_t)i * n_in + cols[k]];
-                    x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
-                    saved[(size_t)i * nc + k] = t; /* the original, to put back */
-                }
-            s = loss_terms(net, &ds, x, terms, tcols, &L);
-            for (i = 0; i < ds.n_samples; i++)
-                for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+            if (lazy) { /* the same values: row i's group columns from row perm[i] */
+                for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 1;
+                view.perm = perm;
+                s = loss_terms(net, &ds, NULL, terms, tcols, &L);
+                view.perm = NULL;
+                for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 0;
+            } else {
+                for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
+                    for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
+                for (i = 0; i < ds.n_samples; i++)
+                    for (k = 0; k < nc; k++) {
+                        float t = x[(size_t)i * n_in + cols[k]];
+                        x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+                        saved[(size_t)i * nc + k] = t; /* the original, to put back */
+                    }
+                s = loss_terms(net, &ds, x, terms, tcols, &L);
+                for (i = 0; i < ds.n_samples; i++)
+                    for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+            }
             if (s != NMZ_OK) goto done;
             d = L - imp->base_loss;
             imp->repeat_delta[(size_t)g * o.repeats + r] = d;

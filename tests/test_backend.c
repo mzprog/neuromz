@@ -572,6 +572,72 @@ static void test_release_device(void) {
     free(c);
 }
 
+/* lazy windows on a device (decision 223): cut on the host and uploaded per batch, where windows made at once
+ * live on the device (resident); the same weights, bit for bit */
+static void test_lazy_windows_device(void) {
+    FILE *f = fopen(test_path("t_lazy_dev.csv"), "w");
+    nmz_table *t = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *a = NULL, *b = NULL;
+    nmz_net *nets[2] = {NULL, NULL};
+    size_t held[2] = {0, 0};
+    int r, k;
+    if (!f) return;
+    fprintf(f, "a,b,y\n");
+    for (r = 0; r < 300; r++) fprintf(f, "%g,%g,%g\n", (double)((r * 13) % 17), (double)((r * 5) % 7) - 3.0, (double)(r % 2));
+    fclose(f);
+    CHECK_OK(nmz_table_load(&t, test_path("t_lazy_dev.csv"), NULL));
+    if (!t || !use_fake()) {
+        nmz_table_free(t);
+        return;
+    }
+    sel.inputs = "a,b";
+    sel.targets = "y";
+    w.window = 10;
+    w.scale = NMZ_WSCALE_ZSCORE;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+    w.lazy = 1;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+    for (k = 0; k < 2 && a && b; k++) {
+        int shape[2] = {10, 2};
+        nmz_train_opts *o;
+        size_t before = g_fake_used;
+        nmz_backend_select("cpu");
+        if (nmz_net_create(&nets[k], 2, shape, 4) != NMZ_OK) break;
+        nmz_net_add(nets[k], nmz_layer_flatten());
+        nmz_net_add_dense(nets[k], 5, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+        nmz_net_add_dense(nets[k], 1, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO);
+        nmz_net_set_loss(nets[k], NMZ_LOSS_MSE);
+        o = nmz_net_train_config(nets[k]);
+        o->max_epochs = 2;
+        o->batch_size = 16;
+        o->shuffle = 1;
+        o->target_loss = 0.0;
+        use_fake();
+        nmz_backend_thread_peak_reset();
+        CHECK_OK(nmz_net_train(nets[k], k ? b : a, NULL, NULL));
+        held[k] = nmz_backend_thread_peak() > before ? nmz_backend_thread_peak() : 0;
+        nmz_net_release_device(nets[k]);
+    }
+    if (nets[0] && nets[1]) {
+        int i, j;
+        for (i = 0; i < nmz_net_layer_count(nets[0]); i++)
+            for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nets[0], i)); j++) {
+                const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(nets[0], i), j),
+                                 *pb = nmz_layer_param_value(nmz_net_layer(nets[1], i), j);
+                CHECK(!memcmp(pa->data, pb->data, pa->size * sizeof(float)));
+            }
+        (void)held; /* (memory: measured on a long series, decision 223; this one is 23 KB) */
+    }
+    nmz_backend_select("cpu");
+    nmz_net_free(nets[0]);
+    nmz_net_free(nets[1]);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_table_free(t);
+}
+
 /* device memory per thread (decision 222): this thread's allocations, now and at most since its reset; the
  * fake device's own count agrees; a reset starts from what is held now */
 static void test_thread_peak(void) {
@@ -861,6 +927,7 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_generate", test_fake_device_generate},
                                    {"backend/release_device", test_release_device},
                                    {"backend/thread_peak", test_thread_peak},
+                                   {"backend/lazy_windows_device", test_lazy_windows_device},
                                    {"backend/release_device_everything", test_release_device_everything},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},

@@ -65,7 +65,7 @@ static int steps_of(const nmz_dataset *ds) { return ds->time_steps > 0 ? ds->tim
 
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds) {
     int T;
-    if (!ds || !ds->x || !ds->y || ds->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "dataset is empty");
+    if (!ds || (!ds->x && !ds->lazy) || !ds->y || ds->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "dataset is empty");
     T = steps_of(ds);
     if (nmz_net_is_sequence(net) != (ds->time_steps > 0))
         return nmz__fail(NMZ_ERR_SHAPE, nmz_net_is_sequence(net)
@@ -112,11 +112,13 @@ static nmz_status batch_shapes(const nmz_net *net, const nmz_dataset *ds, int b,
 static nmz_status gather(const nmz_dataset *ds, const int *idx, int start, int b, nmz_tensor *xb, nmz_tensor *tb) {
     int r, t, T = steps_of(ds);
     float *xd = nmz__hw(xb), *td;
+    nmz_status s;
     if (ds->y_index) nmz_tensor_zero(tb);
     td = nmz__hu(tb);
+    /* the inputs: copied, or a lazy dataset's windows cut now (decision 223), the same values */
+    if ((s = nmz__dataset_rows(ds, idx, start, b, xd)) != NMZ_OK) return s;
     for (r = 0; r < b; r++) {
         int k = idx ? idx[start + r] : start + r;
-        memcpy(xd + (size_t)r * ds->n_inputs, ds->x + (size_t)k * ds->n_inputs, (size_t)ds->n_inputs * sizeof(float));
         if (!ds->y_index) {
             memcpy(td + (size_t)r * ds->n_outputs, ds->y + (size_t)k * ds->n_outputs,
                    (size_t)ds->n_outputs * sizeof(float));
@@ -162,7 +164,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
-    if (be->host_memory) return 0;
+    if (be->host_memory || ds->lazy) return 0; /* lazy windows: cut on the host and uploaded per batch (223) */
     /* ids are checked once here: a device kernel cannot report a bad one */
     if ((net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
         (*s = nmz__check_ids(net->layers[0], ds->x, nx)) != NMZ_OK)

@@ -27,6 +27,17 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   the experiments' whole-model results and accuracy added, the "to be
   checked" note removed.
 
+### Lazy windows — 2026-12-01
+
+- **Windows cut from the series per batch** (decision 223):
+  `nmz_window_opts.lazy` keeps one copy of the series and cuts each window
+  when a batch needs it, in training, evaluation, prediction, input
+  normalization and permutation importance, with the same numbers as
+  windows made at once (tested bit for bit). 2,000,000 bars × 72 features
+  in 200-bar windows: 565 MiB instead of 107 GiB. New:
+  `nmz_dataset_inputs`, `nmz_dataset_is_lazy`, `nmz_dataset_bytes`, and
+  `bench/bench_windows`.
+
 ### A model's structure alone — 2026-12-01
 
 - **`NMZ_SAVE_STRUCTURE`** (decision 221): a model file without its

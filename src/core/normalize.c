@@ -235,7 +235,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
     if (!net || !parts || n < 1) return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
     for (k = 0; k < n; k++) {
         const nmz_dataset *ds = parts[k];
-        if (!ds || !ds->x || ds->n_samples < 1 || (counts && (counts[k] < 1 || counts[k] > ds->n_samples)))
+        if (!ds || (!ds->x && !ds->lazy) || ds->n_samples < 1 || (counts && (counts[k] < 1 || counts[k] > ds->n_samples)))
             return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
         if (ds->n_inputs != nmz_net_input_size(net))
             return nmz__fail(NMZ_ERR_SHAPE, "dataset has %d inputs, the network expects %d", ds->n_inputs,
@@ -259,10 +259,28 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
     }
     for (k = 0; k < n; k++) { /* the parts in turn: one part sums exactly as before */
         const nmz_dataset *ds = parts[k];
-        size_t rows = counts ? (size_t)counts[k] : (size_t)ds->n_samples;
+        size_t rows = counts ? (size_t)counts[k] : (size_t)ds->n_samples, chunk = 256, c0 = (size_t)-1;
+        float *buf = NULL;
+        if (ds->lazy && !(buf = malloc(chunk * per * sizeof *buf + 1))) { /* lazy windows, a chunk at a time (223) */
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto out;
+        }
         for (i = 0; i < rows; i++)
             for (e = 0; e < per; e++) {
-                double v = ds->x[i * per + e];
+                double v;
+                if (buf) {
+                    if (e == 0 && i / chunk != c0) {
+                        size_t m = rows - (i / chunk) * chunk < chunk ? rows - (i / chunk) * chunk : chunk;
+                        c0 = i / chunk;
+                        if ((s = nmz__dataset_rows(ds, NULL, (int)(c0 * chunk), (int)m, buf)) != NMZ_OK) {
+                            free(buf);
+                            goto out;
+                        }
+                    }
+                    v = buf[(i % chunk) * per + e];
+                } else {
+                    v = ds->x[i * per + e];
+                }
                 g = nmz__norm_group_of(net, e);
                 sum[g] += v;
                 sq[g] += v * v;
@@ -270,6 +288,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
                 if (v < mn[g]) mn[g] = v;
                 if (v > mx[g]) mx[g] = v;
             }
+        free(buf);
     }
     if ((s = nmz__norm_alloc(net, groups)) != NMZ_OK) goto out;
     for (g = 0; g < groups; g++) {

@@ -645,16 +645,160 @@ static float series_key(const view *v, int c, int r) {
     return num_at(v, c, r);
 }
 
+/* --- a set of windows' series (decision 223): its values, a window's scale, a window's inputs */
+size_t nmz__wsrc_bytes(const nmz__wsrc *x) {
+    size_t b = 0;
+    int k;
+    if (!x) return 0;
+    for (k = 0; k < x->ncol; k++) b += (size_t)x->rows * (x->cd[k] ? sizeof(double) : sizeof(float));
+    return b + (size_t)x->n_win * sizeof(int) + sizeof *x;
+}
+
+void nmz__wsrc_free(nmz__wsrc *x) {
+    int k;
+    if (!x || !x->owned) return;
+    for (k = 0; x->cf && k < x->ncol; k++) {
+        free(x->cf[k]);
+        free(x->cd[k]);
+    }
+    free(x->cf);
+    free(x->cd);
+    free(x->ic);
+    free(x->in_mode);
+    free(x->starts);
+    free(x);
+}
+
+/* x' = (x - off) * mul for the window starting at row p (as nmz_table_windows always computed it) */
+void nmz__wsrc_scale(const nmz__wsrc *w, int p, double *offp, double *mulp) {
+    double off = 0.0, mul = 1.0;
+    int r, j;
+    if (w->scale == NMZ_WSCALE_MINMAX || w->scale == NMZ_WSCALE_ZSCORE) {
+        double lo = HUGE_VAL, hi = -HUGE_VAL, sum = 0.0, sq = 0.0;
+        long cnt = 0;
+        for (r = p; r < p + w->window; r++)
+            for (j = 0; j < w->ns; j++) {
+                double x = nmz__wsrc_val(w, w->sc[j], r);
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+                sum += x;
+                cnt++;
+            }
+        if (w->scale == NMZ_WSCALE_MINMAX && w->has_range) { /* [min, max] -> [range_lo, range_hi] */
+            off = lo;
+            mul = hi > lo ? (w->range_hi - w->range_lo) / (hi - lo) : 0.0;
+        } else if (w->scale == NMZ_WSCALE_MINMAX) {
+            off = lo;
+            mul = hi > lo ? 1.0 / (hi - lo) : 0.0;
+        } else {
+            double mean = sum / (double)cnt, sd;
+            for (r = p; r < p + w->window; r++)
+                for (j = 0; j < w->ns; j++) {
+                    double d = nmz__wsrc_val(w, w->sc[j], r) - mean;
+                    sq += d * d;
+                }
+            sd = sqrt(sq / (double)cnt);
+            off = mean;
+            mul = sd > 0.0 ? 1.0 / sd : 0.0;
+        }
+    } else if (w->scale == NMZ_WSCALE_LAST) { /* x / ref - 1 = (x - ref) * (1 / ref); ref checked when made */
+        double rv = nmz__wsrc_val(w, w->ref, p + w->window - 1);
+        off = rv;
+        mul = 1.0 / rv;
+    }
+    *offp = off;
+    *mulp = mul;
+}
+
+/* window k's inputs, [window, ni] row-major */
+void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs) {
+    int p = w->starts[k], r, j;
+    double off, mul;
+    nmz__wsrc_scale(w, p, &off, &mul);
+    for (r = 0; r < w->window; r++)
+        for (j = 0; j < w->ni; j++) {
+            double x = nmz__wsrc_val(w, w->ic[j], p + r);
+            if (w->scale != NMZ_WSCALE_NONE && w->in_mode[j] == 1) x = w->add ? (x - off) * mul + w->add : (x - off) * mul;
+            else if (w->in_mode[j] == 2) x = x * mul; /* scale only */
+            xs[(size_t)r * w->ni + j] = (float)x;
+        }
+}
+
+/* the series of a set of windows (decision 223): the columns they read, copied once from the table in the
+ * precision it holds them (a float64 column as double, else float: nmz__wsrc_val gives num64_at's double) */
+static nmz_status wsrc_make(const view *v, const int *ic, int ni, const int *sc, int ns, const int *so, int nso, int ref,
+                            const nmz_window_opts *w, int *starts, int n_win, nmz__wsrc **out) {
+    const nmz_table *t = v->t;
+    nmz__wsrc *x = calloc(1, sizeof *x);
+    int *map = malloc((size_t)t->cols * sizeof *map), c, k, r;
+    if (!x || !map) goto oom;
+    for (c = 0; c < t->cols; c++) map[c] = -1;
+    x->rows = t->rows;
+    x->window = w->window;
+    x->ni = ni;
+    x->ns = ns;
+    x->scale = w->scale;
+    x->has_range = w->has_range;
+    x->range_lo = w->range_lo;
+    x->range_hi = w->range_hi;
+    x->add = w->scale == NMZ_WSCALE_MINMAX && w->has_range ? w->range_lo : 0.0;
+    x->starts = starts;
+    x->n_win = n_win;
+    x->owned = 1;
+    if (!(x->ic = malloc(((size_t)ni + (size_t)ns + 1) * sizeof *x->ic)) || !(x->in_mode = calloc((size_t)ni + 1, 1)) ||
+        !(x->cf = calloc((size_t)t->cols, sizeof *x->cf)) || !(x->cd = calloc((size_t)t->cols, sizeof *x->cd)))
+        goto oom;
+    x->sc = x->ic + ni;
+    /* the needed columns, in a fixed order: inputs, scale columns, the reference */
+#define NEED(col)                                                                                                      \
+    do {                                                                                                               \
+        if (map[col] < 0) map[col] = x->ncol++;                                                                        \
+    } while (0)
+    for (k = 0; k < ni; k++) NEED(ic[k]);
+    for (k = 0; k < ns; k++) NEED(sc[k]);
+    if (ref >= 0) NEED(ref);
+#undef NEED
+    for (k = 0; k < ni; k++) x->ic[k] = map[ic[k]];
+    for (k = 0; k < ns; k++) x->sc[k] = map[sc[k]];
+    x->ref = ref >= 0 ? map[ref] : -1;
+    for (k = 0; k < ni; k++) { /* 1 = a scale column, 2 = scale only (as before: is_sc of the input's column) */
+        int j;
+        for (j = 0; j < ns; j++)
+            if (sc[j] == ic[k]) x->in_mode[k] = 1;
+        for (j = 0; j < nso; j++)
+            if (so[j] == ic[k]) x->in_mode[k] = 2;
+    }
+    for (c = 0; c < t->cols; c++) {
+        int m = map[c];
+        if (m < 0) continue;
+        if (t->v64[c]) {
+            if (!(x->cd[m] = malloc((size_t)t->rows * sizeof(double) + 1))) goto oom;
+            for (r = 0; r < t->rows; r++) x->cd[m][r] = num64_at(v, c, r);
+        } else {
+            if (!(x->cf[m] = malloc((size_t)t->rows * sizeof(float) + 1))) goto oom;
+            for (r = 0; r < t->rows; r++) x->cf[m][r] = t->v[(size_t)r * t->cols + c];
+        }
+    }
+    free(map);
+    *out = x;
+    return NMZ_OK;
+oom:
+    free(map);
+    if (x) x->starts = NULL; /* the caller's still */
+    nmz__wsrc_free(x);
+    return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+}
+
 nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const nmz_window_opts *wp, nmz_dataset **out) {
     nmz_select sel = selp ? *selp : nmz_select_defaults();
     nmz_window_opts w = wp ? *wp : nmz_window_defaults();
     view v;
     int *ic = NULL, *tc = NULL, *sc = NULL, ni = 0, nt = 0, ns = 0, ref = -1, series = -1, one_hot = 0, line, col;
     int *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1, tmode[NMZ_MAX_TARGET_MODES];
-    double add = 0.0; /* + range_lo after a minmax with a range */
     const char *text;
     char text_buf[64];
     nmz_dataset *ds = NULL;
+    nmz__wsrc *src = NULL;
     nmz_status s;
     if (!t || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
@@ -820,11 +964,27 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                       w.horizon ? " plus the horizon" : "", t->rows - v.r0, series >= 0 ? ", within each series" : "");
         goto done;
     }
+    if ((double)w.window * ni > (double)INT_MAX) {
+        s = nmz__fail(NMZ_ERR_ARG, "a window of %d x %d values is too large", w.window, ni);
+        goto done;
+    }
+    /* the series the windows are cut from (decision 223): the input, scale, reference and scale-only columns,
+     * one copy, in the precision the table holds them; every window is computed from it by nmz__wsrc_fill,
+     * all at once here, or each when a batch needs it (a lazy dataset) */
+    if ((s = wsrc_make(&v, ic, ni, sc, ns, so, nso, ref, &w, starts, n_win, &src)) != NMZ_OK) goto done;
+    starts = NULL; /* the source's now */
     {
-        double bytes = (double)n_win * ((double)w.window * ni + (one_hot ? t->nclass[tc[0]] : nt)) * 4.0;
+        double win_bytes = (double)n_win * ((double)w.window * ni + (one_hot ? t->nclass[tc[0]] : nt)) * 4.0;
+        double lazy_bytes = (double)nmz__wsrc_bytes(src) + (double)n_win * (one_hot ? t->nclass[tc[0]] : nt) * 4.0;
+        double bytes = w.lazy ? lazy_bytes : win_bytes;
         if (w.max_bytes && bytes > (double)w.max_bytes) {
-            s = nmz__fail(NMZ_ERR_ARG, "%d windows of %d x %d values take %.0f MiB, more than the limit of %.0f MiB",
-                          n_win, w.window, ni, bytes / 1048576.0, (double)w.max_bytes / 1048576.0);
+            if (w.lazy)
+                s = nmz__fail(NMZ_ERR_ARG, "the series of %d rows x %d column(s) and the targets of %d windows take %.0f MiB, "
+                              "more than the limit of %.0f MiB", t->rows, src->ncol, n_win, bytes / 1048576.0,
+                              (double)w.max_bytes / 1048576.0);
+            else
+                s = nmz__fail(NMZ_ERR_ARG, "%d windows of %d x %d values take %.0f MiB, more than the limit of %.0f MiB",
+                              n_win, w.window, ni, bytes / 1048576.0, (double)w.max_bytes / 1048576.0);
             goto done;
         }
         if (bytes > (double)SIZE_MAX / 2) {
@@ -832,10 +992,16 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             goto done;
         }
     }
-    if ((double)w.window * ni > (double)INT_MAX) {
-        s = nmz__fail(NMZ_ERR_ARG, "a window of %d x %d values is too large", w.window, ni);
-        goto done;
-    }
+    if (w.scale == NMZ_WSCALE_LAST) /* every window's reference, checked now (the first bad one, in order) */
+        for (k = 0; k < n_win; k++) {
+            int er = src->starts[k] + w.window - 1;
+            double rv = nmz__wsrc_val(src, src->ref, er);
+            if (rv == 0.0 || !isfinite(rv)) {
+                s = nmz__fail(NMZ_ERR_NUMERIC, "%s:%d: the reference value of the window ending here is %g", v.name,
+                              line_of(&v, er), rv);
+                goto done;
+            }
+        }
     ds = calloc(1, sizeof *ds);
     if (!ds) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -847,96 +1013,45 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     ds->sample_shape[0] = w.window;
     ds->sample_shape[1] = ni;
     if ((s = set_input_names(&v, ic, ni, ds)) != NMZ_OK) goto done;
-    ds->x = malloc((size_t)n_win * (size_t)ds->n_inputs * sizeof(float) + 1);
-    if (!ds->x) {
+    if (!w.lazy && !(ds->x = malloc((size_t)n_win * (size_t)ds->n_inputs * sizeof(float) + 1))) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
     {
-        int *trow = malloc((size_t)n_win * sizeof *trow);
-        char *is_sc = calloc((size_t)t->cols, 1);
-        if (!trow || !is_sc) {
-            free(trow);
-            free(is_sc);
+        int *trow = malloc((size_t)n_win * sizeof *trow), scaled = 0;
+        if (!trow) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto done;
         }
-        for (k = 0; k < ns; k++) is_sc[sc[k]] = 1;
-        for (k = 0; k < nso; k++) is_sc[so[k]] = 2;
-        for (k = 0; k < n_win; k++) trow[k] = starts[k] + w.window - 1 + w.horizon;
-        if ((s = make_targets(&v, tc, nt, one_hot, ds, trow, n_win)) != NMZ_OK) {
-            free(trow);
-            free(is_sc);
-            goto done;
-        }
+        for (k = 0; k < n_win; k++) trow[k] = src->starts[k] + w.window - 1 + w.horizon;
+        s = make_targets(&v, tc, nt, one_hot, ds, trow, n_win);
         free(trow);
-        for (k = 0; k < n_win && s == NMZ_OK; k++) {
-            int p = starts[k];
-            float *xs = ds->x + (size_t)k * ds->n_inputs;
-            double off = 0.0, mul = 1.0; /* x' = (x - off) * mul */
-            if (w.scale == NMZ_WSCALE_MINMAX || w.scale == NMZ_WSCALE_ZSCORE) {
-                double lo = HUGE_VAL, hi = -HUGE_VAL, sum = 0.0, sq = 0.0;
-                long cnt = 0;
-                for (r = p; r < p + w.window; r++)
-                    for (j = 0; j < ns; j++) {
-                        double x = num64_at(&v, sc[j], r);
-                        if (x < lo) lo = x;
-                        if (x > hi) hi = x;
-                        sum += x;
-                        cnt++;
-                    }
-                if (w.scale == NMZ_WSCALE_MINMAX && w.has_range) { /* [min, max] -> [range_lo, range_hi] */
-                    off = lo;
-                    mul = hi > lo ? (w.range_hi - w.range_lo) / (hi - lo) : 0.0;
-                    add = w.range_lo;
-                } else if (w.scale == NMZ_WSCALE_MINMAX) {
-                    off = lo;
-                    mul = hi > lo ? 1.0 / (hi - lo) : 0.0;
-                } else {
-                    double mean = sum / (double)cnt, sd;
-                    for (r = p; r < p + w.window; r++)
-                        for (j = 0; j < ns; j++) {
-                            double d = num64_at(&v, sc[j], r) - mean;
-                            sq += d * d;
-                        }
-                    sd = sqrt(sq / (double)cnt);
-                    off = mean;
-                    mul = sd > 0.0 ? 1.0 / sd : 0.0;
-                }
-            } else if (w.scale == NMZ_WSCALE_LAST) {
-                double rv = num64_at(&v, ref, p + w.window - 1);
-                if (rv == 0.0 || !isfinite(rv)) {
-                    s = nmz__fail(NMZ_ERR_NUMERIC, "%s:%d: the reference value of the window ending here is %g", v.name,
-                                  line_of(&v, p + w.window - 1), rv);
-                    break;
-                }
-                /* x / ref - 1 = (x - ref) * (1 / ref) */
-                off = rv;
-                mul = 1.0 / rv;
-            }
-            for (r = 0; r < w.window; r++)
-                for (j = 0; j < ni; j++) {
-                    double x = num64_at(&v, ic[j], p + r);
-                    if (w.scale != NMZ_WSCALE_NONE && is_sc[ic[j]] == 1) x = add ? (x - off) * mul + add : (x - off) * mul;
-                    else if (is_sc[ic[j]] == 2) x = x * mul; /* scale only */
-                    xs[(size_t)r * ni + j] = (float)x;
-                }
-            if (w.scale != NMZ_WSCALE_NONE && !one_hot) { /* from the targets' values in double precision too */
+        if (s != NMZ_OK) goto done;
+        for (j = 0; j < nt && w.scale != NMZ_WSCALE_NONE && !one_hot; j++) scaled |= tmode[j < NMZ_MAX_TARGET_MODES ? j : 0];
+        for (k = 0; k < n_win; k++) {
+            double off = 0.0, mul = 1.0;
+            if (!w.lazy) nmz__wsrc_fill(src, k, ds->x + (size_t)k * ds->n_inputs);
+            if (scaled) { /* from the targets' values in double precision too, with the window's own scale */
                 float *ys = ds->y + (size_t)k * nt;
-                const int tr = p + w.window - 1 + w.horizon;
+                const int tr = src->starts[k] + w.window - 1 + w.horizon;
+                nmz__wsrc_scale(src, src->starts[k], &off, &mul);
                 for (j = 0; j < nt; j++) {
                     int m = tmode[j < NMZ_MAX_TARGET_MODES ? j : 0];
                     double y = num64_at(&v, tc[j], tr);
-                    if (m == 1) ys[j] = (float)(add ? (y - off) * mul + add : (y - off) * mul);
+                    if (m == 1) ys[j] = (float)(src->add ? (y - off) * mul + src->add : (y - off) * mul);
                     else if (m == 2) ys[j] = (float)(y * mul);
                 }
             }
         }
-        free(is_sc);
+    }
+    if (w.lazy) {
+        ds->lazy = src;
+        src = NULL;
     }
 done:
     if (s == NMZ_OK) *out = ds;
     else nmz_dataset_free(ds);
+    nmz__wsrc_free(src);
     free(starts);
     free(ic);
     free(tc);

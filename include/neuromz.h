@@ -972,6 +972,9 @@ typedef struct nmz_dataset {
      * or one per feature (the last dimension) of [T, F] samples */
     char **input_names;
     int n_input_names;
+    /* lazy windows (decision 223): x is NULL and every sample's inputs are cut from the series when a batch
+     * needs them (nmz_dataset_inputs); NULL for a dataset whose x holds every sample */
+    void *lazy;
 } nmz_dataset;
 
 typedef struct nmz_text_opts {
@@ -1141,7 +1144,17 @@ typedef struct nmz_window_opts {
                                   for every target; overrides scale_targets */
     const char *rows;          /* a column: only rows where it is nonzero (and not NaN) end a window
                                   (strides, offsets, split boundaries chosen by the data); stride 1 */
+    /* decision 223 */
+    int lazy;                  /* 1: keep the series (the columns the windows read) and cut each window when a
+                                  batch needs it: memory is the series, not the windows; max_bytes then limits
+                                  the series and the targets. The same numbers as the windows made at once. */
 } nmz_window_opts;
+/* A dataset's inputs, rows idx[first .. first + n) (idx NULL: rows first .. first + n), into out (n x n_inputs):
+ * the same values for a lazy dataset (decision 223) as for one whose x holds them. */
+nmz_status nmz_dataset_inputs(const nmz_dataset *ds, const int *idx, int first, int n, float *out);
+int nmz_dataset_is_lazy(const nmz_dataset *ds);
+/* the memory a dataset holds: its inputs (or a lazy dataset's series) and targets, in bytes */
+size_t nmz_dataset_bytes(const nmz_dataset *ds);
 nmz_window_opts nmz_window_defaults(void);
 nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *sel, const nmz_window_opts *w, nmz_dataset **out);
 

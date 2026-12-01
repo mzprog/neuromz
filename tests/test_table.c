@@ -1,6 +1,8 @@
 /* test_table.c — tables: CSV and .nmzd, column choices, windows. */
 #include "test.h"
 
+#include <math.h>
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -603,6 +605,150 @@ static void test_table_f64(void) {
     nmz_table_free(cache);
 }
 
+/* decision 223: lazy windows equal the windows made at once, bit for bit: the inputs and targets, every
+ * scaling (minmax with a range, zscore, last, scale-only columns, target modes), a float64 column, a series
+ * column and a column of window ends; then training (shuffled, with validation and a fitted
+ * normalization), evaluation, batch prediction and permutation importance give the same numbers */
+static nmz_net *lazy_net(int window, int ni, int seed) {
+    nmz_net *n = NULL;
+    int shape[2] = {window, ni};
+    nmz_train_opts *o;
+    if (nmz_net_create(&n, 2, shape, (uint64_t)seed) != NMZ_OK) return NULL;
+    nmz_net_add(n, nmz_layer_flatten());
+    nmz_net_add_dense(n, 6, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+    nmz_net_add_dense(n, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    nmz_net_set_loss(n, NMZ_LOSS_MSE);
+    nmz_net_set_normalization(n, NMZ_NORM_ZSCORE);
+    o = nmz_net_train_config(n);
+    o->max_epochs = 3;
+    o->batch_size = 7;
+    o->learning_rate = 0.01f;
+    o->shuffle = 1;
+    o->val_fraction = 0.2f;
+    o->target_loss = 0.0;
+    return n;
+}
+
+static void test_table_lazy_windows(void) {
+    char *csv = malloc(200000);
+    size_t at = 0;
+    int r, c, cfg;
+    nmz_table *t = NULL;
+    if (!csv) return;
+    at += (size_t)sprintf(csv + at, "sym,price,f1,f2,atr,end,y,yd\n");
+    for (r = 0; r < 400; r++) { /* two series; price needs float64 (2650.123...) */
+        double p = 2650.0 + 0.123 * r + ((r * 37) % 11) * 0.5;
+        at += (size_t)sprintf(csv + at, "%s,%.3f,%g,%g,%g,%d,%g,%g\n", r < 230 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0,
+                              sin(r * 0.1), 0.5 + (r % 5) * 0.25, r % 3 != 1, cos(r * 0.07) * 3.0 + p * 0.001,
+                              (double)((r * 7) % 9) - 4.0);
+    }
+    write_file(test_path("t_lazy.csv"), csv);
+    free(csv);
+    CHECK_OK(nmz_table_load(&t, test_path("t_lazy.csv"), NULL));
+    if (!t) return;
+    CHECK(nmz_table_col_f64(t, 1)); /* price: float64 */
+    for (cfg = 0; cfg < 5; cfg++) {
+        nmz_select sel = nmz_select_defaults();
+        nmz_window_opts w = nmz_window_defaults();
+        nmz_dataset *a = NULL, *b = NULL;
+        nmz_net *na = NULL, *nb = NULL;
+        float *xa, *xb;
+        sel.inputs = "price,f1,f2,atr";
+        sel.targets = cfg == 4 ? "y,yd" : "y";
+        w.window = 12;
+        w.series = "sym";
+        w.stride = cfg == 2 ? 3 : 1;
+        if (cfg == 0) { w.scale = NMZ_WSCALE_MINMAX; w.has_range = 1; w.range_lo = -1.0; w.range_hi = 1.0; w.scale_columns = "price"; w.scale_only = "atr"; w.target_modes = "same"; }
+        if (cfg == 1) { w.scale = NMZ_WSCALE_ZSCORE; w.scale_columns = "price,f1"; w.scale_targets = 1; w.rows = "end"; }
+        if (cfg == 2) { w.scale = NMZ_WSCALE_LAST; w.scale_ref = "price"; w.scale_columns = "price"; w.scale_targets = 2; w.horizon = 2; }
+        if (cfg == 4) { w.scale = NMZ_WSCALE_MINMAX; w.scale_columns = "price"; w.target_modes = "same,diff"; }
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+        w.lazy = 1;
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+        if (!a || !b) {
+            nmz_dataset_free(a);
+            nmz_dataset_free(b);
+            continue;
+        }
+        CHECK(!nmz_dataset_is_lazy(a) && nmz_dataset_is_lazy(b) && !b->x && a->n_samples == b->n_samples);
+        CHECK(nmz_dataset_bytes(b) < nmz_dataset_bytes(a));
+        xa = malloc((size_t)a->n_samples * a->n_inputs * sizeof(float));
+        xb = malloc((size_t)a->n_samples * a->n_inputs * sizeof(float));
+        CHECK_OK(nmz_dataset_inputs(a, NULL, 0, a->n_samples, xa));
+        CHECK_OK(nmz_dataset_inputs(b, NULL, 0, b->n_samples, xb));
+        CHECK_MSG(xa && xb && !memcmp(xa, xb, (size_t)a->n_samples * a->n_inputs * sizeof(float)) &&
+                      !memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float)),
+                  "configuration %d: the lazy windows differ", cfg);
+        if (cfg != 4) {
+            float *pa = malloc((size_t)a->n_samples * sizeof(float)), *pb = malloc((size_t)a->n_samples * sizeof(float));
+            double la = 0, lb = 0;
+            nmz_train_result ra, rb;
+            na = lazy_net(12, 4, 9);
+            nb = lazy_net(12, 4, 9);
+            if (na && nb && pa && pb) {
+                int i, j;
+                CHECK_OK(nmz_net_fit_normalization(na, a));
+                CHECK_OK(nmz_net_fit_normalization(nb, b));
+                CHECK_OK(nmz_net_train(na, a, NULL, &ra));
+                CHECK_OK(nmz_net_train(nb, b, NULL, &rb));
+                CHECK(ra.loss == rb.loss && ra.val_loss == rb.val_loss && ra.epochs == rb.epochs);
+                for (i = 0; i < nmz_net_layer_count(na); i++)
+                    for (j = 0; j < nmz_layer_param_count(nmz_net_layer(na, i)); j++) {
+                        const nmz_tensor *ta = nmz_layer_param_value(nmz_net_layer(na, i), j),
+                                         *tb = nmz_layer_param_value(nmz_net_layer(nb, i), j);
+                        CHECK_MSG(!memcmp(ta->data, tb->data, ta->size * sizeof(float)), "configuration %d: weights differ", cfg);
+                    }
+                CHECK_OK(nmz_net_evaluate(na, a, &la, NULL));
+                CHECK_OK(nmz_net_evaluate(nb, b, &lb, NULL));
+                CHECK(la == lb);
+                CHECK_OK(nmz_net_predict_batch(na, xa, a->n_samples, pa));
+                CHECK_OK(nmz_net_predict_batch(nb, xb, b->n_samples, pb));
+                CHECK(!memcmp(pa, pb, (size_t)a->n_samples * sizeof(float)));
+                { /* importance: every feature a group, two repeats */
+                    nmz_importance *ia = NULL, *ib = NULL;
+                    nmz_importance_opts io = nmz_importance_defaults();
+                    int *grp = malloc((size_t)a->n_inputs * sizeof(int)), e;
+                    io.repeats = 2;
+                    for (e = 0; grp && e < a->n_inputs; e++) grp[e] = e % 4;
+                    if (grp) {
+                        CHECK_OK(nmz_net_importance(na, a, grp, NULL, 4, &io, &ia));
+                        CHECK_OK(nmz_net_importance(nb, b, grp, NULL, 4, &io, &ib));
+                        CHECK(ia && ib && ia->base_loss == ib->base_loss);
+                        for (e = 0; ia && ib && e < 4; e++)
+                            CHECK_MSG(ia->delta[e] == ib->delta[e], "configuration %d: importance of group %d differs", cfg, e);
+                    }
+                    nmz_importance_free(ia);
+                    nmz_importance_free(ib);
+                    free(grp);
+                }
+            }
+            free(pa);
+            free(pb);
+        }
+        nmz_net_free(na);
+        nmz_net_free(nb);
+        free(xa);
+        free(xb);
+        nmz_dataset_free(a);
+        nmz_dataset_free(b);
+        (void)c;
+    }
+    { /* the limit is on the series now: a lazy set far beyond the windows' bytes is fine */
+        nmz_select sel = nmz_select_defaults();
+        nmz_window_opts w = nmz_window_defaults();
+        nmz_dataset *d = NULL;
+        sel.inputs = "price,f1,f2,atr";
+        sel.targets = "y";
+        w.window = 300;
+        w.max_bytes = 100000; /* the windows: 101 x 300 x 4 x 4 = 485 KB; the series: 400 x 4 columns */
+        CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG);
+        w.lazy = 1;
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &d));
+        nmz_dataset_free(d);
+    }
+    nmz_table_free(t);
+}
+
 const test_case table_tests[] = {
     {"table_like_csv", test_table_like_csv},
     {"table_nmzd", test_table_nmzd},
@@ -610,5 +756,6 @@ const test_case table_tests[] = {
     {"table_windows", test_table_windows},
     {"table_windows_study", test_table_windows_study},
     {"table_f64", test_table_f64},
+    {"table_lazy_windows", test_table_lazy_windows},
     {NULL, NULL},
 };
