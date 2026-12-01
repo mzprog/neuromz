@@ -81,7 +81,7 @@ set(NMZ_LIB_SOURCES
     src/error.c src/tensor.c src/rng.c src/activation.c src/dense.c src/loss.c src/loss_heads.c src/net.c src/train.c
     src/trace.c src/gradcheck.c src/io.c src/dataset.c src/table.c src/predict.c src/defaults.c src/conv2d.c src/shape_layers.c
     src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
-    src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform.c src/bpe.c
+    src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
     src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c
     src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/build_id.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
@@ -131,6 +131,9 @@ add_custom_target(nmz_build_id
   BYPRODUCTS ${NMZ_BUILD_ID_H} VERBATIM)
 add_dependencies(neuromz nmz_build_id)
 target_include_directories(neuromz PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+# the sources are in directories by what they do (decision 219); src/ holds
+# the private header they share, internal.h
+target_include_directories(neuromz PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(neuromz PRIVATE $<BUILD_INTERFACE:nmz_warnings>)
 if(NOT WIN32)
   target_link_libraries(neuromz PUBLIC m) # libm (part of the C runtime on Windows)
@@ -180,12 +183,12 @@ if(NMZ_CUDA)
   target_compile_options(neuromz PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false $<$<BOOL:${NMZ_WERROR}>:-Werror=all-warnings>>)
   target_link_libraries(neuromz PUBLIC CUDA::cudart_static)
   if(NOT WIN32)
-    target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen for cuBLAS (src/platform.c)
+    target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen for cuBLAS (src/platform/platform.c)
   endif()
   set(NMZ_CUDA_LINKED 1)
 endif()
 
-# the backend registry's lock (src/platform.c): pthreads (Windows: SRW locks, no library)
+# the backend registry's lock (src/platform/platform.c): pthreads (Windows: SRW locks, no library)
 if(NOT WIN32)
   set(THREADS_PREFER_PTHREAD_FLAG ON)
   find_package(Threads REQUIRED)
