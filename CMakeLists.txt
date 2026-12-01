@@ -80,10 +80,10 @@ endif()
 set(NMZ_LIB_SOURCES
     src/core/error.c src/core/tensor.c src/core/rng.c src/layers/activation.c src/layers/dense.c src/core/loss.c src/core/loss_heads.c src/core/net.c src/core/train.c
     src/core/trace.c src/core/gradcheck.c src/io.c src/dataset.c src/table.c src/core/predict.c src/defaults.c src/layers/conv2d.c src/layers/shape_layers.c
-    src/core/normalize.c src/text.c src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/generate.c src/matmul.c
-    src/layers/attention.c src/layers/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
+    src/core/normalize.c src/text.c src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/generate.c src/backends/cpu/matmul.c
+    src/layers/attention.c src/layers/transformer.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
     src/safetensors.c src/gpt2.c src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c
-    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/core/build_id.c)
+    src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c src/core/build_id.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel (decision 208): only its own
 # file is compiled for AVX2, and it is called only on a CPU that has it
@@ -109,10 +109,10 @@ set(NMZ_FAST_OPS_FLAGS "")
 if(NOT MSVC)
   set(NMZ_FAST_OPS_FLAGS -fno-trapping-math)
 endif()
-set_source_files_properties(src/cpu_fast_ops_c.c PROPERTIES COMPILE_OPTIONS "${NMZ_FAST_OPS_FLAGS}")
+set_source_files_properties(src/backends/cpu_fast/cpu_fast_ops_c.c PROPERTIES COMPILE_OPTIONS "${NMZ_FAST_OPS_FLAGS}")
 if(NMZ_AVX2_FLAGS)
-  set_source_files_properties(src/cpu_fast_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS}")
-  set_source_files_properties(src/cpu_fast_ops_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS};${NMZ_FAST_OPS_FLAGS}")
+  set_source_files_properties(src/backends/cpu_fast/cpu_fast_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS}")
+  set_source_files_properties(src/backends/cpu_fast/cpu_fast_ops_avx2.c PROPERTIES COMPILE_OPTIONS "${NMZ_AVX2_FLAGS};${NMZ_FAST_OPS_FLAGS}")
   target_compile_definitions(neuromz PRIVATE NMZ_FAST_AVX2=1)
 endif()
 add_library(neuromz::neuromz ALIAS neuromz)
@@ -139,7 +139,7 @@ if(NOT WIN32)
   target_link_libraries(neuromz PUBLIC m) # libm (part of the C runtime on Windows)
 endif()
 # ---------------------------------------------------------------- CUDA backend
-# The kernels are compiled by nvcc behind a C ABI (src/cuda/backend_cuda.cu,
+# The kernels are compiled by nvcc behind a C ABI (src/backends/cuda/backend_cuda.cu,
 # one function seen by the C sources); the public headers stay pure C. The
 # CUDA runtime is linked statically (it finds the driver at run time and
 # reports a missing one); cuBLAS is loaded at run time, so a program built
@@ -174,7 +174,7 @@ if(NMZ_CUDA)
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  target_sources(neuromz PRIVATE src/cuda/backend_cuda.cu)
+  target_sources(neuromz PRIVATE src/backends/cuda/backend_cuda.cu)
   set_target_properties(neuromz PROPERTIES CUDA_ARCHITECTURES "${_nmz_arch}" CUDA_STANDARD 17
                                            CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static)
   target_compile_definitions(neuromz PRIVATE NMZ_HAVE_CUDA=1 NMZ_CUDA_MIN_CC=${_nmz_min})
