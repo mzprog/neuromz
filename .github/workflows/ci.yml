@@ -6,11 +6,13 @@
 # the CUDA jobs also check that a CUDA build runs without one: the CPU tests
 # pass, "auto" falls back to the CPU, and the GPU tests report "skipped".
 name: CI
+# Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
+# release works. It runs on pushes to pre-release (fast-forwarded from 2.0.0-dev) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on 2.0.0-dev.
 on:
   push:
-    branches: [2.0.0-dev, master] # development happens on 2.0.0-dev; master moves only at a release
+    branches: [pre-release, main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
