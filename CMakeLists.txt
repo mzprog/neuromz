@@ -78,11 +78,11 @@ endif()
 
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES
-    src/core/error.c src/core/tensor.c src/core/rng.c src/activation.c src/dense.c src/core/loss.c src/core/loss_heads.c src/core/net.c src/core/train.c
-    src/core/trace.c src/core/gradcheck.c src/io.c src/dataset.c src/table.c src/core/predict.c src/defaults.c src/conv2d.c src/shape_layers.c
-    src/core/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
-    src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
-    src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c
+    src/core/error.c src/core/tensor.c src/core/rng.c src/layers/activation.c src/layers/dense.c src/core/loss.c src/core/loss_heads.c src/core/net.c src/core/train.c
+    src/core/trace.c src/core/gradcheck.c src/io.c src/dataset.c src/table.c src/core/predict.c src/defaults.c src/layers/conv2d.c src/layers/shape_layers.c
+    src/core/normalize.c src/text.c src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/generate.c src/matmul.c
+    src/layers/attention.c src/layers/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
+    src/safetensors.c src/gpt2.c src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c
     src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/core/build_id.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel (decision 208): only its own
