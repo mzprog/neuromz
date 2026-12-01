@@ -26,7 +26,9 @@ counts as a protocol version, so it is protocol 1). The release numbers in
 this document (2.0.0 to 2.3.0) name development snapshots: their tags and
 releases were withdrawn, nothing is released until the owner says so, and
 development continues on the branch `2.0.0-dev` (decisions 169–173 and
-180).
+180). Phase 6 (the first public release) added decisions 111–126, and the
+work since release 2.2 decisions 174–219; the index at the start of §10
+lists every group of decisions.
 
 ---
 
@@ -37,7 +39,8 @@ include/
   neuromz.h            public API (everything a library user needs)
   neuromz_layer.h      layer-author API (vtable, params, trace emit, byte I/O)
   neuromz_backend.h    backend-author API (the table of ops, tensor pointers)
-src/                   libneuromz — platform-independent C11, libc + libm only;
+src/                   libneuromz — platform-independent C11, libc + libm (and
+                       the system's threads outside Windows, decision 158);
                        in directories by what they do (decision 219)
   internal.h           private declarations shared by every directory
   core/
@@ -88,7 +91,8 @@ src/                   libneuromz — platform-independent C11, libc + libm only
     table.c            tables: columns, datasets made from them, windows
     csv.c, nmzd.c      a table from a CSV; .nmzd read and written (§7.1)
     table_internal.h   private to the three table files
-    dataset.c          dataset type, CSV loader, IDX (MNIST) loader
+    dataset.c          dataset type, CSV loader, IDX (MNIST) and CIFAR-10
+                       loaders
     safetensors.c      Hugging Face .safetensors files
     gpt2.c             import a GPT-2 checkpoint (decision 176)
   text/
@@ -112,8 +116,13 @@ examples/              xor.csv, xor_and.csv, iris.csv (+ 120/30 train/test
                        split), names_en.txt, names_ar.txt, DATASETS.md,
                        api_xor.c, api_mnist.c (CTest regressions),
                        bench_conv.c, bench_matmul.c, bench_device.c
+bench/                 bench_cpu.c, run.sh, torch_bench.py (the CPU kernels
+                       against PyTorch, decision 208), bench_gpu.c (training
+                       steps on the GPU, decisions 210–212)
 scripts/get_mnist.*    downloads MNIST into data/ (gitignored), verifies
                        MD5 + SHA-256 (.sh: Unix-like systems, .ps1: Windows)
+scripts/get_cifar10.*  downloads CIFAR-10 (binary version) into data/,
+                       verifies MD5 + SHA-256 (decision 177)
 scripts/get_text.*     downloads Alice (Gutenberg #11) and Kalila wa-Dimna
                        (Arabic Wikisource, fixed revisions) into data/,
                        verifies SHA-256 of every download and of the result;
@@ -124,8 +133,9 @@ scripts/linux-check.sh the local Linux check of the four repositories side
 cmake/                 neuromzConfig.cmake.in (find_package support)
 docs/DESIGN.md         this file
 legacy/                v1 sources (2017–2020), unchanged, tag `v1-legacy`
-CMakeLists.txt         library, tests, examples; test, sanitize, bench,
-                       data, data-text targets; install + package config
+CMakeLists.txt         library, tests, examples, benchmarks; test, sanitize,
+                       bench, data, data-text, data-cifar10 targets;
+                       install + package config
 ```
 
 The `neuromz` program is its own repository since v2.0.0,
@@ -134,10 +144,12 @@ was `cli/` here, and its history came along — decision 121). It uses only
 the public headers. Build trees are CMake's (`build/` by convention, the
 sanitizer tree `build-san/`); `-DNMZ_OPENMP=ON` builds with OpenMP.
 
-The library never includes POSIX headers, never touches the terminal, never
-prints, and never calls `exit()`/`abort()`; its one platform difference is
-how a UTF-8 file name is opened on Windows (decision 113). The CLI is the
-only place allowed to do the rest.
+The library never touches the terminal, never prints, and never calls
+`exit()`/`abort()`. Only `src/platform/platform.c` includes operating-system
+headers (decision 173): it opens UTF-8 file names on Windows (decision
+113), holds the backend registry's lock (an SRW lock, or a pthread mutex
+elsewhere; decision 158), loads the CUDA libraries at run time and seeks
+in files past 2 GiB. The CLI is the only place allowed to do the rest.
 
 ---
 
@@ -178,7 +190,11 @@ output of layer `i`), one gradient tensor per boundary (`dacts[i]` =
 heads: decision 190), the PRNG, optimizer state (one velocity tensor per
 parameter), the stored training configuration, optional class names, the
 trace callback, and a step counter. Any number of networks can coexist; the
-library has no mutable global state except the thread-local error message.
+library has no mutable global state except the thread-local error message
+and a few process-wide settings: the selected backend (decision 132), the
+CPU kernels (208), the GPU driver (210), CUDA graphs on or off (211) and
+the thread count (214). The first three can also be set per thread
+(decisions 158, 208, 210).
 
 ### 2.3 Layer interface (vtable)
 
@@ -423,7 +439,8 @@ typedef struct nmz_trace_event {
     const char *detail;      /* "sigmoid", "mse", "softmax+cross_entropy",
                                 "W"/"b" for updates, ...                   */
     int         n_scalars;   /* named numbers: "L" for loss events,         */
-    nmz_trace_scalar scalars[4]; /* "lr", "momentum" for update events  */
+    nmz_trace_scalar scalars[NMZ_TRACE_MAX_SCALARS]; /* 8; "lr", "momentum"
+                                                        for update events */
     int         n_items;
     nmz_trace_item items[NMZ_TRACE_MAX_ITEMS];
 } nmz_trace_event;
@@ -550,9 +567,25 @@ All names use the `nmz_` / `NMZ_` prefix. The full header is
                   ACCUMULATE); nmz_threads()
 /* devices */     nmz_backend_select("auto"|"cpu"|"cuda"); nmz_backend_info(&info);
                   nmz_backend_query(name, &info); nmz_backend_count/name;
+                  nmz_backend_select_thread(name) /* this thread; NULL = back */
+                  nmz_backend_memory_limit(bytes); nmz_backend_release_idle
+                  nmz_gpu_driver_set/_set_thread(NATIVE|CUDNN); nmz_cudnn_path_set;
+                  nmz_cuda_graphs_set(on)            /* decisions 210-211 */
                   (neuromz_backend.h) nmz_backend_register, nmz_tensor_ptr
+/* CPU kernels */ nmz_cpu_kernels_set/_set_thread(REFERENCE|FAST); nmz_matmul_fast;
+                  nmz_cpu_fast_isa(); nmz_threads_set(n) /* decisions 208, 214 */
+/* in words */    nmz_model_new(argc, argv, &env, &net) /* the program's `new` */
+                  nmz_preset_count/name/summary; nmz_train_option; nmz_train_describe
+/* tokens */      nmz_bpe_train/encode/decode/load_gpt2/save_gpt2; nmz_net_set_tokenizer;
+                  nmz_safetensors_*; nmz_import_gpt2(&net, dir, print, user)
+                  nmz_gen_session_new/generate/free  /* KV cache kept (216) */
+/* tables */      nmz_table_load (CSV or .nmzd); nmz_table_dataset; nmz_table_windows;
+                  nmz_table_save_nmzd/_f64; nmz_dataset_load_cifar10
+                  nmz_net_train_parts; nmz_net_predict_batch;
+                  nmz_net_importance/_set   /* decisions 196-207 */
 /* teaching */    nmz_net_gradcheck(net, x, t, eps, atol, rtol, &result);
                   nmz_net_gradcheck_mode(..., training, &result)
+/* build id */    nmz_build_id()   /* "SHA DATE" of the library linked in (209) */
 ```
 
 Ownership: `nmz_net_add` always takes ownership of the layer (it frees it on
@@ -630,6 +663,16 @@ offset  field
                                   u32 warmup_steps (written only when one
                                   is non-zero, so older models stay
                                   byte-identical)
+                     "data_source": string path of the training data
+                                  ("" = none), u32 n, n × u64 item hashes
+                                  in ascending order (decision 111;
+                                  written only when one is known)
+                     "bpe":       the byte-level BPE tokenizer (decision
+                                  174): u32 version 1, u32 token count n
+                                  (≥ 256), n × (u32 length, bytes), u32
+                                  merge count, per merge 3 × u32 (left,
+                                  right, result), u32 special count, that
+                                  many × u32 token id
                      "loss":      u32 head count H (1-64), then per head
                                   u32 kind (0 mse, 1 huber, 2 bce, 3 ce,
                                   4 gauss), u32 first output, u32 output
@@ -829,6 +872,33 @@ settings, tagged `[auto]` (with the reason) or `[yours]`.
 ## 10. Decisions
 
 Each non-obvious choice and why.
+
+Index, in the order of this section (169–173 stand after 174–179):
+
+| decisions | section |
+|---|---|
+| 1–26 | the design before implementation |
+| 27–33 | added during implementation (phase 1, dense networks) |
+| 34–50 | phase 2: CNN, Adam, normalization, MNIST |
+| 51–70 | phase 3: text, Embedding, RNN, generation |
+| 71–90 | phase 4: LSTM, GRU, gate traces, gradient survival, Arabic prose |
+| 91–110 | phase 5: a decoder-only Transformer, AdamW, warm-up, the KV cache, attention traces |
+| 111–126 | Phase 6: first public release (v2.0.0) |
+| 127–137 | Release 2.1: device backends (Step A: the backend layer and the CPU backend) |
+| 138–153 | Release 2.1, Steps B and C: the CUDA backend and its tests |
+| 154–157 | Release 2.1, Step D: devices in the program |
+| 158–165 | Release 2.2: threads, models in words, remote mode |
+| 166–168 | Program 2.3: the remote mode over protocol 2 |
+| 174–179 | Experiments: CIFAR-10, byte-level BPE, GPT-2 (2026-11-28) |
+| 169–173, 180 | Versions, branches, pins and platforms |
+| 181–189 | Layers for time series and convolutions (2026-11-29) |
+| 190–195 | Losses for forecasting (2026-11-29) |
+| 196–202 | Data for real studies (2026-11-29) |
+| 203–204 | The GPU across many threads (2026-11-29, Windows) |
+| 205–207 | The remaining gaps of a study (2026-11-29, evening) |
+| 208 | Fast CPU kernels beside the reference (2026-11-30) |
+| 209–218 | The Windows check, a field report, the GPU (2026-11-30) |
+| 219 | The source layout (2026-12-01) |
 
 1. **float storage, double accumulation.** Tensors are `float` (what real
    engines and future GPU/embedded work use), but dot products and loss sums
@@ -1446,7 +1516,7 @@ attention traces):
     are compared after the model's own text normalisation and with the
     `--prime` included (before, a primed name was compared without its
     prime and never matched). `--data FILE` still overrides. Older readers
-    skip the section (decision 13), and older files load with no source.
+    skip the section (decision 40), and older files load with no source.
 112. **`--optimizer adamw` chosen by hand gets Adam's learning rate (0.001)
     and weight decay 0.01** (PyTorch's default) instead of SGD's 0.5 and no
     decay; the Transformer defaults (0.1, decision 94) are unchanged.
@@ -2378,7 +2448,7 @@ normalisation did not change.
     file stores layers.** `residual`'s config is `u32 n`, then per part
     the layer record without parameters — string type, u32 config length,
     config — written and read by `nmz__save_layer_config` /
-    `nmz__load_layer_config` in `io.c`, so a part can be any registered
+    `nmz__load_layer_config` in `io.c` (now `io/nmz.c`), so a part can be any registered
     layer, `res` itself included. The parameters stay where every
     parameter is, in the layer's own list (prefixed names, checked by name
     and shape on load). The file format's structure and version are
@@ -3505,7 +3575,11 @@ The CPU table is the reference loops (decision 128). `cpu-generic` shares its op
 leaves the fused kernels out, so on the CPU it runs exactly what a GPU
 runs: one input GEMM for all time steps, a recurrent GEMM and a cell op
 per step, im2col over the whole batch and one GEMM per pass; it is the
-reference the device path is tested against (decision 133).
+reference the device path is tested against (decision 133). Since decision
+208 "the CPU" has a second table, the fast kernels
+(`src/backends/cpu_fast/`), which it runs when `nmz_cpu_kernels_set` or
+`nmz_cpu_kernels_set_thread` asks for them; the reference stays the
+library's default.
 
 ### 11.3 Tensors on devices
 
@@ -3576,7 +3650,8 @@ Deferred (not in 2.1): half precision and tensor cores (the GTX 1660 Ti
 has none); several GPUs; a persistent kernel for whole recurrent stacks;
 cuDNN (another large run-time dependency, for convolutions that are
 already cuBLAS-bound here); CUDA graphs to cut the remaining launch cost of
-short batches.
+short batches. (Both came later: cuDNN for the convolutions, as an
+optional GPU driver, in decision 210; CUDA graphs in decision 211.)
 
 ### 11.8 Threads
 
