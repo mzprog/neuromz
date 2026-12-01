@@ -2541,8 +2541,9 @@ static int dnn_load(void) {
     nmz__cudnn_path(dir, sizeof dir);
     nmz__cuda_lib_file("cudnn", DNN_MAJOR, file, sizeof file);
     if (!(g_dnn.lib = nmz__cuda_lib_open_in(dir, file))) {
-        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: "
-                 "NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
+        /* the directory cut at 80 characters: the reason has room for it (GCC -Wformat-truncation) */
+        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s was not found%s%.80s (install cuDNN %d for CUDA %d, or name its "
+                 "directory: NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
                  CUBLAS_VER_MAJOR);
         return 0;
     }

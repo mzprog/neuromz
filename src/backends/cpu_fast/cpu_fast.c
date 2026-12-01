@@ -87,6 +87,7 @@ typedef void (*micro_fn)(int kc, const float *a, const float *b, float *c, size_
 static micro_fn g_micro;
 static const char *g_isa = "portable C";
 
+#ifdef NMZ_FAST_AVX2 /* its only caller: an arm64 build (Apple silicon) has no AVX2 kernel to choose */
 static int cpu_has_avx2_fma(void) {
 #if defined(NMZ_FAST_AVX2) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
@@ -101,6 +102,7 @@ static int cpu_has_avx2_fma(void) {
     return 0;
 #endif
 }
+#endif
 
 /* chosen once; NMZ_FAST_ISA=c forces the portable kernel (tests compare both) */
 static micro_fn micro(void) {
