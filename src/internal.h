@@ -96,9 +96,11 @@ extern const nmz_fast_ops nmz__fast_ops_table_c, nmz__fast_ops_table_avx2;
 const nmz_fast_ops *nmz__fast_ops(void);
 void *nmz__fast_scratch_take(size_t n, float **p); /* a pooled buffer of n floats (decision 217) */
 void nmz__fast_scratch_give(void *h);
-#ifdef NMZ_HAVE_CUDA
-const nmz_backend *nmz__cuda_backend(void);        /* src/cuda/backend_cuda.cu           */
-#endif
+/* the CUDA backend, from its module (decision 224; src/backends/cuda_loader.c): loaded on the first use of
+ * "cuda" with the registry's lock held, or NULL and why */
+const nmz_backend *nmz__cuda_module_load(char *why, size_t n);
+const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n); /* that file (tests) */
+const char *nmz__cuda_module_dir(void);                                         /* "" until one is loaded */
 enum { NMZ__BOTH = 0, NMZ__HOST = 1, NMZ__DEVICE = 2 }; /* which copy is newer */
 struct nmz_tensor_dev {
     const nmz_backend *be; /* the device backend that owns ptr */
@@ -244,13 +246,16 @@ int64_t nmz__ftell64(FILE *f);
 /* half-precision values of safetensors files, widened exactly */
 float nmz__f16_to_f32(uint16_t h);
 float nmz__bf16_to_f32(uint16_t h);
-#ifdef NMZ_HAVE_CUDA
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
-void *nmz__cuda_lib_open(const char *file);
+void *nmz__cuda_lib_open(const char *file); /* the CUDA module's folder first, then the system's search */
 void *nmz__cuda_lib_open_in(const char *dir, const char *file); /* in dir (cuDNN), or by the system's search */
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
 const char *nmz__env_utf8(const char *name, char *buf, size_t n);
-#endif
+int nmz__is_file(const char *path);
+int nmz__is_dir(const char *path);
+int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
+void *nmz__lib_load(const char *path, char *why, size_t n); /* a shared library by path, or NULL and why */
+void nmz__lib_free(void *lib);
 /* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN; decision 210) and where
  * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
 int nmz__gpu_driver(void);

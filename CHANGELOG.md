@@ -11,6 +11,40 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### Lazy windows on the threads and the GPU — 2026-12-01
+
+- **A lazy dataset's windows are cut on the GPU** (decision 225): backend
+  ABI 5 adds `window_rows` and `nmz_window_src`. Training copies the
+  series (the columns the inputs read, each window's scale and start) to
+  the device once and cuts each batch there, the same floats as the host's
+  cut, so the same weights bit for bit as the windows made at once. On a
+  GTX 1660 Ti an epoch of 29,801 windows of 200 × 72 takes 0.29 s, against
+  0.61 s for the windows made at once and 4.29 s cut on the host before.
+  `NMZ_LAZY_DEVICE=0` cuts them on the host. Test
+  `gpu/lazy_windows_cut_on_device`.
+- **Cut by the threads on the host** (decision 225): `nmz__dataset_rows`
+  cuts a batch's windows in parallel; the numbers do not depend on the
+  thread count.
+
+### One program, the GPU at run time — 2026-12-01
+
+- **The CUDA backend is a module loaded at run time** (decision 224):
+  `neuromz_cuda.dll` / `libneuromz_cuda.so`, with the CUDA runtime linked
+  into it. The library and the programs built on it link nothing of CUDA,
+  with or without `NMZ_CUDA` (which now builds the module too, next to the
+  build's programs). A program loads the module the first time it uses
+  `"cuda"`, from next to itself, else from `nmz_cuda_module_set`'s path or
+  `NMZ_CUDA_MODULE`, and checks its ABI (`NMZ_CUDA_MODULE_ABI`); without
+  it, `"cuda"` says what is missing and how to add it and `"auto"` uses the
+  CPU. cuBLAS is looked for next to the module first. New:
+  `nmz_cuda_module_set`, `nmz_cuda_module_file`, `NMZ_HAVE_CUDA_MODULE`;
+  the `"cuda"` backend is always listed. Test `backend/cuda_module`.
+- **Loading the module or a CUDA library never shows Windows' error box**
+  (decision 224): a file that is no DLL made the loader show a "Bad Image"
+  dialog besides failing; the reason now comes back as text only. Without
+  the module, `auto` notes `no CUDA module, using the CPU`; the
+  messages for a missing cuBLAS or driver say how to add it.
+
 ### The Windows check of the model cache and the layout — 2026-12-01
 
 - **A released net leaves nothing on the device** (decision 220): GPT-2's

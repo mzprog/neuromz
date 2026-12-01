@@ -54,6 +54,25 @@ static nmz_status fake_move(const nmz_backend *be, void *dst, const void *src, s
     return NMZ_OK;
 }
 
+/* a lazy dataset's windows cut "on the device" (backend ABI 5, decision 225): the op as the CUDA kernel does it */
+static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
+                                   float *out) {
+    int i, r, j;
+    (void)be;
+    for (i = 0; i < rows; i++) {
+        int k = idx ? (int)idx[i] : first + i;
+        for (r = 0; r < w->window; r++)
+            for (j = 0; j < w->inputs; j++) {
+                int64_t p = (int64_t)w->starts[k] + r, c = w->in[j];
+                double x = c >= 0 ? (double)w->f[c + p] : w->d[-1 - c + p];
+                if (w->scaled && w->mode[j] == 1) x = w->add != 0.0 ? (x - w->off[k]) * w->mul[k] + w->add : (x - w->off[k]) * w->mul[k];
+                else if (w->mode[j] == 2) x = x * w->mul[k];
+                out[((size_t)i * w->window + r) * w->inputs + j] = (float)x;
+            }
+    }
+    return NMZ_OK;
+}
+
 static void fake_info(const nmz_backend *be, nmz_device_info *out) {
     (void)be;
     snprintf(out->device, sizeof out->device, "fake device");
@@ -73,6 +92,7 @@ static int use_fake(void) {
         g_fake.upload = fake_move;
         g_fake.download = fake_move;
         g_fake.info = fake_info;
+        g_fake.window_rows = fake_window_rows;
         if (nmz_backend_register(&g_fake) != NMZ_OK) return 0;
         registered = 1;
     }
@@ -572,16 +592,17 @@ static void test_release_device(void) {
     free(c);
 }
 
-/* lazy windows on a device (decision 223): cut on the host and uploaded per batch, where windows made at once
- * live on the device (resident); the same weights, bit for bit */
+/* lazy windows on a device: cut there from the series (window_rows, decision 225), or on the host and uploaded
+ * per batch (without the op, decision 223), where windows made at once live on the device (resident); the same
+ * weights, bit for bit, and the cut on the device moves far less */
 static void test_lazy_windows_device(void) {
     FILE *f = fopen(test_path("t_lazy_dev.csv"), "w");
     nmz_table *t = NULL;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts w = nmz_window_defaults();
     nmz_dataset *a = NULL, *b = NULL;
-    nmz_net *nets[2] = {NULL, NULL};
-    size_t held[2] = {0, 0};
+    nmz_net *nets[3] = {NULL, NULL, NULL};
+    size_t held[3] = {0, 0, 0}, moves[3] = {0, 0, 0};
     int r, k;
     if (!f) return;
     fprintf(f, "a,b,y\n");
@@ -599,10 +620,10 @@ static void test_lazy_windows_device(void) {
     CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
     w.lazy = 1;
     CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
-    for (k = 0; k < 2 && a && b; k++) {
+    for (k = 0; k < 3 && a && b; k++) { /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host */
         int shape[2] = {10, 2};
         nmz_train_opts *o;
-        size_t before = g_fake_used;
+        size_t before = g_fake_used, m0;
         nmz_backend_select("cpu");
         if (nmz_net_create(&nets[k], 2, shape, 4) != NMZ_OK) break;
         nmz_net_add(nets[k], nmz_layer_flatten());
@@ -615,24 +636,34 @@ static void test_lazy_windows_device(void) {
         o->shuffle = 1;
         o->target_loss = 0.0;
         use_fake();
+        g_fake.window_rows = k == 2 ? NULL : fake_window_rows;
         nmz_backend_thread_peak_reset();
+        m0 = g_fake_moves;
         CHECK_OK(nmz_net_train(nets[k], k ? b : a, NULL, NULL));
+        moves[k] = g_fake_moves - m0;
         held[k] = nmz_backend_thread_peak() > before ? nmz_backend_thread_peak() : 0;
         nmz_net_release_device(nets[k]);
     }
-    if (nets[0] && nets[1]) {
-        int i, j;
-        for (i = 0; i < nmz_net_layer_count(nets[0]); i++)
-            for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nets[0], i)); j++) {
-                const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(nets[0], i), j),
-                                 *pb = nmz_layer_param_value(nmz_net_layer(nets[1], i), j);
-                CHECK(!memcmp(pa->data, pb->data, pa->size * sizeof(float)));
-            }
+    g_fake.window_rows = fake_window_rows;
+    if (nets[0] && nets[1] && nets[2]) {
+        int i, j, n;
+        for (n = 1; n < 3; n++)
+            for (i = 0; i < nmz_net_layer_count(nets[0]); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nets[0], i)); j++) {
+                    const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(nets[0], i), j),
+                                     *pb = nmz_layer_param_value(nmz_net_layer(nets[n], i), j);
+                    CHECK_MSG(!memcmp(pa->data, pb->data, pa->size * sizeof(float)), "run %d: other weights", n);
+                }
+        /* the cut on the device: the series once and the order per epoch, as a resident set moves; on the host,
+         * every batch's inputs */
+        CHECK_MSG(moves[1] <= moves[0] + 8 && moves[2] > moves[1] + 30,
+                  "transfers: made at once %zu, cut on the device %zu, on the host %zu", moves[0], moves[1], moves[2]);
         (void)held; /* (memory: measured on a long series, decision 223; this one is 23 KB) */
     }
     nmz_backend_select("cpu");
     nmz_net_free(nets[0]);
     nmz_net_free(nets[1]);
+    nmz_net_free(nets[2]);
     nmz_dataset_free(a);
     nmz_dataset_free(b);
     nmz_table_free(t);
@@ -919,7 +950,38 @@ static void test_fake_device_oom(void) {
     nmz_backend_select("cpu");
 }
 
+/* the CUDA backend's module (decision 224, src/internal.h's loader): a module of another ABI is refused with
+ * both numbers; a file that is no module cannot be loaded; with no module next to the program "cuda" says
+ * what is missing and how to add it; a CUDA build's module (next to the tests) loads. */
+const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n);
+
+static void test_cuda_module(void) {
+    char why[512];
+    const char *fake = getenv("NMZ_TEST_FAKE_MODULE");
+    nmz_device_info di;
+    nmz_status s;
+    if (fake && fake[0]) {
+        CHECK(nmz__cuda_module_open(fake, why, sizeof why) == NULL);
+        CHECK_MSG(strstr(why, "module ABI") != NULL && strstr(why, "this program needs") != NULL, "%s", why);
+        test_note("a module of another ABI: %s", why);
+    } else {
+        test_note("NMZ_TEST_FAKE_MODULE is not set: the module of another ABI is not tried");
+    }
+    CHECK(nmz__cuda_module_open("CMakeLists.txt", why, sizeof why) == NULL); /* a text file */
+    CHECK_MSG(strstr(why, "cannot be loaded") != NULL, "%s", why);
+    s = nmz_backend_query("cuda", &di);
+    if (s != NMZ_OK && strstr(di.note, "no CUDA module")) {
+        CHECK_MSG(strstr(di.note, nmz_cuda_module_file()) != NULL && strstr(di.note, "CUDA package") != NULL, "%s",
+                  di.note);
+        test_note("no module next to the tests: %s", di.note);
+    } else {
+        CHECK(strstr(di.note, "module ABI") == NULL); /* the real module, of this ABI */
+        test_note("the module: %s", s == NMZ_OK ? di.device : di.note);
+    }
+}
+
 const test_case backend_tests[] = {{"backend/select_and_info", test_select},
+                                   {"backend/cuda_module", test_cuda_module},
                                    {"backend/generic_matches_cpu", test_generic_matches_cpu},
                                    {"backend/fake_device_bits", test_fake_device_bits},
                                    {"backend/fake_device_gradcheck", test_fake_device_gradcheck},

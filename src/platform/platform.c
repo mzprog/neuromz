@@ -20,10 +20,10 @@
 #include <windows.h>
 #include <wchar.h>
 #else
+#include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time (decisions 140, 224) */
 #include <pthread.h>
-#if defined(NMZ_HAVE_CUDA)
-#include <dlfcn.h>
-#endif
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "internal.h"
@@ -123,9 +123,115 @@ void nmz__lock(void) { pthread_mutex_lock(&g_lock); }
 void nmz__unlock(void) { pthread_mutex_unlock(&g_lock); }
 #endif
 
+/* -------------------------------------------- files, folders and the program's own */
+
+int nmz__is_file(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path);
+    DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
+    free(wp);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+int nmz__is_dir(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path);
+    DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
+    free(wp);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+/* the folder of the running program, UTF-8 (Windows: the exe's; Linux: /proc/self/exe's); 0 = found */
+int nmz__exe_dir(char *out, size_t n) {
+    char *a, *b;
+#if defined(_WIN32)
+    wchar_t w[4096];
+    DWORD k = GetModuleFileNameW(NULL, w, 4096);
+    if (k == 0 || k >= 4096 || WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) <= 0) return -1;
+#else
+    ssize_t k = n > 1 ? readlink("/proc/self/exe", out, n - 1) : -1;
+    if (k <= 0) return -1;
+    out[k] = '\0';
+#endif
+    a = strrchr(out, '/');
+    b = strrchr(out, '\\');
+    if (b > a) a = b;
+    if (!a) return -1;
+    *a = '\0';
+    return 0;
+}
+
+#if defined(_WIN32)
+/* LoadLibraryEx without Windows' error box: a file that is no DLL ("Bad Image") or a damaged one makes the
+ * loader show a dialog besides failing, which a server or a test run has no one to answer. The reason comes
+ * back as text instead (GetLastError). The calling thread's mode only, put back after. */
+static HMODULE quiet_load_w(const wchar_t *path, DWORD flags) {
+    DWORD old = 0, e;
+    BOOL set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old);
+    HMODULE h = LoadLibraryExW(path, NULL, flags);
+    e = GetLastError();
+    if (set) SetThreadErrorMode(old, NULL);
+    SetLastError(e);
+    return h;
+}
+
+static HMODULE quiet_load_a(const char *path, DWORD flags) {
+    DWORD old = 0, e;
+    BOOL set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old);
+    HMODULE h = LoadLibraryExA(path, NULL, flags);
+    e = GetLastError();
+    if (set) SetThreadErrorMode(old, NULL);
+    SetLastError(e);
+    return h;
+}
+#endif
+
+/* a shared library by its path (the CUDA module); NULL + why (the system's words) */
+void *nmz__lib_load(const char *path, char *why, size_t n) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path);
+    HMODULE h = NULL;
+    DWORD e = 0;
+    why[0] = '\0';
+    if (wp) {
+        /* the module's folder first for what it needs (cuBLAS): its own copies, then the system's search */
+        h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
+        e = GetLastError();
+    }
+    free(wp);
+    if (!h) {
+        wchar_t msg[256];
+        DWORD k = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, msg, 256, NULL);
+        while (k > 0 && (msg[k - 1] == L'\r' || msg[k - 1] == L'\n' || msg[k - 1] == L'.')) msg[--k] = 0;
+        if (k == 0 || WideCharToMultiByte(CP_UTF8, 0, msg, -1, why, (int)n, NULL, NULL) <= 0)
+            snprintf(why, n, "Windows error %lu", (unsigned long)e);
+    }
+    return (void *)h;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) snprintf(why, n, "%s", dlerror());
+    return h;
+#endif
+}
+
+void nmz__lib_free(void *lib) {
+#if defined(_WIN32)
+    if (lib) FreeLibrary((HMODULE)lib);
+#else
+    if (lib) dlclose(lib);
+#endif
+}
+
 /* -------------------------------------------------- CUDA libraries at run time */
 
-#if defined(NMZ_HAVE_CUDA)
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n) {
 #if defined(_WIN32)
     snprintf(out, n, "%s64_%d.dll", stem, major); /* cublas64_13.dll */
@@ -136,8 +242,19 @@ const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n)
 }
 
 void *nmz__cuda_lib_open(const char *file) {
+    const char *md = nmz__cuda_module_dir();
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryA(file);
+    HMODULE h = NULL;
+    if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it (decision 224) */
+        char path[1200];
+        wchar_t *wp;
+        snprintf(path, sizeof path, "%s\\%s", md, file);
+        if ((wp = widen(path)) != NULL) {
+            h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
+            free(wp);
+        }
+    }
+    if (!h) h = quiet_load_a(file, 0);
     if (!h) { /* next to the toolkit's DLLs, with their dependencies (cublasLt) */
         char path[1024];
         const char *cp = getenv("CUDA_PATH");
@@ -145,14 +262,19 @@ void *nmz__cuda_lib_open(const char *file) {
         int i;
         for (i = 0; !h && cp && i < 2; i++) {
             snprintf(path, sizeof path, "%s%s%s", cp, subs[i], file);
-            h = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+            h = quiet_load_a(path, LOAD_WITH_ALTERED_SEARCH_PATH);
         }
     }
     return (void *)h;
 #else
-    void *h = dlopen(file, RTLD_NOW | RTLD_LOCAL);
+    void *h = NULL;
+    char path[1200];
+    if (md[0]) { /* the CUDA module's folder first (decision 224) */
+        snprintf(path, sizeof path, "%s/%s", md, file);
+        h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!h) h = dlopen(file, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
-        char path[512];
         snprintf(path, sizeof path, "/usr/local/cuda/lib64/%s", file);
         h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
@@ -190,7 +312,7 @@ void *nmz__cuda_lib_open_in(const char *dir, const char *file) {
                 }
                 free(old);
             }
-            h = LoadLibraryExW(wp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+            h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
         }
         free(wd);
         free(wp);
@@ -223,4 +345,3 @@ void *nmz__cuda_lib_symbol(void *lib, const char *name) {
     return dlsym(lib, name);
 #endif
 }
-#endif

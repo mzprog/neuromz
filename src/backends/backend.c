@@ -151,9 +151,7 @@ nmz_status nmz_cudnn_path_set(const char *dir) {
 /* the directory to load cuDNN from: nmz_cudnn_path_set's, else NMZ_CUDNN_PATH, else "" (the system's search) */
 const char *nmz__cudnn_path(char *buf, size_t n) {
     snprintf(buf, n, "%s", g_cudnn_path);
-#if defined(NMZ_HAVE_CUDA)
     if (!buf[0]) nmz__env_utf8("NMZ_CUDNN_PATH", buf, n);
-#endif
     return buf;
 }
 
@@ -170,13 +168,16 @@ static void add_slot(const nmz_backend *be) {
     }
 }
 
+/* "cuda" until its module is loaded (decision 224): only its name and ABI; usable() swaps in the module's
+ * table, or keeps the reason the module could not be had */
+static const nmz_backend k_cuda_unloaded = {
+    .abi = NMZ_BACKEND_ABI, .name = "cuda", .summary = "an NVIDIA GPU (the CUDA module, loaded when first used)"};
+
 static void builtins(void) {
     if (g_builtins) return;
     g_builtins = 1;
     add_slot(&nmz__cpu_backend);
-#ifdef NMZ_HAVE_CUDA
-    add_slot(nmz__cuda_backend());
-#endif
+    add_slot(&k_cuda_unloaded);
     add_slot(&nmz__cpu_generic_backend);
     /* the fast CPU table is not a slot: "cpu" names the device, nmz_cpu_kernels_set its kernels (decision 208) */
 }
@@ -225,6 +226,11 @@ const char *nmz_backend_name(int i) {
 /* Initialise once; remember the answer (a missing driver will not appear
  * later in the same process). */
 static int usable(slot *sl) {
+    if (sl->state == 0 && sl->be == &k_cuda_unloaded) {
+        const nmz_backend *be = nmz__cuda_module_load(sl->why, sizeof sl->why);
+        if (!be) sl->state = -1;
+        else sl->be = be;
+    }
     if (sl->state == 0) {
         nmz_status s = sl->be->init ? sl->be->init(sl->be, sl->why, sizeof sl->why) : NMZ_OK;
         sl->state = s == NMZ_OK ? 1 : -1;
@@ -260,6 +266,8 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
             sl->be->info(sl->be, &di);
             *out = sl->be;
             snprintf(note, n, "auto: CUDA device found (%s)", di.device);
+        } else if (!strncmp(sl->why, "no CUDA module", 14)) { /* a CPU install: the slot's note says how to add it */
+            snprintf(note, n, "auto: no CUDA module, using the CPU");
         } else {
             snprintf(note, n, "auto: no usable CUDA device (%.180s), using the CPU", sl->why);
         }

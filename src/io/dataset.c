@@ -36,8 +36,15 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
         }
         return NMZ_OK;
     }
-    if (w->perm && !(tmp = malloc(ni * sizeof *tmp + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    for (i = 0; i < n; i++) { /* each window cut from the series now (decision 223) */
+    if (!w->perm) {
+        /* each window cut from the series now (decision 223), by the threads: every window is its own, computed
+         * the same whichever thread cuts it, so the numbers do not depend on the count (decision 225) */
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (n > 1 && (double)n * (double)ni > 1e5)
+        for (i = 0; i < n; i++) nmz__wsrc_fill(w, idx ? idx[first + i] : first + i, out + (size_t)i * ni);
+        return NMZ_OK;
+    }
+    if (!(tmp = malloc(ni * sizeof *tmp + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < n; i++) { /* permutation importance: one scratch row, on this thread */
         int k = idx ? idx[first + i] : first + i;
         size_t e;
         float *o = out + (size_t)i * ni;

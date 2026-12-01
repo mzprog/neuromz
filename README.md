@@ -129,14 +129,20 @@ cmake --build build-cuda
 ctest --test-dir build-cuda -L gpu        # every op against the CPU, gradient checks, training parity
 ```
 
-Building needs the CUDA Toolkit (tested with 13.5: `nvcc` and the CUDA
-runtime, which is linked statically). cuBLAS is loaded when a program first
-selects the GPU, so a CUDA build starts on any machine: without an NVIDIA
-GPU or driver, `"cuda"` fails with the reason and `"auto"` uses the CPU.
-To compute on a GPU, a machine needs the NVIDIA driver and cuBLAS
-(`cublas64_13.dll` and `cublasLt64_13.dll` on Windows, `libcublas.so.13`
-and `libcublasLt.so.13` on Linux: installed with the CUDA Toolkit, or
-placed next to the program). cuDNN 9 is optional, at build and at run
+The CUDA backend is a module of its own (DESIGN decision 224):
+`-DNMZ_CUDA=ON` builds `neuromz_cuda.dll` (Windows) or
+`libneuromz_cuda.so` (Linux) next to the build's programs, with the CUDA
+runtime linked statically into it; building it needs the CUDA Toolkit
+(tested with 13.5). The library and the programs built on it link nothing
+of CUDA, with or without `NMZ_CUDA`: a program loads the module the first
+time it uses `"cuda"`, from next to itself, else from `nmz_cuda_module_set`'s
+path (`NMZ_CUDA_MODULE`), and checks its ABI. Without the module, an NVIDIA
+GPU or the driver, `"cuda"` fails with the reason (what is missing and how
+to add it) and `"auto"` uses the CPU. To compute on a GPU, a machine needs
+the module, the NVIDIA driver and cuBLAS (`cublas64_13.dll` and
+`cublasLt64_13.dll` on Windows, `libcublas.so.13` and `libcublasLt.so.13`
+on Linux: next to the module, installed with the CUDA Toolkit, or on the
+system's search path). cuDNN 9 is optional, at build and at run
 time: `nmz_gpu_driver_set(NMZ_GPU_CUDNN)` (or per thread) has it compute
 the convolutions, loaded on first use (`cudnn64_9.dll` / `libcudnn.so.9`)
 from `nmz_cudnn_path_set`'s directory, `NMZ_CUDNN_PATH` or the system's

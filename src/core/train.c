@@ -15,7 +15,9 @@
  * (`resident`) and every batch is gathered there, so nothing but the
  * shuffled order crosses to the device during an epoch, and only the
  * batch loss and the epoch's metrics come back. If it does not fit, the
- * batches are gathered on the host and copied one by one. */
+ * batches are gathered on the host and copied one by one. A lazy dataset's
+ * windows (decision 223) are cut on the device from its series, copied once
+ * with each window's scale (decision 225), when the backend has the op. */
 #include "internal.h"
 
 #include <math.h>
@@ -141,6 +143,8 @@ typedef struct resident {
     float *x, *y;   /* every sample's inputs [n, n_inputs], targets [n, n_outputs] (or ids [n, T]) */
     float *idx;     /* the epoch's order (floats), n                                         */
     nmz_tensor ids; /* target ids of a batch [b, T]                                          */
+    nmz_window_src win; /* a lazy dataset (lazy = 1): x holds its series and scales, not windows */
+    int lazy;
     int n;
     size_t bx, by, bidx; /* their bytes (the thread's device memory, decision 222) */
 } resident;
@@ -157,6 +161,91 @@ static void resident_free(resident *r) {
     memset(r, 0, sizeof *r);
 }
 
+#define ALIGN8(n) (((n) + 7) & ~(size_t)7)
+
+/* A lazy dataset's windows on the device (decision 225): the series columns its inputs read and each window's
+ * scale (computed once here, by nmz__wsrc_scale, so the same doubles as the host's cut) go into one block,
+ * r->x, and window_rows cuts each batch from them, the same floats as nmz__wsrc_fill. 0 = cut them on the host
+ * (no such op, NMZ_LAZY_DEVICE=0, a view of permutation importance, or it does not fit). */
+static int resident_windows(const nmz_dataset *ds, resident *r) {
+    const nmz_backend *be = r->be;
+    const nmz__wsrc *w = ds->lazy;
+    const char *e = getenv("NMZ_LAZY_DEVICE");
+    size_t rows = (size_t)w->rows, nf = 0, nd = 0, at_d, at_om, at_in, at_f, at_mode, at_st, total;
+    int *pos = NULL, *mode = NULL, j, k, ok = 0;
+    int64_t *in = NULL;
+    double *om = NULL;
+    char *base;
+    if (!be->window_rows || w->perm || (e && e[0] == '0') || w->n_win != ds->n_samples ||
+        (size_t)w->window * (size_t)w->ni != (size_t)ds->n_inputs)
+        return 0;
+    pos = malloc((size_t)w->ncol * sizeof *pos + 1);
+    mode = malloc((size_t)w->ni * sizeof *mode + 1);
+    in = malloc((size_t)w->ni * sizeof *in + 1);
+    om = malloc(2 * (size_t)w->n_win * sizeof *om + 1);
+    if (!pos || !mode || !in || !om) goto done;
+    for (k = 0; k < w->ncol; k++) pos[k] = -1;
+    for (j = 0; j < w->ni; j++) { /* the columns the inputs read, each once: floats, then doubles */
+        int c = w->ic[j];
+        if (pos[c] < 0) pos[c] = (int)(w->cd[c] ? nd++ : nf++);
+        in[j] = w->cd[c] ? -1 - (int64_t)pos[c] * (int64_t)rows : (int64_t)pos[c] * (int64_t)rows;
+        mode[j] = w->in_mode[j];
+    }
+    /* each window's scale, by the threads: every window's is its own, computed the same whichever thread does it */
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (w->n_win > 1 && (double)w->n_win * w->window * w->ns > 1e5)
+    for (k = 0; k < w->n_win; k++) nmz__wsrc_scale(w, w->starts[k], &om[k], &om[(size_t)w->n_win + k]);
+    /* the block: doubles first, then int64, floats and ints, each part 8-byte aligned */
+    at_d = 0;
+    at_om = at_d + nd * rows * sizeof(double);
+    at_in = at_om + 2 * (size_t)w->n_win * sizeof(double);
+    at_f = at_in + (size_t)w->ni * sizeof(int64_t);
+    at_mode = at_f + ALIGN8(nf * rows * sizeof(float));
+    at_st = at_mode + ALIGN8((size_t)w->ni * sizeof(int));
+    total = at_st + ALIGN8((size_t)w->n_win * sizeof(int));
+    if (!(r->x = nmz__dev_alloc(be, total))) goto done;
+    r->bx = total;
+    base = (char *)r->x;
+    for (k = 0; k < w->ncol; k++) {
+        if (pos[k] < 0) continue;
+        if (w->cd[k] ? be->upload(be, (float *)(base + at_d + (size_t)pos[k] * rows * sizeof(double)), w->cd[k],
+                                  rows * sizeof(double)) != NMZ_OK
+                     : be->upload(be, (float *)(base + at_f + (size_t)pos[k] * rows * sizeof(float)), w->cf[k],
+                                  rows * sizeof(float)) != NMZ_OK)
+            goto done;
+    }
+    if (be->upload(be, (float *)(base + at_om), om, 2 * (size_t)w->n_win * sizeof(double)) != NMZ_OK ||
+        be->upload(be, (float *)(base + at_in), in, (size_t)w->ni * sizeof(int64_t)) != NMZ_OK ||
+        be->upload(be, (float *)(base + at_mode), mode, (size_t)w->ni * sizeof(int)) != NMZ_OK ||
+        be->upload(be, (float *)(base + at_st), w->starts, (size_t)w->n_win * sizeof(int)) != NMZ_OK ||
+        be->sync(be) != NMZ_OK) /* the host's copies are freed below */
+        goto done;
+    r->win.window = w->window;
+    r->win.inputs = w->ni;
+    r->win.scaled = w->scale != NMZ_WSCALE_NONE;
+    r->win.add = w->add;
+    r->win.f = (const float *)(base + at_f);
+    r->win.d = (const double *)(base + at_d);
+    r->win.in = (const int64_t *)(base + at_in);
+    r->win.mode = (const int *)(base + at_mode);
+    r->win.starts = (const int *)(base + at_st);
+    r->win.off = (const double *)(base + at_om);
+    r->win.mul = r->win.off + w->n_win;
+    r->lazy = 1;
+    ok = 1;
+done:
+    free(pos);
+    free(mode);
+    free(in);
+    free(om);
+    if (!ok && r->x) {
+        nmz__dev_release(be, r->x, r->bx);
+        r->x = NULL;
+        r->bx = 0;
+    }
+    return ok;
+}
+#undef ALIGN8
+
 /* Copy a data set to the device: 1 = done, 0 = keep it on the host (a host
  * backend, or it does not fit: then batches are copied one at a time). */
 static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_status *s) {
@@ -164,7 +253,25 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
-    if (be->host_memory || ds->lazy) return 0; /* lazy windows: cut on the host and uploaded per batch (223) */
+    if (be->host_memory) return 0;
+    if (ds->lazy) { /* the windows cut on the device (225), or on the host and uploaded per batch (223) */
+        if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
+        r->be = be;
+        r->n = ds->n_samples;
+        r->by = ny * sizeof(float);
+        r->bidx = (size_t)ds->n_samples * sizeof(float);
+        if (!resident_windows(ds, r)) {
+            resident_free(r);
+            return 0;
+        }
+        r->y = nmz__dev_alloc(be, r->by);
+        r->idx = r->y ? nmz__dev_alloc(be, r->bidx) : NULL;
+        if (!r->idx || be->upload(be, r->y, ds->y, ny * sizeof(float)) != NMZ_OK) {
+            resident_free(r);
+            return 0;
+        }
+        return 1;
+    }
     /* ids are checked once here: a device kernel cannot report a bad one */
     if ((net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
         (*s = nmz__check_ids(net->layers[0], ds->x, nx)) != NMZ_OK)
@@ -218,8 +325,13 @@ static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const 
     }
     if (ordered) {
         if (!idx) idx = r->idx + start;
-        if ((s = be->gather_rows(be, b, (size_t)ds->n_inputs, idx, r->x, px)) != NMZ_OK ||
+        if ((s = r->lazy ? be->window_rows(be, &r->win, b, idx, 0, px)
+                         : be->gather_rows(be, b, (size_t)ds->n_inputs, idx, r->x, px)) != NMZ_OK ||
             (s = be->gather_rows(be, b, yw, idx, r->y, py)) != NMZ_OK)
+            return s;
+    } else if (r->lazy) { /* windows start ... start + b - 1, cut on the device (225) */
+        if ((s = be->window_rows(be, &r->win, b, NULL, start, px)) != NMZ_OK ||
+            (s = be->copy(be, 1, (size_t)b * yw, r->y + (size_t)start * yw, (size_t)b * yw, py, (size_t)b * yw)) != NMZ_OK)
             return s;
     } else {
         if ((s = be->copy(be, 1, (size_t)b * ds->n_inputs, r->x + (size_t)start * ds->n_inputs, (size_t)b * ds->n_inputs,

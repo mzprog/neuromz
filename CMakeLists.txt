@@ -84,7 +84,7 @@ set(NMZ_LIB_SOURCES # by directory (decision 219)
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
     src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c
-    src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c
+    src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
     src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c
@@ -146,12 +146,19 @@ if(NOT WIN32)
   target_link_libraries(neuromz PUBLIC m) # libm (part of the C runtime on Windows)
 endif()
 # ---------------------------------------------------------------- CUDA backend
-# The kernels are compiled by nvcc behind a C ABI (src/backends/cuda/backend_cuda.cu,
-# one function seen by the C sources); the public headers stay pure C. The
-# CUDA runtime is linked statically (it finds the driver at run time and
-# reports a missing one); cuBLAS is loaded at run time, so a program built
-# with NMZ_CUDA starts on any machine and falls back to the CPU (decision 140).
-set(NMZ_CUDA_LINKED 0)
+# The CUDA backend is a module of its own (decision 224): neuromz_cuda.dll /
+# libneuromz_cuda.so, the kernels compiled by nvcc (src/backends/cuda/
+# backend_cuda.cu) with the CUDA runtime linked statically into it, and its
+# glue (module.c). The library links nothing of CUDA: its loader
+# (src/backends/cuda_loader.c, in every build) loads the module the first
+# time "cuda" is used, from next to the program or from cuda_module, and
+# checks its ABI. cuBLAS and cuDNN are loaded at run time by the module, as
+# before (decisions 140, 210). So a program is the same file with or without
+# NMZ_CUDA; NMZ_CUDA=ON builds the module too, into the top-level project's
+# output folder, next to its programs.
+if(NOT WIN32)
+  target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen: the CUDA module (src/platform/platform.c)
+endif()
 if(NMZ_CUDA)
   set(_nmz_arch "${NMZ_CUDA_ARCHITECTURES}")
   if(NOT _nmz_arch)
@@ -181,18 +188,26 @@ if(NMZ_CUDA)
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  target_sources(neuromz PRIVATE src/backends/cuda/backend_cuda.cu)
-  set_target_properties(neuromz PROPERTIES CUDA_ARCHITECTURES "${_nmz_arch}" CUDA_STANDARD 17
-                                           CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static)
-  target_compile_definitions(neuromz PRIVATE NMZ_HAVE_CUDA=1 NMZ_CUDA_MIN_CC=${_nmz_min})
+  add_library(neuromz_cuda MODULE src/backends/cuda/backend_cuda.cu src/backends/cuda/module.c)
+  set_target_properties(neuromz_cuda PROPERTIES CUDA_ARCHITECTURES "${_nmz_arch}" CUDA_STANDARD 17
+                                                CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static
+                                                C_STANDARD 11 C_STANDARD_REQUIRED ON
+                                                C_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden
+                                                POSITION_INDEPENDENT_CODE ON
+                                                # next to the top-level project's programs (its own tests,
+                                                # the server's, the program's): the loader looks there first
+                                                LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+                                                RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+  if(WIN32)
+    set_target_properties(neuromz_cuda PROPERTIES PREFIX "") # neuromz_cuda.dll; libneuromz_cuda.so elsewhere
+  endif()
+  target_include_directories(neuromz_cuda PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+  target_compile_definitions(neuromz_cuda PRIVATE NMZ_CUDA_MIN_CC=${_nmz_min})
   # --fmad=false: no fused multiply-add in the kernels, as on the CPU (decision 120): the optimizers then
   # round exactly like the CPU's and the element-wise ops differ from it only where the math library does
-  target_compile_options(neuromz PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false $<$<BOOL:${NMZ_WERROR}>:-Werror=all-warnings>>)
-  target_link_libraries(neuromz PUBLIC CUDA::cudart_static)
-  if(NOT WIN32)
-    target_link_libraries(neuromz PUBLIC ${CMAKE_DL_LIBS}) # dlopen for cuBLAS (src/platform/platform.c)
-  endif()
-  set(NMZ_CUDA_LINKED 1)
+  target_compile_options(neuromz_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false $<$<BOOL:${NMZ_WERROR}>:-Werror=all-warnings>>)
+  target_link_libraries(neuromz_cuda PRIVATE CUDA::cudart_static $<BUILD_INTERFACE:nmz_warnings> ${CMAKE_DL_LIBS})
+  # a program that uses the library builds the module with it (add_dependencies in the server and the program)
 endif()
 
 # the backend registry's lock (src/platform/platform.c): pthreads (Windows: SRW locks, no library)
@@ -231,15 +246,26 @@ if(NMZ_BUILD_TESTS)
   set_tests_properties(build PROPERTIES FIXTURES_SETUP built)
   # fixtures and example data are read relative to the source tree; scratch
   # files go to the build tree
+  # a CUDA module of another ABI (decision 224): the loader must refuse it (backend/cuda_module); its own
+  # folder, so it is never next to a program
+  add_library(nmz_fake_cuda_module MODULE tests/fake_cuda_module.c)
+  target_include_directories(nmz_fake_cuda_module PRIVATE include src)
+  set_target_properties(nmz_fake_cuda_module PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden
+                        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module
+                        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module)
+  add_dependencies(test_neuromz nmz_fake_cuda_module)
   add_test(NAME unit COMMAND test_neuromz WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(unit PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT "NMZ_TEST_DIR=${CMAKE_BINARY_DIR}")
+  set_tests_properties(unit PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
+                       "NMZ_TEST_DIR=${CMAKE_BINARY_DIR};NMZ_TEST_FAKE_MODULE=$<TARGET_FILE:nmz_fake_cuda_module>")
   if(NMZ_CUDA)
+    add_dependencies(test_neuromz neuromz_cuda) # the module next to the tests (the loader looks there first)
     # the GPU tests (label gpu): every op against the CPU, gradient checks on
     # the GPU, training parity; exit 77 (skipped) without a usable GPU
     add_executable(test_gpu tests/test_gpu.c tests/test_gpu_main.c tests/test_threads_util.c)
     set_target_properties(test_gpu PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_include_directories(test_gpu PRIVATE src)
     target_link_libraries(test_gpu PRIVATE neuromz nmz_warnings)
+    add_dependencies(test_gpu neuromz_cuda)
     add_test(NAME gpu COMMAND test_gpu WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     add_test(NAME gpu_parity COMMAND test_gpu --parity WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     set_tests_properties(gpu gpu_parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 FIXTURES_REQUIRED built
@@ -324,6 +350,9 @@ include(CMakePackageConfigHelpers)
 install(TARGETS neuromz EXPORT neuromzTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(TARGET neuromz_cuda) # next to the programs, where the loader looks first (decision 224)
+  install(TARGETS neuromz_cuda LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 install(FILES include/neuromz.h include/neuromz_layer.h include/neuromz_backend.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT neuromzTargets NAMESPACE neuromz:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/neuromz)
 configure_package_config_file(cmake/neuromzConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/neuromzConfig.cmake

@@ -1662,6 +1662,25 @@ __global__ void k_gather(int rows, size_t width, const float *idx, const float *
         dst[i] = src[(size_t)idx[r] * width + i % width];
     }
 }
+/* a lazy dataset's windows (decision 225): each value as nmz__wsrc_fill computes it on the host, in double and
+ * with no fused multiply-add (the intrinsics round each step, whatever the flags), so the floats are the same */
+__global__ void k_windows(nmz_window_src w, int rows, const float *idx, int first, float *out) {
+    size_t per = (size_t)w.window * (size_t)w.inputs;
+    GRID_STRIDE(e, (size_t)rows * per) {
+        size_t i = e / per, rem = e % per;
+        int r = (int)(rem / (size_t)w.inputs), j = (int)(rem % (size_t)w.inputs);
+        int k = idx ? (int)idx[i] : first + (int)i, m = w.mode[j];
+        int64_t p = (int64_t)w.starts[k] + r, c = w.in[j];
+        double x = c >= 0 ? (double)w.f[c + p] : w.d[-1 - c + p];
+        if (w.scaled && m == 1) {
+            x = __dmul_rn(__dsub_rn(x, w.off[k]), w.mul[k]);
+            if (w.add != 0.0) x = __dadd_rn(x, w.add);
+        } else if (m == 2) {
+            x = __dmul_rn(x, w.mul[k]);
+        }
+        out[e] = __double2float_rn(x);
+    }
+}
 __global__ void k_onehot(size_t n, int V, const float *ids, float *out) {
     GRID_STRIDE(i, n) {
         int id = (int)ids[i];
@@ -2457,6 +2476,16 @@ static nmz_status cu_gather_rows(const nmz_backend *be, int rows, size_t width, 
     return check("gather");
 }
 
+static nmz_status cu_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
+                                 float *out) {
+    (void)be;
+    if (rows <= 0 || !w || w->window <= 0 || w->inputs <= 0) return NMZ_OK;
+    NEED(w->in && w->mode && w->starts && w->off && w->mul && out);
+    k_windows<<<blocks_for((size_t)rows * (size_t)w->window * (size_t)w->inputs), TPB, 0, TS->stream>>>(*w, rows, idx,
+                                                                                                          first, out);
+    return check("windows");
+}
+
 static nmz_status cu_onehot(const nmz_backend *be, size_t n, int V, const float *ids, float *out) {
     (void)be;
     if (!n) return NMZ_OK;
@@ -2848,7 +2877,8 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     if (e != cudaSuccess || count == 0) {
         (void)cudaGetLastError();
         if (e == cudaErrorInsufficientDriver && driver == 0)
-            snprintf(why, n, "no NVIDIA driver is installed");
+            snprintf(why, n, "no NVIDIA driver is installed: install NVIDIA's driver for CUDA %d or later",
+                     runtime / 1000);
         else if (e == cudaErrorInsufficientDriver)
             snprintf(why, n, "the NVIDIA driver supports CUDA %d.%d, this library needs %d.%d: update the driver",
                      driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10);
@@ -2886,8 +2916,8 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     }
     g.lib = load_lib(CUBLAS_LIB);
     if (!g.lib) {
-        snprintf(why, n, "the cuBLAS library (%s) was not found: install the CUDA runtime or put it next to the program",
-                 CUBLAS_LIB);
+        snprintf(why, n, "cuBLAS (%s) is neither next to the CUDA module nor on the search path: unzip the CUDA "
+                 "package next to the program or install NVIDIA's CUDA %d runtime", CUBLAS_LIB, runtime / 1000);
         return NMZ_ERR_UNSUPPORTED;
     }
     g.create = (pf_create)symbol(g.lib, "cublasCreate_v2");
@@ -3298,6 +3328,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->gather_rows = cu_gather_rows;
     b->onehot = cu_onehot;
     b->count_correct = cu_count_correct;
+    b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device (decision 225) */
     b->rnn_forward = cu_rnn_forward; /* the recurrences: one launch per sequence */
     b->rnn_backward = cu_rnn_backward;
     b->lstm_forward = cu_lstm_forward;

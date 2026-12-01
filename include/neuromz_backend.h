@@ -37,9 +37,24 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 4 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids) */
+#define NMZ_BACKEND_ABI 5 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows) */
 
 typedef struct nmz_backend nmz_backend;
+
+/* A lazy dataset's windows in a backend's memory (window_rows, ABI 5; decision 225): every pointer is in that
+ * memory. */
+typedef struct nmz_window_src {
+    int window, inputs;  /* rows per window, inputs per row                                          */
+    int scaled;          /* 1: the inputs of mode 1 are scaled per window                             */
+    double add;          /* added after the scaling (a min-max range's low end), or 0                 */
+    const float *f;      /* the float columns the inputs read, one after another                      */
+    const double *d;     /* the double columns (a float64 column of the table)                       */
+    const int64_t *in;   /* per input: >= 0 its column's first value in f, < 0 −1 − its first in d    */
+    const int *mode;     /* per input: 0 as is, 1 scaled, 2 multiplied only                            */
+    const int *starts;   /* per window: its first row                                                 */
+    const double *off;   /* per window: x' = (x − off)·mul                                            */
+    const double *mul;
+} nmz_window_src;
 
 /* Access modes for nmz_tensor_ptr. */
 #define NMZ_READ 1u   /* the op only reads the tensor                        */
@@ -348,6 +363,14 @@ struct nmz_backend {
                               float *g);
     nmz_status (*ce_ids_correct)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                  double *out);
+
+    /* ---- ABI 5: a lazy dataset's windows (decision 223) cut in this memory (decision 225). out [rows,
+     * window, inputs] = windows idx[0 … rows) (floats in this memory; NULL: first, first + 1, …) as the host
+     * cuts them, bit for bit: input j of row r of window k is x = its column's value at row starts[k] + r,
+     * in double; then (x − off[k])·mul[k] (+ add when add ≠ 0) for mode 1 when scaled, x·mul[k] for mode 2;
+     * rounded to float. NULL: the windows are cut on the host and copied batch by batch. */
+    nmz_status (*window_rows)(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
+                              float *out);
 };
 #define NMZ_WORKSPACE_SLOTS 8
 

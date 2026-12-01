@@ -3662,7 +3662,8 @@ the existing paths: every addition is a field that is zero by default.
      prediction and importance). On a device a lazy dataset is never
      resident: each batch is cut on the host and uploaded through the
      existing path (`backend/lazy_windows_device`: the same weights as
-     resident windows on the fake device). `max_bytes` limits a lazy
+     resident windows on the fake device). (Decision 225: cut by the
+     threads, and on the device where the backend can.) `max_bytes` limits a lazy
      dataset's series and targets; `nmz_dataset_bytes` says what a dataset
      holds. Measured on the laptop (`bench/bench_windows`, 2 threads,
      200-bar windows of 72 features, stride 1, z-scored, a net of 16
@@ -3680,6 +3681,142 @@ the existing paths: every addition is a field that is zero by default.
      statistics per sample against a net of 230,000 weights); a larger net
      hides it. The "at most" of the long series is the table and the copy
      together while the dataset is made; the table is freed after.
+
+### One program, the GPU at run time (2026-12-01)
+
+224. **The CUDA backend is a module loaded at run time.** A build with
+     `NMZ_CUDA` compiled the backend into the library and linked the CUDA
+     runtime into every program: the program and the server came in two
+     builds, the CUDA one needing the toolkit to build. Now the backend is a
+     module of its own, `neuromz_cuda.dll` (Windows) or
+     `libneuromz_cuda.so` (Linux): `backend_cuda.cu` with the CUDA runtime
+     linked statically into it, and its glue (`module.c`). The library links
+     nothing of CUDA in any build; its loader (`cuda_loader.c`) loads the
+     module the first time `"cuda"` is selected or queried, so a program is
+     one file that computes on the GPU wherever the module is.
+     - **Where:** next to the running program first (the CUDA package's
+       files unzipped beside it), then where `nmz_cuda_module_set` says (the
+       server's and the program's `cuda_module`: the module's file or its
+       folder), else the variable `NMZ_CUDA_MODULE`. cuBLAS is then looked
+       for in the module's folder first (the package brings it), then by the
+       system's search and `CUDA_PATH`, as before.
+     - **What the program says:** the `"cuda"` slot is always there; until
+       its module is loaded it is a table with only its name, and
+       `usable()` swaps in the module's table. A missing module, a module
+       that cannot be loaded (the system's words: a missing dependency, not
+       a DLL) or one of another ABI leaves `"cuda"` unusable with that reason
+       in `nmz_backend_query`'s note ("no CUDA module: neuromz_cuda.dll is
+       not next to the program (…); unzip the CUDA package next to the
+       program or set cuda_module to its folder"), and `"auto"` uses the CPU.
+       A missing driver or cuBLAS is reported by the module's own `init`, as
+       before.
+     - **The ABI:** the module exports `nmz_cuda_module_abi` and
+       `nmz_cuda_module_backend`. The loader calls the first before anything
+       else runs and refuses a module of another ABI with both numbers
+       (`NMZ_CUDA_MODULE_ABI` = the backend table's ABI × 100 + the version
+       of the host table, `module.h`). A Windows DLL cannot call its program
+       by name, so the loader hands the module a table of the library
+       functions the backend uses (errors, the RNG, the GPU driver, cuDNN's
+       path, the run-time loading of the CUDA libraries); `module.c` defines
+       those names as calls through it.
+     - **The build:** `NMZ_CUDA=ON` adds the target `neuromz_cuda` (a CMake
+       `MODULE`), written into the top-level project's output folder, next
+       to its programs and tests; the server and the program depend on it,
+       so building them builds it. `install` puts it next to the programs.
+       The results on each device are those of before: the backend's code is
+       the same, only where it is linked changed.
+     Tested: `backend/cuda_module` (every build): a module of another ABI
+     (`tests/fake_cuda_module.c`, built as its own module) is refused naming
+     both ABIs; a file that is no module cannot be loaded; without a module
+     next to the tests (a CPU build) `"cuda"` says what is missing and how to
+     add it; with one (a CUDA build) it loads.
+     Checked on Windows (MSVC, CUDA 13.5, a GTX 1660 Ti): the program and
+     the server import only `KERNEL32`, `VCOMP140` and `VCRUNTIME140`
+     (`dumpbin /dependents`); the module imports the Visual C++ runtime and
+     exports its two names. With the module the GPU suites pass and the
+     GPU's numbers are those of the build that linked the backend (a
+     windowed training's 230,433 weights, the same bits). In a folder with
+     the program alone, `show device` says `cuda   not usable: no CUDA
+     module: neuromz_cuda.dll is not next to the program (FOLDER); unzip
+     the CUDA package next to the program or set cuda_module to its
+     folder`, and `auto` notes only `no CUDA module, using the CPU` (a CPU
+     install: every training prints that line). A module of another ABI:
+     `… is for module ABI 601, this program needs 501: use the CUDA package
+     of the program's own version (2.0.0-dev)`. Without cuBLAS (CUDA's
+     folders off `PATH`, `CUDA_PATH` unset): `cuBLAS (cublas64_13.dll) is
+     neither next to the CUDA module nor on the search path: unzip the CUDA
+     package next to the program or install NVIDIA's CUDA 13 runtime`; with
+     no driver, `no NVIDIA driver is installed: install NVIDIA's driver for
+     CUDA 13 or later`. **No error box:** loading a file that is no DLL made
+     Windows show its "Bad Image" box on the desktop besides failing (the
+     test's text file did); a server would have waited for someone to click
+     OK. Every load of the module and of the CUDA libraries now sets the
+     thread's error mode (`SEM_FAILCRITICALERRORS`) for that call, and the
+     reason comes back as text only. Not checked here: the Linux module
+     (`libneuromz_cuda.so`, `dlopen`, `/proc/self/exe`).
+
+### Lazy windows on the threads and the GPU (2026-12-01)
+
+225. **A lazy dataset's windows are cut by the threads, and on the GPU.**
+     Decision 223 cut a batch's windows on one thread and, on a device,
+     uploaded every batch: on this machine's GTX 1660 Ti an epoch of the
+     29,801 windows of 200 × 72 (z-scored; a net of 16 hidden units, Adam,
+     batch 64) took 4.29 s, against 0.61 s for the windows made at once and
+     resident on the device.
+     - **On the host, by the threads:** `nmz__dataset_rows` cuts a batch's
+       windows in parallel (OpenMP, `nmz_threads`). Each window is its own
+       and computed the same whichever thread cuts it, so the numbers do
+       not depend on the thread count: 4.29 → 1.77 s an epoch on the GPU,
+       15.7 → 14.2 s on the CPU (6 threads), the same weights.
+     - **On the device:** backend ABI 5 adds `window_rows` and
+       `nmz_window_src` (`neuromz_backend.h`). Where the backend has it,
+       training makes a lazy dataset resident as its series: one block on
+       the device with the columns its inputs read (float or double, as the
+       dataset holds them), each window's scale (offset and factor, computed
+       once on the host by `nmz__wsrc_scale`, on the threads, so the doubles
+       of the host's cut), the inputs' modes and the window starts; the
+       targets and the epoch's order are resident as for any dataset. The
+       kernel cuts each batch, one thread per value: the value in double,
+       each step rounded on its own (`__dsub_rn`, `__dmul_rn`, `__dadd_rn`:
+       no fused multiply-add, whatever the flags), then rounded to float,
+       which are the floats `nmz__wsrc_fill` gives. The step graphs of
+       decision 211 record it as they record a resident set's gather.
+       Without the op (a host backend, a backend from outside the library),
+       with `NMZ_LAZY_DEVICE=0`, for permutation importance's view, with ids
+       as inputs, or when the series does not fit on the device, the batches
+       are cut on the host as before. The device holds the series' columns
+       (8.5 MiB for the windows above, against 1,637 MiB made at once) and 16
+       bytes a window.
+     - **Measured** (GTX 1660 Ti, i5-8500, 6 threads; the mean of epochs 2
+       and 3; `bench_windows`'s series and net):
+
+       | hidden units | cut on the GPU | made at once, resident | cut on the host, threads | one thread (223) |
+       |---|---|---|---|---|
+       | 16 | 0.288 s | 0.607 s | 1.754 s | 4.29 s |
+       | 256 | 0.671 s | 1.001 s | 1.81 s | |
+
+       Cutting on the GPU is faster than gathering the windows made at
+       once: it reads 8.5 MiB of series instead of 1.6 GiB of windows. The
+       weights are the same bits as with the windows made at once and as
+       with the host's cut (230,433 and 3,686,913 parameters).
+     - **Against the CPU:** the models' tolerance, 1e-4 (test_gpu), holds
+       for a windowed training: 1.4e-5 at most in `gpu/lazy_windows_cut_on_
+       device` (four scalings, three epochs of SGD). The benchmark's series
+       (an unscaled random walk as the target) trains chaotically: there the
+       two devices' weights are 6e-9 apart after 2 SGD steps, 2e-6 after 26
+       and 1.5% after 51, as with the windows made at once (the inputs are
+       the same bits on both devices); with Adam they part sooner (float on
+       the GPU, double on the CPU, decision 211).
+     Tested: `gpu/lazy_windows_cut_on_device` (min-max with a range and a
+     scale-only column, z-score with a column of window ends, last with a
+     stride, none; a float64 column, two series): the windows made at once,
+     cut on the GPU with and without graphs, and cut on the host give the
+     same weights, and the same losses where the set is resident (the
+     host's cut evaluates in chunks of 256 rows, so its losses are summed
+     in another order); the CPU within 1e-4. `backend/lazy_windows_device`
+     (every build; the fake device's op written in C): the same weights as
+     the resident windows and the host's cut, and the series moved once
+     instead of every batch.
 
 ## 11. Device backends (release 2.1)
 
@@ -3731,7 +3868,9 @@ its answer (usable, or why not) is remembered.
 ### 11.5 Training on a device
 
 Decision 136: the data set is copied once, batches are gathered on the
-device, and per batch only the loss (and the clipping norm) come back.
+device, and per batch only the loss (and the clipping norm) come back. A
+lazy dataset's series is copied instead, and its windows are cut there
+(decision 225).
 
 ### 11.6 Adding a backend (HIP, Vulkan, OpenCL, …)
 

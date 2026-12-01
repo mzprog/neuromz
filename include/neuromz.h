@@ -117,10 +117,10 @@ int nmz_tensor_cols(const nmz_tensor *t);
 
 /* ----------------------------------------------------------------- devices */
 
-/* Where nets compute (DESIGN §11). The CPU is the default; a library built
- * with -DNMZ_CUDA=ON can also compute on an NVIDIA GPU. A net computes on
- * the backend selected when it runs (it moves when the selection changes);
- * model files are the same whatever the device. */
+/* Where nets compute (DESIGN §11). The CPU is the default; with the CUDA
+ * module (built with -DNMZ_CUDA=ON) a program can also compute on an NVIDIA
+ * GPU. A net computes on the backend selected when it runs (it moves when
+ * the selection changes); model files are the same whatever the device. */
 typedef struct nmz_device_info {
     char backend[16];        /* "cpu", "cuda"                                  */
     char device[128];        /* e.g. "NVIDIA GeForce GTX 1660 Ti", "host CPU"   */
@@ -219,9 +219,19 @@ nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *hel
  * training then crawls). The environment variable NMZ_CUDA_MEMORY (MiB)
  * sets it at start. No effect on the CPU. */
 nmz_status nmz_backend_memory_limit(size_t bytes);
-/* Backends compiled into this library ("cpu" always; "cuda" with NMZ_CUDA). */
+/* The backends: "cpu", "cuda" and "cpu-generic" (and any nmz_backend_register added). */
 int nmz_backend_count(void);
 const char *nmz_backend_name(int i);
+
+/* The CUDA backend is a module of its own (decision 224), loaded the first time "cuda" is selected or
+ * queried: neuromz_cuda.dll (Windows) or libneuromz_cuda.so (Linux), with the CUDA runtime in it, so a
+ * program links no CUDA library and runs anywhere. It is looked for next to the running program, then
+ * where nmz_cuda_module_set says (the module's file or its folder; NULL or "" = the variable
+ * NMZ_CUDA_MODULE), before the first use of "cuda". Missing, unloadable or of another version (its ABI is
+ * checked), the "cuda" backend is unusable and nmz_backend_query says why and how to add it. */
+#define NMZ_HAVE_CUDA_MODULE 1
+nmz_status nmz_cuda_module_set(const char *path);
+const char *nmz_cuda_module_file(void); /* "neuromz_cuda.dll", "libneuromz_cuda.so" */
 
 /* --------------------------------------------------------------------- rng */
 

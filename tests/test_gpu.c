@@ -1971,6 +1971,127 @@ static void test_class_ids_and_workspace(void) {
     nmz_dataset_free(ds);
 }
 
+
+/* decision 225: a lazy dataset's windows cut on the GPU (window_rows) are the floats the host cuts, so training
+ * on them gives the weights of the same windows made at once, bit for bit, and of the windows cut on the host
+ * (NMZ_LAZY_DEVICE=0); with graphs and without; every scaling (min-max with a range and a scale-only column,
+ * z-score with a column of window ends, last with a stride, none), a float64 column, two series. And the
+ * training on the CPU gives the same weights within the models' tolerance, 1e-4 */
+static nmz_net *lazy_gpu_net(int window, int ni) {
+    nmz_net *n = NULL;
+    int shape[2];
+    nmz_train_opts *o;
+    shape[0] = window;
+    shape[1] = ni;
+    if (nmz_net_create(&n, 2, shape, 9) != NMZ_OK) return NULL;
+    nmz_net_add(n, nmz_layer_flatten());
+    nmz_net_add_dense(n, 6, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+    nmz_net_add_dense(n, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    nmz_net_set_loss(n, NMZ_LOSS_MSE);
+    o = nmz_net_train_config(n);
+    o->max_epochs = 3;
+    o->batch_size = 7;
+    o->learning_rate = 0.01f;
+    o->shuffle = 1;
+    o->val_fraction = 0.2f;
+    o->target_loss = 0.0;
+    return n;
+}
+
+static void test_lazy_windows_gpu(void) {
+    FILE *f;
+    nmz_table *t = NULL;
+    int r, cfg;
+    if (!backends()) return;
+    if (!(f = fopen(test_path("t_lazy_gpu.csv"), "w"))) return;
+    fprintf(f, "sym,price,f1,f2,atr,end,y\n");
+    for (r = 0; r < 400; r++) { /* two series; price needs float64 (2650.123...) */
+        double p = 2650.0 + 0.123 * r + ((r * 37) % 11) * 0.5;
+        fprintf(f, "%s,%.3f,%g,%g,%g,%d,%g\n", r < 230 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0, sin(r * 0.1),
+                0.5 + (r % 5) * 0.25, r % 3 != 1, cos(r * 0.07) * 3.0 + p * 0.001);
+    }
+    fclose(f);
+    CHECK_OK(nmz_table_load(&t, test_path("t_lazy_gpu.csv"), NULL));
+    if (!t) return;
+    for (cfg = 0; cfg < 4; cfg++) {
+        nmz_select sel = nmz_select_defaults();
+        nmz_window_opts w = nmz_window_defaults();
+        nmz_dataset *a = NULL, *b = NULL;
+        float *wt[5] = {NULL, NULL, NULL, NULL, NULL};
+        size_t n[5] = {0, 0, 0, 0, 0};
+        nmz_train_result res[5];
+        int run, same = 1;
+        double cpu_rel = 1.0;
+        sel.inputs = "price,f1,f2,atr";
+        sel.targets = "y";
+        w.window = 12;
+        w.series = "sym";
+        if (cfg == 0) {
+            w.scale = NMZ_WSCALE_MINMAX;
+            w.has_range = 1;
+            w.range_lo = -1.0;
+            w.range_hi = 1.0;
+            w.scale_columns = "price";
+            w.scale_only = "atr";
+        } else if (cfg == 1) {
+            w.scale = NMZ_WSCALE_ZSCORE;
+            w.scale_columns = "price,f1";
+            w.rows = "end";
+        } else if (cfg == 2) {
+            w.scale = NMZ_WSCALE_LAST;
+            w.scale_ref = "price";
+            w.scale_columns = "price";
+            w.stride = 3;
+        }
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+        w.lazy = 1;
+        CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+        if (!a || !b) {
+            nmz_dataset_free(a);
+            nmz_dataset_free(b);
+            continue;
+        }
+        /* 0: made at once; 1: lazy, cut on the GPU; 2: lazy, cut on the host; 3: lazy, cut on the GPU, no graphs;
+         * 4: lazy, on the CPU */
+        for (run = 0; run < 5; run++) {
+            nmz_net *net;
+            int i, j;
+            set_env("NMZ_LAZY_DEVICE", run == 2 ? "0" : "1");
+            nmz_cuda_graphs_set(run != 3);
+            nmz_backend_select(run == 4 ? "cpu" : "cuda");
+            if (!(net = lazy_gpu_net(12, 4))) break;
+            CHECK_OK(nmz_net_train(net, run ? b : a, NULL, &res[run]));
+            for (i = 0; i < nmz_net_layer_count(net); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
+                    const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(net, i), j);
+                    wt[run] = realloc(wt[run], (n[run] + p->size) * sizeof(float));
+                    memcpy(wt[run] + n[run], p->data, p->size * sizeof(float));
+                    n[run] += p->size;
+                }
+            nmz_net_free(net);
+        }
+        /* the weights of all four; the losses too where the set is resident (cut on the GPU): the host's cut
+         * evaluates in chunks of 256 rows, not of the batch, so its losses are summed in another order */
+        for (run = 1; run < 4; run++)
+            if (!(n[run] == n[0] && n[0] > 0 && wt[run] && !memcmp(wt[0], wt[run], n[0] * sizeof(float)) &&
+                  (run == 2 || (res[run].loss == res[0].loss && res[run].val_loss == res[0].val_loss))))
+                same = 0;
+        CHECK_MSG(same, "configuration %d: the windows cut on the GPU train other weights (val loss %.9g / %.9g / %.9g / %.9g)",
+                  cfg, res[0].val_loss, res[1].val_loss, res[2].val_loss, res[3].val_loss);
+        if (n[4] == n[1] && wt[4] && wt[1]) cpu_rel = rel(wt[4], wt[1], n[1]);
+        CHECK_MSG(cpu_rel <= 1e-4, "configuration %d: the CPU's weights differ by %.3g of the largest", cfg, cpu_rel);
+        test_note("configuration %d: %zu weights identical (made at once, cut on the GPU, on the host, no graphs); "
+                  "the CPU's within %.2g", cfg, n[0], cpu_rel);
+        for (run = 0; run < 5; run++) free(wt[run]);
+        nmz_dataset_free(a);
+        nmz_dataset_free(b);
+    }
+    set_env("NMZ_LAZY_DEVICE", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+    nmz_table_free(t);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -1994,6 +2115,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},
                                {"gpu/graphs_bit_identical", test_graphs_bit_identical},
                                {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
+                               {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */
