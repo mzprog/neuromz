@@ -78,12 +78,12 @@ endif()
 
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES
-    src/error.c src/tensor.c src/rng.c src/activation.c src/dense.c src/loss.c src/loss_heads.c src/net.c src/train.c
-    src/trace.c src/gradcheck.c src/io.c src/dataset.c src/table.c src/predict.c src/defaults.c src/conv2d.c src/shape_layers.c
-    src/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
+    src/core/error.c src/core/tensor.c src/core/rng.c src/activation.c src/dense.c src/core/loss.c src/core/loss_heads.c src/core/net.c src/core/train.c
+    src/core/trace.c src/core/gradcheck.c src/io.c src/dataset.c src/table.c src/core/predict.c src/defaults.c src/conv2d.c src/shape_layers.c
+    src/core/normalize.c src/text.c src/recurrent.c src/lstm.c src/gru.c src/generate.c src/matmul.c
     src/attention.c src/transformer.c src/backend.c src/backend_cpu.c src/model.c src/platform/platform.c src/bpe.c
     src/safetensors.c src/gpt2.c src/pool2d.c src/batchnorm.c src/residual.c src/time_layers.c
-    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/build_id.c)
+    src/cpu_fast.c src/cpu_fast_avx2.c src/cpu_fast_ops_c.c src/cpu_fast_ops_avx2.c src/core/build_id.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel (decision 208): only its own
 # file is compiled for AVX2, and it is called only on a CPU that has it
