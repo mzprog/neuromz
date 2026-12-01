@@ -27,6 +27,16 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   the experiments' whole-model results and accuracy added, the "to be
   checked" note removed.
 
+### A model's structure alone — 2026-12-01
+
+- **`NMZ_SAVE_STRUCTURE`** (decision 221): a model file without its
+  parameters' values (layers, parameter names and shapes, vocabulary,
+  tokenizer, classes, settings), marked in the header so older readers
+  refuse it; loaded, a structure-only net (`nmz_net_is_structure_only`)
+  that describes but refuses to compute. For a remote `show` or `trace`
+  without downloading the weights.
+- Decision 220 (Windows): a released net leaves nothing on the device.
+
 ### The source layout — 2026-12-01
 
 - **The sources in directories** (decision 219): `src/core`, `src/layers`,

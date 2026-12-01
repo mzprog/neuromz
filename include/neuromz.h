@@ -771,6 +771,8 @@ size_t nmz_net_host_bytes(const nmz_net *net);
  * optimizer step, clipping) fails with NMZ_ERR_STATE, and so does saving
  * it with its optimizer state (NMZ_SAVE_NO_OPTIMIZER saves it). */
 nmz_status nmz_net_drop_training_state(nmz_net *net);
+/* 1 when the net was loaded from a file saved with NMZ_SAVE_STRUCTURE (decision 221) */
+int nmz_net_is_structure_only(const nmz_net *net);
 /* Text generation from a character model (embedding input + vocabulary). */
 typedef struct nmz_gen_opts {
     const char *prime;  /* UTF-8 text fed first; NULL/"" = the end-of-item
@@ -1317,6 +1319,14 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *ds, const nmz
  * net has been trained, unless NMZ_SAVE_NO_OPTIMIZER is given. Files of
  * format 2 and 3 can be loaded. */
 #define NMZ_SAVE_NO_OPTIMIZER 1u
+/* NMZ_SAVE_STRUCTURE (decision 221): the model without its parameters' values — the layers, their
+ * parameters' names and shapes, the vocabulary, the tokenizer, the classes, the normalization and the
+ * training settings — so a program can describe a model (show, a trace's printing) without its weights
+ * (GPT-2 small: about 2 MiB instead of 476). The header's flag tells a reader; readers before it refuse
+ * the file. Loaded, it is a structure-only net: its parameters' values are unset, and computing with it
+ * (forward, predict, train, generate) or saving it whole fails with NMZ_ERR_STATE; its gradients and
+ * optimizer state are never allocated. No optimizer state is written. */
+#define NMZ_SAVE_STRUCTURE 2u
 nmz_status nmz_net_save(nmz_net *net, const char *path);
 nmz_status nmz_net_save_ex(nmz_net *net, const char *path, unsigned flags);
 nmz_status nmz_net_load(nmz_net **out, const char *path);

@@ -544,6 +544,8 @@ nmz_status nmz_net_drop_training_state(nmz_net *net) {
     return NMZ_OK;
 }
 
+int nmz_net_is_structure_only(const nmz_net *net) { return net && net->structure_only; }
+
 static size_t tensor_bytes(const nmz_tensor *t) { return t ? t->capacity * sizeof(float) : 0; }
 
 size_t nmz_net_host_bytes(const nmz_net *net) {
@@ -642,6 +644,7 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
     int i, shape[NMZ_MAX_RANK];
     nmz_status s;
     if (!net || !x) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (net->structure_only) return nmz__fail(NMZ_ERR_STATE, NMZ__STRUCTURE_ONLY); /* decision 221 */
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     nmz__net_backend(net);
     if (!input_fits(net, x)) {

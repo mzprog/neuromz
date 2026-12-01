@@ -3590,6 +3590,32 @@ the existing paths: every addition is a field that is zero by default.
      server's GPU test and its LAN check): GPT-2 cached, then the release:
      487.1 MiB given back, 0.0 held, the process's own GPU memory 0.0 MiB.
 
+### A model's structure alone (2026-12-01)
+
+221. **A model's structure without its parameters (`NMZ_SAVE_STRUCTURE`).**
+     A remote `show` of GPT-2 small downloaded the whole model (476 MiB,
+     228 s on the LAN) to print a table of layers: the program's views
+     read a net. `nmz_net_save_ex(net, path, NMZ_SAVE_STRUCTURE)` writes
+     the file as always — layers and their configuration, every
+     parameter's name and shape, the classes, the normalization, the
+     training settings, the vocabulary, the BPE tokenizer — but no
+     parameter values and no optimizer state; the header's flags word
+     (always 0 until now) has bit 0 set, so every earlier reader refuses
+     the file ("unsupported format flags 0x1") rather than misreading it.
+     Loading such a file gives a
+     structure-only net (`nmz_net_is_structure_only`): its parameter
+     tensors have their shapes but unset values, its gradients and
+     optimizer state are dropped as by `nmz_net_drop_training_state`, and
+     a forward pass (so predict, evaluate, train, generate) or a save
+     without the flag fails with `NMZ_ERR_STATE`. A program fills the
+     values it needs itself (the program's `show weights` and `show
+     filters`, from the server's `models.parameters`). Nothing else
+     changes: a normal file is written and read as before, bit for bit.
+     Test `io/structure_only`: names, shapes, summary, classes, settings
+     and a text model's vocabulary come back; predict, forward and a full
+     save are refused; a structure file saved again is the same bytes; an
+     unknown flag is still refused.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

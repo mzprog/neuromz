@@ -235,10 +235,94 @@ static void test_data_source(void) {
     nmz_net_free(old);
 }
 
+/* decision 221: a model's structure without its parameters' values — names, shapes, classes, the training
+ * settings and a text model's vocabulary come back; computing with it or saving it whole is refused; a
+ * structure file saved again is the same bytes; an unknown header flag is still refused */
+static void test_structure_only(void) {
+    nmz_net *a = make_net(), *b = NULL, *t = NULL, *tb = NULL;
+    const char *p = test_path("t_struct.nmz"), *full = test_path("t_struct_full.nmz"), *p2 = test_path("t_struct2.nmz");
+    float x[4] = {5.1f, 3.5f, 1.4f, 0.2f}, y[3];
+    const nmz_tensor *out = NULL;
+    char sa[1024], sb[1024];
+    int i, j;
+    long n1, n2;
+    unsigned char *b1, *b2;
+    CHECK(a != NULL);
+    if (!a) return;
+    CHECK_OK(nmz_net_save(a, full));
+    CHECK_OK(nmz_net_save_ex(a, p, NMZ_SAVE_STRUCTURE));
+    CHECK(file_size(p) > 0 && file_size(p) < file_size(full) - (long)(4 * (4 * 6 + 6 + 6 * 5 + 5 + 5 * 3 + 3)) + 1);
+    CHECK(!nmz_net_is_structure_only(a));
+    CHECK_OK(nmz_net_load(&b, p));
+    if (!b) {
+        nmz_net_free(a);
+        return;
+    }
+    CHECK(nmz_net_is_structure_only(b));
+    CHECK(nmz_net_layer_count(a) == nmz_net_layer_count(b));
+    for (i = 0; i < nmz_net_layer_count(a); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(a, i)); j++) {
+            nmz_tensor *va = nmz_layer_param_value(nmz_net_layer(a, i), j), *vb = nmz_layer_param_value(nmz_net_layer(b, i), j);
+            CHECK(va->rank == vb->rank && va->size == vb->size && !memcmp(va->shape, vb->shape, sizeof va->shape));
+            CHECK(!strcmp(nmz_layer_param_name(nmz_net_layer(a, i), j), nmz_layer_param_name(nmz_net_layer(b, i), j)));
+        }
+    nmz_net_summary(a, sa, sizeof sa);
+    nmz_net_summary(b, sb, sizeof sb);
+    CHECK_MSG(strcmp(sa, sb) == 0, "\n%s\nvs\n%s", sa, sb);
+    CHECK(nmz_net_class_count(b) == 3 && !strcmp(nmz_net_class_name(b, 1), "versicolor"));
+    CHECK(nmz_net_train_config(b)->learning_rate == 0.025f);
+    CHECK(nmz_net_predict(b, x, y) == NMZ_ERR_STATE && strstr(nmz_last_error(), "structure"));
+    CHECK(nmz_net_save(b, test_path("t_struct_bad.nmz")) == NMZ_ERR_STATE);
+    CHECK_OK(nmz_net_save_ex(b, p2, NMZ_SAVE_STRUCTURE));
+    b1 = slurp(p, &n1);
+    b2 = slurp(p2, &n2);
+    CHECK(b1 && b2 && n1 == n2 && !memcmp(b1, b2, (size_t)n1));
+    if (b1 && n1 > 16) { /* the header's flags: an unknown one is refused, as before */
+        b1[12] = 2;
+        spit(test_path("t_struct_flag.nmz"), b1, n1);
+        CHECK(nmz_net_load(&t, test_path("t_struct_flag.nmz")) == NMZ_ERR_FORMAT && !t);
+    }
+    free(b1);
+    free(b2);
+    nmz_net_free(b);
+    nmz_net_free(a);
+    /* a text model: the vocabulary travels, the forward pass is refused */
+    {
+        nmz_vocab *v = NULL;
+        nmz_net *tm = NULL;
+        const uint32_t chars[5] = {'a', 'b', 'c', 'd', 'e'};
+        int in = 1;
+        nmz_tensor xs;
+        CHECK_OK(nmz_vocab_build(&v, chars, 5));
+        CHECK_OK(nmz_net_create(&tm, 1, &in, 7));
+        if (tm && v) {
+            nmz_net_add(tm, nmz_layer_embedding(v->size, 4, NMZ_INIT_AUTO));
+            nmz_net_add(tm, nmz_layer_rnn(6, NMZ_INIT_AUTO));
+            nmz_net_add_dense(tm, v->size, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+            nmz_net_set_loss(tm, NMZ_LOSS_CROSS_ENTROPY);
+            CHECK_OK(nmz_net_set_vocab(tm, v)); /* copied */
+            CHECK_OK(nmz_net_save_ex(tm, p, NMZ_SAVE_STRUCTURE));
+            CHECK_OK(nmz_net_load(&tb, p));
+            CHECK(tb && nmz_net_vocab(tb) && nmz_net_vocab(tb)->size == 5);
+            memset(&xs, 0, sizeof xs);
+            {
+                int shape[2] = {1, 3};
+                CHECK_OK(nmz_tensor_init(&xs, 2, shape));
+                CHECK(tb && nmz_net_forward(tb, &xs, &out) == NMZ_ERR_STATE);
+                nmz_tensor_free(&xs);
+            }
+        }
+        nmz_vocab_free(v);
+        nmz_net_free(tb);
+        nmz_net_free(tm);
+    }
+}
+
 const test_case io_tests[] = {
     {"io/data_source_roundtrip", test_data_source},
     {"io/save_load_roundtrip", test_roundtrip},
     {"io/little_endian_layout", test_byte_layout},
     {"io/corrupt_truncated_foreign", test_corruption},
     {"io/resume_is_deterministic", test_train_after_load},
+    {"io/structure_only", test_structure_only},
     {NULL, NULL}};

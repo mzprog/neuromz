@@ -482,6 +482,7 @@ struct nmz_net {
     int have_forward;
     int have_grads;
     int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state (218) */
+    int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values (221) */
     int training;
     int train_batch; /* the batch size of the last training run (device evaluation chunks) */
     nmz_rng rng;
@@ -515,6 +516,7 @@ const nmz_backend *nmz__net_backend(nmz_net *net);
  * caches on the device (they are rebuilt at the size the next call needs) */
 void nmz__net_drop_buffers(nmz_net *net);
 #define NMZ__INFERENCE_ONLY "this net's training state was dropped (nmz_net_drop_training_state): it only infers"
+#define NMZ__STRUCTURE_ONLY "this net is a model's structure without its parameters (NMZ_SAVE_STRUCTURE): it cannot compute"
 
 /* Is the loss fused with a final softmax layer? */
 int nmz__net_fused_ce(const nmz_net *net);
