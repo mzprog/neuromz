@@ -3545,6 +3545,15 @@ the existing paths: every addition is a field that is zero by default.
      a pure move leaves every function's machine code the same (compared
      function by function); at the end the full linux-check, the golden
      probe bit for bit at 1 and 4 threads and GPT-2's greedy checks.
+     Done as planned (2026-12-01). Every pure move left all 859 functions'
+     machine code the same (GCC, compared function by function); the
+     splits changed only callers where GCC had inlined a helper now in
+     another file, and the new private names. The golden probe (72 files:
+     models, traces, outputs) is bit-identical to the build before the
+     move (e7d1e1b / 5ce11af) with the reference and the fast kernels, at
+     1 and 4 threads; the linux-check passed (140 steps), GPT-2's greedy
+     continuations included. Not checked here: MSVC and the CUDA build
+     (the Windows machine).
      The server and the program keep their flat `src/`; their three files
      over 2,500 lines are split the same way (the server's `jobs.c`, the
      program's `remote.c` and `commands.c`). The protocol keeps its
