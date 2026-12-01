@@ -1,6 +1,6 @@
 # NeuroMZ
 
-[![CI](https://github.com/mzprog/neuromz/actions/workflows/ci.yml/badge.svg)](https://github.com/mzprog/neuromz/actions/workflows/ci.yml)
+[![CI](https://github.com/mzprog/neuromz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mzprog/neuromz/actions/workflows/ci.yml?query=branch%3Amain)
 
 **An educational neural-network engine in C11.** A small, dependency-free
 library (libc + libm, and the system's threads outside Windows; a handle
