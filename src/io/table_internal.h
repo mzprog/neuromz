@@ -1,0 +1,63 @@
+/* table_internal.h — private to the table sources (table.c, csv.c, nmzd.c;
+ * decision 219): the table itself and the helpers they share. */
+#ifndef NMZ_TABLE_INTERNAL_H
+#define NMZ_TABLE_INTERNAL_H
+
+#include "internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define NMZ_TABLE_MAX_CLASSES 10000 /* as nmz_dataset_load_csv */
+#define NMZ_TABLE_MAX_COLS 1000000
+#define NMZ_TABLE_MAX_STR 4096
+#define NMZ_TABLE_MAX_SECTIONS 64
+
+struct nmz_table {
+    int rows, cols;   /* rows include an undecided first row */
+    float *v;         /* rows × cols; label columns hold class ids; NaN where row 0 is no number */
+    double **v64;     /* cols: the column's values in double precision (rows), or NULL (decision 215) */
+    int undecided;    /* row 0 is a CSV's first row, maybe a header */
+    char **names;     /* cols: the names, when decided (else computed per selection) */
+    char **row0;      /* undecided: row 0's texts */
+    int *nclass;      /* cols: classes (0 = a numeric column) */
+    char ***classes;  /* cols × nclass names, in the order of their ids */
+    int *bad_line;    /* cols: the first field that is no number (rows >= 1 when undecided), 0 = none */
+    char **bad_text;  /* its text */
+    int *empty_line;  /* label columns: the first empty label, 0 = none */
+    int *line;        /* rows: CSV line numbers, or NULL */
+    int broken_line;  /* a CSV row with another number of fields (its line), 0 = none: */
+    int broken_n;     /* reported when a dataset is made, after the checks the loader makes first */
+    char *path;
+};
+
+static inline void free_strs(char **v, int n) {
+    int i;
+    if (!v) return;
+    for (i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+static inline int class_of(char **names, int n, const char *s) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (!strcmp(names[i], s)) return i;
+    return -1;
+}
+
+/* 1 = row 0's field of column c is a number (the loader's test, on its text) */
+static inline int row0_number(const nmz_table *t, int c) {
+    float tmp;
+    return nmz__csv_number(t->row0[c], &tmp);
+}
+
+/* the per-column arrays, all zero (table.c) */
+nmz_status nmz__table_alloc(nmz_table **out, int rows, int cols, const char *path);
+/* a CSV file as a table (csv.c) */
+nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_table_opts *o);
+/* the class order with row 0 as data: first appearance, row 0 first.
+ * map[old id] = new id; *first0 = row 0's new id (or -1 if it is new and
+ * must be added: then it is id 0 and every old id moves up by one). */
+nmz_status nmz__table_remap_with_row0(const nmz_table *t, int c, int *map, char ***names, int *n_out);
+
+#endif

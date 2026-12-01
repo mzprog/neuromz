@@ -1,0 +1,179 @@
+/* csv.c — a CSV file as a table (table.c): the first row kept both ways
+ * until a dataset decides whether it is a header; float64 where float32
+ * cannot hold a value exactly (decision 215). */
+#include "table_internal.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 1 when float32 does not hold d exactly (a NaN does not count) */
+static int f32_inexact(double d) { return d == d && (double)(float)d != d; }
+
+/* column c keeps double precision from row i on: rows before i were exact in float32, so their doubles are
+ * their floats (decision 215) */
+static int keep_f64(nmz_table *t, int c, int i) {
+    int r;
+    if (t->v64[c]) return 0;
+    if (!(t->v64[c] = malloc((size_t)t->rows * sizeof(double) + 1))) return -1;
+    for (r = 0; r < i; r++) t->v64[c][r] = (double)t->v[(size_t)r * t->cols + c];
+    return 0;
+}
+
+/* ------------------------------------------------------------------ CSV */
+
+nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_table_opts *o) {
+    char *buf = NULL;
+    nmz__csv_row *rows = NULL;
+    int n_rows = 0, cols, i, c, first, start;
+    nmz_table *t = NULL;
+    nmz_status s;
+    if (o->delimiter == '\0' || o->delimiter == '\n' || o->delimiter == '"')
+        return nmz__fail(NMZ_ERR_ARG, "invalid CSV delimiter");
+    if ((s = nmz__csv_read_all(path, &buf)) != NMZ_OK) return s;
+    if ((s = nmz__csv_split(buf, o->delimiter, &rows, &n_rows)) != NMZ_OK) goto done;
+    if (n_rows == 0) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no data rows", path);
+        goto done;
+    }
+    cols = rows[0].n;
+    first = o->header == 1;             /* a known header: dropped now */
+    start = o->header == -1 ? 1 : first; /* rows that decide the label columns */
+    if (first >= n_rows) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: only a header, no data rows", path);
+        goto done;
+    }
+    if ((s = nmz__table_alloc(&t, n_rows - first, cols, path)) != NMZ_OK) goto done;
+    for (i = first; i < n_rows; i++)
+        if (rows[i].n != cols) { /* kept for the message; the row is read as empty fields */
+            static char empty[] = "";
+            char **f = malloc((size_t)cols * sizeof *f);
+            if (!f) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            if (!t->broken_line) {
+                t->broken_line = rows[i].line;
+                t->broken_n = rows[i].n;
+            }
+            for (c = 0; c < cols; c++) f[c] = c < rows[i].n ? rows[i].f[c] : empty;
+            free(rows[i].f);
+            rows[i].f = f;
+            rows[i].n = cols;
+        }
+    t->undecided = o->header == -1;
+    t->line = malloc((size_t)t->rows * sizeof *t->line);
+    if (!t->line) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    for (i = first; i < n_rows; i++) t->line[i - first] = rows[i].line;
+    if (t->undecided || first) { /* the first row's texts: a header's names, or kept until decided */
+        char **txt = calloc((size_t)cols, sizeof *txt);
+        if (!txt) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        for (c = 0; c < cols; c++)
+            if (!(txt[c] = nmz__strdup(rows[0].f[c]))) {
+                free_strs(txt, cols);
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+        if (first) t->names = txt;
+        else t->row0 = txt;
+    } else { /* no header: c0, c1, ... */
+        t->names = calloc((size_t)cols, sizeof *t->names);
+        if (!t->names) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        for (c = 0; c < cols; c++) {
+            char nm[24];
+            snprintf(nm, sizeof nm, "c%d", c);
+            if (!(t->names[c] = nmz__strdup(nm))) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+        }
+    }
+    /* one row-major pass: every field parsed once; a column with a field that
+     * is no number (from `start` on) holds labels, read again below */
+    if (t->undecided) /* row 0: its numbers, or NaN (first: the rows below may copy it into a float64 column) */
+        for (c = 0; c < cols; c++) {
+            double d;
+            t->v[c] = nmz__csv_number_d(rows[0].f[c], &d) ? (float)d : NAN;
+            if (t->v[c] == t->v[c] && f32_inexact(d)) {
+                if (keep_f64(t, c, 0)) {
+                    s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                    goto done;
+                }
+                t->v64[c][0] = d;
+            }
+        }
+    for (i = start; i < n_rows; i++) {
+        const int ri = i - first;
+        float *row = t->v + (size_t)ri * cols;
+        for (c = 0; c < cols; c++) {
+            double d;
+            if (!nmz__csv_number_d(rows[i].f[c], &d)) {
+                row[c] = NAN;
+                if (!t->bad_line[c]) {
+                    t->bad_line[c] = rows[i].line;
+                    if (!(t->bad_text[c] = nmz__strdup(rows[i].f[c]))) {
+                        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                        goto done;
+                    }
+                }
+                continue;
+            }
+            row[c] = (float)d;
+            if (!t->v64[c] && f32_inexact(d) && keep_f64(t, c, ri)) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            if (t->v64[c]) t->v64[c][ri] = d;
+        }
+    }
+    for (c = 0; c < cols; c++) {
+        if (t->bad_line[c] && t->v64[c]) { /* a label column: no float64 values */
+            free(t->v64[c]);
+            t->v64[c] = NULL;
+        }
+        if (!t->bad_line[c]) continue; /* numbers */
+        t->classes[c] = calloc(NMZ_TABLE_MAX_CLASSES, sizeof(char *));
+        if (!t->classes[c]) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        if (t->undecided) t->v[c] = NAN; /* row 0 of a label column: decided when a dataset is made */
+        for (i = start; i < n_rows; i++) {
+            const char *lab = rows[i].f[c];
+            int k = class_of(t->classes[c], t->nclass[c], lab);
+            if (k < 0) {
+                if (t->nclass[c] == NMZ_TABLE_MAX_CLASSES) {
+                    s = nmz__fail(NMZ_ERR_FORMAT, "%s: more than %d classes in column %d", path, NMZ_TABLE_MAX_CLASSES,
+                                  c + 1);
+                    goto done;
+                }
+                if (!*lab && !t->empty_line[c]) t->empty_line[c] = rows[i].line;
+                if (!(t->classes[c][t->nclass[c]] = nmz__strdup(lab))) {
+                    s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                    goto done;
+                }
+                k = t->nclass[c]++;
+            }
+            t->v[(size_t)(i - first) * cols + c] = (float)k;
+        }
+    }
+    s = NMZ_OK;
+done:
+    if (s == NMZ_OK) *out = t;
+    else nmz_table_free(t);
+    nmz__csv_free_rows(rows, n_rows);
+    free(buf);
+    return s;
+}
