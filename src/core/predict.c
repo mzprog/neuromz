@@ -363,6 +363,46 @@ static int first_weights(nmz_net *net, const nmz_dataset *ds, double *w2) {
     return 0;
 }
 
+/* the smallest and largest standard deviation of the inputs as the first layer sees them: every input's sums
+ * over the rows in order, a chunk of rows at a time (a lazy dataset's windows cut now, decision 223) */
+static nmz_status input_spread(const nmz_net *net, const nmz_dataset *ds, int n_in, nmz_norm kind, int fitted,
+                               const float *sc, double *lo, double *hi) {
+    double *mm = calloc((size_t)n_in, sizeof *mm), *vv = calloc((size_t)n_in, sizeof *vv);
+    float *rows = malloc((size_t)256 * n_in * sizeof *rows + 1);
+    int pass, at, rr, i;
+    nmz_status s = NMZ_OK;
+    if (!mm || !vv || !rows) {
+        free(mm);
+        free(vv);
+        free(rows);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (pass = 0; pass < 2 && s == NMZ_OK; pass++)
+        for (at = 0; at < ds->n_samples && s == NMZ_OK; at += 256) {
+            int b = ds->n_samples - at < 256 ? ds->n_samples - at : 256;
+            if ((s = nmz__dataset_rows(ds, NULL, at, b, rows)) != NMZ_OK) break;
+            for (rr = 0; rr < b; rr++)
+                for (i = 0; i < n_in; i++) {
+                    double xv = rows[(size_t)rr * n_in + i];
+                    if (pass == 0) mm[i] += xv;
+                    else vv[i] += (xv - mm[i]) * (xv - mm[i]);
+                }
+            if (pass == 0 && at + b >= ds->n_samples)
+                for (i = 0; i < n_in; i++) mm[i] /= ds->n_samples;
+        }
+    for (i = 0; i < n_in && s == NMZ_OK; i++) {
+        double f = 1.0, v;
+        if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, (size_t)i)];
+        v = sqrt(vv[i] / ds->n_samples) * fabs(f);
+        if (v > 0.0 && v < *lo) *lo = v;
+        if (v > *hi) *hi = v;
+    }
+    free(mm);
+    free(vv);
+    free(rows);
+    return s;
+}
+
 nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *group_of, char *const *names,
                               int n_groups, const nmz_importance_opts *op, nmz_importance **out) {
     nmz_importance_opts o = op ? *op : nmz_importance_defaults();
@@ -499,17 +539,7 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
                 }
             imp->weight[g] = known && c ? sqrt(t / c) : NAN;
         }
-        for (i = 0; i < n_in; i++) { /* the standard deviation of each input as the first layer sees it */
-            double m = 0.0, v = 0.0, f = 1.0;
-            int rr;
-            if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, (size_t)i)];
-            for (rr = 0; rr < ds.n_samples; rr++) m += x[(size_t)rr * n_in + i];
-            m /= ds.n_samples;
-            for (rr = 0; rr < ds.n_samples; rr++) v += (x[(size_t)rr * n_in + i] - m) * (x[(size_t)rr * n_in + i] - m);
-            v = sqrt(v / ds.n_samples) * fabs(f);
-            if (v > 0.0 && v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
+        if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
         imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
     }
 done:
@@ -851,17 +881,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             for (k = set->start[g]; known && k < set->start[g + 1]; k++) t += w2[set->members[k]];
             imp->weight[g] = known && c ? sqrt(t / c) : NAN;
         }
-        for (i = 0; i < n_in; i++) {
-            double m = 0.0, v = 0.0, f = 1.0;
-            int rr;
-            if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, (size_t)i)];
-            for (rr = 0; rr < ds.n_samples; rr++) m += x[(size_t)rr * n_in + i];
-            m /= ds.n_samples;
-            for (rr = 0; rr < ds.n_samples; rr++) v += (x[(size_t)rr * n_in + i] - m) * (x[(size_t)rr * n_in + i] - m);
-            v = sqrt(v / ds.n_samples) * fabs(f);
-            if (v > 0.0 && v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
+        if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
         imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
     }
 done:

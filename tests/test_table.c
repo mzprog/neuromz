@@ -713,7 +713,7 @@ static void test_table_lazy_windows(void) {
                     if (grp) {
                         CHECK_OK(nmz_net_importance(na, a, grp, NULL, 4, &io, &ia));
                         CHECK_OK(nmz_net_importance(nb, b, grp, NULL, 4, &io, &ib));
-                        CHECK(ia && ib && ia->base_loss == ib->base_loss);
+                        CHECK(ia && ib && ia->base_loss == ib->base_loss && (ia->scale_ratio == ib->scale_ratio || (isnan(ia->scale_ratio) && isnan(ib->scale_ratio))));
                         for (e = 0; ia && ib && e < 4; e++)
                             CHECK_MSG(ia->delta[e] == ib->delta[e], "configuration %d: importance of group %d differs", cfg, e);
                     }
