@@ -140,15 +140,16 @@ typedef struct resident {
     float *idx;     /* the epoch's order (floats), n                                         */
     nmz_tensor ids; /* target ids of a batch [b, T]                                          */
     int n;
+    size_t bx, by, bidx; /* their bytes (the thread's device memory, decision 222) */
 } resident;
 
 static size_t y_width(const nmz_dataset *ds) { return ds->y_index ? (size_t)steps_of(ds) : (size_t)ds->n_outputs; }
 
 static void resident_free(resident *r) {
     if (r->be) {
-        if (r->x) r->be->release(r->be, r->x);
-        if (r->y) r->be->release(r->be, r->y);
-        if (r->idx) r->be->release(r->be, r->idx);
+        if (r->x) nmz__dev_release(r->be, r->x, r->bx);
+        if (r->y) nmz__dev_release(r->be, r->y, r->by);
+        if (r->idx) nmz__dev_release(r->be, r->idx, r->bidx);
     }
     nmz_tensor_free(&r->ids);
     memset(r, 0, sizeof *r);
@@ -168,9 +169,12 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
         return 0;
     r->be = be;
     r->n = ds->n_samples;
-    r->x = be->alloc(be, nx * sizeof(float));
-    r->y = r->x ? be->alloc(be, ny * sizeof(float)) : NULL;
-    r->idx = r->y ? be->alloc(be, (size_t)ds->n_samples * sizeof(float)) : NULL;
+    r->bx = nx * sizeof(float);
+    r->by = ny * sizeof(float);
+    r->bidx = (size_t)ds->n_samples * sizeof(float);
+    r->x = nmz__dev_alloc(be, r->bx);
+    r->y = r->x ? nmz__dev_alloc(be, r->by) : NULL;
+    r->idx = r->y ? nmz__dev_alloc(be, r->bidx) : NULL;
     if (!r->idx || be->upload(be, r->x, ds->x, nx * sizeof(float)) != NMZ_OK ||
         be->upload(be, r->y, ds->y, ny * sizeof(float)) != NMZ_OK) {
         resident_free(r); /* too big for the device: gather on the host */

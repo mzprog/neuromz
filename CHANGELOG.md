@@ -36,6 +36,9 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   that describes but refuses to compute. For a remote `show` or `trace`
   without downloading the weights.
 - Decision 220 (Windows): a released net leaves nothing on the device.
+- **Device memory per thread** (decision 222): `nmz_backend_thread_used`,
+  `nmz_backend_thread_peak`, `nmz_backend_thread_peak_reset`, so a server
+  reports each job's own GPU memory peak.
 
 ### The source layout — 2026-12-01
 

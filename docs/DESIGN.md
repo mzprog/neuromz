@@ -3619,6 +3619,25 @@ the existing paths: every addition is a field that is zero by default.
      save are refused; a structure file saved again is the same bytes; an
      unknown flag is still refused.
 
+222. **Device memory per thread.** `nmz_device_info`'s `mem_peak` is the
+     process's highest device use since it started, so a server reported
+     every job's "GPU memory at most" as the largest of any job before it.
+     Every device allocation of a tensor or of resident training data goes
+     through `nmz__dev_alloc` / `nmz__dev_release` (backend.c, tensor.c,
+     train.c), which count the bytes per thread (thread-local, C11
+     `_Thread_local`, MSVC `__declspec(thread)`): `nmz_backend_thread_used()`
+     now, `nmz_backend_thread_peak()` at most since this thread's
+     `nmz_backend_thread_peak_reset()` (which sets the peak to what is held
+     now). A server's job runs on one thread, so a reset at its start and a
+     read at its end give its own peak while other jobs run. Memory another
+     thread allocated and this one frees is not counted below zero. The
+     backends' own per-thread workspaces (cuBLAS, cuDNN, the scratch of
+     decision 203) are not included: they are the device's, not the job's.
+     No computation changes. Test `backend/thread_peak` (the fake device:
+     the thread's count equals the device's, the peak covers the
+     parameters, survives the release, and a reset starts from what is
+     held).
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

@@ -516,6 +516,9 @@ const nmz_backend *nmz__net_backend(nmz_net *net);
  * caches on the device (they are rebuilt at the size the next call needs) */
 void nmz__net_drop_buffers(nmz_net *net);
 #define NMZ__INFERENCE_ONLY "this net's training state was dropped (nmz_net_drop_training_state): it only infers"
+/* a device allocation and its release, counted per thread (decision 222; backend.c) */
+void *nmz__dev_alloc(const nmz_backend *be, size_t bytes);
+void nmz__dev_release(const nmz_backend *be, void *p, size_t bytes);
 #define NMZ__STRUCTURE_ONLY "this net is a model's structure without its parameters (NMZ_SAVE_STRUCTURE): it cannot compute"
 
 /* Is the loss fused with a final softmax layer? */

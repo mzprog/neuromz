@@ -196,6 +196,13 @@ nmz_status nmz_backend_sync(void);
 /* The selected backend (this thread's, else the process-wide one): device
  * name, compute capability, memory. */
 nmz_status nmz_backend_info(nmz_device_info *out);
+/* Device memory per thread (decision 222): the bytes that the tensors and the resident data this thread
+ * allocated hold now (used), and at most since this thread's last reset (peak; reset: peak = used now).
+ * mem_used and mem_peak above are the whole process's; a program running jobs on several threads reports
+ * a job's own peak with these. The backend's own per-thread workspaces are not included. 0 on the CPU. */
+void nmz_backend_thread_peak_reset(void);
+size_t nmz_backend_thread_peak(void);
+size_t nmz_backend_thread_used(void);
 /* Any built-in backend by name (initialising it if needed); for one that
  * cannot be used: NMZ_ERR_UNSUPPORTED, the reason in out->note. */
 nmz_status nmz_backend_query(const char *name, nmz_device_info *out);

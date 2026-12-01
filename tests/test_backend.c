@@ -572,6 +572,39 @@ static void test_release_device(void) {
     free(c);
 }
 
+/* device memory per thread (decision 222): this thread's allocations, now and at most since its reset; the
+ * fake device's own count agrees; a reset starts from what is held now */
+static void test_thread_peak(void) {
+    nmz_net *net = NULL;
+    nmz_gen_opts g = nmz_gen_defaults();
+    char *a = NULL;
+    size_t base, fake0, peak;
+    if (!use_fake()) return;
+    base = nmz_backend_thread_used();
+    fake0 = g_fake_used;
+    nmz_backend_thread_peak_reset();
+    CHECK(nmz_backend_thread_peak() == base);
+    nmz_backend_select("cpu");
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    if (!net) return;
+    use_fake();
+    g.length = 20;
+    g.seed = 3;
+    CHECK_OK(nmz_net_generate(net, &g, &a, NULL));
+    CHECK_MSG(nmz_backend_thread_used() - base == g_fake_used - fake0, "this thread holds %zu bytes, the device %zu more",
+              nmz_backend_thread_used() - base, g_fake_used - fake0);
+    peak = nmz_backend_thread_peak();
+    CHECK_MSG(peak - base >= nmz_net_param_count(net) * sizeof(float) && peak >= nmz_backend_thread_used(),
+              "peak %zu bytes for %zu parameters", peak - base, nmz_net_param_count(net));
+    CHECK_OK(nmz_net_release_device(net));
+    CHECK(nmz_backend_thread_used() == base && nmz_backend_thread_peak() == peak); /* the peak stays until a reset */
+    nmz_backend_thread_peak_reset();
+    CHECK(nmz_backend_thread_peak() == base);
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    free(a);
+}
+
 /* nmz_net_release_device leaves nothing on the device (decision 220). Two things stayed: the tied output
  * without a bias (GPT-2's head) read its unused bias on the device at every forward pass, and predict's
  * input buffer; on CUDA either kept the context alive through every idle release of a server whose model
@@ -827,6 +860,7 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_training", test_fake_device_training},
                                    {"backend/fake_device_generate", test_fake_device_generate},
                                    {"backend/release_device", test_release_device},
+                                   {"backend/thread_peak", test_thread_peak},
                                    {"backend/release_device_everything", test_release_device_everything},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},

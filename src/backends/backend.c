@@ -421,11 +421,11 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
         size_t n = t->size ? t->size : 1;
         float *p;
         if (d->ptr) {
-            if (!d->borrowed) be->release(be, d->ptr);
+            if (!d->borrowed) nmz__dev_release(be, d->ptr, d->cap * sizeof(float));
             d->ptr = NULL;
             d->cap = 0;
         }
-        p = be->alloc(be, n * sizeof(float));
+        p = nmz__dev_alloc(be, n * sizeof(float));
         if (!p) return NULL; /* the backend said why */
         d->ptr = p;
         d->cap = n;
@@ -438,6 +438,31 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
     if (mode != NMZ_READ) d->where = NMZ__DEVICE;
     return d->ptr;
 }
+
+/* device memory per thread (decision 222): what the tensors and the resident data allocated by this thread hold
+ * now, and at most since nmz_backend_thread_peak_reset; a server's job reports its own peak while other jobs
+ * run. The backends' own per-thread workspaces (a cuBLAS or cuDNN scratch) are not counted here. */
+static NMZ_THREAD_LOCAL size_t tl_dev_used, tl_dev_peak;
+
+void *nmz__dev_alloc(const nmz_backend *be, size_t bytes) {
+    void *p = be->alloc(be, bytes);
+    if (p) {
+        tl_dev_used += bytes;
+        if (tl_dev_used > tl_dev_peak) tl_dev_peak = tl_dev_used;
+    }
+    return p;
+}
+
+void nmz__dev_release(const nmz_backend *be, void *p, size_t bytes) {
+    be->release(be, p);
+    tl_dev_used = tl_dev_used > bytes ? tl_dev_used - bytes : 0; /* (memory another thread allocated: not below 0) */
+}
+
+void nmz_backend_thread_peak_reset(void) { tl_dev_peak = tl_dev_used; }
+
+size_t nmz_backend_thread_peak(void) { return tl_dev_peak; }
+
+size_t nmz_backend_thread_used(void) { return tl_dev_used; }
 
 float *nmz_tensor_ptr(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
     if (!be || !t) return NULL;
@@ -482,7 +507,7 @@ void nmz__tensor_drop_device(nmz_tensor *t, int keep) {
         return;
     }
     if (keep) download_now(t);
-    if (d->ptr) d->be->release(d->be, d->ptr);
+    if (d->ptr) nmz__dev_release(d->be, d->ptr, d->cap * sizeof(float));
     free(d);
     t->dev = NULL;
 }
