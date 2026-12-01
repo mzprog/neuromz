@@ -3559,6 +3559,36 @@ the existing paths: every addition is a field that is zero by default.
      program's `remote.c` and `commands.c`). The protocol keeps its
      layout (its largest own file is the conformance suite, a test
      program).
+     Checked on Windows (2026-12-01): MSVC `/W4 /WX` builds the new
+     layout without a warning, plain, with OpenMP, with CUDA (the moved
+     `src/backends/cuda/backend_cuda.cu`, not split) and with both; every
+     suite passes, the GPU tests included, and every `.c` under `src/` (and
+     the `.cu` in the CUDA builds) is in the generated projects.
+
+### The model cache on a real GPU (2026-12-01)
+
+220. **A released net leaves nothing on the device: GPT-2's head never
+     touches the bias it does not have.** On the Windows machine's GTX
+     1660 Ti, decision 218 did not hold for GPT-2: after
+     `nmz_net_release_device` 0.2 MiB stayed on the device, so the server's
+     idle release (`nmz_backend_release_idle`, which resets the device only
+     when nothing is held) kept the CUDA context: the server process held
+     68.8 MiB of the card through every "release" while its model cache
+     held GPT-2. The 0.2 MiB was the tied output's bias, 50,257 floats:
+     GPT-2's head has none (`nmz_layer_tied_output_nobias`, decision 176),
+     but its forward pass still asked for the bias tensor's device copy
+     (`nmz__r`), and a tensor that is neither a parameter (a head without a
+     bias has none) nor in the layer's buffers is not something the
+     release knows to drop; the backward pass did the same with its
+     gradient. Both now leave the tensor alone when there is no bias; the
+     arithmetic is unchanged (the pointer was never used), so the CPU's
+     results are the same bit for bit. Tested
+     (`backend/release_device_everything`, the fake device): a small
+     Transformer with a head without a bias generates the same text on the
+     host and the device and leaves the device at exactly its bytes before;
+     so does `predict` through the net's input buffer. On the GPU (the
+     server's GPU test and its LAN check): GPT-2 cached, then the release:
+     487.1 MiB given back, 0.0 held, the process's own GPU memory 0.0 MiB.
 
 ## 11. Device backends (release 2.1)
 

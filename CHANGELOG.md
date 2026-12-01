@@ -11,6 +11,22 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The Windows check of the model cache and the layout — 2026-12-01
+
+- **A released net leaves nothing on the device** (decision 220): GPT-2's
+  head (the tied output without a bias) asked for its unused bias's device
+  copy on every forward pass, and its gradient's in the backward pass, so
+  `nmz_net_release_device` left 0.2 MiB on the GPU and
+  `nmz_backend_release_idle` kept the CUDA context of a server that cached
+  GPT-2. Both passes now leave the tensor alone; the numbers are the same
+  bit for bit. New test `backend/release_device_everything`.
+- **The layout checked with MSVC and CUDA** (decision 219): plain, OpenMP,
+  CUDA and CUDA with OpenMP build with `/W4 /WX` and pass every suite.
+- **`docs/BENCHMARKS.md` checked** against the Windows machine's
+  experiments and decision 217's table: the machine's versions filled in,
+  the experiments' whole-model results and accuracy added, the "to be
+  checked" note removed.
+
 ### The source layout — 2026-12-01
 
 - **The sources in directories** (decision 219): `src/core`, `src/layers`,
