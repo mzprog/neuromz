@@ -635,10 +635,10 @@ static void test_table_lazy_windows(void) {
     int r, c, cfg;
     nmz_table *t = NULL;
     if (!csv) return;
-    at += (size_t)sprintf(csv + at, "sym,price,f1,f2,atr,end,y,yd\n");
+    at += (size_t)snprintf(csv + at, 200000 - at, "sym,price,f1,f2,atr,end,y,yd\n");
     for (r = 0; r < 400; r++) { /* two series; price needs float64 (2650.123...) */
         double p = 2650.0 + 0.123 * r + ((r * 37) % 11) * 0.5;
-        at += (size_t)sprintf(csv + at, "%s,%.3f,%g,%g,%g,%d,%g,%g\n", r < 230 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0,
+        at += (size_t)snprintf(csv + at, 200000 - at, "%s,%.3f,%g,%g,%g,%d,%g,%g\n", r < 230 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0,
                               sin(r * 0.1), 0.5 + (r % 5) * 0.25, r % 3 != 1, cos(r * 0.07) * 3.0 + p * 0.001,
                               (double)((r * 7) % 9) - 4.0);
     }
