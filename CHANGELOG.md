@@ -11,6 +11,21 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The source layout — 2026-12-01
+
+- **The sources in directories** (decision 219): `src/core`, `src/layers`,
+  `src/backends` (`cpu`, `cpu_fast`, `cuda`), `src/io`, `src/text`,
+  `src/model`, `src/platform`, moved with `git mv`; `io.c` is now
+  `io/nmz.c`. Three files split along their sections: `transformer.c`
+  (`posenc.c`, `layernorm.c`, `ffn.c`, `transformer.c`), `table.c`
+  (`table.c`, `csv.c`, `nmzd.c`) and `model.c` (`model.c`, `spec.c`,
+  `presets.c`, `train_opts.c`). Nothing public changed: headers, API,
+  ABI, file formats. The machine code is the same function by function
+  except where a helper now in another file was inlined before; the
+  golden probe is bit-identical at 1 and 4 threads. A program that
+  compiled the library's sources itself (not through its CMake) must
+  take the new paths and add `src/` to its include path.
+
 ### The model cache — 2026-11-30
 
 - **A net kept between uses** (decision 218, for the server's model

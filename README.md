@@ -440,8 +440,10 @@ scripts have a manual workflow (`data.yml`).
 ## Layout
 
 ```
-include/neuromz.h        public API            src/       the library (C11)
-include/neuromz_layer.h  layer-author API      src/cuda/  the CUDA backend (one .cu, C ABI)
+include/neuromz.h        public API            src/       the library (C11), by directory:
+include/neuromz_layer.h  layer-author API                 core/ layers/ backends/ io/ text/
+                                                          model/ platform/ (DESIGN §1, decision 219)
+                                               src/backends/cuda/  the CUDA backend (one .cu, C ABI)
 include/neuromz_backend.h backend-author API   tests/     unit tests, GPU tests, fixtures, package consumer
 docs/DESIGN.md           design + decisions    examples/  example data, C examples, benchmarks
 cmake/                   package config        scripts/   MNIST / text download (sh + PowerShell)

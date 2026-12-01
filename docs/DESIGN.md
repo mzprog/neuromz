@@ -37,41 +37,74 @@ include/
   neuromz.h            public API (everything a library user needs)
   neuromz_layer.h      layer-author API (vtable, params, trace emit, byte I/O)
   neuromz_backend.h    backend-author API (the table of ops, tensor pointers)
-src/                   libneuromz — platform-independent C11, libc + libm only
-  error.c              status strings, thread-local last-error message
-  tensor.c             contiguous float tensor
-  rng.c                PCG32 PRNG (seedable, reproducible everywhere)
-  activation.c         activation functions + derivatives, Activation layer
-  dense.c              Dense (fully connected) layer
-  conv2d.c             Conv2D (im2col by default, naive loops as reference)
-  shape_layers.c       MaxPool2D, Flatten, Dropout
-  normalize.c          input normalization, LR schedules, optimizer/schedule names
-  loss.c               MSE, softmax+cross-entropy
-  net.c                nmz_net: layer stack, forward/backward, optimizer step
-  train.c              epochs, shuffling, mini-batches, stop rule, evaluation
-  trace.c              trace events, recorder, JSON-lines export
-  gradcheck.c          numerical gradient check (public: it is a teaching tool)
-  io.c                 portable .nmz save/load, CRC32, byte writer/reader
-  dataset.c            dataset type, CSV loader, IDX (MNIST) loader
-  text.c               UTF-8 decoding, code-point vocabularies, text datasets
-  recurrent.c          Embedding, RNN (time loop + BPTT inside the layer),
+src/                   libneuromz — platform-independent C11, libc + libm only;
+                       in directories by what they do (decision 219)
+  internal.h           private declarations shared by every directory
+  core/
+    error.c            status strings, thread-local last-error message
+    tensor.c           contiguous float tensor
+    rng.c              PCG32 PRNG (seedable, reproducible everywhere)
+    net.c              nmz_net: layer stack, forward/backward, optimizer step
+    train.c            epochs, shuffling, mini-batches, stop rule, evaluation
+    loss.c             MSE, softmax+cross-entropy
+    loss_heads.c       the losses for forecasting (decisions 190-195)
+    normalize.c        input normalization, LR schedules, optimizer/schedule names
+    predict.c          the outputs of many samples, permutation importance
+    trace.c            trace events, recorder, JSON-lines export
+    gradcheck.c        numerical gradient check (public: it is a teaching tool)
+    build_id.c         nmz_build_id (decision 209)
+  layers/
+    activation.c       activation functions + derivatives, Activation layer
+    dense.c            Dense (fully connected) layer
+    conv2d.c           Conv2D (im2col by default, naive loops as reference)
+    pool2d.c           pooling with any window and stride, max or average
+    batchnorm.c        batch normalisation
+    shape_layers.c     MaxPool2D, Flatten, Dropout
+    residual.c         res(...): y = x + f(x), a composite layer
+    time_layers.c      last, tmean: one vector per sequence
+    recurrent.c        Embedding, RNN (time loop + BPTT inside the layer),
                        orthogonal init and helpers shared with lstm.c/gru.c
-  lstm.c               LSTM (gates i f g o, cell state c, BPTT along h and c)
-  gru.c                GRU (Cho et al. 2014: gates z r, candidate h~)
-  generate.c           sampling text: temperature, top-k, seeded PCG32,
-                       batches of rows (finished rows leave the batch);
-                       Transformers: KV cache, context window, sliding
-  matmul.c             C = A·B, cache-blocked with a register tile, the
-                       naive reference, optional OpenMP (-DNMZ_OPENMP=ON)
-  attention.c          causal multi-head self-attention (+ KV cache)
-  transformer.c        position encoding, LayerNorm, feed-forward, the
-                       pre-LN block (composite layer), tied output
-  defaults.c           "quick mode" defaults and the reasons for them
-  backend.c            backend registry and selection; device copies of
+    lstm.c             LSTM (gates i f g o, cell state c, BPTT along h and c)
+    gru.c              GRU (Cho et al. 2014: gates z r, candidate h~)
+    attention.c        causal multi-head self-attention (+ KV cache)
+    posenc.c           position encoding (learned or sinusoidal)
+    layernorm.c        LayerNorm
+    ffn.c              the position-wise feed-forward layer
+    transformer.c      the pre-LN block (composite layer), tied output
+    transformer_parts.h  private to the four files above
+  backends/
+    backend.c          backend registry and selection; device copies of
                        tensors (§11)
-  backend_cpu.c        the CPU backend: the ops (the reference loops) and the
+    cpu/backend_cpu.c  the CPU backend: the ops (the reference loops) and the
                        "cpu-generic" table without fused kernels
-  internal.h           private helpers shared by the library sources
+    cpu/matmul.c       C = A·B, cache-blocked with a register tile, the
+                       naive reference, optional OpenMP (-DNMZ_OPENMP=ON)
+    cpu_fast/          the fast CPU kernels (decisions 208, 213, 217): the
+                       GEMM, its AVX2 + FMA micro-kernel, cpu_fast_ops.h
+                       (element-wise kernels, portable C and AVX2 builds)
+    cuda/backend_cuda.cu  the CUDA backend (cuBLAS, cuDNN, kernels; §11.7)
+  io/
+    nmz.c              portable .nmz save/load, CRC32, byte writer/reader
+    table.c            tables: columns, datasets made from them, windows
+    csv.c, nmzd.c      a table from a CSV; .nmzd read and written (§7.1)
+    table_internal.h   private to the three table files
+    dataset.c          dataset type, CSV loader, IDX (MNIST) loader
+    safetensors.c      Hugging Face .safetensors files
+    gpt2.c             import a GPT-2 checkpoint (decision 176)
+  text/
+    text.c             UTF-8 decoding, code-point vocabularies, text datasets
+    bpe.c              byte-level BPE (+ unicode_tables.h, data)
+    generate.c         sampling text: temperature, top-k, top-p, stops,
+                       seeded PCG32, batches of rows; Transformers: KV cache,
+                       context window, sliding
+  model/
+    model.c            `new`: a net built and explained from words (§8)
+    spec.c             the layer grammar
+    presets.c          the presets (`new --preset`)
+    train_opts.c       the training options and their description
+    defaults.c         "quick mode" defaults and the reasons for them
+    model_internal.h   private to the model files
+  platform/platform.c  the portability layer (decision 173)
 tests/                 test_*.c (unit, gradient checks, convergence, I/O),
                        data/*.nmz (model files of earlier phases), package/
                        (a find_package consumer); all run under sanitizers
@@ -1690,7 +1723,7 @@ attention traces):
 
 138. **The CUDA backend is a build option and one CUDA file behind a C
     ABI.** `-DNMZ_CUDA=ON` (off by default) compiles
-    `src/cuda/backend_cuda.cu` with nvcc. The C sources see one function,
+    `src/backends/cuda/backend_cuda.cu` with nvcc. The C sources see one function,
     `nmz__cuda_backend()`, declared `extern "C"`, which returns the filled
     table; nothing of CUDA appears in a public header (`nmz_device_info` is
     a plain struct), so a program using the library is still plain C and
@@ -2235,7 +2268,7 @@ neuromz-server).
 
 173. **Platform code stays in the portability layers; nothing depends on
     Python.** Code that differs between operating systems lives only in each
-    repository's portability layer: the library's `src/platform.c` (file
+    repository's portability layer: the library's `src/platform/platform.c` (file
     names, the process-wide lock, loading shared libraries such as cuBLAS),
     the program's `src/platform.c`, the protocol's `src/sock.c` (sockets,
     randomness, sleeping, clocks) and the server's `src/plat.c` (with
@@ -2875,7 +2908,7 @@ the existing paths: every addition is a field that is zero by default.
      repository's commit: the SHA counts only when `git rev-parse
      --show-toplevel` is the source directory itself (the Linux check). `nmz_build_id()` returns "SHA DATE" — the id of the library
      linked in, not of the header a program was compiled against
-     (`NMZ_HAVE_BUILD_ID`). Only `src/build_id.c` includes the generated
+     (`NMZ_HAVE_BUILD_ID`). Only `src/core/build_id.c` includes the generated
      header. No result of any computation depends on it.
 
 210. **A second GPU driver: cuDNN for the convolutions, chosen per
@@ -3457,7 +3490,7 @@ the existing paths: every addition is a field that is zero by default.
  nmz_backend  ── memory: alloc release upload download sync ──────┘
    ├─ "cpu"          the reference loops + fused kernels         (backend_cpu.c)
    ├─ "cpu-generic"  the same ops, no fused kernels              (testing)
-   └─ "cuda"         cuBLAS + kernels, device memory             (src/cuda/, §11.7)
+   └─ "cuda"         cuBLAS + kernels, device memory    (src/backends/cuda/, §11.7)
 ```
 
 Every layer computes through the backend in its context; the optimizer,
@@ -3496,7 +3529,7 @@ device, and per batch only the loss (and the clipping norm) come back.
 
 ### 11.6 Adding a backend (HIP, Vulkan, OpenCL, …)
 
-1. Write `src/<name>/backend_<name>.<ext>` exporting
+1. Write `src/backends/<name>/backend_<name>.<ext>` exporting
    `const nmz_backend *nmz__<name>_backend(void)`: fill the table of
    `neuromz_backend.h` — `init` (find the device lazily; return
    `NMZ_ERR_UNSUPPORTED` and the reason when there is none, never crash),
@@ -3516,7 +3549,7 @@ device, and per batch only the loss (and the clipping norm) come back.
 ### 11.7 The CUDA backend
 
 ```
- nmz__cuda_backend()            src/cuda/backend_cuda.cu, behind extern "C"
+ nmz__cuda_backend()            src/backends/cuda/backend_cuda.cu, behind extern "C"
    init      driver → device → compute capability → probe kernel →
              cuBLAS (loaded at run time) → stream, handle, pinned slots
    memory    cudaMalloc under a cap, every block in a table (used, peak)
