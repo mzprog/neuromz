@@ -408,9 +408,9 @@ static nmz_status tied_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (!t->E) return nmz__fail(NMZ_ERR_STATE, "tied output is not bound to an embedding (build the net first)");
     px = nmz__r(be, x);
     pE = nmz__r(be, t->E);
-    pb = nmz__r(be, &t->b);
+    pb = t->no_bias ? NULL : nmz__r(be, &t->b); /* GPT-2's head has none: no device copy of an unused tensor (220) */
     py = nmz__w(be, y);
-    if (!px || !pE || !pb || !py) return nmz__op_failed();
+    if (!px || !pE || (!t->no_bias && !pb) || !py) return nmz__op_failed();
     if ((s = be->gemm(be, NMZ_MM_TRANS_B, rows, t->V, t->D, px, t->D, pE, t->D, py, t->V)) != NMZ_OK ||
         (!t->no_bias && (s = be->add_bias(be, (size_t)rows, t->V, py, pb)) != NMZ_OK))
         return s;
@@ -436,9 +436,9 @@ static nmz_status tied_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     pdy = nmz__r(be, dy);
     pE = nmz__r(be, t->E);
     pdE = nmz__u(be, t->dE);
-    pdb = nmz__u(be, &t->db);
+    pdb = t->no_bias ? NULL : nmz__u(be, &t->db); /* none without a bias, as in the forward pass (220) */
     if (dx) pdx = nmz__w(be, dx);
-    if (!px || !pdy || !pE || !pdE || !pdb || (dx && !pdx)) return nmz__op_failed();
+    if (!px || !pdy || !pE || !pdE || (!t->no_bias && !pdb) || (dx && !pdx)) return nmz__op_failed();
     /* ∂L/∂E += ∂L/∂zᵀ·x: ADDED to what the embedding itself contributes */
     if ((s = be->gemm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, t->V, t->D, rows, pdy, t->V, px, t->D, pdE, t->D)) !=
             NMZ_OK ||

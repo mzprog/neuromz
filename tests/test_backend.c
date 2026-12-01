@@ -572,6 +572,71 @@ static void test_release_device(void) {
     free(c);
 }
 
+/* nmz_net_release_device leaves nothing on the device (decision 220). Two things stayed: the tied output
+ * without a bias (GPT-2's head) read its unused bias on the device at every forward pass, and predict's
+ * input buffer; on CUDA either kept the context alive through every idle release of a server whose model
+ * cache held such a net. */
+static void test_release_device_everything(void) {
+    nmz_net *net = NULL;
+    nmz_gen_opts g = nmz_gen_defaults();
+    char *a = NULL, *b = NULL;
+    size_t held;
+    int shape[1] = {NMZ_ANY_LENGTH}, V = 12, j;
+    uint32_t cps[12];
+    uint64_t counts[12];
+    nmz_vocab *v = NULL;
+    if (!use_fake()) return;
+    held = g_fake_used;
+    nmz_backend_select("cpu");
+    for (j = 0; j < V; j++) cps[j] = j ? (uint32_t)('a' + j) : '\n', counts[j] = (uint64_t)(j + 1);
+    nmz_vocab_create(&v, V, cps, counts, 1);
+    nmz_net_create(&net, 1, shape, 4);
+    nmz_net_set_vocab(net, v);
+    nmz_vocab_free(v);
+    nmz_net_add(net, nmz_layer_embedding(V, 8, NMZ_INIT_AUTO));
+    nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, 9));
+    nmz_net_add(net, nmz_layer_block(2, 0, 0, NMZ_ACT_GELU, 0));
+    nmz_net_add(net, nmz_layer_tied_output_nobias(V)); /* GPT-2's head */
+    nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+    g.length = 12;
+    g.seed = 4;
+    g.prime = "bcd";
+    CHECK_OK(nmz_backend_select("cpu-generic"));
+    CHECK_OK(nmz_net_generate(net, &g, &a, NULL));
+    use_fake();
+    CHECK_OK(nmz_net_generate(net, &g, &b, NULL));
+    CHECK(g_fake_used > held);
+    CHECK_OK(nmz_net_release_device(net));
+    CHECK_MSG(g_fake_used == held, "a head without a bias: the device holds %zu bytes after the release (%zu before)",
+              g_fake_used, held);
+    CHECK(a && b && strcmp(a, b) == 0);
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    net = NULL;
+    { /* predict: one sample through the net's own input buffer */
+        int in[1] = {4};
+        float x[4] = {0.1f, -0.2f, 0.3f, 0.05f}, y1[3] = {0}, y2[3] = {0};
+        nmz_net_create(&net, 1, in, 7);
+        nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO));
+        nmz_net_add(net, nmz_layer_activation(NMZ_ACT_TANH, 0));
+        nmz_net_add(net, nmz_layer_dense(3, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_build(net));
+        CHECK_OK(nmz_backend_select("cpu-generic"));
+        CHECK_OK(nmz_net_predict(net, x, y1));
+        use_fake();
+        CHECK_OK(nmz_net_predict(net, x, y2));
+        CHECK(g_fake_used > held);
+        CHECK_OK(nmz_net_release_device(net));
+        CHECK_MSG(g_fake_used == held, "predict: the device holds %zu bytes after the release (%zu before)", g_fake_used,
+                  held);
+        CHECK(memcmp(y1, y2, sizeof y1) == 0);
+        nmz_backend_select("cpu");
+        nmz_net_free(net);
+    }
+    free(a);
+    free(b);
+}
+
 /* traced numbers on the device = traced numbers on the host */
 static void trace_hash(const nmz_trace_event *ev, void *user) {
     unsigned long long *h = user;
@@ -762,6 +827,7 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_training", test_fake_device_training},
                                    {"backend/fake_device_generate", test_fake_device_generate},
                                    {"backend/release_device", test_release_device},
+                                   {"backend/release_device_everything", test_release_device_everything},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},
                                    {"backend/fake_device_oom", test_fake_device_oom},
