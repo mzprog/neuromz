@@ -42,7 +42,7 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         }
         return 1;
     }
-    if (!strcmp(a, "--lr-steps")) { /* decision 196: RATExEPOCHS,... */
+    if (!strcmp(a, "--lr-steps")) { /* decision 199: RATExEPOCHS,... */
         if (!(v = opt_value(argc, argv, i))) return -1;
         if (nmz_lr_steps_parse(v, o) != NMZ_OK) return -1;
         *mask |= NMZ_SET_LR | NMZ_SET_SCHEDULE;

@@ -302,11 +302,11 @@ static void sec_data_source(nmz_net *net, nmz_writer *w) {
     for (i = 0; i < net->n_item_hash; i++) write_u64(w, net->item_hash[i]);
 }
 
-/* NMZ_NORM_GROUPS_FEATURE (decision 197; written only then, before
+/* NMZ_NORM_GROUPS_FEATURE (decision 200; written only then, before
  * "normalize", so other models stay byte-identical) */
 static void sec_norm_groups(nmz_net *net, nmz_writer *w) { nmz_write_u32(w, (uint32_t)(net->norm_per_element != 0)); }
 
-/* NMZ_SCHED_STEPS (decision 196): u32 n, n × (f32 rate, u32 epochs) */
+/* NMZ_SCHED_STEPS (decision 199): u32 n, n × (f32 rate, u32 epochs) */
 static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
     int i;
     nmz_write_u32(w, (uint32_t)net->train.n_lr_steps);
