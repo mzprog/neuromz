@@ -243,6 +243,12 @@ static void sec_normalize(nmz_net *net, nmz_writer *w) {
     for (g = 0; net->norm_fitted && g < net->norm_groups; g++) nmz_write_f32(w, net->norm_scale[g]);
 }
 
+/* a structure file (221): which optimizer the full file's state belongs to and Adam's t, not the state */
+static void sec_opt_state(nmz_net *net, nmz_writer *w) {
+    nmz_write_u32(w, (uint32_t)net->opt_kind);
+    write_u64(w, (uint64_t)net->opt_t);
+}
+
 static void sec_optimizer(nmz_net *net, nmz_writer *w) {
     int k;
     size_t e;
@@ -397,11 +403,13 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_groups = with_norm && net->norm_per_element;
         int with_steps = o->schedule == NMZ_SCHED_STEPS;
         int with_loss = NMZ__HOST_LOSS(net->loss);
-        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_vocab + with_tnorm + 1 + with_ext2 + with_src + with_bpe +
-                                    with_groups + with_steps + with_loss));
+        int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's (221) */
+        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_opt_state + with_vocab + with_tnorm + 1 + with_ext2 +
+                                    with_src + with_bpe + with_groups + with_steps + with_loss));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
+        if (with_opt_state) write_section(net, w, "opt_state", sec_opt_state);
         if (with_vocab) write_section(net, w, "vocab", sec_vocab);
         if (with_tnorm) write_section(net, w, "text_norm", sec_text_norm);
         write_section(net, w, "train_ext", sec_train_ext);
@@ -602,6 +610,16 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
             read_normalize(r, net);
         else if (!strcmp(tag, "optimizer"))
             read_optimizer(r, net);
+        else if (!strcmp(tag, "opt_state")) { /* a structure file's (221): what nmz_net_optimizer_state reports */
+            uint32_t k = 0;
+            uint64_t t = 0;
+            nmz_read_u32(r, &k);
+            if (read_u64(r, &t) == NMZ_OK) {
+                if (k >= NMZ_OPT_COUNT || t > 0x7fffffffu) r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt opt_state section");
+                net->opt_kind = (int)k;
+                net->opt_t = (long)t;
+            }
+        }
         else if (!strcmp(tag, "vocab"))
             read_vocab(r, net);
         else if (!strcmp(tag, "train_ext"))

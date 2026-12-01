@@ -249,6 +249,16 @@ static void test_structure_only(void) {
     unsigned char *b1, *b2;
     CHECK(a != NULL);
     if (!a) return;
+    { /* one SGD step, so the full file has optimizer state and the structure says so (opt_state) */
+        float tgt[3] = {1, 0, 0};
+        nmz_dataset *ds = NULL;
+        if (nmz_dataset_create(&ds, 1, 4, 3, x, tgt) == NMZ_OK) {
+            nmz_net_train_config(a)->max_epochs = 1;
+            CHECK_OK(nmz_net_train(a, ds, NULL, NULL));
+            nmz_dataset_free(ds);
+        }
+    }
+    CHECK(nmz_net_optimizer_state(a, NULL) >= 0);
     CHECK_OK(nmz_net_save(a, full));
     CHECK_OK(nmz_net_save_ex(a, p, NMZ_SAVE_STRUCTURE));
     CHECK(file_size(p) > 0 && file_size(p) < file_size(full) - (long)(4 * (4 * 6 + 6 + 6 * 5 + 5 + 5 * 3 + 3)) + 1);
@@ -271,6 +281,7 @@ static void test_structure_only(void) {
     CHECK_MSG(strcmp(sa, sb) == 0, "\n%s\nvs\n%s", sa, sb);
     CHECK(nmz_net_class_count(b) == 3 && !strcmp(nmz_net_class_name(b, 1), "versicolor"));
     CHECK(nmz_net_train_config(b)->learning_rate == 0.025f);
+    CHECK(nmz_net_optimizer_state(b, NULL) == nmz_net_optimizer_state(a, NULL)); /* what the full file keeps */
     CHECK(nmz_net_predict(b, x, y) == NMZ_ERR_STATE && strstr(nmz_last_error(), "structure"));
     CHECK(nmz_net_save(b, test_path("t_struct_bad.nmz")) == NMZ_ERR_STATE);
     CHECK_OK(nmz_net_save_ex(b, p2, NMZ_SAVE_STRUCTURE));

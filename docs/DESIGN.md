@@ -3607,7 +3607,10 @@ the existing paths: every addition is a field that is zero by default.
      tensors have their shapes but unset values, its gradients and
      optimizer state are dropped as by `nmz_net_drop_training_state`, and
      a forward pass (so predict, evaluate, train, generate) or a save
-     without the flag fails with `NMZ_ERR_STATE`. A program fills the
+     without the flag fails with `NMZ_ERR_STATE`. One small section is
+     written only in a structure file, `opt_state` (the optimizer the full
+     file's state belongs to and Adam's t), so `nmz_net_optimizer_state`
+     says what the full file keeps. A program fills the
      values it needs itself (the program's `show weights` and `show
      filters`, from the server's `models.parameters`). Nothing else
      changes: a normal file is written and read as before, bit for bit.
