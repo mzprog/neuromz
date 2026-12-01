@@ -73,7 +73,11 @@ let web applications use a server.
 NeuroMZ started in 2017 as a beginner's project. That code is preserved in
 [`legacy/`](legacy/) (git tag `v1-legacy`); v2 is a rewrite. The design and
 every decision behind it are in [`docs/DESIGN.md`](docs/DESIGN.md); changes
-in [`CHANGELOG.md`](CHANGELOG.md).
+in [`CHANGELOG.md`](CHANGELOG.md). The comparison with PyTorch (CPU and GPU,
+time, memory, agreement) is [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). For the
+program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/QUICKSTART.md), a
+[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/TRACE.md) and
+[running the server](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/SERVER.md).
 
 ---
 
