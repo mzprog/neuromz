@@ -3398,6 +3398,54 @@ the existing paths: every addition is a field that is zero by default.
      update fail with the message. A CUDA build runs the same calls; the
      GPU check of the server's cache is on the Windows machine.
 
+### The source layout (2026-12-01)
+
+219. **The sources in directories by what they do; the largest files
+     split along their seams.** `src/` had 46 files side by side, three of
+     them over 1,700 lines (`model.c` 2,302, `table.c` 1,745, and the CUDA
+     backend's 3,300), and `transformer.c` held five layers. The plan:
+     ```
+     src/internal.h      private declarations shared by every directory
+     src/core/           tensor, rng, error, net, train, loss, loss_heads,
+                         normalize, predict, trace, gradcheck, build_id
+     src/layers/         activation, dense, conv2d, pool2d, batchnorm,
+                         shape_layers, residual, time_layers, recurrent,
+                         lstm, gru, attention; transformer.c split into
+                         posenc.c, layernorm.c, ffn.c and transformer.c
+                         (the block and the tied output)
+     src/backends/       backend.c (the registry and the device copies)
+       cpu/              backend_cpu.c (the reference), matmul.c
+       cpu_fast/         cpu_fast.c, cpu_fast_avx2.c, cpu_fast_ops*.{c,h}
+       cuda/             backend_cuda.cu (cuBLAS, cuDNN and the kernels)
+     src/io/             nmz.c (was io.c: .nmz files), table.c split into
+                         table.c (columns, datasets, windows), csv.c and
+                         nmzd.c; dataset.c, safetensors.c, gpt2.c
+     src/text/           text.c, bpe.c (+ unicode_tables.h), generate.c
+     src/model/          model.c split into model.c (`new`), spec.c (the
+                         layer grammar), presets.c and train_opts.c;
+                         defaults.c
+     src/platform/       platform.c
+     ```
+     The rules of the move: `git mv` first (history kept: `git log
+     --follow`), then each split in its own commit; nothing public
+     changes (headers, API, ABI, file formats, the wire protocol), no
+     logic changes and no public renames. A helper that a split shares
+     between files is either `static inline` in a private header of its
+     directory (a few lines) or a private `nmz__` function declared there,
+     as before for helpers shared between files. The CUDA backend moves
+     but is not split: it cannot be built on the Linux machine (no CUDA
+     toolkit), and a split nobody compiled is not safe; it is split, if
+     at all, on the Windows machine. The proof that nothing changed: after
+     every step the library builds with GCC and Clang and its tests pass;
+     a pure move leaves every function's machine code the same (compared
+     function by function); at the end the full linux-check, the golden
+     probe bit for bit at 1 and 4 threads and GPT-2's greedy checks.
+     The server and the program keep their flat `src/`; their three files
+     over 2,500 lines are split the same way (the server's `jobs.c`, the
+     program's `remote.c` and `commands.c`). The protocol keeps its
+     layout (its largest own file is the conformance suite, a test
+     program).
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer
