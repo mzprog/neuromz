@@ -1,13 +1,21 @@
 # NeuroMZ and PyTorch: benchmarks
 
-> **Note.** To be checked against RESULTS.md on the Windows machine (the
-> Windows session): the GPU numbers were measured there.
-
 This page collects the measured comparisons of NeuroMZ with PyTorch: on
-the CPU and on the GPU, time and memory, and what was recorded about
-accuracy. Every number here is taken from [`DESIGN.md`](DESIGN.md),
-decisions 208, 210, 211, 212, 213 and 217; each table says which. Nothing
-was measured again for this page. Where a decision does not give the
+the CPU and on the GPU, time, memory and accuracy. The numbers come from
+two places, and each table says which:
+
+- [`DESIGN.md`](DESIGN.md), decisions 208, 210, 211, 212, 213 and 217:
+  small benchmarks, each made for one change.
+- **The experiments**: the comparison of whole models with PyTorch on the
+  Windows machine (CIFAR-10, a GPT trained from scratch, GPT-2 imported),
+  run on 2026-11-30 with the library of decisions 208–213. Its scripts,
+  raw results and report (`RESULTS.md`) are kept on that machine and are
+  not in this repository. Its rules: the same models, data, seeds and
+  hyper-parameters on both sides, float32, the first epoch untimed, only
+  the updates timed, the data resident on the GPU, the median of three
+  runs.
+
+Nothing was measured again for this page. Where neither source gives the
 hardware, a version or a method, this page says "not recorded".
 
 NeuroMZ has two CPU paths. The **reference** kernels are the library's
@@ -27,30 +35,34 @@ faster.
 |---|---|---|
 | CPU training, laptop, GCC, 1–4 threads | fast kernels at 0.82–1.26× PyTorch's time; PyTorch faster for the Transformer at every thread count, the LSTM at 2 and 4 threads, the MLP at 4 | decision 208 |
 | CPU training, Windows, MSVC, 1–6 threads | 0.45–1.02× PyTorch's time; PyTorch faster only for the Transformer at 6 threads (1.02×) | decision 217 |
+| CPU training of whole models, Windows, before decision 217 | the fast kernels at 1.40–2.52× PyTorch's time (the CIFAR-10 CNN and VGG, a GPT); not measured again since | the experiments |
 | CPU memory, training | NeuroMZ 14–49 MiB with the fast kernels (up to 135 MiB with the reference), PyTorch 325–756 MiB, PyTorch's figure including its libraries (~210 MiB on the laptop, 506 MiB on Windows) | decisions 208, 213, 217 |
-| CPU generation, GPT-2 124M | about equal: 24.9 against 24.6 tokens/s on one thread; PyTorch ahead at 6 threads (25.5 against 24.0) | decision 213 |
+| CPU generation, GPT-2 124M | about equal: 24.9 against 24.6 tokens/s on one thread; PyTorch ahead at 6 threads (25.5 against 24.0). The experiments' run: 24.3 against 24.7, and 23.7 against 25.6 | decision 213; the experiments |
 | GPU, one convolution block | NeuroMZ (native or cuDNN) faster on 6 of 14 shapes, the small ones and a 1×1 convolution; PyTorch faster on the other 8, by 25–60 % on the large ones | decision 210 |
+| GPU, CIFAR-10 training | VGG with cuDNN 9.35 s per epoch against PyTorch's 9.44 (`cudnn.benchmark` on) and 10.09 (off); the small CNN 0.91 s (cuDNN) and 1.43 s (native) against 4.23–4.44 | the experiments |
 | GPU, a small net's training step | NeuroMZ 0.12–0.98 ms against PyTorch's 1.85–2.48 ms for MLPs; PyTorch faster on a large convolution block (3.03 against 3.91 ms) | decision 211 |
-| GPU, a GPT's training | PyTorch 1.04× faster (52,600 against 50,338 tokens/s) and uses less memory (2022 against 2536.6 MB) | decision 212 |
-| accuracy against PyTorch | not recorded in these decisions (see [Accuracy and agreement](#accuracy-and-agreement)) | — |
+| GPU, a GPT's training | PyTorch 1.04× faster (52,600 against 50,338 tokens/s) and uses less memory (2022 against 2536.6 MB); over a whole pre-training run, 1.06× (147.0 against 139.3 s per epoch) and 2538 against 2022 MB | decision 212; the experiments |
+| GPU, GPT-2 124M | generation: NeuroMZ 91.1 tokens/s against transformers' 67.1; fine-tuning: 2844 against PyTorch's 3045 tokens/s | the experiments |
+| accuracy against PyTorch | the same within the spread of seeds: CIFAR-10 test accuracy 64.76 against 64.40 % (CNN) and 81.78 against 82.02 % (VGG); the GPT's validation loss 2.1478 against 2.1492; GPT-2's logits within 1.2e-3 of transformers', its greedy continuations identical | the experiments |
 
 ## Hardware and software
 
 | | the laptop | the Windows machine |
 |---|---|---|
-| CPU | Intel Core i7-7500U, 2 cores with 2 hyper-threads each (208) | Intel Core i5-8500, 6 cores, no hyper-threads (213, 217) |
-| GPU | none used | NVIDIA GeForce GTX 1660 Ti (210, 211, 212) ¹ |
-| operating system | not recorded | Windows (the decisions' section is "The Windows check"; 211 names WDDM, Windows' display driver model); version not recorded |
+| CPU | Intel Core i7-7500U, 2 cores with 2 hyper-threads each (208) | Intel Core i5-8500, 6 cores, no hyper-threads (213, 217); 32 GB of memory |
+| GPU | none used | NVIDIA GeForce GTX 1660 Ti, 6 GB (Turing, sm_75, no tensor cores) (210, 211, 212) ¹ |
+| operating system | not recorded | Windows 11 (211 names WDDM, Windows' display driver model) |
 | compiler | GCC (named in 213 and 217); version and flags not recorded (`bench/run.sh` asks for a Release build with OpenMP) | MSVC 19.52, Release (213); `/O2`, the AVX2 file with `/arch:AVX2` (217) |
-| PyTorch, CPU | 2.15.0, CPU build with oneDNN (208) | 2.14.1 (213, 217), eager, oneDNN (217); "PyTorch eager 2.14 (CPU, oneDNN)" for generation (213) |
-| PyTorch, GPU | — | 2.14.1 with cuDNN 9.24 (210); for 211's table not recorded; "PyTorch 2.x" for 212's (exact version not recorded) |
-| cuDNN for NeuroMZ | — | 9.28.1 (210) |
-| CUDA toolkit, NVIDIA driver | — | not recorded in these decisions |
+| PyTorch, CPU | 2.15.0, CPU build with oneDNN (208) | 2.14.1+cu130 (its CUDA build, run on the CPU), eager, oneDNN (213, 217, the experiments) |
+| PyTorch, GPU | — | the same 2.14.1+cu130, with its cuDNN 9.24, eager (210, 211, 212, the experiments); `torch.compile` does not run there (no Triton on Windows) |
+| cuDNN for NeuroMZ | — | 9.28.1 for CUDA 13 (210) |
+| CUDA toolkit, NVIDIA driver | — | CUDA 13.5, driver 621.40 |
 | profiler | — | Nsight Systems (210, 211) |
 
-¹ Decisions 210–212 name the GPU but not the CPU or the operating system
-of its machine; the note at the top of this page says where the GPU
-numbers were measured.
+¹ Decisions 210–212 name only the GPU. They were measured on the Windows
+machine, the one of decisions 213 and 217 and of the experiments, whose
+notes record the operating system, the memory, CUDA, the driver and the
+PyTorch build of this column.
 
 The laptop was not idle: during decision 208's runs another program used
 about half a core, and its numbers move by ±15 % between runs (208).
@@ -92,7 +104,9 @@ gives the short forms.)
 
 GPT-2 124M, 100 new tokens, tokens per second, at 1 and 6 threads; PyTorch
 eager 2.14 on the CPU with oneDNN. The commands and the PyTorch script are
-not recorded in the decision.
+not recorded in the decision. The experiments measured the same thing in
+their own run (NeuroMZ's generation with its KV cache against
+transformers' `generate`, 100 new tokens, top-k 40, the median of three).
 
 ### GPU (decisions 210, 211, 212)
 
@@ -172,21 +186,48 @@ updates per epoch; fast ÷ PyTorch at 1 / 2 / 4 / 6 threads.
 | LSTM | 1.61 / 2.07 / 2.46 / 2.35× | 0.74 / 0.62 / 0.52 / 0.53× | 0.284 / 0.136 | 0.386 / 0.259 | 17 / 728 |
 | Transformer | 1.74 / 1.96 / 2.22 / 2.36× | 0.86 / 0.83 / 0.91 / 1.02× | 1.570 / 1.052 | 1.819 / 1.036 | 34 / 756 |
 
-The MLP's 1-thread figure is the median of three interleaved runs (the
-table's first run, 0.410 s, was a cold start). The reference kernels'
+The MLP's 1-thread times are the medians of three interleaved runs (the
+table's own run, 0.410 s against PyTorch's 0.463 s, began with a cold
+start). The memory is the 6-thread run's; over 1–6 threads the fast
+kernels held 17–49 MiB and PyTorch 724–756 MiB. The reference kernels'
 times did not change (2.33 s LSTM, 6.73 s Transformer at one thread).
 PyTorch is still faster for the Transformer at 6 threads (1.02×).
 
+### Whole models on the Windows machine (the experiments)
+
+Before decision 217 (library 2799762: the fast kernels of decisions 208
+and 213), 1 and 6 threads; the CNN's test accuracy after 4 epochs.
+Memory here is the peak private memory of the run's process (the data set
+included: 737 MB of CIFAR-10 images), PyTorch's with about 1080 MB that
+`import torch` alone commits.
+
+| model | threads | unit | reference | fast | PyTorch | fast ÷ PyTorch, time | peak MB ref / fast / torch | test accuracy ref / fast / torch |
+|---|---|---|---|---|---|---|---|---|
+| CIFAR-10 CNN | 1 | s / epoch | 31.40 | 13.66 | 9.74 | 1.40× | 743 / 727 / 1952 | 61.38 / 61.03 / 60.91 % |
+|  | 6 | s / epoch | 24.04 | 13.67 | 6.25 | 2.19× | 744 / 727 / 2144 | 61.38 / 61.03 / 61.00 % |
+| CIFAR-10 VGG (31 batches) | 1 | samples / s | 10.3 | 58.3 | 82.8 | 1.42× | 1397 / 1698 / 2124 | — |
+|  | 6 | samples / s | 44.0 | 110.2 | 256.5 | 2.33× | 1398 / 1699 / 2357 | — |
+| GPT training (6 batches of 32 × 256) | 1 | tokens / s | 201.8 | 787.3 | 1583.4 | 2.01× | 3951 / 3510 / 3939 | — |
+|  | 6 | tokens / s | 666.3 | 1685.8 | 4252.6 | 2.52× | 3951 / 3511 / 4128 | — |
+
+On these models the fast kernels took 1.4–2.5× PyTorch's time, more than
+on `bench/run.sh`'s small ones, and gained little from 6 threads (the
+CNN nothing): the CNN's convolutions ran one sample at a time on one
+thread until decision 217 spread the batch over the threads. These runs
+were not repeated after decision 217.
+
 ## CPU generation (decision 213)
 
-GPT-2 124M, 100 new tokens, tokens per second, on the Windows machine.
+GPT-2 124M, 100 new tokens, tokens per second, on the Windows machine:
+decision 213's own run, and the experiments' run (NeuroMZ's generation
+against transformers' `generate`, the median of three).
 
-| | 1 thread | 6 threads |
-|---|---|---|
-| NeuroMZ, reference | 15.3 | 24.6 |
-| NeuroMZ, fast, before decision 213 | 8.9 | 12.2 |
-| NeuroMZ, fast, now | 24.9 | 24.0 |
-| PyTorch eager 2.14 (CPU, oneDNN) | 24.6 | 25.5 |
+| | 1 thread | 6 threads | the experiments: 1 / 6 threads |
+|---|---|---|---|
+| NeuroMZ, reference | 15.3 | 24.6 | 15.1 / 24.1 |
+| NeuroMZ, fast, before decision 213 | 8.9 | 12.2 | 8.9 / 12.2 |
+| NeuroMZ, fast, now | 24.9 | 24.0 | 24.3 / 23.7 |
+| PyTorch eager 2.14 (CPU, oneDNN) | 24.6 | 25.5 | 24.7 / 25.6 (transformers' `generate`) |
 
 Generation multiplies one row by every weight, which is bound by memory:
 neither library gains from more threads here (213). At 6 threads PyTorch
@@ -272,14 +313,65 @@ PyTorch is faster (NeuroMZ takes 1.04× its time) and holds less memory
 (NeuroMZ 1.25× its peak). Decision 212 attributes most of the remaining
 memory to the attention weights P [B, H, T, T] that NeuroMZ keeps for the
 backward pass (64 MiB per block here), where PyTorch's memory-efficient
-attention keeps none and recomputes them.
+attention keeps none and recomputes them. PyTorch's row is the
+experiments' first pre-training run of this GPT (52,605 tokens/s, an
+allocator peak of 2022 MB, `cudnn.benchmark` off).
+
+### Whole models (the experiments)
+
+The library of decisions 208–212 (4240bf7) against PyTorch 2.14.1 eager;
+NeuroMZ with its native GPU code and with cuDNN for the convolutions
+(decision 210). Times are the median of the runs; peaks are each
+library's allocator peak (`nmz_device_info.mem_peak`, PyTorch's
+`max_memory_allocated`).
+
+| CIFAR-10, 10 epochs, 3 seeds | s / epoch | test accuracy | peak MB |
+|---|---|---|---|
+| CNN: NeuroMZ, cuDNN | 0.91 | 64.72 ± 0.37 % | 600 |
+| CNN: NeuroMZ, native | 1.43 | 64.76 ± 0.37 % | 610 |
+| CNN: PyTorch, `cudnn.benchmark` off / on | 4.23 / 4.44 | 64.40 / 64.37 % | 778 / 850 |
+| VGG: NeuroMZ, cuDNN | 9.35 | 81.60 ± 0.40 % | 949 |
+| VGG: NeuroMZ, native | 29.25 | 81.78 ± 0.32 % | 1558 |
+| VGG: PyTorch, `cudnn.benchmark` off / on | 10.09 / 9.44 | 82.02 / 81.96 % | 2420 / 3511 |
+
+| the GPT above, trained from scratch | s / epoch | tokens / s | final validation loss | peak MB |
+|---|---|---|---|---|
+| pre-training on TinyStories, 4 epochs, 3 seeds: NeuroMZ | 147.0 | 49,872–50,053 | 2.1478 ± 0.0054 | 2538 |
+| the same: PyTorch | 139.3 | 52,754–52,925 | 2.1492 ± 0.0024 | 2022 |
+| a dialogue fine-tune (OASST1), 4 epochs: NeuroMZ | 33.0 | 49,973 | 4.505 | 2494 |
+| the same: PyTorch | 31.2 | 52,920 | 4.501 | 1932 |
+
+| GPT-2 124M, imported | NeuroMZ | PyTorch |
+|---|---|---|
+| generation with a KV cache, 100 new tokens, top-k 40 | 91.1 tokens/s | 67.1 (transformers' `generate`) |
+| fine-tuning, batch 4 × 256 tokens | 2844 tokens/s, peak 3459 MB | 3045 tokens/s, peak 3423 MB |
+| one epoch of fine-tuning on OASST1 | 501 s, validation loss 2.435 | 468 s, 2.432 |
+
+On VGG, cuDNN makes NeuroMZ as fast as PyTorch with its own convolution
+search, at under half its memory; the small CNN is 4.6× faster than
+PyTorch with cuDNN (3.0× with the native code), PyTorch's per-operation
+dispatch dominating a step that small. The GPT's training and GPT-2's
+fine-tuning stay 5–7 % behind; GPT-2's generation is 1.36× as fast as
+transformers'.
 
 ## Accuracy and agreement
 
-These decisions do not record PyTorch's loss or accuracy on the benchmark
-runs: the comparisons with PyTorch are of time and memory on the same
-models and data. What they record is how closely NeuroMZ's faster paths
-agree with its own reference:
+The decisions' benchmarks compare time and memory only; the experiments
+also compare what the training reached, on the same models, data and
+seeds:
+
+| what | NeuroMZ | PyTorch |
+|---|---|---|
+| CIFAR-10 CNN, test accuracy after 10 epochs (3 seeds), GPU | 64.76 ± 0.37 % (native), 64.72 ± 0.37 % (cuDNN) | 64.40 ± 0.44 %, 64.37 ± 0.64 % (`cudnn.benchmark` off, on) |
+| CIFAR-10 VGG, the same | 81.78 ± 0.32 %, 81.60 ± 0.40 % | 82.02 ± 0.45 %, 81.96 ± 0.05 % |
+| CIFAR-10 CNN, test accuracy after 4 epochs, CPU | 61.38 % (reference), 61.03 % (fast) | 60.91 % (1 thread), 61.00 % (6) |
+| the GPT, final validation loss (3 seeds) | 2.1478 ± 0.0054 | 2.1492 ± 0.0024 |
+| its dialogue fine-tune; GPT-2's one-epoch fine-tune | 4.505; 2.435 | 4.501; 2.432 |
+| GPT-2's logits against transformers' (6 texts, 212 tokens) | the largest difference 1.22e-3 on the CPU, 7.93e-4 on the GPU; the same arg-max at every token; greedy continuations identical in 20 of 20 | — |
+
+The differences are within the spread between seeds. What the decisions
+record is how closely NeuroMZ's faster paths agree with its own
+reference:
 
 | what | agreement | source |
 |---|---|---|
@@ -309,10 +401,15 @@ Slower than PyTorch:
 - CPU training on Windows (MSVC): the Transformer at 6 threads (1.02×)
   (217); before decision 217, the LSTM and the Transformer at every thread
   count and the CNN from 2 threads on (213).
+- CPU training of the experiments' whole models before decision 217: the
+  CIFAR-10 CNN and VGG and a GPT, 1.40–2.52× PyTorch's time (not measured
+  again since).
 - CPU generation of GPT-2 at 6 threads: 24.0 against 25.5 tokens/s (213).
-- GPU convolutions with large shapes, by 25–60 % (210, 211).
+- GPU convolutions with large shapes, by 25–60 % (210, 211); VGG on the
+  native code (29.25 against 9.44–10.09 s per epoch; with cuDNN, 9.35).
 - GPU training of the GPT: 50,338 against 52,600 tokens/s, and 2536.6
-  against 2022 MB (212).
+  against 2022 MB (212); 1.06× over a whole run (the experiments).
+- GPU fine-tuning of GPT-2: 2844 against 3045 tokens/s (the experiments).
 
 Faster than PyTorch, or equal:
 
@@ -325,6 +422,10 @@ Faster than PyTorch, or equal:
 - GPU training steps of small nets: 0.12–0.98 ms against 1.85–2.48 ms for
   the MLPs of decision 211, and 6 of the 14 convolution blocks of decision
   210 (the small ones and the 1×1).
+- GPU training of the experiments' CIFAR-10 models: the small CNN 0.91 s
+  per epoch against 4.23–4.44 s, VGG with cuDNN 9.35 against 9.44–10.09 s
+  at under half PyTorch's memory.
+- GPU generation of GPT-2: 91.1 against transformers' 67.1 tokens/s.
 
 The reference kernels, the library's default, are slower than PyTorch on
 every CPU training benchmark here (4.29 s against 0.42 s for the MLP on
@@ -374,5 +475,7 @@ build-cuda/bench_gpu mlp 32 2000 480 32 5 --steps 60           # 211: MLP 2000-4
 
 Each run prints the median ms per step, the library's peak device memory
 and the last loss, then a `RESULT` line. Not in this repository: the
-PyTorch scripts of the GPU comparisons (210, 211, 212) and the commands
-of the GPT run (212) and of the GPT-2 generation (213).
+PyTorch scripts of the GPU comparisons (210, 211, 212), the commands of
+the GPT run (212) and of the GPT-2 generation (213), and the
+experiments (their programs, PyTorch scripts and results stay on the
+Windows machine).
