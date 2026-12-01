@@ -3,7 +3,8 @@
 [![CI](https://github.com/mzprog/neuromz/actions/workflows/ci.yml/badge.svg)](https://github.com/mzprog/neuromz/actions/workflows/ci.yml)
 
 **An educational neural-network engine in C11.** A small, dependency-free
-library (libc + libm, no globals) whose every forward and backward pass can
+library (libc + libm, and the system's threads outside Windows; a handle
+per net, no global model state) whose every forward and backward pass can
 be *watched*: each layer reports the numbers it computes — `z`, `a`, the
 loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
@@ -25,9 +26,16 @@ release of 2017 is the old NeuroMZ 1 ([`legacy/`](legacy/)).
   cache for generation that is bit-identical to recomputation
 * Portable model files (little-endian, versioned, CRC-32): files from every
   earlier phase still load
+* **Fast CPU kernels** beside the reference loops (`nmz_cpu_kernels_set`):
+  a packed GEMM with an AVX2 + FMA micro-kernel, fused bias and activation,
+  vectorised element-wise kernels, a convolution's or an LSTM's batch shared
+  among threads; within 1e-5 of the reference, the same result at any
+  thread count. The reference stays the default and is what traces and
+  gradient checks use
 * **Device backends**: the CPU by default (bit-identical to the code before them)
   and, built with `-DNMZ_CUDA=ON`, NVIDIA GPUs — every layer type trains
-  there (cuBLAS + the library's own kernels), 10–240× faster on the models
+  there (cuBLAS + the library's own kernels; cuDNN for the convolutions if
+  chosen and installed), 10–240× faster on the models
   below; the public API stays C, traces still work, model files are the
   same on every device, and a CUDA build still runs without a GPU
 * **Threads**: several nets train at once in several threads, each
@@ -73,7 +81,7 @@ in [`CHANGELOG.md`](CHANGELOG.md).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build                       # libneuromz, the tests, the C examples
+cmake --build build                       # libneuromz, the tests, the C examples and benchmarks
 cmake --build build --target test         # build, then run the tests (= ctest --test-dir build)
 cmake --build build --target sanitize     # GCC/Clang: the same under ASan + UBSan (in build-san/)
 cmake --build build --target data         # MNIST (~11 MB) into data/, checksums verified
@@ -85,7 +93,9 @@ cmake --install build --prefix /usr/local # headers, libneuromz, a CMake package
 
 Options: `-DNMZ_CUDA=ON` (the GPU backend, [below](#on-an-nvidia-gpu-cuda)),
 `-DNMZ_OPENMP=ON` (multi-threaded matrix products, attention heads and
-convolutions; same results), `-DNMZ_SANITIZE=ON`, `-DNMZ_WERROR=OFF`. With MSVC,
+convolutions; same results), `-DNMZ_SANITIZE=ON`, `-DNMZ_WERROR=OFF`,
+`-DNMZ_BUILD_TESTS=OFF` / `-DNMZ_BUILD_EXAMPLES=OFF` (both on when NeuroMZ is
+the top-level project). With MSVC,
 use `--config Release` for the build and `ctest -C Release`. Requirements:
 CMake ≥ 3.21 and a C11 compiler (GCC, Clang, or MSVC from Visual Studio
 2019 16.8 on); the data targets use `sh` with `curl`/`wget` on Unix-like
@@ -122,7 +132,12 @@ GPU or driver, `"cuda"` fails with the reason and `"auto"` uses the CPU.
 To compute on a GPU, a machine needs the NVIDIA driver and cuBLAS
 (`cublas64_13.dll` and `cublasLt64_13.dll` on Windows, `libcublas.so.13`
 and `libcublasLt.so.13` on Linux: installed with the CUDA Toolkit, or
-placed next to the program).
+placed next to the program). cuDNN 9 is optional, at build and at run
+time: `nmz_gpu_driver_set(NMZ_GPU_CUDNN)` (or per thread) has it compute
+the convolutions, loaded on first use (`cudnn64_9.dll` / `libcudnn.so.9`)
+from `nmz_cudnn_path_set`'s directory, `NMZ_CUDNN_PATH` or the system's
+search; where it is missing the native code runs and `nmz_backend_info`
+says why (DESIGN decision 210).
 GPUs from compute capability 7.5 (Turing, the oldest CUDA 13 supports).
 `-DNMZ_CUDA_ARCHITECTURES` chooses the code compiled in: by default the GPU
 of the building machine (else 75); for a binary for others list them, e.g.
@@ -262,6 +277,16 @@ threads, each number is still computed by one thread in the same order, so
 results stay bit-identical (all tests pass in both builds). One training epoch of a 113 k-weight model: 16.2 s
 on one thread, 11.2 s on 2 threads; 4 threads (hyper-threads) 14.6 s.
 
+Everything above is the reference code, the library's default. The fast
+CPU kernels (`nmz_cpu_kernels_set(NMZ_CPU_FAST)`, DESIGN decisions 208,
+213 and 217; the program and the server choose them) pack the operands of
+each product for a 6 × 16 register tile updated by an AVX2 + FMA
+micro-kernel (chosen at run time; a portable one elsewhere): 3–9× the
+reference's product on one core (~80 GFLOP/s at 512³). A forward pass
+agrees with the reference within 1e-5 (tested), and the result does not
+depend on the thread count. `bench/run.sh` compares four small
+models with PyTorch on the CPU (decision 208).
+
 ### On the GPU
 
 An Intel Core i5-8500 (6 cores) and an NVIDIA GeForce GTX 1660 Ti (6 GB,
@@ -283,6 +308,9 @@ the CLI reports after every epoch.
 ¹ updates only (no evaluation), from 3 (1 thread) and 4 (6 threads) of the
 epoch's 32 batches; on the GPU the updates are 8.9 s of the 12.2 s epoch.
 The largest model is sized to fit comfortably: 3.5 GB of the 6 GB.
+These times are those of decision 152, with the reference CPU kernels and
+before the GPU changes of decisions 210–212 (cuDNN, Adam in float, CUDA
+graphs, the Transformer's memory).
 
 Where the GPU does not help: **tiny nets** train *slower* (XOR in 0.15 s
 instead of milliseconds, Iris in 0.42 s instead of 0.01 s) — starting the
@@ -340,8 +368,8 @@ it still receives 0.86% of the last prediction's gradient on Alice, against
 
 ## Tests
 
-`cmake --build build --target test` runs 105 unit tests (~106 000 checks) in
-about two seconds, the two C examples as regressions (XOR must converge; the
+`cmake --build build --target test` runs 170 unit tests (~111 000 checks) in
+a few seconds, the two C examples as regressions (XOR must converge; the
 MNIST CNN must reach 95% after one epoch on 20 000 images, when the data is
 present), and in CI a consumer of the installed package:
 
@@ -418,7 +446,10 @@ present), and in CI a consumer of the installed package:
   kernels, traces, the KV cache, a GPU-trained file on the CPU, identical
   files from two GPU runs, running out of memory; the parity runs above
   several GPU nets and a CPU net trained at once in four threads, every
-  file identical to the sequential runs (22 tests, ~1 400 checks);
+  file identical to the sequential runs; cuDNN's convolutions against the
+  CPU, its gradient checks and determinism; CUDA graphs bit-identical to
+  op-by-op training; class-id targets (23 tests in `gpu`, 7 parity runs in
+  `gpu_parity`);
 * **threads**: six nets of four kinds trained in six threads give model
   files byte-identical to sequential runs; a thread's device choice does
   not leak into other threads; errors stay per thread; eight threads use
@@ -427,6 +458,16 @@ present), and in CI a consumer of the installed package:
 * **models in words**: every preset and the layer grammar build the
   models the program builds, errors are messages, data paths go through
   the caller's callback, training options parse as the program's;
+* **the fast CPU kernels**: the GEMM within 1e-5 of the reference (every
+  transpose, accumulation, stride and edge), whole nets and a training
+  step within 1e-5, 1 thread = many threads bit for bit, the AVX2 and the
+  portable element-wise kernels giving the same bits;
+* **later layers and data**: pool2d, batchnorm, `res(...)`, `last` and
+  `tmean` (by hand, gradient checks, files); the forecasting losses and
+  their heads; tables from CSV and `.nmzd` (every byte flipped, every
+  truncation), windows, several data sets per run, batch prediction and
+  permutation importance; byte-level BPE and GPT-2's files; safetensors
+  and a GPT-2 import;
 * CSV and IDX parsing errors; every API entry point with `NULL`/bad input.
 * the training data a model remembers (path and item hashes) through
   save/load, and older files without it.
@@ -446,8 +487,10 @@ include/neuromz_layer.h  layer-author API                 core/ layers/ backends
                                                src/backends/cuda/  the CUDA backend (one .cu, C ABI)
 include/neuromz_backend.h backend-author API   tests/     unit tests, GPU tests, fixtures, package consumer
 docs/DESIGN.md           design + decisions    examples/  example data, C examples, benchmarks
-cmake/                   package config        scripts/   MNIST / text download (sh + PowerShell)
-legacy/                  v1 (2017–2020)        data/      downloaded datasets (gitignored)
+cmake/                   package config        bench/     CPU and GPU benchmarks, PyTorch comparison
+legacy/                  v1 (2017–2020)        scripts/   MNIST / text / CIFAR-10 download (sh + PowerShell),
+                                                          linux-check.sh
+                                               data/      downloaded datasets (gitignored)
 ```
 
 Dataset sources and licences: [`examples/DATASETS.md`](examples/DATASETS.md).
