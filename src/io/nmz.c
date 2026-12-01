@@ -1,4 +1,4 @@
-/* io.c — portable .nmz model files (docs/DESIGN.md §7).
+/* nmz.c — portable .nmz model files (docs/DESIGN.md §7).
  *
  * Every number is written byte by byte in little-endian order, so files are
  * identical on every platform; nothing is written with fwrite(&struct). */
