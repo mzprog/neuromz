@@ -3731,9 +3731,9 @@ the existing paths: every addition is a field that is zero by default.
      next to the tests (a CPU build) `"cuda"` says what is missing and how to
      add it; with one (a CUDA build) it loads.
      Checked on Windows (MSVC, CUDA 13.5, a GTX 1660 Ti): the program and
-     the server import only `KERNEL32`, `VCOMP140` and `VCRUNTIME140`
-     (`dumpbin /dependents`); the module imports the Visual C++ runtime and
-     exports its two names. With the module the GPU suites pass and the
+     the server import no CUDA library (`dumpbin /dependents`: Windows' own
+     DLLs, the UCRT, `VCRUNTIME140` and `VCOMP140`); the module imports
+     the Visual C++ runtime (with `MSVCP140`) and exports its two names. With the module the GPU suites pass and the
      GPU's numbers are those of the build that linked the backend (a
      windowed training's 230,433 weights, the same bits). In a folder with
      the program alone, `show device` says `cuda   not usable: no CUDA
