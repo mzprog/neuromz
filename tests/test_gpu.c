@@ -20,6 +20,9 @@
  *   1e-5   matrix products and attention (cuBLAS sums in its own order;
  *          the CPU's attention dot products are double)
  *   1e-4   whole layers and models: all of the above compounded */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L /* setenv (set_env), not in ISO C */
+#endif
 #include "test.h"
 #include "neuromz_backend.h"
 #include "neuromz_layer.h"
