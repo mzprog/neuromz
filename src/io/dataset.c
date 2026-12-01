@@ -66,7 +66,7 @@ nmz_status nmz_dataset_create(nmz_dataset **out, int n_samples, int n_inputs, in
 
 /* ------------------------------------------------------------------- CSV */
 
-/* the row type and these helpers are shared with table.c (internal.h) */
+/* the row type and these helpers are shared with the tables (io/csv.c) (internal.h) */
 static char *trim(char *s) {
     char *e;
     while (*s == ' ' || *s == '\t') s++;

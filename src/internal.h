@@ -255,7 +255,7 @@ const char *nmz__env_utf8(const char *name, char *buf, size_t n);
  * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
 int nmz__gpu_driver(void);
 const char *nmz__cudnn_path(char *buf, size_t n);
-/* the "bpe" section of model files (bpe.c, read and written by io.c) */
+/* the "bpe" section of model files (bpe.c, read and written by io/nmz.c) */
 nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
 nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t));
 /* `new ... --tokenizer PATH`: GPT-2's files in a directory, or a model's tokenizer */
@@ -264,7 +264,7 @@ nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out);
 nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
 
-/* ----- byte I/O (io.c) */
+/* ----- byte I/O (io/nmz.c) */
 struct nmz_writer {
     FILE *f;
     uint32_t crc;
@@ -279,7 +279,7 @@ uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
 /* batchnorm.c: running statistics kept outside the parameters (early stopping) */
 int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
 
-/* CSV reading, shared by dataset.c and table.c: the whole file (NUL bytes
+/* CSV reading, shared by dataset.c and the tables (csv.c, nmzd.c): the whole file (NUL bytes
  * refused), split into rows of trimmed fields that point into the buffer
  * (empty lines and '#' comments skipped), and strtod's numbers (finite,
  * |v| <= 3e38) */
@@ -327,11 +327,11 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out);
 /* gradcheck: batchnorm running statistics (also inside res), up to max into out */
 int nmz__running_stats(nmz_layer *l, nmz_tensor **out, int max);
 int nmz__batchnorm_running(nmz_layer *l, nmz_tensor **out, int max);
-/* io.c: a layer's type and config inside a composite layer's config */
+/* io/nmz.c: a layer's type and config inside a composite layer's config */
 nmz_status nmz__save_layer_config(nmz_writer *w, const nmz_layer *l);
 nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out);
 int nmz__recurrent_init_used(const nmz_layer *l);
-/* transformer helpers (attention.c, transformer.c) */
+/* transformer helpers (attention.c and the Transformer layers: posenc.c, layernorm.c, ffn.c, transformer.c) */
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req);
 nmz_layer *nmz__block_sub(const nmz_layer *l, int i); /* 0 ln1, 1 attention, 2 ln2, 3 ffn */
 int nmz__tied_embedding(const nmz_layer *l);          /* index of the shared embedding, or -1 */
@@ -431,7 +431,7 @@ nmz_status nmz__host_loss_grad(struct nmz_net *net, const nmz_tensor *t, double 
 nmz_status nmz__net_set_host_loss(struct nmz_net *net, nmz_loss loss);
 /* free the heads (back to no heads) */
 void nmz__loss_heads_free(struct nmz_net *net);
-/* the "loss" section of model files (io.c) */
+/* the "loss" section of model files (io/nmz.c) */
 nmz_status nmz__loss_section_write(const struct nmz_net *net, nmz_writer *w);
 nmz_status nmz__loss_section_read(struct nmz_net *net, nmz_reader *r);
 /* after the sections were read: the header's loss kind and the section agree */

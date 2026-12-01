@@ -1226,7 +1226,7 @@ nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out) {
     return nmz_bpe_load_gpt2(out, vj, mt);
 }
 
-/* ------------------------------------------------- in model files (io.c) */
+/* ------------------------------------------------- in model files (io/nmz.c) */
 
 /* section "bpe": u32 1 (the pre-tokenizer: GPT-2's), u32 tokens, per token
  * u32 length + bytes, u32 merges, per merge u32 left right result, u32

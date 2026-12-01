@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n); /* io.c (internal) */
+uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n); /* io/nmz.c (internal) */
 
 static void write_file(const char *path, const char *text) {
     FILE *f = fopen(path, "wb");
