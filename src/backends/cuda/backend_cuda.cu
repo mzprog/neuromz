@@ -2541,10 +2541,17 @@ static int dnn_load(void) {
     nmz__cudnn_path(dir, sizeof dir);
     nmz__cuda_lib_file("cudnn", DNN_MAJOR, file, sizeof file);
     if (!(g_dnn.lib = nmz__cuda_lib_open_in(dir, file))) {
-        /* the directory cut at 80 characters: the reason has room for it (GCC -Wformat-truncation) */
-        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s was not found%s%.80s (install cuDNN %d for CUDA %d, or name its "
-                 "directory: NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
+        /* written whole, then cut to the reason's size with memcpy: GCC's -Wformat-truncation flags any %s of a
+         * buffer longer than the reason, even one cut with a precision */
+        char msg[1400];
+        size_t n;
+        snprintf(msg, sizeof msg, "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: "
+                 "NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
                  CUBLAS_VER_MAJOR);
+        n = strlen(msg);
+        if (n >= sizeof g_dnn.reason) n = sizeof g_dnn.reason - 1;
+        memcpy(g_dnn.reason, msg, n);
+        g_dnn.reason[n] = '\0';
         return 0;
     }
 #define SYM(field, type, name) (g_dnn.field = (type)nmz__cuda_lib_symbol(g_dnn.lib, name)) != NULL
