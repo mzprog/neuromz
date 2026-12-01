@@ -422,7 +422,9 @@ callback synchronously. Pointers are valid only during the callback.
 
 `nmz_trace_recorder` is a ready-made callback that deep-copies events so they
 can be inspected later (e.g. by a GUI). `nmz_trace_event_write_json` writes one
-event as one JSON line, so a run can be streamed to a `.jsonl` file.
+event as one JSON line, so a run can be streamed to a `.jsonl` file. The
+JSON keys follow the struct (the counts are the arrays' lengths), except
+`layer_type`, which is written as `"type"`.
 
 ### 4.2 Event format
 
