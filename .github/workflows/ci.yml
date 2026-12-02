@@ -209,7 +209,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: "The CUDA module (decision 224): its exports, nothing undefined, no CUDA in the programs, the no-driver reason"
         run: |
-          set -uo pipefail
+          set +e -uo pipefail # GitHub's bash runs with -e: test_gpu's exit 77 (no GPU) is expected here
           fail() { echo "::error::$1"; bad=1; }
           bad=0
           m=build/libneuromz_cuda.so
