@@ -209,24 +209,33 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: "The CUDA module (decision 224): its exports, nothing undefined, no CUDA in the programs, the no-driver reason"
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          fail() { echo "::error::$1"; bad=1; }
+          bad=0
           m=build/libneuromz_cuda.so
-          ls -l "$m"
-          nm -D --defined-only "$m" | tee exports.txt
+          {
+            ls -l "$m"
+            echo "nm -D --defined-only:"; nm -D --defined-only "$m"
+            echo "ldd -r:"; ldd -r "$m" 2>&1
+            for p in build/test_neuromz build/test_gpu; do echo "ldd $p:"; ldd "$p"; done
+            echo "test_gpu:"; build/test_gpu 2>&1; echo "exit $?"
+          } >module.txt 2>&1
+          cat module.txt
           # only the two entry points (and the linker's own _init/_fini where it lists them)
-          extra=$(awk 'NF == 3 && $2 ~ /^[TDBRVW]$/ && $3 != "nmz_cuda_module_abi" && $3 != "nmz_cuda_module_backend" && $3 != "_init" && $3 != "_fini" {print $3}' exports.txt)
-          [ -z "$extra" ] || { echo "::error::the module exports more than its entry points: $extra"; exit 1; }
-          ldd -r "$m" 2>&1 | tee ldd-module.txt
-          ! grep -q "undefined symbol" ldd-module.txt
+          extra=$(nm -D --defined-only "$m" | awk 'NF == 3 && $2 ~ /^[TDBRVW]$/ && $3 != "nmz_cuda_module_abi" && $3 != "nmz_cuda_module_backend" && $3 != "_init" && $3 != "_fini" {print $3}')
+          [ -z "$extra" ] || fail "the module exports more than its entry points: $extra"
+          if ldd -r "$m" 2>&1 | grep -q "undefined symbol"; then fail "the module has undefined symbols"; fi
           for p in build/test_neuromz build/test_gpu; do
-            echo "== ldd $p"; ldd "$p" | tee ldd-prog.txt
-            ! grep -E "libcuda|libcudart|libcublas|libcudnn" ldd-prog.txt
+            if ldd "$p" | grep -E -q "libcuda|libcudart|libcublas|libcudnn"; then fail "$p imports a CUDA library"; fi
           done
-          # the module loads (not "no CUDA module") and its init names what is missing on a runner without a GPU
-          rc=0; build/test_gpu > gpu.txt 2>&1 || rc=$?; cat gpu.txt
-          [ "$rc" = 77 ]
-          grep -E "no NVIDIA driver is installed|no CUDA device found" gpu.txt
-          ! grep -q "no CUDA module" gpu.txt
+          # the module loads (not "no CUDA module"), its init names what is missing on a runner without a GPU
+          grep -q "^exit 77$" module.txt || fail "test_gpu did not skip (exit 77)"
+          grep -E -q "no NVIDIA driver is installed|no CUDA device found" module.txt || fail "no driver or device reason"
+          if grep -q "no CUDA module" module.txt; then fail "the module was not loaded"; fi
+          # the details as a notice: the public REST API returns annotations, not logs
+          msg=$(sed 's/%/%25/g; s/\r//g' module.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::notice title=the CUDA module (decision 224)::$msg"
+          exit $bad
       - name: Failure details (as an annotation, which the public REST API returns without a token)
         if: failure()
         shell: bash
