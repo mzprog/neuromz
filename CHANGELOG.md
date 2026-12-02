@@ -11,6 +11,19 @@ Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
 withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
 NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
 
+### The Linux check of the CUDA module — 2026-12-02
+
+- **GCC builds again:** the loader no longer casts `dlsym`'s pointer to a
+  function pointer (GCC's `-pedantic` refused it), and the new OpenMP loops
+  are inside `#ifdef _OPENMP` (GCC refused an unknown pragma without
+  OpenMP). Decisions 224, 225.
+- **`libneuromz_cuda.so` exports its two entry points only** and links with
+  `--no-undefined`; CI's Linux CUDA job checks its exports, `ldd -r`, that
+  the programs import no CUDA library, and the no-driver message.
+- macOS finds the program's folder with `_NSGetExecutablePath`; Linux's
+  message says "unpack the CUDA package".
+- CI's failure details work under macOS's bash 3.2.
+
 ### Lazy windows on the threads and the GPU — 2026-12-01
 
 - **A lazy dataset's windows are cut on the GPU** (decision 225): backend

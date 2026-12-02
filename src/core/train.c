@@ -192,7 +192,9 @@ static int resident_windows(const nmz_dataset *ds, resident *r) {
         mode[j] = w->in_mode[j];
     }
     /* each window's scale, by the threads: every window's is its own, computed the same whichever thread does it */
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (w->n_win > 1 && (double)w->n_win * w->window * w->ns > 1e5)
+#endif
     for (k = 0; k < w->n_win; k++) nmz__wsrc_scale(w, w->starts[k], &om[k], &om[(size_t)w->n_win + k]);
     /* the block: doubles first, then int64, floats and ints, each part 8-byte aligned */
     at_d = 0;

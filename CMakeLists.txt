@@ -207,6 +207,13 @@ if(NMZ_CUDA)
   # round exactly like the CPU's and the element-wise ops differ from it only where the math library does
   target_compile_options(neuromz_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false $<$<BOOL:${NMZ_WERROR}>:-Werror=all-warnings>>)
   target_link_libraries(neuromz_cuda PRIVATE CUDA::cudart_static $<BUILD_INTERFACE:nmz_warnings> ${CMAKE_DL_LIBS})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # every name the module uses is its own, the host table's or a system library's: a missing one fails the
+    # link, not dlopen (--no-undefined); and it exports its two entry points only, not the static CUDA
+    # runtime's names (--exclude-libs; visibility hidden does the rest)
+    target_link_libraries(neuromz_cuda PRIVATE m)
+    target_link_options(neuromz_cuda PRIVATE "LINKER:--no-undefined" "LINKER:--exclude-libs,ALL")
+  endif()
   # a program that uses the library builds the module with it (add_dependencies in the server and the program)
 endif()
 
@@ -250,6 +257,7 @@ if(NMZ_BUILD_TESTS)
   # folder, so it is never next to a program
   add_library(nmz_fake_cuda_module MODULE tests/fake_cuda_module.c)
   target_include_directories(nmz_fake_cuda_module PRIVATE include src)
+  target_link_libraries(nmz_fake_cuda_module PRIVATE nmz_warnings)
   set_target_properties(nmz_fake_cuda_module PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden
                         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module)

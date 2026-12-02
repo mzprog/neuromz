@@ -3754,6 +3754,29 @@ the existing paths: every addition is a field that is zero by default.
      thread's error mode (`SEM_FAILCRITICALERRORS`) for that call, and the
      reason comes back as text only. Not checked here: the Linux module
      (`libneuromz_cuda.so`, `dlopen`, `/proc/self/exe`).
+     **The Linux review (2026-12-02),** GCC 12, Clang 14, and CI's CUDA
+     job (no GPU):
+     - The loader turned `dlsym`'s object pointer into a function pointer
+       by a cast, which ISO C does not define and GCC's `-pedantic`
+       refuses (`-Werror`: every GCC build failed). It now copies the
+       pointer (`memcpy`), with a compile-time check that the two have the
+       same size, as POSIX and Windows guarantee.
+     - The module links with `--no-undefined`, so a library function the
+       glue does not forward fails the link instead of `dlopen`, and with
+       `--exclude-libs,ALL`, so the static CUDA runtime's names stay inside
+       it: it exports `nmz_cuda_module_abi` and `nmz_cuda_module_backend`
+       only (CI checks both with `nm -D` and `ldd -r`, that the test
+       programs import no CUDA library, and that the module loads and says
+       `no NVIDIA driver is installed`).
+     - macOS has no `/proc/self/exe`: the program's folder comes from
+       `_NSGetExecutablePath` there (no CUDA on macOS, but `show device`
+       names the folder instead of `?`).
+     - The message says "unpack the CUDA package" on Linux (a `.tar.gz`),
+       "unzip" on Windows.
+     - The search order is unchanged: next to the program, then
+       `cuda_module` / `nmz_cuda_module_set`, then `NMZ_CUDA_MODULE`;
+       `dlopen(RTLD_NOW | RTLD_LOCAL)`, so a module with a missing
+       dependency is refused when it is loaded, with `dlerror`'s words.
 
 ### Lazy windows on the threads and the GPU (2026-12-01)
 
@@ -3768,6 +3791,9 @@ the existing paths: every addition is a field that is zero by default.
        and computed the same whichever thread cuts it, so the numbers do
        not depend on the thread count: 4.29 → 1.77 s an epoch on the GPU,
        15.7 → 14.2 s on the CPU (6 threads), the same weights.
+       The two `omp` loops (here and in training's resident series) are
+       inside `#ifdef _OPENMP`, as every other one: GCC's `-Wall` refuses an
+       unknown pragma in a build without OpenMP (found on Linux).
      - **On the device:** backend ABI 5 adds `window_rows` and
        `nmz_window_src` (`neuromz_backend.h`). Where the backend has it,
        training makes a lazy dataset resident as its series: one block on

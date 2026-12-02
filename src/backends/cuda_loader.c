@@ -16,6 +16,9 @@
 #include "backends/cuda/module.h"
 #include "internal.h"
 
+/* the loader turns a symbol's address into a function pointer by copying it (nmz__cuda_module_open) */
+typedef char nmz_static_assert_fnptr[sizeof(nmz_cuda_module_abi_fn) == sizeof(void *) ? 1 : -1];
+
 static char g_configured[1024]; /* nmz_cuda_module_set */
 static char g_module_dir[1024]; /* the loaded module's folder: cuBLAS is looked for there first */
 
@@ -40,8 +43,10 @@ static const nmz_cuda_host k_host = {sizeof(nmz_cuda_host), nmz__op_failed,     
 
 #if defined(_WIN32)
 #define SEP "\\"
+#define UNPACK "unzip" /* the CUDA package is a .zip on Windows, a .tar.gz on Linux */
 #else
 #define SEP "/"
+#define UNPACK "unpack"
 #endif
 
 /* path joined to the module's file name when it names a folder (or ends with a separator) */
@@ -68,19 +73,24 @@ const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n) 
     void *h = nmz__lib_load(file, err, sizeof err);
     nmz_cuda_module_abi_fn abi;
     nmz_cuda_module_backend_fn get;
+    void *sym_abi, *sym_get;
     const nmz_backend *be;
     int a;
     if (!h) {
         snprintf(why, n, "the CUDA module %s cannot be loaded: %s", file, err);
         return NULL;
     }
-    abi = (nmz_cuda_module_abi_fn)nmz__cuda_lib_symbol(h, NMZ_CUDA_MODULE_ABI_SYMBOL);
-    get = (nmz_cuda_module_backend_fn)nmz__cuda_lib_symbol(h, NMZ_CUDA_MODULE_BACKEND_SYMBOL);
-    if (!abi || !get) {
+    sym_abi = nmz__cuda_lib_symbol(h, NMZ_CUDA_MODULE_ABI_SYMBOL);
+    sym_get = nmz__cuda_lib_symbol(h, NMZ_CUDA_MODULE_BACKEND_SYMBOL);
+    if (!sym_abi || !sym_get) {
         snprintf(why, n, "%s is not a NeuroMZ CUDA module (it has no %s)", file, NMZ_CUDA_MODULE_ABI_SYMBOL);
         nmz__lib_free(h);
         return NULL;
     }
+    /* a symbol's address as a function pointer: ISO C has no cast between the two (GCC's -pedantic refuses
+     * one); POSIX and Windows give both the same size and representation */
+    memcpy(&abi, &sym_abi, sizeof abi);
+    memcpy(&get, &sym_get, sizeof get);
     if ((a = abi()) != NMZ_CUDA_MODULE_ABI) {
         snprintf(why, n, "the CUDA module %s is for module ABI %d, this program needs %d: use the CUDA package of "
                          "the program's own version (%s)",
@@ -112,8 +122,9 @@ const nmz_backend *nmz__cuda_module_load(char *why, size_t n) {
         module_path(conf, file, sizeof file);
         if (nmz__is_file(file)) return nmz__cuda_module_open(file, why, n);
     }
-    snprintf(why, n, "no CUDA module: %s is not next to the program (%s)%s%s%s; unzip the CUDA package next to the "
-                     "program%s",
+    snprintf(why, n,
+             "no CUDA module: %s is not next to the program (%s)%s%s%s; " UNPACK " the CUDA package next to the "
+             "program%s",
              NMZ_CUDA_MODULE_FILE, have_dir ? dir : "?", conf[0] ? " nor in cuda_module (" : "", conf[0] ? conf : "",
              conf[0] ? ")" : "", conf[0] ? "" : " or set cuda_module to its folder");
     return NULL;

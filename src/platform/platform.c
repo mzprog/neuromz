@@ -21,6 +21,10 @@
 #include <wchar.h>
 #else
 #include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time (decisions 140, 224) */
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> /* _NSGetExecutablePath: macOS has no /proc/self/exe */
+#include <stdint.h>
+#endif
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,13 +153,17 @@ int nmz__is_dir(const char *path) {
 #endif
 }
 
-/* the folder of the running program, UTF-8 (Windows: the exe's; Linux: /proc/self/exe's); 0 = found */
+/* the folder of the running program, UTF-8 (Windows: the exe's; Linux: /proc/self/exe's; macOS:
+ * _NSGetExecutablePath's); 0 = found */
 int nmz__exe_dir(char *out, size_t n) {
     char *a, *b;
 #if defined(_WIN32)
     wchar_t w[4096];
     DWORD k = GetModuleFileNameW(NULL, w, 4096);
     if (k == 0 || k >= 4096 || WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) <= 0) return -1;
+#elif defined(__APPLE__)
+    uint32_t size = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    if (n < 2 || _NSGetExecutablePath(out, &size) != 0) return -1;
 #else
     ssize_t k = n > 1 ? readlink("/proc/self/exe", out, n - 1) : -1;
     if (k <= 0) return -1;

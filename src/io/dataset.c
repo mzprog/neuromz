@@ -39,7 +39,9 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
     if (!w->perm) {
         /* each window cut from the series now (decision 223), by the threads: every window is its own, computed
          * the same whichever thread cuts it, so the numbers do not depend on the count (decision 225) */
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (n > 1 && (double)n * (double)ni > 1e5)
+#endif
         for (i = 0; i < n; i++) nmz__wsrc_fill(w, idx ? idx[first + i] : first + i, out + (size_t)i * ni);
         return NMZ_OK;
     }
