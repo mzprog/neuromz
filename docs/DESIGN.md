@@ -3844,6 +3844,69 @@ the existing paths: every addition is a field that is zero by default.
      the resident windows and the host's cut, and the series moved once
      instead of every batch.
 
+### One package; when the GPU cannot be used (2026-12-02)
+
+226. **Every way the GPU cannot be used ends on the CPU with a reason
+     that says what to do; a machine without a GPU gets one short note.**
+     The packages became one per system (the program's C46): the CUDA
+     module is next to every program, so the module now loads on machines
+     without an NVIDIA GPU, and its `init` is what fails.
+     - **The texts** are in `src/backends/cuda/reasons.c`, plain C compiled
+       into the module and into the library, so the tests check them
+       without a GPU:
+       - no driver: `no NVIDIA driver is installed: install NVIDIA's driver
+         for CUDA 13 or later`;
+       - a driver older than the runtime's major version
+         (`cudaErrorInsufficientDriver` with a version): `the NVIDIA driver
+         supports CUDA 12.8; this program needs a driver for CUDA 13 or
+         later: update the driver`. It said "needs 13.5" before; CUDA's
+         minor-version compatibility runs a 13.5 runtime on any CUDA 13
+         driver, so the major is what to ask for;
+       - a GPU below the lowest architecture compiled (7.5 for CUDA 13,
+         which compiles nothing older), checked before any kernel: `Tesla
+         P100-PCIE-16GB has compute capability 6.0; this program's GPU code
+         is for 7.5 and newer, so it computes on the CPU` (it asked to
+         rebuild with `NMZ_CUDA_ARCHITECTURES`, which CUDA 13 cannot do for
+         6.0);
+       - the probe kernel failing: PTX the driver cannot compile
+         (`cudaErrorUnsupportedPtxVersion`: a GPU newer than the machine
+         code, so its code is the PTX, and a driver older than the CUDA that
+         wrote it) says to update the driver; no code for the GPU
+         (`cudaErrorNoKernelImageForDevice`) names the architecture a build
+         needs; anything else gives CUDA's words.
+     - **"auto"'s note:** no module, no driver and no CUDA device mean the
+       same thing to the person training (this machine has no GPU to use),
+       and every training prints the note, so all three now note
+       `auto: no usable GPU, using the CPU` (it was `no CUDA module, using
+       the CPU` for the first only; a package on a machine without a driver
+       printed the driver's full sentence on every training).
+       `show device` and `nmz_backend_query("cuda")` keep the reason. A GPU
+       that is there but cannot be used (too old, an old driver, cuBLAS
+       missing) is a surprise, so its note keeps the reason in full. The
+       guides' outputs are then the same for a build from source, a
+       package on a machine without a GPU and one whose GPU is hidden.
+     - **The no-module reason** names where the module comes from: `the
+       NeuroMZ package has it there (from source: configure with
+       -DNMZ_CUDA=ON), or set cuda_module to its folder`.
+     - **Tests:** `backend/cuda_reasons` (the texts, and which are "no GPU
+       here"); `cuda_fallback_{no_driver,old_driver,old_gpu,old_ptx}`
+       (`tests/test_cuda_fallback.c` with `tests/fake_cuda_noinit.c`, a
+       module of this ABI whose `init` fails as the real one does): the
+       module loads, `"cuda"` is unusable with the case's reason, selecting
+       it fails with it, `"auto"` is the CPU with the right note, and a net
+       trains there to the same loss and outputs as on `"cpu"`.
+     - **Only a real machine can confirm:** that CUDA 13's runtime still
+       enumerates a pre-Turing GPU under a driver that has it (R580 is the
+       last branch for Maxwell, Pascal and Volta), so that the compute
+       capability check is reached rather than a runtime error (either ends
+       on the CPU with CUDA's words); the error a CUDA 12 driver gives a 13.5
+       runtime; PTX on a GPU newer than 12.0; and that a GPU in a bad state
+       cannot make `cudaGetDeviceCount` or the probe hang (the driver's
+       timeouts, not the library's).
+     - The tables of `src/text/unicode_tables.h` come from the Unicode
+       Character Database 15.1.0; the header now carries the Unicode
+       License v3 notice, as the packages' THIRD-PARTY-NOTICES do.
+
 ## 11. Device backends (release 2.1)
 
 ### 11.1 The layer

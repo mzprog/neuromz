@@ -37,6 +37,24 @@ were development snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DES
 decisions 169–172); the entries dated after that are the development of
 this release.
 
+### One package; when the GPU cannot be used — 2026-12-02
+
+- **A machine without a GPU gets one short note** (decision 226): no CUDA
+  module, no NVIDIA driver and no CUDA device all make `"auto"` note
+  `auto: no usable GPU, using the CPU`; `show device` keeps the reason. A
+  GPU that is there but cannot be used keeps its full note.
+- **Clearer reasons:** a driver older than CUDA 13 is asked for a driver
+  of CUDA 13 (not 13.5: minor-version compatibility); a GPU older than 7.5
+  is told it computes on the CPU (not to rebuild); PTX that the driver
+  cannot compile asks for a newer driver. The texts are in
+  `src/backends/cuda/reasons.c`; tests `backend/cuda_reasons` and
+  `cuda_fallback_*` (a fake module whose init fails: the CPU, the note,
+  training).
+- The no-module reason names the NeuroMZ package (it has the module next
+  to the programs).
+- `src/text/unicode_tables.h` carries the Unicode License v3 notice of the
+  Unicode Character Database 15.1.0 it is derived from.
+
 ### The Linux check of the CUDA module — 2026-12-02
 
 - **GCC builds again:** the loader no longer casts `dlsym`'s pointer to a

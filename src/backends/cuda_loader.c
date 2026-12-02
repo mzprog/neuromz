@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "backends/cuda/module.h"
+#include "backends/cuda/reasons.h"
 #include "internal.h"
 
 /* the loader turns a symbol's address into a function pointer by copying it (nmz__cuda_module_open) */
@@ -43,10 +44,8 @@ static const nmz_cuda_host k_host = {sizeof(nmz_cuda_host), nmz__op_failed,     
 
 #if defined(_WIN32)
 #define SEP "\\"
-#define UNPACK "unzip" /* the CUDA package is a .zip on Windows, a .tar.gz on Linux */
 #else
 #define SEP "/"
-#define UNPACK "unpack"
 #endif
 
 /* path joined to the module's file name when it names a folder (or ends with a separator) */
@@ -123,9 +122,9 @@ const nmz_backend *nmz__cuda_module_load(char *why, size_t n) {
         if (nmz__is_file(file)) return nmz__cuda_module_open(file, why, n);
     }
     snprintf(why, n,
-             "no CUDA module: %s is not next to the program (%s)%s%s%s; " UNPACK " the CUDA package next to the "
-             "program%s",
+             NMZ_CUDA_WHY_NO_MODULE ": %s is not next to the program (%s)%s%s%s; the NeuroMZ package has it there "
+             "(from source: configure with -DNMZ_CUDA=ON)%s",
              NMZ_CUDA_MODULE_FILE, have_dir ? dir : "?", conf[0] ? " nor in cuda_module (" : "", conf[0] ? conf : "",
-             conf[0] ? ")" : "", conf[0] ? "" : " or set cuda_module to its folder");
+             conf[0] ? ")" : "", conf[0] ? "" : ", or set cuda_module to its folder");
     return NULL;
 }

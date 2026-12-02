@@ -84,7 +84,7 @@ set(NMZ_LIB_SOURCES # by directory (decision 219)
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
     src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c
-    src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c
+    src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c src/backends/cuda/reasons.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
     src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c
@@ -188,7 +188,8 @@ if(NMZ_CUDA)
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  add_library(neuromz_cuda MODULE src/backends/cuda/backend_cuda.cu src/backends/cuda/module.c)
+  add_library(neuromz_cuda MODULE src/backends/cuda/backend_cuda.cu src/backends/cuda/module.c
+                                src/backends/cuda/reasons.c)
   set_target_properties(neuromz_cuda PROPERTIES CUDA_ARCHITECTURES "${_nmz_arch}" CUDA_STANDARD 17
                                                 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static
                                                 C_STANDARD 11 C_STANDARD_REQUIRED ON
@@ -262,6 +263,24 @@ if(NMZ_BUILD_TESTS)
                         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module)
   add_dependencies(test_neuromz nmz_fake_cuda_module)
+  # a module of this ABI whose GPU cannot be used (decision 226): no driver, an old driver, an old GPU, PTX
+  # the driver cannot compile; test_cuda_fallback checks "cuda"'s reason, "auto"'s note and training on the CPU
+  add_library(nmz_fake_cuda_noinit MODULE tests/fake_cuda_noinit.c src/backends/cuda/reasons.c)
+  target_include_directories(nmz_fake_cuda_noinit PRIVATE include src)
+  target_link_libraries(nmz_fake_cuda_noinit PRIVATE nmz_warnings)
+  set_target_properties(nmz_fake_cuda_noinit PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden
+                        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module-noinit
+                        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module-noinit)
+  add_executable(test_cuda_fallback tests/test_cuda_fallback.c)
+  set_target_properties(test_cuda_fallback PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  target_include_directories(test_cuda_fallback PRIVATE src)
+  target_link_libraries(test_cuda_fallback PRIVATE neuromz nmz_warnings)
+  add_dependencies(test_cuda_fallback nmz_fake_cuda_noinit)
+  foreach(_case no_driver old_driver old_gpu old_ptx)
+    add_test(NAME cuda_fallback_${_case} COMMAND test_cuda_fallback $<TARGET_FILE:nmz_fake_cuda_noinit> ${_case})
+    set_tests_properties(cuda_fallback_${_case} PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
+                         "NMZ_FAKE_CUDA_CASE=${_case}")
+  endforeach()
   add_test(NAME unit COMMAND test_neuromz WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(unit PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
                        "NMZ_TEST_DIR=${CMAKE_BINARY_DIR};NMZ_TEST_FAKE_MODULE=$<TARGET_FILE:nmz_fake_cuda_module>")
