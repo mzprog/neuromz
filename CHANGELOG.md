@@ -4,12 +4,38 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased (2.0.0-dev)
+## 2.0.0 — 2026-12-02
 
-Nothing is released yet. The version numbers below (2.0.0, 2.0.1, 2.1.0,
-2.2.0) were development snapshots: their tags and GitHub releases were
-withdrawn on 2026-11-28, and the first release will be 2.0.0 of every
-NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
+The first release of NeuroMZ 2, a rewrite of the 2017 NeuroMZ 1.0 (a
+beginner's project in C, kept in `legacy/`, tag `v1-legacy`). The
+main changes since 1.0:
+
+- **An educational engine you can watch:** every number of a forward and
+  backward pass (`z`, `a`, the loss, every `δ`, gradient and update) as
+  trace events, every derivative checked against numerical gradients, and
+  defaults that explain themselves.
+- **Layers:** dense, Conv2D, pooling, batch and layer normalisation,
+  dropout, residual blocks, embeddings, RNN, LSTM and GRU (BPTT, truncated
+  BPTT), causal multi-head attention and decoder-only Transformers with a
+  KV cache, and layers for time series; losses for classification,
+  regression and forecasting; SGD, Adam and AdamW with schedules,
+  clipping, validation and early stopping.
+- **Data:** CSV and `.nmzd` tables, windows cut from series (lazily, on the
+  threads or the GPU, the same numbers as windows made at once), MNIST,
+  CIFAR-10, UTF-8 text with code points or byte-level BPE, and GPT-2's
+  weights (safetensors).
+- **Devices:** a reference CPU path that stays bit-identical (the golden
+  probe), fast CPU kernels (AVX2) and OpenMP threads, and an NVIDIA GPU
+  through a CUDA module loaded at run time: the programs link nothing of
+  CUDA and fall back to the CPU, saying what is missing.
+- **Portable:** GCC, Clang and MSVC on Linux, Windows and macOS; one model
+  file format (`.nmz`) for every platform and device; a CMake package.
+- MIT licence.
+
+The version numbers 2.0.0, 2.0.1, 2.1.0 and 2.2.0 in the entries below
+were development snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
+decisions 169–172); the entries dated after that are the development of
+this release.
 
 ### The Linux check of the CUDA module — 2026-12-02
 

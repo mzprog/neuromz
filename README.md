@@ -9,9 +9,9 @@ be *watched*: each layer reports the numbers it computes — `z`, `a`, the
 loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
-NeuroMZ is in active development, with no releases yet (the version is
-`2.0.0-dev`; development happens on the `2.0.0-dev` branch). The `v1.0`
-release of 2017 is the old NeuroMZ 1 ([`legacy/`](legacy/)).
+This is NeuroMZ 2.0.0, released on 2026-12-02 (development continues on
+the `2.0.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
+([`legacy/`](legacy/)).
 
 * Dense, Conv2D (naive and im2col), MaxPool2D, Flatten, Dropout; SGD with
   momentum, Adam, AdamW; step, cosine and warm-up + cosine schedules; input
@@ -75,9 +75,9 @@ NeuroMZ started in 2017 as a beginner's project. That code is preserved in
 every decision behind it are in [`docs/DESIGN.md`](docs/DESIGN.md); changes
 in [`CHANGELOG.md`](CHANGELOG.md). The comparison with PyTorch (CPU and GPU,
 time, memory, agreement) is [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). For the
-program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/QUICKSTART.md), a
-[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/TRACE.md) and
-[running the server](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/SERVER.md).
+program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/QUICKSTART.md), a
+[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/TRACE.md) and
+[running the server](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/SERVER.md).
 
 ---
 

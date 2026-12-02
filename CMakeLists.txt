@@ -24,7 +24,7 @@ project(neuromz VERSION 2.0.0 DESCRIPTION "Educational neural-network engine" LA
 # (2.0.0-dev until the first release, DESIGN decisions 169-170) is here and in
 # include/neuromz.h (NMZ_VERSION_STRING, NMZ_VERSION_MAJOR/MINOR/PATCH); they
 # must agree with each other and with the VERSION above.
-set(NMZ_VERSION_STRING "2.0.0-dev")
+set(NMZ_VERSION_STRING "2.0.0")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/neuromz.h" _nmz_h REGEX "^#define NMZ_VERSION_(STRING|MAJOR|MINOR|PATCH) ")
 if(NOT _nmz_h STREQUAL "#define NMZ_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZ_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZ_VERSION_PATCH ${PROJECT_VERSION_PATCH};#define NMZ_VERSION_STRING \"${NMZ_VERSION_STRING}\""
    OR NOT NMZ_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
