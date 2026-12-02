@@ -224,9 +224,13 @@ jobs:
           # only the two entry points (and the linker's own _init/_fini where it lists them)
           extra=$(nm -D --defined-only "$m" | awk 'NF == 3 && $2 ~ /^[TDBRVW]$/ && $3 != "nmz_cuda_module_abi" && $3 != "nmz_cuda_module_backend" && $3 != "_init" && $3 != "_fini" {print $3}')
           [ -z "$extra" ] || fail "the module exports more than its entry points: $extra"
-          if ldd -r "$m" 2>&1 | grep -q "undefined symbol"; then fail "the module has undefined symbols"; fi
+          # ldd's output to a file, then grep: under pipefail, grep -q stopping at its first match can kill ldd with
+          # SIGPIPE, and the pipeline's status would then hide the match
+          ldd -r "$m" >ldd.txt 2>&1 || fail "ldd -r of the module failed"
+          if grep -q "undefined symbol" ldd.txt; then fail "the module has undefined symbols"; fi
           for p in build/test_neuromz build/test_gpu; do
-            if ldd "$p" | grep -E -q "libcuda|libcudart|libcublas|libcudnn"; then fail "$p imports a CUDA library"; fi
+            ldd "$p" >ldd.txt 2>&1 || fail "ldd $p failed"
+            if grep -E -q "libcuda|libcudart|libcublas|libcudnn" ldd.txt; then fail "$p imports a CUDA library"; fi
           done
           # the module loads (not "no CUDA module"), its init names what is missing on a runner without a GPU
           grep -q "^exit 77$" module.txt || fail "test_gpu did not skip (exit 77)"
