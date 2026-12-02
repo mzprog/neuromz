@@ -26,6 +26,9 @@ NeuroMZ repository ([`docs/DESIGN.md`](docs/DESIGN.md) decisions 169–172).
   training).
 - The no-module reason names the NeuroMZ package (it has the module next
   to the programs).
+- Windows without a driver: the reason asked for "a driver for CUDA 0"
+  (`cudaRuntimeGetVersion` gives 0 there); the module's own CUDA version
+  (`CUDART_VERSION`) is used then.
 - `src/text/unicode_tables.h` carries the Unicode License v3 notice of the
   Unicode Character Database 15.1.0 it is derived from.
 

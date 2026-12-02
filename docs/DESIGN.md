@@ -3885,6 +3885,10 @@ the existing paths: every addition is a field that is zero by default.
        missing) is a surprise, so its note keeps the reason in full. The
        guides' outputs are then the same for a build from source, a
        package on a machine without a GPU and one whose GPU is hidden.
+     - **The runtime's version** comes from `CUDART_VERSION` when
+       `cudaRuntimeGetVersion` gives none: on Windows it gives 0 without a
+       driver, and the reason asked for "a driver for CUDA 0" (CI's Windows
+       CUDA job, through the fallback test, found it).
      - **The no-module reason** names where the module comes from: `the
        NeuroMZ package has it there (from source: configure with
        -DNMZ_CUDA=ON), or set cuda_module to its folder`.
@@ -3894,7 +3898,10 @@ the existing paths: every addition is a field that is zero by default.
        module of this ABI whose `init` fails as the real one does): the
        module loads, `"cuda"` is unusable with the case's reason, selecting
        it fails with it, `"auto"` is the CPU with the right note, and a net
-       trains there to the same loss and outputs as on `"cpu"`.
+       trains there to the same loss and outputs as on `"cpu"`. The test
+       program is built into the fake module's folder: next to a real
+       module (a CUDA build's tests folder) the loader would take that one
+       first.
      - **Only a real machine can confirm:** that CUDA 13's runtime still
        enumerates a pre-Turing GPU under a driver that has it (R580 is the
        last branch for Maxwell, Pascal and Volta), so that the compute

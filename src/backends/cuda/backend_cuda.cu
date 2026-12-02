@@ -2872,7 +2872,10 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     cublasHandle_t h = NULL;
     (void)be;
     if (g.ready) return NMZ_OK;
-    cudaRuntimeGetVersion(&runtime);
+    /* the runtime linked in: its version without asking the driver (on Windows the call gives 0 when there
+     * is no driver, and the reason then asked for "CUDA 0") */
+    if (cudaRuntimeGetVersion(&runtime) != cudaSuccess || runtime <= 0) runtime = CUDART_VERSION;
+    (void)cudaGetLastError();
     cudaDriverGetVersion(&driver);
     e = cudaGetDeviceCount(&count);
     if (e != cudaSuccess || count == 0) {

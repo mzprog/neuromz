@@ -272,7 +272,10 @@ if(NMZ_BUILD_TESTS)
                         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module-noinit
                         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module-noinit)
   add_executable(test_cuda_fallback tests/test_cuda_fallback.c)
-  set_target_properties(test_cuda_fallback PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  # in the fake module's folder: never next to a real module (a CUDA build puts it next to the other tests, and
+  # the loader looks next to the program first)
+  set_target_properties(test_cuda_fallback PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+                        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake-module-noinit)
   target_include_directories(test_cuda_fallback PRIVATE src)
   target_link_libraries(test_cuda_fallback PRIVATE neuromz nmz_warnings)
   add_dependencies(test_cuda_fallback nmz_fake_cuda_noinit)

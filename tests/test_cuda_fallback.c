@@ -74,6 +74,13 @@ int main(int argc, char **argv) {
     printf("case %s: %s\n", c, want);
 
     CHECK(nmz_cuda_module_set(argv[1]) == NMZ_OK, "the module's path is set before \"cuda\" is used");
+    { /* the test must not be next to a real module (the loader looks there first) */
+        char dir[1024];
+        size_t k;
+        snprintf(dir, sizeof dir, "%s", argv[0]);
+        for (k = strlen(dir); k > 0 && dir[k - 1] != '/' && dir[k - 1] != '\\'; k--) dir[k - 1] = 0;
+        printf("     (the test runs from %s; the module named: %s)\n", dir[0] ? dir : ".", argv[1]);
+    }
     memset(&di, 0, sizeof di);
     s = nmz_backend_query("cuda", &di);
     CHECK(s == NMZ_ERR_UNSUPPORTED && !strcmp(di.note, want), "\"cuda\" is unusable with the reason (%s)", di.note);
