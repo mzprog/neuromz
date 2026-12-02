@@ -43,6 +43,7 @@
 #include <string.h>
 
 #include "neuromz_backend.h"
+#include "reasons.h" /* why the GPU is not used: the texts (decision 226) */
 
 extern "C" nmz_status nmz__op_failed(void);
 /* the portability layer (src/platform.c, decision 173) loads cuBLAS */
@@ -2876,14 +2877,10 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     e = cudaGetDeviceCount(&count);
     if (e != cudaSuccess || count == 0) {
         (void)cudaGetLastError();
-        if (e == cudaErrorInsufficientDriver && driver == 0)
-            snprintf(why, n, "no NVIDIA driver is installed: install NVIDIA's driver for CUDA %d or later",
-                     runtime / 1000);
-        else if (e == cudaErrorInsufficientDriver)
-            snprintf(why, n, "the NVIDIA driver supports CUDA %d.%d, this library needs %d.%d: update the driver",
-                     driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10);
+        if (e == cudaErrorInsufficientDriver) /* none, or one older than the runtime's major version */
+            nmz__cuda_why_driver(why, n, driver, runtime);
         else if (e == cudaErrorNoDevice || count == 0)
-            snprintf(why, n, "no CUDA device found");
+            snprintf(why, n, NMZ_CUDA_WHY_NO_DEVICE);
         else
             snprintf(why, n, "%s", cudaGetErrorString(e));
         return NMZ_ERR_UNSUPPORTED;
@@ -2894,9 +2891,8 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
         snprintf(why, n, "%s", cudaGetErrorString(e));
         return NMZ_ERR_UNSUPPORTED;
     }
-    if (g.prop.major * 10 + g.prop.minor < NMZ_CUDA_MIN_CC) {
-        snprintf(why, n, "%s has compute capability %d.%d; this build needs %d.%d or newer (NMZ_CUDA_ARCHITECTURES)",
-                 g.prop.name, g.prop.major, g.prop.minor, NMZ_CUDA_MIN_CC / 10, NMZ_CUDA_MIN_CC % 10);
+    if (g.prop.major * 10 + g.prop.minor < NMZ_CUDA_MIN_CC) { /* before any kernel: no code for it */
+        nmz__cuda_why_old_gpu(why, n, g.prop.name, g.prop.major, g.prop.minor, NMZ_CUDA_MIN_CC);
         return NMZ_ERR_UNSUPPORTED;
     }
     /* can this device run the code in this library? */
@@ -2909,15 +2905,18 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
         e = cudaGetLastError();
     }
     if (e != cudaSuccess || got != 42) {
+        int kind = e == cudaErrorUnsupportedPtxVersion                                        ? 1
+                   : e == cudaErrorNoKernelImageForDevice || e == cudaErrorInvalidDeviceFunction ? 0
+                                                                                                 : 2;
         (void)cudaGetLastError();
-        snprintf(why, n, "%s cannot run this library's kernels (%s): build with NMZ_CUDA_ARCHITECTURES including %d%d",
-                 g.prop.name, e != cudaSuccess ? cudaGetErrorString(e) : "wrong result", g.prop.major, g.prop.minor);
+        nmz__cuda_why_kernels(why, n, g.prop.name, g.prop.major, g.prop.minor, kind,
+                              e != cudaSuccess ? cudaGetErrorString(e) : "wrong result", driver, runtime);
         return NMZ_ERR_UNSUPPORTED;
     }
     g.lib = load_lib(CUBLAS_LIB);
     if (!g.lib) {
-        snprintf(why, n, "cuBLAS (%s) is neither next to the CUDA module nor on the search path: unzip the CUDA "
-                 "package next to the program or install NVIDIA's CUDA %d runtime", CUBLAS_LIB, runtime / 1000);
+        snprintf(why, n, "cuBLAS (%s) is neither next to the CUDA module nor on the search path: the package has "
+                 "it next to the program; or install NVIDIA's CUDA %d runtime", CUBLAS_LIB, runtime / 1000);
         return NMZ_ERR_UNSUPPORTED;
     }
     g.create = (pf_create)symbol(g.lib, "cublasCreate_v2");

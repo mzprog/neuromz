@@ -20,6 +20,7 @@
  * other copy stale. Host code that keeps calling the accessors never sees
  * stale data, whichever backend ran last. */
 #include "internal.h"
+#include "backends/cuda/reasons.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,9 +267,11 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
             sl->be->info(sl->be, &di);
             *out = sl->be;
             snprintf(note, n, "auto: CUDA device found (%s)", di.device);
-        } else if (!strncmp(sl->why, "no CUDA module", 14)) { /* a CPU install: the slot's note says how to add it */
-            snprintf(note, n, "auto: no CUDA module, using the CPU");
-        } else {
+        } else if (nmz__cuda_no_gpu_here(sl->why)) {
+            /* no module, no driver or no device: a machine without a GPU to use, where every training prints this
+             * line; the slot's note (show device) says which and how to add it (decision 226) */
+            snprintf(note, n, NMZ_CUDA_NOTE_NO_GPU);
+        } else { /* a GPU that cannot be used (too old, an old driver, ...): surprising, so in full */
             snprintf(note, n, "auto: no usable CUDA device (%.180s), using the CPU", sl->why);
         }
         return NMZ_OK;
