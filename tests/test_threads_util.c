@@ -1,4 +1,4 @@
-/* test_threads_util.c — the tests' portability layer (DESIGN decision 173):
+/* test_threads_util.c — the tests' portability layer:
  * run a function in several threads (Win32 or pthreads), for the
  * concurrency tests, and make a scratch directory. The only file of the
  * tests that talks to the operating system. */

@@ -57,9 +57,9 @@ static void test_gradcheck_rnn(void) {
     nmz_net_free(net);
 }
 
-/* The phase-3 character net. Its RNN keeps the phase-3 init (Glorot, now
- * the explicit `xavier` option; AUTO became orthogonal in phase 4), so the
- * exact generated strings below remain a regression test of phase 3. */
+/* The character net of the strings below. Its RNN uses the explicit
+ * `xavier` init (Glorot; AUTO is orthogonal), the init those strings were
+ * generated with, so they remain an exact regression test. */
 static nmz_net *char_net(int V, int D, int H, uint64_t seed) {
     nmz_net *net = NULL;
     int in = NMZ_ANY_LENGTH;
@@ -586,7 +586,7 @@ static void test_patience(void) {
 }
 
 static void test_phase2_file_loads(void) {
-    /* format 3 written by the phase-2 code: no vocab / train_ext sections */
+    /* format 3 written by an older library: no vocab / train_ext sections */
     static const float want[3][3] = {{0x1.f78916p-1f, 0x1.dab4dp-7f, 0x1.0c16f6p-9f},
                                      {0x1.a7cb68p-3f, 0x1.c26f5ap-2f, 0x1.69aaf2p-2f},
                                      {0x1.76e92ep-12f, 0x1.5c02cap-5f, 0x1.ea10f6p-1f}};
@@ -610,6 +610,121 @@ static void test_phase2_file_loads(void) {
     nmz_dataset_free(ds);
 }
 
+typedef struct first_batch {
+    int n;
+    double loss;
+} first_batch;
+
+static int on_first_batch(const nmz_batch_info *bi, void *user) {
+    first_batch *f = user;
+    if (f->n++ == 0) f->loss = bi->loss;
+    return 0;
+}
+
+/* CSV rows are sequences from position 0 whose input and padding are not counted; the loss is
+ * the mean over the output's characters, in evaluation and in training */
+static void test_masked_rows(void) {
+    const char *p = test_path("t_masked.csv");
+    char csv[2000];
+    nmz_text_opts to = nmz_text_defaults();
+    nmz_dataset *ds = NULL;
+    nmz_net *net;
+    double L = 0, A = 0, sum = 0;
+    long counted = 0, right = 0;
+    int i, t, k, T, V;
+    snprintf(csv, sizeof csv, "input,output\n");
+    for (i = 0; i < 20; i++)
+        snprintf(csv + strlen(csv), sizeof csv - strlen(csv), "%s%d,%s\n", i % 2 ? "say a" : "say b", i, i % 2 ? "aaa." : "bb.");
+    write_text(p, csv);
+    CHECK_OK(nmz_dataset_load_text_csv(&ds, p, &to));
+    if (!ds) return;
+    T = ds->time_steps;
+    V = ds->vocab->size;
+    net = char_net(V, 4, 12, 7);
+    if (!net) {
+        nmz_dataset_free(ds);
+        return;
+    }
+    CHECK_OK(nmz_net_evaluate(net, ds, &L, &A));
+    for (i = 0; i < ds->n_samples; i++) { /* by hand: one sequence at a time, the counted targets only */
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        const nmz_tensor *y;
+        int xs[2] = {1, 0};
+        xs[1] = T;
+        CHECK_OK(nmz_tensor_reshape(&x, 2, xs));
+        for (t = 0; t < T; t++) x.data[t] = ds->x[(size_t)i * T + t];
+        nmz_net_reset_state(net);
+        CHECK_OK(nmz_net_forward_mode(net, &x, 0, &y));
+        for (t = 0; y && t < T; t++) {
+            float id = ds->y[(size_t)i * T + t];
+            const float *pr = y->data + (size_t)t * V;
+            int best = 0;
+            if (id < 0) continue;
+            for (k = 1; k < V; k++)
+                if (pr[k] > pr[best]) best = k;
+            sum -= log(pr[(int)id]);
+            right += best == (int)id;
+            counted++;
+        }
+        nmz_tensor_free(&x);
+    }
+    CHECK_MSG(counted == 10 * 4 + 10 * 3, "%ld counted", counted); /* "aaa." and "bb." */
+    CHECK_MSG(fabs(L - sum / counted) < 1e-5 * (1 + fabs(L)), "loss %.9g, by hand %.9g", L, sum / counted);
+    CHECK_MSG(fabs(A - (double)right / counted) < 1e-9, "accuracy %g, by hand %g", A, (double)right / counted);
+    {
+        /* training: one batch of every row; its loss (before the update) is the same mean */
+        nmz_train_opts o = nmz_train_defaults();
+        nmz_train_result res;
+        first_batch fb = {0, 0};
+        o.optimizer = NMZ_OPT_ADAM;
+        o.learning_rate = 0.02f;
+        o.batch_size = ds->n_samples;
+        o.max_epochs = 1;
+        o.target_loss = 0;
+        o.val_fraction = 0;
+        o.on_batch = on_first_batch;
+        o.user = &fb;
+        CHECK_OK(nmz_net_train(net, ds, &o, &res));
+        CHECK_MSG(fb.n == 1 && fabs(fb.loss - L) < 1e-5 * (1 + fabs(L)), "batch loss %.9g vs %.9g", fb.loss, L);
+        CHECK(res.n_train == 20 && res.n_val == 0 && res.val_random == 0);
+        o.max_epochs = 60;
+        o.batch_size = 5;
+        o.on_batch = NULL;
+        o.val_fraction = 0.25f; /* 5 rows validate, taken at random */
+        CHECK_OK(nmz_net_train(net, ds, &o, &res));
+        test_note("20 rows, outputs only: loss %.4f -> %.4f, accuracy %.0f%%, val loss %.4f", L, res.loss,
+                  100 * res.accuracy, res.val_loss);
+        CHECK(res.n_train == 15 && res.n_val == 5 && res.val_random == 1);
+        CHECK_MSG(res.loss < L / 2 && res.accuracy > 0.8, "loss %g accuracy %g", res.loss, res.accuracy);
+    }
+    nmz_net_free(net);
+    nmz_dataset_free(ds);
+}
+
+/* a view's backward pass (a trace's extra one) is not a training step */
+static void test_backward_view(void) {
+    nmz_net *net = char_net(5, 3, 4, 1);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    int xs[2] = {1, 3}, ts[3] = {1, 3, 5}, k;
+    if (!net) return;
+    CHECK_OK(nmz_tensor_reshape(&x, 2, xs));
+    CHECK_OK(nmz_tensor_reshape(&t, 3, ts));
+    nmz_tensor_zero(&t);
+    for (k = 0; k < 3; k++) {
+        x.data[k] = (float)k;
+        t.data[k * 5 + k + 1] = 1.0f;
+    }
+    CHECK_OK(nmz_net_forward_mode(net, &x, 0, NULL));
+    CHECK_OK(nmz_net_backward_view(net, &t, NULL));
+    CHECK(nmz_net_step(net) == 0);
+    CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    CHECK(nmz_net_step(net) == 1);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+}
+
 const test_case seq_tests[] = {
     {"gen/deterministic_topk_items_saveload", test_generate},
     {"gen/arabic_model_valid_utf8", test_generate_arabic},
@@ -622,4 +737,6 @@ const test_case seq_tests[] = {
     {"seq/embedding_sparse_with_adam", test_embedding_sparse_adam},
     {"seq/gradient_clipping", test_clipping},
     {"seq/char_training_val_carry", test_char_training},
+    {"seq/masked_csv_rows_loss", test_masked_rows},
+    {"seq/backward_view_not_a_step", test_backward_view},
     {NULL, NULL}};

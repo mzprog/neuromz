@@ -1,8 +1,8 @@
-# NeuroMZ
+# NeuroMZ: a neural network manager system in C
 
 [![CI](https://github.com/mzprog/neuromz/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mzprog/neuromz/actions/workflows/ci.yml?query=branch%3Amaster)
 
-**An educational neural-network engine in C11.** A small, dependency-free
+This repository is its library: a small, dependency-free C11
 library (libc + libm, and the system's threads outside Windows; a handle
 per net, no global model state) whose every forward and backward pass can
 be *watched*: each layer reports the numbers it computes — `z`, `a`, the
@@ -10,7 +10,7 @@ loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
 This is NeuroMZ 2.0.0, released on 2026-12-02 (development continues on
-the `2.0.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
+the `2.1.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
 ([`legacy/`](legacy/)).
 
 * Dense, Conv2D (naive and im2col), MaxPool2D, Flatten, Dropout; SGD with
@@ -52,6 +52,12 @@ the `2.0.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
   same arithmetic — `gelu_tanh`, the fused QKV, learned positions, pre-LN, the
   tied head without bias, GPT-2's tokenizer; its logits match PyTorch +
   transformers to ~1e-4 and its greedy text is the same
+* **More imports**: decoders with RMSNorm, rotary attention with shared
+  key/value heads and a gated feed-forward (SmolLM-135M: transformers'
+  greedy text), from safetensors, a GGUF file (F32/F16/BF16, or quantised:
+  dequantised on import), PyTorch's `.bin` (read without running its
+  pickle) or an ONNX model's initializers; the structure is recognised from
+  the tensors, never from a model's name
 * **CIFAR-10** (`nmz_dataset_load_cifar10`, `--target data-cifar10`) and the
   presets `cifar10-cnn` and `cifar10-vgg`
 * Builds with GCC, Clang and MSVC (Windows natively), optional OpenMP;
@@ -113,8 +119,8 @@ Using it from another CMake project:
 find_package(neuromz 2.0 REQUIRED)          # after cmake --install
 target_link_libraries(app PRIVATE neuromz::neuromz)
 
-# or without installing (no releases yet: pin a full commit SHA of the
-# 2.0.0-dev branch, as neuromz-cli and neuromz-server do):
+# or without installing (pin a release tag, or a full commit SHA of the
+# 2.1.0-dev branch as neuromz-cli and neuromz-server do):
 include(FetchContent)
 FetchContent_Declare(neuromz GIT_REPOSITORY https://github.com/mzprog/neuromz.git GIT_TAG <commit SHA>)
 FetchContent_MakeAvailable(neuromz)
@@ -129,7 +135,7 @@ cmake --build build-cuda
 ctest --test-dir build-cuda -L gpu        # every op against the CPU, gradient checks, training parity
 ```
 
-The CUDA backend is a module of its own (DESIGN decision 224):
+The CUDA backend is a module of its own:
 `-DNMZ_CUDA=ON` builds `neuromz_cuda.dll` (Windows) or
 `libneuromz_cuda.so` (Linux) next to the build's programs, with the CUDA
 runtime linked statically into it; building it needs the CUDA Toolkit
@@ -147,7 +153,7 @@ time: `nmz_gpu_driver_set(NMZ_GPU_CUDNN)` (or per thread) has it compute
 the convolutions, loaded on first use (`cudnn64_9.dll` / `libcudnn.so.9`)
 from `nmz_cudnn_path_set`'s directory, `NMZ_CUDNN_PATH` or the system's
 search; where it is missing the native code runs and `nmz_backend_info`
-says why (DESIGN decision 210).
+says why.
 GPUs from compute capability 7.5 (Turing, the oldest CUDA 13 supports).
 `-DNMZ_CUDA_ARCHITECTURES` chooses the code compiled in: by default the GPU
 of the building machine (else 75); for a binary for others list them, e.g.
@@ -162,7 +168,8 @@ training would crawl); `NMZ_CUDA_MEMORY=MiB` or `nmz_backend_memory_limit`
 change that. Running out is an error with a message ("out of GPU memory:
 … Try a smaller batch size"), never a crash, and the device stays usable.
 How a backend works and how to add another (HIP, Vulkan, OpenCL):
-[DESIGN §11](docs/DESIGN.md#11-device-backends-release-21).
+[`docs/DESIGN.md`](docs/DESIGN.md) and
+[`include/neuromz_backend.h`](include/neuromz_backend.h).
 
 ## Using the library from C
 
@@ -222,7 +229,7 @@ buffers; the device and its memory cap are shared. Returning non-zero from
 `opts.on_batch` or `opts.on_epoch` stops training cleanly after that batch
 (`res.stopped`): that is how a server cancels a job. The rules are at the
 top of [`include/neuromz.h`](include/neuromz.h) and in
-[DESIGN §11.8](docs/DESIGN.md#118-threads).
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
 Models described in words, as the program's `new` takes them:
 
@@ -243,7 +250,7 @@ trace callbacks and the trace recorder are shown in
 [`examples/api_mnist.c`](examples/api_mnist.c). New layer types implement
 the vtable in [`include/neuromz_layer.h`](include/neuromz_layer.h). The
 trace events — what a layer reports and under which names — are listed in
-[DESIGN §4](docs/DESIGN.md#4-trace-system).
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Performance
 
@@ -260,7 +267,7 @@ products; the default). Both pass the same gradient checks and agree to
 | im2col (default) | 5.0 s (2.1× faster; 2.1–2.4× over repeated runs) |
 
 With `-O2` instead of `-O3` im2col was only ~1.1× faster: GCC 12's `-O2` does
-not vectorise the inner loops, so `-O3` is now the default ([DESIGN](docs/DESIGN.md) decision 46).
+not vectorise the inner loops, so `-O3` is the default.
 
 Attention and the feed-forward net are matrix products; `nmz_matmul`
 computes them cache-blocked, keeping a 1 × 32 tile of the result in
@@ -288,14 +295,15 @@ results stay bit-identical (all tests pass in both builds). One training epoch o
 on one thread, 11.2 s on 2 threads; 4 threads (hyper-threads) 14.6 s.
 
 Everything above is the reference code, the library's default. The fast
-CPU kernels (`nmz_cpu_kernels_set(NMZ_CPU_FAST)`, DESIGN decisions 208,
-213 and 217; the program and the server choose them) pack the operands of
+CPU kernels (`nmz_cpu_kernels_set(NMZ_CPU_FAST)`; the program and the
+server choose them) pack the operands of
 each product for a 6 × 16 register tile updated by an AVX2 + FMA
 micro-kernel (chosen at run time; a portable one elsewhere): 3–9× the
 reference's product on one core (~80 GFLOP/s at 512³). A forward pass
 agrees with the reference within 1e-5 (tested), and the result does not
 depend on the thread count. `bench/run.sh` compares four small
-models with PyTorch on the CPU (decision 208).
+models with PyTorch on the CPU; [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+has the results.
 
 ### On the GPU
 
@@ -318,9 +326,10 @@ the CLI reports after every epoch.
 ¹ updates only (no evaluation), from 3 (1 thread) and 4 (6 threads) of the
 epoch's 32 batches; on the GPU the updates are 8.9 s of the 12.2 s epoch.
 The largest model is sized to fit comfortably: 3.5 GB of the 6 GB.
-These times are those of decision 152, with the reference CPU kernels and
-before the GPU changes of decisions 210–212 (cuDNN, Adam in float, CUDA
-graphs, the Transformer's memory).
+These times were measured with the reference CPU kernels, before cuDNN as
+a GPU driver, Adam in float on the GPU, CUDA graphs of a training step and
+the Transformer's smaller GPU memory; newer comparisons are in
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 Where the GPU does not help: **tiny nets** train *slower* (XOR in 0.15 s
 instead of milliseconds, Iris in 0.42 s instead of 0.01 s) — starting the
@@ -330,9 +339,10 @@ arithmetic, which is one reason the CPU stays the default.
 the updates and the rest is evaluating the text step by step, at 10–15 µs
 per launch under Windows' display driver. OpenMP helps the Transformers
 (their time is in the blocked product and the attention heads) and larger
-CNNs (since decision 178: cifar10-vgg 4.3× on six threads), not the small
-MNIST CNN, whose layers are too small to share (this table predates 178),
-or the LSTM. The GPU pays off as models grow: 10× at
+CNNs (cifar10-vgg 4.3× on six threads), not the small MNIST CNN, whose
+layers are too small to share (this table was measured before the
+convolutions used the threads), or the LSTM. The GPU pays off as models
+grow: 10× at
 30 k weights, ≈ 240× at 25 M, where one CPU core needs over half an hour
 per epoch.
 
@@ -396,7 +406,8 @@ present), and in CI a consumer of the installed package:
 * determinism, resuming Adam after save/load (bit-identical), early stop, NaN
   detection, seeded dropout masks;
 * model files: round trip, little-endian layout, checksum/truncation, **a real
-  format-2 file from phase 1 still loads**, unknown sections are skipped;
+  format-2 file from an older version still loads**, unknown sections are
+  skipped;
 * **sequences**: gradient checks for the RNN over 5 steps (incl. input
   gradients), embed → rnn → per-step dense → softmax/CE, a loss on the last
   step only (so earlier gradients can only arrive through h_{t−1}), and the
@@ -408,7 +419,8 @@ present), and in CI a consumer of the installed package:
   invalid sequence, vocabulary order/counts, line-per-item normalisation,
   the vocabulary round trip through save/load, deterministic generation
   (seed, greedy top-1, temperature), an Arabic model generating valid UTF-8,
-  and **a format-3 file from phase 2 (without the new sections) still loads**;
+  and **a format-3 file from an older version (without the newer sections)
+  still loads**;
 * **gated layers**: the LSTM and GRU forward against hand-computed values;
   gradient checks over 6 steps with per-step heads, with the loss on the
   last step only, with a carried state (h and c ≠ 0), stacked (lstm→lstm,
@@ -418,10 +430,10 @@ present), and in CI a consumer of the installed package:
   carrying the state over two halves = one pass over the whole; orthogonal
   initialisation (WᵀW = I for every gate block); forget-gate bias, save and
   load of both layers;
-* **phase 4 text**: Arabic normalisation (tashkeel, tatweel, alef forms;
+* **more text**: Arabic normalisation (tashkeel, tatweel, alef forms;
   the vocabulary and the saved flags), batch generation equals one-at-a-time
   generation row by row, a separate validation set, and **a character RNN
-  written by the last phase-3 commit still loads and generates exactly the
+  written by an older version still loads and generates exactly the
   same names**;
 * **Transformer**: the blocked matrix product bit-identical to the naive
   loops (36 shapes × transposition/accumulation flags); LayerNorm, the
@@ -437,7 +449,7 @@ present), and in CI a consumer of the installed package:
   the window** for small windows, slides, long primes, items and batches;
   **AdamW and warm-up + cosine against hand-computed steps** (and which
   parameters decay); save/load of a Transformer; the attention trace
-  events; and **a model written by the last phase-4 commit still loads and
+  events; and **a model written by an older version still loads and
   generates exactly the same names**;
 * **devices**, on every machine: `cpu-generic` (the CPU's ops without its
   fused kernels: exactly what a GPU runs) against the CPU for every layer
@@ -477,7 +489,8 @@ present), and in CI a consumer of the installed package:
   their heads; tables from CSV and `.nmzd` (every byte flipped, every
   truncation), windows, several data sets per run, batch prediction and
   permutation importance; byte-level BPE and GPT-2's files; safetensors
-  and a GPT-2 import;
+  and a GPT-2 import; the decoder layers' gradients and KV cache, and a
+  tiny decoder imported from safetensors, GGUF, .bin and ONNX;
 * CSV and IDX parsing errors; every API entry point with `NULL`/bad input.
 * the training data a model remembers (path and item hashes) through
   save/load, and older files without it.
@@ -493,10 +506,11 @@ scripts have a manual workflow (`data.yml`).
 ```
 include/neuromz.h        public API            src/       the library (C11), by directory:
 include/neuromz_layer.h  layer-author API                 core/ layers/ backends/ io/ text/
-                                                          model/ platform/ (DESIGN §1, decision 219)
+                                                          model/ platform/
                                                src/backends/cuda/  the CUDA backend (one .cu, C ABI)
 include/neuromz_backend.h backend-author API   tests/     unit tests, GPU tests, fixtures, package consumer
-docs/DESIGN.md           design + decisions    examples/  example data, C examples, benchmarks
+docs/DESIGN.md           design principles     examples/  example data, C examples, benchmarks
+docs/FORMATS.md          file formats, trace events, layer grammar
 cmake/                   package config        bench/     CPU and GPU benchmarks, PyTorch comparison
 legacy/                  v1 (2017–2020)        scripts/   MNIST / text / CIFAR-10 download (sh + PowerShell),
                                                           linux-check.sh
@@ -505,24 +519,25 @@ legacy/                  v1 (2017–2020)        scripts/   MNIST / text / CIFAR
 
 Dataset sources and licences: [`examples/DATASETS.md`](examples/DATASETS.md).
 Model files (`.nmz`) use a portable little-endian format with a magic
-number, version, optional sections and CRC-32 ([DESIGN §7](docs/DESIGN.md)).
+number, version, optional sections and CRC-32
+([`docs/DESIGN.md`](docs/DESIGN.md)).
 
 ## Roadmap
 
-Done: dense networks (phase 1); convolution, pooling, dropout, Adam,
-schedules, normalization and MNIST (phase 2); text, embeddings, a vanilla
-RNN with truncated BPTT, clipping, validation/early stopping and generation
-(phase 3); LSTM, GRU, gate traces, gradient survival, Arabic prose (phase
-4); a decoder-only Transformer with AdamW, warm-up, a blocked matrix
-product, a KV cache and attention traces (phase 5); CMake, native Windows,
+Done: dense networks; convolution, pooling, dropout, Adam, schedules,
+normalization and MNIST; text, embeddings, a vanilla RNN with truncated
+BPTT, clipping, validation/early stopping and generation; LSTM, GRU, gate
+traces, gradient survival, Arabic prose; a decoder-only Transformer with
+AdamW, warm-up, a blocked matrix product, a KV cache and attention traces;
+CMake, native Windows,
 CI and the split into repositories; device backends with CUDA; threads and
 models described in words, with
 [`neuromz-protocol`](https://github.com/mzprog/neuromz-protocol) and
 [`neuromz-server`](https://github.com/mzprog/neuromz-server) in their own
 repositories and the program's remote mode over a binary protocol of its
-own, the NeuroMZ protocol 1. Nothing is released yet:
-the first release will be 2.0.0 of every repository ([DESIGN](docs/DESIGN.md)
-decisions 169–173). Next: `neuromz-php` (a PHP client of
+own, the NeuroMZ protocol 1. Releases share one version across the
+library, the server and the program (see
+[`docs/DESIGN.md`](docs/DESIGN.md)). Next: `neuromz-php` (a PHP client of
 the protocol, for web applications and a web viewer of the trace events);
 in this repository, more backends (HIP, Vulkan) on the same table of ops.
 

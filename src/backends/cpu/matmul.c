@@ -22,9 +22,9 @@
  * row never depends on how many rows are computed at once, on the block
  * sizes, or on the number of threads. The KV cache relies on this:
  * computing one new position gives the same bits as recomputing the whole
- * window (DESIGN decision 98).
+ * window.
  *
- * The sums are in float (like the im2col convolution, decision 46): a
+ * The sums are in float (like the im2col convolution): a
  * double accumulator would make the loop twice as slow and stop it from
  * being one vector operation per k. The layers that use it keep their
  * other reductions (softmax, LayerNorm statistics, dot products of the
@@ -37,8 +37,7 @@
  * at a time) is shared by columns instead, and with NMZ_MM_TRANS_B it reads
  * B in place: copying Bᵀ first costs more than the product itself when
  * there is one row (GPT-2's 50257 × 768 output embedding is 154 MB). Every
- * c_ij is still one running float sum over increasing k (DESIGN decision
- * 179). */
+ * c_ij is still one running float sum over increasing k. */
 #include "internal.h"
 
 #include <stdlib.h>
@@ -61,7 +60,7 @@
 #define SMALL_M 8 /* up to this many rows: shared by columns, Bᵀ read in place */
 #endif
 
-/* nmz_threads_set's number (decision 214); 0: OpenMP's default. Read without the lock, as the CPU
+/* nmz_threads_set's number; 0: OpenMP's default. Read without the lock, as the CPU
  * kernels' choice is: an int, set at start-up. */
 static int g_threads;
 

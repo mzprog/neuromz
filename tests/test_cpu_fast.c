@@ -1,5 +1,5 @@
-/* test_cpu_fast.c — the fast CPU kernels against the reference (DESIGN
- * decision 208): their tolerances, their determinism, and the selection
+/* test_cpu_fast.c — the fast CPU kernels against the reference:
+ * their tolerances, their determinism, and the selection
  * (tracing and gradient checks stay on the reference). */
 #include "test.h"
 #include "../src/internal.h"
@@ -26,7 +26,7 @@ static double rel_diff(const float *a, const float *b, size_t n) {
     return scale > 0 ? worst / scale : worst;
 }
 
-/* the documented tolerance of a product (decision 208): 1e-5 of the largest output for K ≤ 4096 */
+/* the documented tolerance of a product: 1e-5 of the largest output for K ≤ 4096 */
 #define GEMM_TOL 1e-5
 
 static void test_fast_gemm_matches(void) {
@@ -244,7 +244,7 @@ static void test_fast_selection(void) {
     CHECK_OK(nmz_cpu_kernels_set(NMZ_CPU_REFERENCE));
 }
 
-/* nmz_threads_set (decision 214): the count the library's parallel regions use, set in the program (a
+/* nmz_threads_set: the count the library's parallel regions use, set in the program (a
  * server's configuration); the same numbers at any count, with the fast kernels and the reference */
 static void test_threads_set(void) {
     const int M = 200, N = 300, K = 400, t0 = nmz_threads();
@@ -279,7 +279,7 @@ static void test_threads_set(void) {
     for (k = 0; k < 2; k++) free(C[k]), free(R[k]);
 }
 
-/* decision 217: the AVX2 kernels (intrinsics) and the portable ones (eight-float structs) do the same float
+/* the AVX2 kernels (intrinsics) and the portable ones (eight-float structs) do the same float
  * operations in the same order: the same bits, for every kernel, at every length (the vector body and the
  * scalar tail), on values that reach the clamps and the polynomials' switch points */
 static void fill_vals(float *v, size_t n, int k) {
@@ -465,7 +465,7 @@ static void test_fast_ops_avx2_equals_c(void) {
     printf("(%d kernels, lengths 1..41: the same bits) ", kernels);
 }
 
-/* decision 217: the convolution's and the LSTM's batch on the threads, in a fixed partition: a forward pass and a
+/* the convolution's and the LSTM's batch on the threads, in a fixed partition: a forward pass and a
  * training step give the same bits at 1 and at 3 threads (29 rows: groups of 4 with a remainder, LSTM parts of
  * 8, 8 and 13) */
 static void step_at(int threads, int argc, char **argv, int n_in, int rank, int s0, int s1, int s2, float **out,

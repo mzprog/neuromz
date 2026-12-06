@@ -1,5 +1,5 @@
-/* pool2d.c — pooling with any window and stride, max or average
- * (DESIGN decision 181). On a device with the pool2d ops (decision 204)
+/* pool2d.c — pooling with any window and stride, max or average.
+ * On a device with the pool2d ops
  * it runs there, with the host's numbers bit for bit; otherwise the loops
  * below run on the host, the data brought there for each call.
  *
@@ -84,7 +84,7 @@ static nmz_status p2_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
     int bc, oy, ox, ky, kx;
     nmz_status s;
     if (max && (s = nmz_tensor_reshape(&p->argmax, y->rank, y->shape)) != NMZ_OK) return s;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_forward)) { /* a device kernel (decision 204) */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dxp = nmz__r(be, x);
         float *dyp = nmz__w(be, y), *dap = max ? nmz__w(be, &p->argmax) : NULL;
@@ -143,7 +143,7 @@ static nmz_status p2_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     (void)y;
     if (!dx) return NMZ_OK;
     if (max && p->argmax.size != dy->size) return nmz__fail(NMZ_ERR_STATE, "pool2d: backward without a matching forward");
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_backward)) { /* decision 204 */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_backward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dgp = nmz__r(be, dy), *dap = max ? nmz__r(be, &p->argmax) : NULL;
         float *ddx = nmz__w(be, dx);

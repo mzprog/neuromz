@@ -1,11 +1,11 @@
 /* backend.c — the backend registry, selection, and the device copies of
- * tensors (DESIGN §11).
+ * tensors.
  *
  * Selection is process-wide by default: nmz_backend_select picks the
  * backend every net computes on from then on (a net notices at its next
  * computation). A thread can also choose for itself with
  * nmz_backend_select_thread, which wins over the process-wide choice in
- * that thread only (decision 158: a server's worker threads each run a job
+ * that thread only (a server's worker threads each run a job
  * on its own device). The CPU is the default, so a program that never
  * selects anything runs the reference loops. Device backends initialise
  * lazily, once, the first time they are selected or queried; until then
@@ -46,7 +46,7 @@ static char g_note[256] = "default (the CPU unless another backend is selected)"
 static NMZ_THREAD_LOCAL int t_selected;
 static NMZ_THREAD_LOCAL const nmz_backend *t_current;
 static NMZ_THREAD_LOCAL char t_note[256];
-/* which CPU kernels "the CPU" means (decision 208): process-wide, this thread's (-1: the process's), and a
+/* which CPU kernels "the CPU" means: process-wide, this thread's (-1: the process's), and a
  * count of reference-only sections (tracing, gradcheck) on this thread */
 static int g_cpu_kernels = NMZ_CPU_REFERENCE;
 static NMZ_THREAD_LOCAL int t_cpu_kernels = -1;
@@ -91,7 +91,7 @@ void nmz__reference_end(void) {
     if (t_reference_only > 0) t_reference_only--;
 }
 
-/* the GPU driver (decision 210): process-wide and this thread's (-1: the process's); a device backend asks
+/* the GPU driver: process-wide and this thread's (-1: the process's); a device backend asks
  * nmz__gpu_driver() per call. Tracing and gradient checks do not change it: they check the GPU's own code */
 static int g_gpu_driver = NMZ_GPU_NATIVE;
 static NMZ_THREAD_LOCAL int t_gpu_driver = -1;
@@ -125,7 +125,7 @@ nmz_gpu_driver nmz_gpu_driver_get(void) { return (nmz_gpu_driver)(t_gpu_driver >
 
 int nmz__gpu_driver(void) { return (int)nmz_gpu_driver_get(); }
 
-/* graphs of a training step (decision 211): -1 = not decided yet (NMZ_CUDA_GRAPHS, else on) */
+/* graphs of a training step: -1 = not decided yet (NMZ_CUDA_GRAPHS, else on) */
 static int g_graphs = -1;
 
 nmz_status nmz_cuda_graphs_set(int on) {
@@ -169,7 +169,7 @@ static void add_slot(const nmz_backend *be) {
     }
 }
 
-/* "cuda" until its module is loaded (decision 224): only its name and ABI; usable() swaps in the module's
+/* "cuda" until its module is loaded: only its name and ABI; usable() swaps in the module's
  * table, or keeps the reason the module could not be had */
 static const nmz_backend k_cuda_unloaded = {
     .abi = NMZ_BACKEND_ABI, .name = "cuda", .summary = "an NVIDIA GPU (the CUDA module, loaded when first used)"};
@@ -180,7 +180,7 @@ static void builtins(void) {
     add_slot(&nmz__cpu_backend);
     add_slot(&k_cuda_unloaded);
     add_slot(&nmz__cpu_generic_backend);
-    /* the fast CPU table is not a slot: "cpu" names the device, nmz_cpu_kernels_set its kernels (decision 208) */
+    /* the fast CPU table is not a slot: "cpu" names the device, nmz_cpu_kernels_set its kernels */
 }
 
 static slot *find(const char *name) {
@@ -269,7 +269,7 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
             snprintf(note, n, "auto: CUDA device found (%s)", di.device);
         } else if (nmz__cuda_no_gpu_here(sl->why)) {
             /* no module, no driver or no device: a machine without a GPU to use, where every training prints this
-             * line; the slot's note (show device) says which and how to add it (decision 226) */
+             * line; the slot's note (show device) says which and how to add it */
             snprintf(note, n, NMZ_CUDA_NOTE_NO_GPU);
         } else { /* a GPU that cannot be used (too old, an old driver, ...): surprising, so in full */
             snprintf(note, n, "auto: no usable CUDA device (%.180s), using the CPU", sl->why);
@@ -450,7 +450,7 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
     return d->ptr;
 }
 
-/* device memory per thread (decision 222): what the tensors and the resident data allocated by this thread hold
+/* device memory per thread: what the tensors and the resident data allocated by this thread hold
  * now, and at most since nmz_backend_thread_peak_reset; a server's job reports its own peak while other jobs
  * run. The backends' own per-thread workspaces (a cuBLAS or cuDNN scratch) are not counted here. */
 static NMZ_THREAD_LOCAL size_t tl_dev_used, tl_dev_peak;

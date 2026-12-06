@@ -1,8 +1,8 @@
 /* backend_cpu.c — the CPU backend, the reference every other backend is
- * compared with (DESIGN §11.2).
+ * compared with.
  *
  * Its ops are the reference loops (the library's CPU code from before the
- * backends, decision 128), moved here or left next to their layer (the
+ * backends), moved here or left next to their layer (the
  * layer kernels nmz__cpu_*), so a net on the CPU computes bit for bit what
  * that code computed. Two tables share them:
  *
@@ -84,7 +84,7 @@ static nmz_status cpu_mul(const nmz_backend *be, size_t n, const float *a, const
 
 /* contiguous operands go to nmz_matmul (blocked, the reference products);
  * strided ones to the same sums as three loops — nmz_matmul is
- * bit-identical to those (decision 92), so both give the same bits */
+ * bit-identical to those, so both give the same bits */
 static nmz_status cpu_gemm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
                            const float *B, int ldb, float *C, int ldc) {
     int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0, i, j, k;
@@ -497,7 +497,7 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
 
 /* ------------------------------------------------------------- the tables */
 
-/* the ops a table may replace: the reference's here, the fast table's below (decision 208) */
+/* the ops a table may replace: the reference's here, the fast table's below */
 #define OP_GEMM cpu_gemm
 #define OP_ACT_FORWARD nmz__cpu_act_forward
 #define OP_ACT_BACKWARD nmz__cpu_act_backward
@@ -735,7 +735,7 @@ static nmz_status fast_norm_apply(const nmz_backend *be, size_t n, size_t per, s
     return NMZ_OK;
 }
 
-/* decision 217: the GRU's gates, SGD's velocity and the losses on the fast kernels (a traced step, and the losses
+/* the GRU's gates, SGD's velocity and the losses on the fast kernels (a traced step, and the losses
  * without a fast form, on the reference) */
 static nmz_status fast_gru_f1(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
     (void)be;
@@ -785,7 +785,7 @@ static nmz_status fast_loss_grad(const nmz_backend *be, nmz_loss kind, size_t ro
     return NMZ_OK;
 }
 
-/* ------------------------------------- threads across the batch (decision 217)
+/* ------------------------------------- threads across the batch
  * The CNN's and the LSTM's work outside the large products ran on one thread:
  * im2col, col2im, the bias, the per-step recurrent products and gates. Here
  * the batch is cut into a fixed partition that does not depend on the thread
@@ -1075,7 +1075,7 @@ static nmz_status fast_dense_forward(const nmz_backend *be, size_t rows, int n_i
 const nmz_backend nmz__cpu_fast_backend = {
     CPU_OPS,
     .dense_forward = fast_dense_forward,
-    .conv_forward = fast_conv_forward,   /* the batch on the threads (decision 217) */
+    .conv_forward = fast_conv_forward,   /* the batch on the threads */
     .conv_backward = fast_conv_backward,
     .lstm_forward = fast_lstm_forward,
     .lstm_backward = fast_lstm_backward,

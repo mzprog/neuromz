@@ -1,4 +1,4 @@
-/* test_gpu.c — the CUDA backend against the CPU (DESIGN §11.7, decision 141).
+/* test_gpu.c — the CUDA backend against the CPU.
  *
  * Op level: every required op of the table, CPU vs CUDA, on random inputs
  * and many shapes (odd sizes, strides, flags), within the tolerances below.
@@ -12,8 +12,8 @@
  *   0      data movement, element-wise +, ×, one-hot, gathers, im2col,
  *          max-pool winners, normalisation, counts (the same float ops)
  *   1e-6   reductions summed in double on both sides (column/row sums,
- *          squared norms), the optimizers (SGD and, since decision 211,
- *          Adam in float on the GPU, in double on the reference CPU)
+ *          squared norms), the optimizers (SGD and
+ *          Adam: in float on the GPU, in double on the reference CPU)
  *   2e-6   transcendental functions (expf/tanhf/erff in float on the GPU,
  *          the double versions rounded on the CPU), softmax, losses,
  *          LayerNorm, recurrent cells, col2im (another summation order)
@@ -1194,7 +1194,7 @@ static void test_info_and_oom(void) {
     CHECK(big == NULL);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("%s", nmz_last_error());
-    /* the device's own free memory counts as well (decision 203): with a cap above it, an
+    /* the device's own free memory counts as well: with a cap above it, an
      * allocation that would leave less than 64 MiB free fails instead of WDDM paging */
     CHECK_OK(nmz_backend_memory_limit(di.mem_total * 2));
     CHECK_OK(nmz_backend_info(&di));
@@ -1242,7 +1242,7 @@ static void test_info_and_oom(void) {
 
 /* several nets on the GPU from several threads at once (each thread has
  * its own stream): the same files as one after another; a CPU job beside
- * them is not disturbed either (decision 158) */
+ * them is not disturbed either */
 typedef struct gpu_job {
     int kind;
     const char *backend;
@@ -1301,7 +1301,7 @@ static void test_concurrent_gpu(void) {
     test_note("3 GPU jobs and 1 CPU job in 4 threads at once: every file identical to the sequential run");
 }
 
-/* ---------------- the layers and losses of decisions 181-195 on the GPU (204) */
+/* ------ the time-series and convolution layers and the forecasting losses on the GPU */
 
 enum { TS_CNN, TS_SEQ_LAST, TS_SEQ_MEAN, TS_HEADS, TS_GAUSS, TS_POOL_ONLY, TS_STEPS_ONLY, TS_LAST_ONLY, TS_COUNT };
 static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+tmean/huber",
@@ -1561,7 +1561,7 @@ static void test_thread_state_released(void) {
     CHECK_MSG(grew < 64.0, "%.1f MiB of device memory were not given back by %d threads", grew, WAVE * WAVES);
 }
 
-/* ------------------------------------------------- cuDNN (decision 210) */
+/* ------------------------------------------------- cuDNN */
 
 /* convolution shapes for the cuDNN driver: kernels 1, 2×3, 3, 5; strides 1, 2; padding 0, 1, 2, "same";
  * odd and non-square inputs; batches 1 to 6 */
@@ -1738,7 +1738,7 @@ static void test_cudnn_deterministic(void) {
     nmz_backend_select("cpu");
 }
 
-/* ------------------------------------- graphs of a step (decision 211) */
+/* ------------------------------------- graphs of a step */
 
 enum { G_MLP_ADAM, G_MLP_SGD, G_CNN_BN, G_LSTM, G_BLOCK, G_DROPOUT, G_COUNT };
 static const char *const k_gname[G_COUNT] = {"mlp (adam)", "mlp (sgd + momentum, step schedule)", "cnn + batchnorm",
@@ -1917,7 +1917,7 @@ static int most_used(const nmz_batch_info *bi, void *user) {
     return 0;
 }
 
-/* decision 212: class ids as the cross-entropy targets give the same bits as the one-hot rows (training
+/* class ids as the cross-entropy targets give the same bits as the one-hot rows (training
  * and evaluation, graphs on and off, with and without dropout), with less memory held while training; the
  * backward buffers in the shared workspace keep the stacked blocks' numbers */
 static void test_class_ids_and_workspace(void) {
@@ -1972,7 +1972,7 @@ static void test_class_ids_and_workspace(void) {
 }
 
 
-/* decision 225: a lazy dataset's windows cut on the GPU (window_rows) are the floats the host cuts, so training
+/* a lazy dataset's windows cut on the GPU (window_rows) are the floats the host cuts, so training
  * on them gives the weights of the same windows made at once, bit for bit, and of the windows cut on the host
  * (NMZ_LAZY_DEVICE=0); with graphs and without; every scaling (min-max with a range and a scale-only column,
  * z-score with a column of window ends, last with a stride, none), a float64 column, two series. And the
@@ -2248,7 +2248,7 @@ static void test_parity_mnist(void) {
     nmz_dataset_free(te);
 }
 
-/* the same with cuDNN computing the convolutions (decision 210) */
+/* the same with cuDNN computing the convolutions */
 static void test_parity_mnist_cudnn(void) {
     if (!cudnn_here()) return;
     nmz_gpu_driver_set_thread(NMZ_GPU_CUDNN);

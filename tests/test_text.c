@@ -76,11 +76,18 @@ static void test_text_dataset_arabic(void) {
     nl = nmz_vocab_index(ds->vocab, '\n');
     CHECK(nl == 0 && ds->vocab->counts[nl] == 4);
     CHECK(ds->vocab->size == 1 + 7); /* \n م ح د ع ل ي ر */
-    CHECK(ds->time_steps == 3 && ds->y_index == 1 && ds->n_inputs == 3 && ds->n_outputs == ds->vocab->size);
-    CHECK(ds->n_samples == (14 - 1) / 3);
-    CHECK(ds->x[0] == (float)nl); /* the text starts with the end-of-item token */
-    for (i = 0; i + 1 < ds->n_samples * 3; i++) CHECK(ds->y[i] == ds->x[i + 1]); /* target = next character */
+    /* every item its own sequence from position 0: "\nمحمد" -> "محمد\n" is the longest, 5
+     * positions; the shorter items are padded, their padding not counted */
+    CHECK(ds->items == 1 && ds->masked == 1);
+    CHECK_MSG(ds->time_steps == 5 && ds->y_index == 1 && ds->n_inputs == 5 && ds->n_outputs == ds->vocab->size,
+              "T %d", ds->time_steps);
+    CHECK_MSG(ds->n_samples == 3, "%d samples", ds->n_samples);
+    for (i = 0; i < 3; i++) CHECK(ds->x[i * 5] == (float)nl); /* every item starts with the end-of-item token */
+    for (i = 0; i < 4; i++) CHECK(ds->y[i] == ds->x[i + 1]); /* target = next character */
+    CHECK(ds->y[4] == (float)nl);                            /* ... and the item ends */
     CHECK(ds->x[1] == (float)nmz_vocab_index(ds->vocab, 0x645));
+    CHECK(ds->x[5 + 1] == (float)nmz_vocab_index(ds->vocab, 0x639)); /* علي starts sequence 2 */
+    CHECK(ds->y[5 + 3] == (float)nl && ds->y[5 + 4] == -1.0f);        /* "\nعلي" + padding */
     {
         /* encoding with a given vocabulary; an unknown character is a clear error */
         nmz_dataset *d2 = NULL;
@@ -89,6 +96,7 @@ static void test_text_dataset_arabic(void) {
         o.vocab = ds->vocab;
         CHECK_STATUS(nmz_dataset_load_text(&d2, q, &o), NMZ_ERR_FORMAT);
         CHECK_MSG(strstr(nmz_last_error(), "U+007A") != NULL, "%s", nmz_last_error());
+        CHECK_MSG(strstr(nmz_last_error(), "line 2, column 1:") != NULL, "%s", nmz_last_error()); /* where */
         write_bytes(q, "\xd8\xb9\xd9\x84\xd9\x8a\n\xd8\xb9\xd9\x85\xd8\xb1\n", 13);
         CHECK_OK(nmz_dataset_load_text(&d2, q, &o));
         CHECK(d2 && d2->vocab->size == ds->vocab->size && d2->vocab->counts[nl] == 3);
@@ -107,9 +115,16 @@ static void test_text_dataset_errors(void) {
     CHECK(ds && ds->invalid_utf8 == 2 && nmz_vocab_index(ds->vocab, NMZ_REPLACEMENT_CHAR) >= 0);
     nmz_dataset_free(ds);
     ds = NULL;
-    o.seq_len = 50;
+    o.seq_len = 50; /* shorter than one sequence: one sequence, its padding not counted */
+    CHECK_OK(nmz_dataset_load_text(&ds, p, &o));
+    CHECK(ds && ds->n_samples == 1 && ds->time_steps == 50 && ds->masked && ds->y[8] >= 0.0f && ds->y[9] == -1.0f &&
+          ds->y[49] == -1.0f);
+    nmz_dataset_free(ds);
+    ds = NULL;
+    write_bytes(p, "a", 1);
     CHECK_STATUS(nmz_dataset_load_text(&ds, p, &o), NMZ_ERR_FORMAT);
     CHECK(strstr(nmz_last_error(), "not enough") != NULL);
+    write_bytes(p, "ab\xff\xfe" "cdefgh", 10);
     CHECK_STATUS(nmz_dataset_load_text(&ds, test_path("missing.txt"), &o), NMZ_ERR_IO);
     o.seq_len = 0;
     CHECK_STATUS(nmz_dataset_load_text(&ds, p, &o), NMZ_ERR_ARG);
@@ -167,10 +182,108 @@ static void test_arabic_normalize(void) {
     }
 }
 
+/* the last piece of a text is a sequence too, even when no character follows it */
+static void test_text_last_piece(void) {
+    const char *p = test_path("t_last.txt");
+    nmz_text_opts o = nmz_text_defaults();
+    nmz_dataset *ds = NULL;
+    int t;
+    write_bytes(p, "abcdefghijkl", 12); /* 12 characters, windows of 4: 11 targets */
+    o.seq_len = 4;
+    CHECK_OK(nmz_dataset_load_text(&ds, p, &o));
+    if (!ds) return;
+    CHECK_MSG(ds->n_samples == 3, "%d sequences", ds->n_samples); /* 2.0.0: 2, "ijkl" lost */
+    CHECK(ds->masked == 1 && ds->items == 0);
+    CHECK(ds->x[8] == (float)nmz_vocab_index(ds->vocab, 'i') && ds->y[10] == (float)nmz_vocab_index(ds->vocab, 'l'));
+    CHECK(ds->y[11] == -1.0f); /* nothing follows 'l' */
+    nmz_dataset_free(ds);
+    ds = NULL;
+    write_bytes(p, "abcdefghi", 9); /* exactly two windows and the one character after: nothing masked */
+    CHECK_OK(nmz_dataset_load_text(&ds, p, &o));
+    if (!ds) return;
+    CHECK(ds->n_samples == 2 && ds->masked == 0);
+    for (t = 0; t < 8; t++) CHECK(ds->y[t] >= 0.0f);
+    nmz_dataset_free(ds);
+}
+
+/* an item longer than the context is refused with its line */
+static void test_text_items_too_long(void) {
+    const char *p = test_path("t_items_long.txt");
+    nmz_text_opts o = nmz_text_defaults();
+    nmz_dataset *ds = NULL;
+    write_bytes(p, "ab\n\nabcdefgh\nabc\n", 17);
+    o.items = 1;
+    o.max_len = 6;
+    CHECK_STATUS(nmz_dataset_load_text(&ds, p, &o), NMZ_ERR_FORMAT);
+    CHECK_MSG(strstr(nmz_last_error(), "line 3: 8 characters") != NULL, "%s", nmz_last_error());
+    o.max_len = 9; /* "\nabcdefgh" + "\n": 9 positions */
+    CHECK_OK(nmz_dataset_load_text(&ds, p, &o));
+    CHECK(ds && ds->n_samples == 3 && ds->time_steps == 9);
+    nmz_dataset_free(ds);
+}
+
+/* a CSV of input,output rows */
+static void test_text_csv_rows(void) {
+    const char *p = test_path("t_rows.csv");
+    const char *csv = "topic,input,output\r\n"
+                      "1,hello,\" my name\"\r\n"
+                      "\n"
+                      "2,\"User said:\nhi \"\"x\"\"\nAgent said:\n\",ok_done_\n";
+    nmz_text_opts o = nmz_text_defaults();
+    nmz_dataset *ds = NULL;
+    int t, T, counted = 0, first;
+    write_bytes(p, csv, strlen(csv));
+    CHECK_OK(nmz_dataset_load_text_csv(&ds, p, &o));
+    if (!ds) return;
+    CHECK(ds->n_samples == 2 && ds->items == 1 && ds->masked == 1 && ds->y_index == 1);
+    /* row 2: "User said:\nhi \"x\"\nAgent said:\n" (30) + "ok_done_" (8) = 38 characters, 37 positions */
+    T = ds->time_steps;
+    CHECK_MSG(T == 37, "T %d", T);
+    /* row 1: "hello" + " my name": the targets of 'h' 'e' 'l' 'l' are not counted, that of 'o' (' ') is */
+    CHECK(ds->x[0] == (float)nmz_vocab_index(ds->vocab, 'h'));
+    for (t = 0; t < 4; t++) CHECK(ds->y[t] == -1.0f);
+    CHECK(ds->y[4] == (float)nmz_vocab_index(ds->vocab, ' '));
+    CHECK(ds->y[11] == (float)nmz_vocab_index(ds->vocab, 'e') && ds->y[12] == -1.0f); /* the end, then padding */
+    for (t = 0; t < T; t++) counted += ds->y[T + t] >= 0.0f;
+    CHECK_MSG(counted == 8, "%d counted", counted); /* the output's 8 characters */
+    first = 29;                                       /* the input's last character, '\n' */
+    CHECK(ds->y[T + first - 1] == -1.0f && ds->y[T + first] == (float)nmz_vocab_index(ds->vocab, 'o'));
+    CHECK(nmz_vocab_index(ds->vocab, '"') >= 0 && nmz_vocab_index(ds->vocab, ',') < 0); /* fields, not the file */
+    {
+        nmz_dataset *d2 = NULL;
+        o.max_len = 30;
+        CHECK_STATUS(nmz_dataset_load_text_csv(&d2, p, &o), NMZ_ERR_FORMAT);
+        CHECK_MSG(strstr(nmz_last_error(), "row 2 (line 4)") && strstr(nmz_last_error(), "38 characters"), "%s",
+                  nmz_last_error());
+        o.max_len = 0;
+        o.input_column = "topic";
+        CHECK_OK(nmz_dataset_load_text_csv(&d2, p, &o)); /* other columns by name */
+        CHECK(d2 && d2->n_samples == 2);
+        nmz_dataset_free(d2);
+        d2 = NULL;
+        o.input_column = "question";
+        CHECK_STATUS(nmz_dataset_load_text_csv(&d2, p, &o), NMZ_ERR_FORMAT);
+        CHECK_MSG(strstr(nmz_last_error(), "no column 'question'") && strstr(nmz_last_error(), "topic, input, output"),
+                  "%s", nmz_last_error());
+        o.input_column = NULL;
+        o.vocab = ds->vocab; /* the model's vocabulary: an unknown character names its row */
+        write_bytes(p, "input,output\nan,e\nan,Z\n", 23);
+        CHECK_STATUS(nmz_dataset_load_text_csv(&d2, p, &o), NMZ_ERR_FORMAT);
+        CHECK_MSG(strstr(nmz_last_error(), "row 2 (line 3): character 'Z'"), "%s", nmz_last_error());
+        write_bytes(p, "input,output\nab,\n", 17);
+        CHECK_STATUS(nmz_dataset_load_text_csv(&d2, p, &o), NMZ_ERR_FORMAT);
+        CHECK_MSG(strstr(nmz_last_error(), "row 1 (line 2): the output is empty"), "%s", nmz_last_error());
+    }
+    nmz_dataset_free(ds);
+}
+
 const test_case text_tests[] = {
     {"text/utf8_arabic_and_invalid", test_utf8},
     {"text/vocab_codepoints", test_vocab},
     {"text/dataset_arabic_items", test_text_dataset_arabic},
     {"text/dataset_errors", test_text_dataset_errors},
     {"text/arabic_normalization", test_arabic_normalize},
+    {"text/last_piece_kept", test_text_last_piece},
+    {"text/items_too_long", test_text_items_too_long},
+    {"text/csv_rows", test_text_csv_rows},
     {NULL, NULL}};

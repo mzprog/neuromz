@@ -1,5 +1,5 @@
-/* test_gpt2.c — the safetensors reader (decision 175) and the GPT-2 importer
- * (decision 176), on files the test writes itself: a safetensors file with
+/* test_gpt2.c — the safetensors reader and the GPT-2 importer,
+ * on files the test writes itself: a safetensors file with
  * F32, F16 and BF16 tensors, and a tiny GPT-2 directory (config.json,
  * model.safetensors, vocab.json, merges.txt) whose weights must arrive in
  * the right NeuroMZ parameters. */
@@ -120,7 +120,8 @@ static void test_import_gpt2(void) {
     }
     snprintf(p, sizeof p, "%s/config.json", d);
     if (!(f = fopen(p, "wb"))) return;
-    fprintf(f, "{\"activation_function\": \"gelu_new\", \"layer_norm_epsilon\": 1e-05, \"n_ctx\": %d, \"n_embd\": %d,\n"
+    fprintf(f, "{\"architectures\": [\"GPT2LMHeadModel\"], \"model_type\": \"gpt2\",\n"
+               " \"activation_function\": \"gelu_new\", \"layer_norm_epsilon\": 1e-05, \"n_ctx\": %d, \"n_embd\": %d,\n"
                " \"n_head\": %d, \"n_layer\": %d, \"n_positions\": %d, \"vocab_size\": %d}\n",
             P, D, H, L, P, V);
     fclose(f);
@@ -202,6 +203,53 @@ static void test_import_gpt2(void) {
             free(out);
         }
         nmz_net_free(net);
+    }
+    /* the import registry: the directory or its weights file, the same net */
+    {
+        nmz_net *a = NULL, *b2 = NULL;
+        char wf[1100], g[1100];
+        CHECK_OK(nmz_import(&a, d, NULL, NULL));
+        snprintf(wf, sizeof wf, "%s/model.safetensors", d);
+        CHECK_OK(nmz_import(&b2, wf, NULL, NULL));
+        if (a && b2) {
+            const nmz_tensor *wa = nmz_layer_param_value(nmz_net_layer(a, 0), 0), *wb = nmz_layer_param_value(nmz_net_layer(b2, 0), 0);
+            CHECK(nmz_net_param_count(a) == nmz_net_param_count(b2) && wa && wb && wa->data[0] == wb->data[0]);
+        }
+        nmz_net_free(a);
+        nmz_net_free(b2);
+        { /* a cut-off GGUF file; a format recognised and refused by name; the registry's rows */
+            const char *known[8];
+            snprintf(g, sizeof g, "%s/x.gguf", d);
+            if ((f = fopen(g, "wb"))) {
+                fputs("GGUF\3\0\0\0", f);
+                fclose(f);
+            }
+            a = NULL;
+            CHECK_STATUS(nmz_import(&a, g, NULL, NULL), NMZ_ERR_FORMAT);
+            CHECK(a == NULL && strstr(nmz_last_error(), "GGUF") != NULL);
+            remove(g);
+            snprintf(g, sizeof g, "%s/x.keras", d);
+            if ((f = fopen(g, "wb"))) {
+                fputs("PK\3\4", f);
+                fclose(f);
+            }
+            CHECK_STATUS(nmz_import(&a, g, NULL, NULL), NMZ_ERR_UNSUPPORTED);
+            CHECK(a == NULL && strstr(nmz_last_error(), "HDF5") != NULL);
+            remove(g);
+            CHECK(nmz_import_formats(known, 8) == 4 && !strcmp(known[0], "safetensors") && !strcmp(known[1], "GGUF"));
+            CHECK(nmz_import_architectures(known, 8) == 2 && strstr(known[0], "learned positions"));
+        }
+        snprintf(p, sizeof p, "%s/config.json", d);
+        if ((f = fopen(p, "wb"))) {
+            fprintf(f, "{\"model_type\": \"bert\", \"architectures\": [\"BertModel\"]}");
+            fclose(f);
+        }
+        a = NULL; /* the name config.json gives is not read; the tensors choose, the settings must fit */
+        CHECK_STATUS(nmz_import(&a, d, NULL, NULL), NMZ_ERR_FORMAT);
+        CHECK(a == NULL && strstr(nmz_last_error(), "n_layer") && !strstr(nmz_last_error(), "bert"));
+        a = NULL;
+        CHECK_STATUS(nmz_import(&a, "no-such-checkpoint-dir", NULL, NULL), NMZ_ERR_IO);
+        CHECK(strstr(nmz_last_error(), "no file ") != NULL);
     }
     /* what a wrong configuration says */
     snprintf(p, sizeof p, "%s/config.json", d);

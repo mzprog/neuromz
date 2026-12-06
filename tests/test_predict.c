@@ -113,8 +113,15 @@ static int count_pass(int done, int total, void *user) {
     return 0;
 }
 
-/* decision 206: overlapping groups, each permuted on its own; a seed per
+/* overlapping groups, each permuted on its own; a seed per
  * repeat; each target's own term (two targets: y0 = 2 x0, y1 = x1) */
+static int g_stop_at;
+static int stop_at(int done, int total, void *user) {
+    (void)total;
+    (void)user;
+    return done >= g_stop_at;
+}
+
 static void test_importance_set(void) {
     nmz_net *net = NULL;
     char *args[] = {"3", "8:tanh", "2:linear", "--loss", "mse:0,mse:1:w=0.5", "--seed", "3"};
@@ -182,6 +189,29 @@ static void test_importance_set(void) {
     CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
     if (imp && alone)
         for (g = 0; g < 3; g++) CHECK(alone->delta[g] == imp->repeat_delta[g * 3 + 2]);
+    nmz_importance_free(alone);
+    alone = NULL;
+    /* stopped after 2 whole repeats (and one group of the third): their result, flagged */
+    io.repeats = 3;
+    io.seed = 42;
+    io.on_pass = stop_at;
+    g_stop_at = 1 + 3 * 2 + 1;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    if (imp && alone) {
+        CHECK(alone->stopped == 1 && alone->repeats == 2);
+        for (g = 0; g < 3; g++) CHECK_NEAR(alone->delta[g], (imp->repeat_delta[g * 3] + imp->repeat_delta[g * 3 + 1]) / 2.0, 1e-12);
+        CHECK(!isnan(alone->target_ci[0]) && !isnan(imp->target_ci[0]) && imp->target_ci[0] >= 0.0);
+    }
+    nmz_importance_free(alone);
+    alone = NULL;
+    g_stop_at = 2; /* before a whole repeat: an error */
+    CHECK(nmz_net_importance_set(net, d, set, &io, &alone) != NMZ_OK && !alone);
+    /* sample: 50 of the 300 rows, at random, the same draw for the same seed */
+    io.on_pass = NULL;
+    io.repeats = 1;
+    io.sample = 50;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    if (alone) CHECK(alone->samples == 50 && fabs(alone->delta[0]) > 0.05);
     nmz_importance_free(imp);
     nmz_importance_free(alone);
     nmz_importance_set_free(set);

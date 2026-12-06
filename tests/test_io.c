@@ -198,7 +198,7 @@ static void test_train_after_load(void) {
     nmz_dataset_free(ds);
 }
 
-/* decision 111: the training data path and item hashes travel with the
+/* the training data path and item hashes travel with the
  * model; files without them (all earlier versions) load with none */
 static void test_data_source(void) {
     nmz_net *net = make_net(), *back = NULL, *old = NULL;
@@ -227,7 +227,7 @@ static void test_data_source(void) {
     CHECK_OK(nmz_net_set_data_source(net, NULL, NULL, 0));
     CHECK(nmz_net_data_path(net) == NULL);
     CHECK_STATUS(nmz_net_set_data_source(net, NULL, NULL, -1), NMZ_ERR_ARG);
-    /* a phase-2 file has no data_source section */
+    /* an older format-3 file has no data_source section */
     CHECK_OK(nmz_net_load(&old, "tests/data/v3_phase2_iris.nmz"));
     if (old) CHECK(nmz_net_data_path(old) == NULL && nmz_net_knows_item(old, "x") == -1);
     nmz_net_free(net);
@@ -235,7 +235,7 @@ static void test_data_source(void) {
     nmz_net_free(old);
 }
 
-/* decision 221: a model's structure without its parameters' values — names, shapes, classes, the training
+/* a model's structure without its parameters' values — names, shapes, classes, the training
  * settings and a text model's vocabulary come back; computing with it or saving it whole is refused; a
  * structure file saved again is the same bytes; an unknown header flag is still refused */
 static void test_structure_only(void) {
@@ -329,8 +329,40 @@ static void test_structure_only(void) {
     }
 }
 
+/* an empty or nan cell is a missing number (NaN), not a label; training refuses it and names it */
+static void test_missing_cells(void) {
+    const char *p = test_path("t_missing.csv");
+    nmz_dataset *ds = NULL;
+    nmz_csv_opts co = nmz_csv_defaults();
+    nmz_net *net = NULL;
+    nmz_train_result res;
+    int two = 2;
+    FILE *f = fopen(p, "wb");
+    if (!f) {
+        CHECK(f != NULL);
+        return;
+    }
+    fputs("a,b,y\n1,,3\n2,nan,4\n3,1,NaN\n4,2,6\n", f);
+    fclose(f);
+    CHECK_OK(nmz_dataset_load_csv(&ds, p, &co));
+    if (!ds) return;
+    CHECK(ds->n_samples == 4 && ds->n_inputs == 2 && ds->n_outputs == 1 && ds->n_classes == 0);
+    CHECK(isnan(ds->x[1]) && isnan(ds->x[3]) && ds->x[5] == 1.0f && isnan(ds->y[2]) && ds->y[3] == 6.0f);
+    CHECK_OK(nmz_net_create(&net, 1, &two, 1));
+    if (net) {
+        nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+        nmz_net_set_loss(net, NMZ_LOSS_MSE);
+        CHECK_STATUS(nmz_net_train(net, ds, NULL, &res), NMZ_ERR_FORMAT);
+        CHECK_MSG(strstr(nmz_last_error(), "missing value") && strstr(nmz_last_error(), "sample 1, input 2"), "%s",
+                  nmz_last_error());
+        nmz_net_free(net);
+    }
+    nmz_dataset_free(ds);
+}
+
 const test_case io_tests[] = {
     {"io/data_source_roundtrip", test_data_source},
+    {"io/missing_cells_are_nan", test_missing_cells},
     {"io/save_load_roundtrip", test_roundtrip},
     {"io/little_endian_layout", test_byte_layout},
     {"io/corrupt_truncated_foreign", test_corruption},

@@ -119,7 +119,7 @@ static void emit(const nmz_ctx *ctx, conv_layer *c, nmz_trace_phase ph, int n, c
  * backend without them gets the generic path further down: one im2col for
  * the whole batch and one matrix product per pass. */
 
-/* With OpenMP (DESIGN decision 178) the work of one sample is shared among
+/* With OpenMP the work of one sample is shared among
  * threads, never the sum behind one number: every element is still computed
  * by one thread, in the order of the loops of one thread. `big` decides
  * whether a loop is worth the threads (as in matmul.c). */
@@ -360,7 +360,7 @@ static nmz_status conv_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     float *py = nmz__w(be, y);
     nmz_status s;
     if (!px || !pW || !pb || !py) return nmz__op_failed();
-    /* a device may decline (the CUDA backend without cuDNN as its driver, decision 210): the generic ops then */
+    /* a device may decline (the CUDA backend without cuDNN as its driver): the generic ops then */
     s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col)
                                     : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {

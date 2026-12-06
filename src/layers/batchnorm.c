@@ -1,5 +1,5 @@
-/* batchnorm.c — batch normalisation (Ioffe & Szegedy 2015; DESIGN
- * decisions 182-183). On a device with the batchnorm ops (decision 204) it
+/* batchnorm.c — batch normalisation (Ioffe & Szegedy 2015).
+ * On a device with the batchnorm ops it
  * runs there (the sums in another order: within float rounding of the host);
  * otherwise the loops below run on the host.
  *
@@ -114,7 +114,7 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
     N = outer * inner;
     if ((s = nmz_tensor_reshape(&n->xhat, x->rank, x->shape)) != NMZ_OK) return s;
     n->batch_stats = ctx->training && N > 1;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_forward)) { /* a device kernel (decision 204) */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dxp = nmz__r(be, x), *dg = nmz__r(be, &n->gamma), *dbt = nmz__r(be, &n->beta);
         float *dyp = nmz__w(be, y), *dxh = nmz__w(be, &n->xhat), *dm = nmz__w(be, &n->mean), *dv = nmz__w(be, &n->var),
@@ -190,7 +190,7 @@ static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     bn_dims(n, x, &outer, &inner);
     N = outer * inner;
     if (tracing && (s = nmz_tensor_reshape(&n->dxhat, x->rank, x->shape)) != NMZ_OK) return s;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_backward)) { /* decision 204 */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_backward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dgy = nmz__r(be, dy), *dxh = nmz__r(be, &n->xhat), *dr = nmz__r(be, &n->rstd),
                     *dg = nmz__r(be, &n->gamma);

@@ -1,4 +1,4 @@
-/* test_gated.c — LSTM and GRU layers (phase 4): forward values by hand,
+/* test_gated.c — LSTM and GRU layers: forward values by hand,
  * numerical gradient checks (multi-step, carried state, stacked, dropout in
  * evaluation mode), the gradient through c_{t−1}, orthogonal
  * initialisation, the forget-gate bias, save/load. */
@@ -463,9 +463,9 @@ static void test_carry_continues_stream(void) {
 }
 
 
-/* a character RNN written by the last phase-3 commit (b0047fc): format 3
- * with vocab and train_ext sections, rnn with the phase-3 (Glorot) init.
- * It must load and generate exactly what phase 3 generated. */
+/* a character RNN written by an older library (commit b0047fc): format 3
+ * with vocab and train_ext sections, rnn with the Glorot init it had then.
+ * It must load and generate exactly what that library generated. */
 static void test_phase3_file_loads(void) {
     static const char *const want[4] = {
         "\xd8\xad\xd8\xa8\xd8\xaa\xd9\x87\xd9\x85\xd8\xa8\xd9\x81\xd8\xae\x0a",

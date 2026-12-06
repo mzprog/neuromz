@@ -1,0 +1,161 @@
+# NeuroMZ library — formats
+
+The reference material behind [DESIGN.md](DESIGN.md): the layer grammar of `nmz_model_new`, the
+trace events, and the byte layouts of the `.nmz` and `.nmzd` files. DESIGN.md says why each is so.
+
+## Contents
+
+- [The layer grammar](#the-layer-grammar)
+- [Trace events](#trace-events)
+- [The .nmz model file](#the-nmz-model-file)
+- [The .nmzd table file](#the-nmzd-table-file)
+
+## The layer grammar
+
+Text models (`new text`):
+
+```
+new text 320 embed:64 64 64 96:out --length 120 --end "<end>"
+  320       the maximum length: a Transformer's context, a recurrent model's training sequence
+  embed:64  width and positions: [:pos=learned (default) | :pos=sin] [:INIT]; pos= refused for recurrent
+  64        a pre-LN block of that width: one head unless :heads=H; :ff=F (default 4 × width),
+            gelu; :relu :gelu_tanh :head_dim=K :dropout=R; it must keep the width it receives
+  64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; dropout:R between
+  96:out    final LayerNorm, then one score per vocabulary entry; must equal the vocabulary size
+            (else refused naming it); embed's table unless :untied or the width differs; :nobias
+```
+
+`nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96`.
+
+Numeric models:
+`SIZE[:ACT[:INIT]]` (`leaky_relu=ALPHA`), `conv:F:K[:ACT][:INIT][:stride=S][:pad=P|same]`,
+`pool:K[:stride=S]`, `pool:KxL | maxpool:KxL`, `avgpool:K[xL]`, `pool:K[xL]:avg|max`,
+`:stride=S|SxT` (default the window), `flatten`, `dropout:R`, `dense:N`, `bn |
+batchnorm[:momentum=M][:eps=E]`, `res(SPEC,…)` (any numeric spec, `res` included),
+`proj:D[:ACT][:INIT]`, `pos:learned:CTX | pos:sin:CTX`,
+`block[:heads=H][:head_dim=K][:ff=F][:gelu|relu][:dropout=R]`, `attn[:heads=H][:head_dim=K]`,
+`ffn[:F][:gelu|relu]`, `ln`, `last | tmean`; inputs `N`, `CxHxW` or `STEPSxFEATURES`.
+
+## Trace events
+
+```c
+typedef void (*nmz_trace_fn)(const nmz_trace_event *ev, void *user);
+void nmz_net_set_trace(nmz_net *, nmz_trace_fn fn, void *user);   /* NULL = off */
+typedef struct nmz_trace_event {
+    nmz_trace_phase phase;  long step;      /* FORWARD, LOSS, BACKWARD, UPDATE; pass number */
+    int layer, time_step;                   /* -1 = loss/normalize/clip; -1 = not per step   */
+    const char *layer_type, *detail;        /* detail: activation, loss spec, param, role    */
+    int n_scalars; nmz_trace_scalar scalars[8];
+    int n_items;   nmz_trace_item items[NMZ_TRACE_MAX_ITEMS];   /* 12: an LSTM step has 9 */
+} nmz_trace_event;
+```
+
+| event | forward items / backward items; scalars |
+|---|---|
+| dense | `x`, `W`, `b`, `z` / `dL/dz` (δ), `x`, `dL/dW`, `dL/db`, `dL/dx` |
+| activation | `z`, `a` / `dL/da`, `f'(z)` (not softmax), `dL/dz` |
+| loss | `y`, `t`; `L` / `dL/dy`, or fused `dL/dz` (p − t) |
+| normalize (layer −1) | `x`, `offset`, `scale`, `x_norm`; detail minmax / zscore |
+| conv2d | `x`, `W`, `b`, `z`; `stride`, `pad` / `dL/dz`, `x`, `W`, `dL/dW`, `dL/db`, `dL/dx` |
+| maxpool2d | `x`, `y`, `argmax` (flat iy·W + ix); `size`, `stride` / `dL/dy`, `argmax`, `dL/dx` |
+| pool2d | `x`, `y`, `argmax` (max) / `dL/dy`, `dL/dx`, `argmax`; `kh`, `kw`, `stride_h`, `stride_w`; detail max / avg |
+| flatten | `x`, `y` / `dL/dy`, `dL/dx` |
+| dropout | `x`, `y`, `mask` / `dL/dy`, `dL/dx`, `mask`; `rate`, `training` |
+| batchnorm | `x`, `mean`, `var`, `x_hat`, `gamma`, `beta`, `y`, `running_mean`, `running_var`; `momentum`, `epsilon`, `batch_stats`, `count` / `dL/dy`, `dL/dx_hat`, `dL/dgamma`, `dL/dbeta`, `dL/dx`; detail batch / running |
+| residual | `x`, `f(x)`, `y`; `parts` / `dL/dy`, `dL/dx_f`, `dL/dx` |
+| last_step, time_mean | `x`, `y` / `dL/dy`, `dL/dx`; `steps` |
+| embedding | `ids`, `W`, `e` / `dL/de`, `ids`, `dL/dW` |
+| rnn, t = −1 | `x`, `h0`, `W_xh`, `W_hh`, `b`, `h` / `dL/dW_xh`, `dL/dW_hh`, `dL/db`, `W_hh`, `dL/dx`; `steps` |
+| rnn, step t | `x_t`, `h_prev`, `z_t`, `h_t` / `dL/dh_out` (from above), `dL/dh_next` (from t+1), `dL/dh`, `dL/dz`, `dL/dh_prev` |
+| lstm, t = −1 | `x`, `h0`, `c0`, `W_x`, `W_h`, `b`, `gates` (i f g o), `c`, `h`; `steps`, `forget_bias` / as rnn |
+| lstm, step t | `x_t`, `h_prev`, `c_prev`, `i`, `f`, `g`, `o`, `c_t`, `h_t` / rnn's + `dL/dc_next` (× f_{t+1}), `dL/dc`, `dL/da` (gate inputs), `dL/dc_prev` |
+| gru | `x`, `h0`, `W_x`, `W_h`, `b`, `gates` (z r h~), `h`; step: `x_t`, `h_prev`, `z`, `r`, `h~`, `h_t` / rnn's + `dL/da`, `dL/dh_direct` (dL/dh ⊙ z) |
+| posenc | `x`, `P` (rows used), `y`; `offset`, `max_len` / `dL/dy`, `dL/dP`, `dL/dx` |
+| layernorm | `x`, `mean`, `rstd`, `x_hat`, `g`, `b`, `y`; `epsilon` / `dL/dy`, `dL/dx_hat`, `dL/dg`, `dL/db`, `dL/dx` |
+| attention | `x`, `W_qkv`, `q`, `k`, `v` (Tk = cached + new), `scores` (0 masked), `weights`, `context`, `W_o`, `y`; `heads`, `head_dim`, `past` / `dL/dy`, `dL/dcontext`, `dL/dscores`, `dL/dq`, `dL/dk`, `dL/dv`, `dL/dx` |
+| ffn | `x`, `W1`, `z`, `a`, `W2`, `y` / `dL/dy`, `dL/da`, `dL/dz`, `dL/dx` |
+| block | `x`, `attn_out` (as added), `h`, `ffn_out`, `y`; `dropout` / `dL/dy`, `dL/dh`, `dL/dx` |
+| tied_output | `x`, `W`, `b`, `z`; `embedding_layer` / `dL/dz`, `dL/dW` (shared so far), `dL/dx` |
+| clip | `norm`, `max_norm`, `scale`; detail clipped / unchanged |
+| update SGD | `value`, `grad`, `velocity_prev`, `delta`; `lr`, `momentum`; detail = parameter |
+| update Adam(W) | `value`, `grad`, `m`, `v`, `m_hat`, `v_hat`, `delta`; `lr`, `beta1`, `beta2`, `epsilon`, `t`, AdamW `weight_decay` (0 if excluded) |
+
+LSTM and GRU reuse the RNN's `dL/dh*` names so one BPTT table serves all; the gate-input
+gradient is `dL/da` because z is the GRU's update gate.
+
+## The .nmz model file
+
+Integers fixed-width little-endian; floats IEEE-754 `f32`/`f64` little-endian; strings
+`u32 length` + bytes (no terminator, ≤ 4096). Nothing is dumped as a C struct, so padding,
+`sizeof(long)` and endianness do not matter.
+
+```
+offset field
+0      magic        89 4E 4D 5A 0D 0A 1A 0A  ("\x89NMZ\r\n\x1a\n")
+8      u32          format version = 3 (2 is read)
+12     u32          flags: bit 0 = structure only (NMZ_SAVE_STRUCTURE); other bits refused
+       u32 R, R×u32 input rank and per-sample dims
+       u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads
+       u64, u64     PRNG state, increment;   u64  step counter
+       train config u32 max_epochs, u32 batch_size, f32 learning_rate, f32 momentum,
+                    u32 shuffle, f64 target_loss
+  [v3] train ext.   u32 optimizer (0 SGD, 1 Adam, 2 AdamW), f32 beta1, f32 beta2, f32 epsilon,
+                    u32 schedule (0 constant, 1 step, 2 cosine, 3 warm-up+cosine, 4 steps),
+                    u32 step_size, f32 gamma, f32 min_lr
+       u32 C        class names, C × string
+       u32 N        layers, each: string type, u32 config length + config bytes,
+                    u32 P parameters, each: string name, u32 rank, rank × u32 dims, values f32
+  [v3] u32 S        sections, each: string tag, u32 length, bytes (unknown tags skipped)
+end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
+```
+
+| section | content | written |
+|---|---|---|
+| `norm_groups` | u32 1 (`NMZ_NORM_GROUPS_FEATURE`) | unfitted net with per-value groups; before `normalize` |
+| `normalize` | u32 kind, u32 fitted, u32 G, G × f32 offset, G × f32 scale | with normalization |
+| `optimizer` | u32 kind, u64 t, u32 n_params, per param u32 count, count × f32 (velocity or m), and for Adam(W) count × f32 v | unless `NMZ_SAVE_NO_OPTIMIZER` or structure only |
+| `opt_state` | u32 kind, u64 t (what the full file's state is) | structure files only |
+| `vocab` | u32 size V, u32 items, V × (u32 code point, u64 count), ascending | character models |
+| `text_norm` | u32 `NMZ_TEXT_*` flags | when non-zero, after `vocab` |
+| `train_ext` | f32 val_fraction, f32 clip_norm, u32 carry_state, u32 seq_len, u32 patience | always |
+| `train_ext2` | f32 weight_decay, u32 decay_all, u32 warmup_steps | when one is non-zero |
+| `data_source` | string path ("" = none), u32 n, n × u64 item hashes ascending | when known |
+| `bpe` | u32 version (1; 2 = digit rule follows), u32 n tokens (≥ 256), n × (u32 len, bytes), u32 merges, each 3 × u32 (left, right, result), u32 specials, that many × u32 id, [v2: u32 digit rule] | with a tokenizer |
+| `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
+| `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–4 only |
+| `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
+
+Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
+bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,
+u32 F, F × f32 running mean, F × f32 running variance; `residual` u32 n, then per part string
+type, u32 config length, config (the layer record without parameters, nested ≤ 8 levels and
+64 parts; the parts' parameters are its own, prefixed, checked by name and shape;
+`nmz__save_layer_config` / `nmz__load_layer_config`); `tied_output` u32 V, top bit set when
+it has no bias; `last_step`, `time_mean` none. Types: dense, activation, conv2d, maxpool2d,
+flatten, dropout, embedding, rnn, lstm, gru, posenc, layernorm, attention, ffn, block,
+tied_output, pool2d, batchnorm, residual, last_step, time_mean, rmsnorm, rope_attention,
+glu_ffn.
+
+## The .nmzd table file
+
+Written by `nmz_table_save_nmzd[_f64]`, read by `nmz_table_load` (by magic, whatever the
+name). Little-endian; strings `u32 length` + bytes (≤ 4096, no NUL).
+
+```
+offset field
+0      magic        89 4E 4D 5A 44 0D 0A 1A  ("\x89NMZD\r\n\x1a")
+8      u32          version 1, or 2 when any column is float64
+12     u32          flags: bit 0 = row 0 is a CSV's undecided first row
+16     u64          rows (1 .. 2^31−1)
+24     u32          columns C (1 .. 1 000 000)
+28     u32          dtype: 1 = float32 (version 1), 3 = per column (version 2)
+32     per column   string name, [v2: u32 dtype 1 float32 | 2 float64], u32 class count K
+                    (0 = numbers, ≤ 10 000; none for float64), K × string class name
+       u32          sections (≤ 64), each: string tag, u32 length, bytes (unknown skipped).
+                    With flag bit 0: "row0" (C strings: the first row's texts),
+                    "csv_lines" (u32 per row), "csv_bad" (per column u32 line of the first
+                    non-number field, u32 line of the first empty label, string that field)
+       values       rows × C, row-major, each column in its width (f32, or f64: finite,
+                    within ±3·10^38); row 0 of an undecided table: NaN where not a number
+end    u32          CRC-32 of every byte above
+```

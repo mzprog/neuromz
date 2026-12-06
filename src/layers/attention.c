@@ -1,7 +1,7 @@
 /* attention.c — causal multi-head self-attention. x [B, T, D] → y [B, T, D].
  *
  * H heads of d = head_dim numbers, E = H·d. The projections sit side by
- * side in one matrix (as the LSTM gates do, decision 71):
+ * side in one matrix (as the LSTM gates do):
  *     [q | k | v] = x·W_qkv + b_qkv               W_qkv [D, 3E], b_qkv [3E]
  * For every head h and every query position t (only keys j ≤ t: the causal
  * mask — a position may not look at characters that come after it):
@@ -25,8 +25,8 @@
  * position). A forward pass over T new positions appends to it and lets the
  * new queries attend to all Tc + T positions. Each query's scores, softmax
  * and weighted sum are computed by the same code with the same operation
- * order as without the cache, so the result is bit-identical (tested;
- * decision 98). The gradient into cached keys/values is dropped, like the
+ * order as without the cache, so the result is bit-identical (tested).
+ * The gradient into cached keys/values is dropped, like the
  * carried state of a recurrent layer; training never carries a cache. */
 #include "internal.h"
 
@@ -47,7 +47,7 @@ typedef struct attn_layer {
     int past;         /* cached positions the last forward attended to (Tc)        */
     nmz_tensor dcv, dqkv, dkv, dP;
     nmz_tensor tmp[6];
-    int inplace;      /* the fast CPU kernels, no cache: keys | values read in qkv (decision 208) */
+    int inplace;      /* the fast CPU kernels, no cache: keys | values read in qkv */
 } attn_layer;
 
 /* columns col0 … col0+n−1 of a [B, R, C] tensor into [B, R, n] */
@@ -256,10 +256,9 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (ctx->carry && a->state.size > 0 && a->state.rank == 3 && a->state.shape[0] == B) Tp = a->state.shape[1];
     Tk = Tp + T;
     a->past = Tp;
-    /* The fast kernels and a device that has a workspace (it takes decision 212's conventions, see
+    /* The fast kernels and a device that has a workspace (it takes the workspace op's conventions, see
      * neuromz_backend.h) read the keys and values where the projection put them (columns E…3E of qkv, row
-     * stride 3E) instead of copying them into kv: one copy fewer each way, and no kv, dkv tensors
-     * (decisions 208, 212). */
+     * stride 3E) instead of copying them into kv: one copy fewer each way, and no kv, dkv tensors. */
     a->inplace = (be == &nmz__cpu_fast_backend || (!be->host_memory && be->workspace)) && Tp == 0 && !ctx->carry &&
                  !tracing;
     shape[0] = B;
@@ -343,15 +342,14 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     const int B = x->shape[0], T = x->shape[1], D = a->D, E = a->E, H = a->heads, Tp = a->past, Tk = Tp + T;
     const float *px, *pdy, *pcv, *pWo, *pqkv, *pkv, *pP, *pWqkv;
     float *pdWo, *pdbo, *pdcv, *pdkv, *pdqkv, *pdP, *pdWqkv, *pdbqkv, *pdx = NULL;
-    /* a device with a workspace, untraced: no dP of the layer's own, the backend's one buffer for every layer
-     * (decision 212) */
+    /* a device with a workspace, untraced: no dP of the layer's own, the backend's one buffer for every layer */
     const int shared_dp = !be->host_memory && be->workspace && !NMZ_TRACING(ctx);
     nmz_status s;
     (void)y;
     if (a->P.rank != 4 || a->P.shape[0] != B || a->P.shape[2] != T || a->P.shape[3] != Tk)
         return nmz__fail(NMZ_ERR_STATE, "attention: backward without a matching forward");
     if (shared_dp) nmz_tensor_free(&a->dP);
-    /* backward-only: on a device, the shared workspace (decision 212) */
+    /* backward-only: on a device, the shared workspace */
     if ((s = nmz__transient(ctx, &a->dcv, 3, a->cv.shape, NMZ__WS_ATTN_DCV)) != NMZ_OK ||
         (!a->inplace && (s = nmz__transient(ctx, &a->dkv, 3, a->kv.shape, NMZ__WS_ATTN_DKV)) != NMZ_OK) ||
         (s = nmz__transient(ctx, &a->dqkv, 3, a->qkv.shape, NMZ__WS_ATTN_DQKV)) != NMZ_OK ||
@@ -387,7 +385,7 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
         if ((s = be->fill(be, a->dqkv.size, 0.0f, pdqkv)) != NMZ_OK ||
             (s = nmz__fast_attention_back(B, H, T, Tk, 0, a->hd, E, 3 * E, pqkv, pkv, pP, pdcv, pdP, pdqkv, pdkv)) != NMZ_OK)
             return s;
-    } else if (a->inplace) { /* a device: the same by its op (dkv == dqkv + E tells it, decision 212) */
+    } else if (a->inplace) { /* a device: the same by its op (dkv == dqkv + E tells it) */
         if ((s = be->fill(be, a->dqkv.size, 0.0f, pdqkv)) != NMZ_OK ||
             (s = be->attention_backward(be, B, H, T, Tk, Tp, a->hd, E, pqkv, pkv, pP, pdcv, pdP, pdqkv, pdkv)) != NMZ_OK)
             return s;

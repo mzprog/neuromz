@@ -1,5 +1,5 @@
-/* residual.c — the residual connection as a composite layer (DESIGN
- * decisions 184-185), built like the Transformer block (§3.2): it owns its
+/* residual.c — the residual connection as a composite layer, built like
+ * the Transformer block (transformer.c): it owns its
  * parts, calls them through their ops tables with its own buffers, and
  * exposes their parameters under prefixed names.
  *
@@ -14,7 +14,7 @@
  * a part reach the net's callback with `detail` = "f<i>" (or "f<i>.<its
  * own detail>", e.g. "f1.relu"); the layer adds its own event with x, f(x)
  * and y. Its own arithmetic is the backend's add, so on a device it and its
- * parts compute there (decision 204); a part without device kernels moves
+ * parts compute there; a part without device kernels moves
  * its own data to the host. */
 #include "internal.h"
 
@@ -180,7 +180,7 @@ static nmz_status res_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
         in = &r->buf[i];
     }
     if (r->buf[r->n - 1].size != x->size) return nmz__fail(NMZ_ERR_SHAPE, "res: f(x) does not have the shape of x");
-    px = nmz__r(ctx->backend, x); /* y = x + f(x) where the parts computed (decision 204) */
+    px = nmz__r(ctx->backend, x); /* y = x + f(x) where the parts computed */
     pf = nmz__r(ctx->backend, &r->buf[r->n - 1]);
     py = nmz__w(ctx->backend, y);
     if (!px || !pf || !py) return nmz__op_failed();
@@ -391,7 +391,7 @@ nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i) {
     return r && i >= 0 && i < r->n ? r->sub[i] : NULL;
 }
 
-/* gradcheck's switch pattern (decision 45) of one layer whose input is
+/* gradcheck's switch pattern of one layer whose input is
  * `in`: relu sides, max-pool winners, and the same inside res and block */
 size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
     size_t e, n = 0;
@@ -430,4 +430,12 @@ int nmz__running_stats(nmz_layer *l, nmz_tensor **out, int max) {
     for (i = 0; i < ((res_layer *)l->self)->n; i++)
         n += nmz__running_stats(((res_layer *)l->self)->sub[i], out + (n < max ? n : max), n < max ? max - n : 0);
     return n;
+}
+
+/* the part that carries state (an attention inside res(...) holds the KV cache), or NULL */
+const nmz_layer *nmz__residual_stateful(const nmz_layer *l) {
+    const res_layer *r;
+    if (!l || l->ops != &nmz__residual_ops) return NULL;
+    r = l->self;
+    return r->stateful >= 0 ? r->sub[r->stateful] : NULL;
 }

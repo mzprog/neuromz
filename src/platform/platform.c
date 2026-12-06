@@ -1,10 +1,10 @@
-/* platform.c — the library's portability layer (DESIGN decision 173), the
+/* platform.c — the library's portability layer, the
  * only file with operating-system code:
  *   - file names are UTF-8 on every system; on Windows the C runtime's
  *     narrow functions use the ANSI code page, so names are converted to
- *     UTF-16 for _wfopen and its kin (decision 113);
+ *     UTF-16 for _wfopen and its kin;
  *   - the process-wide lock of the backend registry and selection (an SRW
- *     lock on Windows, a pthread mutex elsewhere; decision 158);
+ *     lock on Windows, a pthread mutex elsewhere);
  *   - with the CUDA backend, loading a CUDA library at run time (cuBLAS:
  *     LoadLibrary on Windows, dlopen elsewhere), so that a CUDA build
  *     starts on a machine without the library.
@@ -20,7 +20,7 @@
 #include <windows.h>
 #include <wchar.h>
 #else
-#include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time (decisions 140, 224) */
+#include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time */
 #if defined(__APPLE__)
 #include <mach-o/dyld.h> /* _NSGetExecutablePath: macOS has no /proc/self/exe */
 #include <stdint.h>
@@ -32,6 +32,7 @@
 
 #include "internal.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,33 @@ static wchar_t *widen(const char *s) {
     return w;
 }
 #endif
+
+/* the absolute form of path, for messages: the current folder joined to a relative path, not
+ * resolved further (the file may not exist); path itself when the folder is unknown */
+const char *nmz__abspath(const char *path, char *buf, size_t n) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path), full[4096];
+    DWORD k = wp ? GetFullPathNameW(wp, (DWORD)(sizeof full / sizeof full[0]), full, NULL) : 0;
+    free(wp);
+    if (k == 0 || k >= sizeof full / sizeof full[0] ||
+        WideCharToMultiByte(CP_UTF8, 0, full, -1, buf, (int)n, NULL, NULL) <= 0)
+        snprintf(buf, n, "%s", path);
+    return buf;
+#else
+    char cwd[4096];
+    if (path[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(buf, n, "%s", path);
+    else snprintf(buf, n, "%s/%s", strcmp(cwd, "/") ? cwd : "", path[0] == '.' && path[1] == '/' ? path + 2 : path);
+    return buf;
+#endif
+}
+
+/* a file that cannot be opened (err: its errno): "no file /abs/path", or "cannot open /abs/path: why" */
+nmz_status nmz__open_fail(const char *path, int err) {
+    char abs[4200];
+    nmz__abspath(path ? path : "(null)", abs, sizeof abs);
+    if (err == ENOENT) return nmz__fail(NMZ_ERR_IO, "no file %s", abs);
+    return nmz__fail(NMZ_ERR_IO, "cannot open %s: %s", abs, strerror(err));
+}
 
 FILE *nmz__fopen(const char *path, const char *mode) {
 #if defined(_WIN32)
@@ -253,7 +281,7 @@ void *nmz__cuda_lib_open(const char *file) {
     const char *md = nmz__cuda_module_dir();
 #if defined(_WIN32)
     HMODULE h = NULL;
-    if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it (decision 224) */
+    if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it */
         char path[1200];
         wchar_t *wp;
         snprintf(path, sizeof path, "%s\\%s", md, file);
@@ -277,7 +305,7 @@ void *nmz__cuda_lib_open(const char *file) {
 #else
     void *h = NULL;
     char path[1200];
-    if (md[0]) { /* the CUDA module's folder first (decision 224) */
+    if (md[0]) { /* the CUDA module's folder first */
         snprintf(path, sizeof path, "%s/%s", md, file);
         h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
@@ -290,7 +318,7 @@ void *nmz__cuda_lib_open(const char *file) {
 #endif
 }
 
-/* a library in a directory (cuDNN, decision 210), or by the system's search (dir NULL or ""). On
+/* a library in a directory (cuDNN), or by the system's search (dir NULL or ""). On
  * Windows the directory goes first in this process's PATH too: cudnn64_9.dll loads its parts
  * (cudnn_cnn64_9.dll, ...) by name when it first needs them, and finds them there. */
 void *nmz__cuda_lib_open_in(const char *dir, const char *file) {

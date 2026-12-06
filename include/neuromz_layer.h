@@ -3,7 +3,7 @@
  *
  * A layer is a vtable (nmz_layer_ops) plus private state. The engine talks to
  * layers only through this table, so Conv, RNN, Embedding, Attention, ... can
- * be added without changing net.c or train.c. See docs/DESIGN.md §2.3 and §3.
+ * be added without changing net.c or train.c. See docs/DESIGN.md.
  */
 #ifndef NEUROMZ_LAYER_H
 #define NEUROMZ_LAYER_H

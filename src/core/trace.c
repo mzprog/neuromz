@@ -141,6 +141,50 @@ nmz_status nmz_trace_event_write_json(const nmz_trace_event *ev, FILE *f) {
     return ferror(f) ? nmz__fail(NMZ_ERR_IO, "write error") : NMZ_OK;
 }
 
+/* one event as a JSON object inside a larger document: no newline, no "phase" or "step" (the
+ * document groups the events by phase), and only the fields that apply: "layer" (not for the loss), "time_step"
+ * (a sequence layer's per-step events), "detail" (when it has one), "scalars" and "items" (when there are some) */
+nmz_status nmz_trace_event_write_json_obj(const nmz_trace_event *ev, FILE *f) {
+    int i, d, first = 1;
+    size_t e;
+    if (!ev || !f) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    fputs("{\"type\":", f);
+    json_string(f, ev->layer_type);
+    if (ev->layer >= 0) fprintf(f, ",\"layer\":%d", ev->layer);
+    if (ev->time_step >= 0) fprintf(f, ",\"time_step\":%d", ev->time_step);
+    if (ev->detail && ev->detail[0]) {
+        fputs(",\"detail\":", f);
+        json_string(f, ev->detail);
+    }
+    if (ev->n_scalars > 0) {
+        fputs(",\"scalars\":{", f);
+        for (i = 0; i < ev->n_scalars; i++) {
+            if (i) fputc(',', f);
+            json_string(f, ev->scalars[i].name);
+            fputc(':', f);
+            json_number(f, ev->scalars[i].value);
+        }
+        fputc('}', f);
+    }
+    for (i = 0; i < ev->n_items; i++) {
+        const nmz_tensor *t = ev->items[i].t;
+        fputs(first ? ",\"items\":{" : ",", f);
+        first = 0;
+        json_string(f, ev->items[i].name);
+        fputs(":{\"shape\":[", f);
+        for (d = 0; t && d < t->rank; d++) fprintf(f, d ? ",%d" : "%d", t->shape[d]);
+        fputs("],\"data\":[", f);
+        for (e = 0; t && e < t->size; e++) {
+            if (e) fputc(',', f);
+            json_number(f, t->data[e]);
+        }
+        fputs("]}", f);
+    }
+    if (!first) fputc('}', f);
+    fputc('}', f);
+    return ferror(f) ? nmz__fail(NMZ_ERR_IO, "write error") : NMZ_OK;
+}
+
 /* -------------------------------------------------------------- recorder */
 
 typedef struct rec_event {

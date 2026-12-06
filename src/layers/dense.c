@@ -63,8 +63,8 @@ static nmz_status dense_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) 
     return NMZ_OK;
 }
 
-/* The CPU kernels: the reference loops. The forward sums each row in double
- * (decision 1); the weight gradient adds row by row in float. */
+/* The CPU kernels: the reference loops. The forward sums each row in double;
+ * the weight gradient adds row by row in float. */
 nmz_status nmz__cpu_dense_forward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
                                   const float *W, const float *b, float *y) {
     double stack[1024], *acc = units <= 1024 ? stack : malloc((size_t)units * sizeof *acc);
@@ -114,7 +114,7 @@ nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int n_in,
     return NMZ_OK;
 }
 
-/* the fast kernels' fusion (decision 208): z = x·W + b and a = act(z) in one GEMM epilogue; the net then skips
+/* the fast kernels' fusion: z = x·W + b and a = act(z) in one GEMM epilogue; the net then skips
  * the activation layer's own forward (its backward reads z, as always) */
 int nmz__dense_act_fused(nmz_layer *l, const nmz_layer *act, const nmz_tensor *x, nmz_tensor *z, nmz_tensor *a,
                          nmz_status *s) {

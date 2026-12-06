@@ -10,7 +10,8 @@
  *                         ∂L/∂x = ∂L/∂h + (back through attention and LN1)
  *               The "+ ∂L/∂y" and "+ ∂L/∂h" terms are the residual path:
  *               the gradient reaches every block unchanged, whatever the
- *               sub-layers do (DESIGN decision 93 on pre- vs post-LN).
+ *               sub-layers do. That is why the blocks are pre-LN: post-LN
+ *               would put a normalisation on that path at every block.
  *
  * tied_output   z = x·Eᵀ + b where E is the embedding matrix [V, D]: the
  *               same parameter turns characters into vectors at the bottom
@@ -134,7 +135,7 @@ static nmz_status masked(const nmz_backend *be, const nmz_tensor *a, const nmz_t
 static nmz_status block_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     block_layer *k = l->self;
     /* without dropout (rate 0, or not training) the residual adds the sub-layers' outputs as they are: no
-     * copies r1, r2 to keep and no masks (decision 212; the same numbers: a copy is exact) */
+     * copies r1, r2 to keep and no masks (the same numbers: a copy is exact) */
     const int drop = ctx->training && k->rate > 0.0f;
     nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
     relay rl;
@@ -178,7 +179,7 @@ static nmz_status block_backward(nmz_layer *l, const nmz_tensor *x, const nmz_te
     const nmz_backend *be = ctx->backend;
     /* without masks (no dropout in the forward) the gradients reach the sub-layers as they are: no copy d_o */
     const int masks = k->m1.size || k->m2.size;
-    /* backward-only: on a device, the shared workspace (bufs[i] in slot NMZ__WS_BLOCK_DA + i; decision 212) */
+    /* backward-only: on a device, the shared workspace (bufs[i] in slot NMZ__WS_BLOCK_DA + i) */
     nmz_tensor *bufs[] = {&k->d_a, &k->d_h, &k->d_x, &k->d_o};
     const nmz_tensor *g;
     relay rl;
@@ -461,7 +462,7 @@ static nmz_param tied_param(nmz_layer *l, int i) {
 }
 
 /* the vocabulary size; its top bit says "no bias" (files of models with a
- * bias are unchanged, decision 176) */
+ * bias are unchanged) */
 static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) {
     const tied_layer *t = l->self;
     return nmz_write_u32(w, (uint32_t)t->V | (t->no_bias ? 0x80000000u : 0u));
@@ -522,22 +523,26 @@ nmz_layer *nmz_layer_tied_output_nobias(int vocab) {
 /* ================================================================ queries */
 
 int nmz_layer_has_attention(const nmz_layer *l) {
-    return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops);
+    if (l && l->ops == &nmz__residual_ops) return nmz_layer_has_attention(nmz__residual_stateful(l));
+    return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops || l->ops == &nmz__rope_attention_ops);
 }
 
 int nmz_net_context_length(const nmz_net *net) {
     int i, best = 0;
     if (!net) return 0;
-    for (i = 0; i < net->n_layers; i++)
-        if (net->layers[i]->ops == &nmz__posenc_ops) {
-            int m = ((const pos_layer *)net->layers[i]->self)->max_len;
-            if (best == 0 || m < best) best = m;
-        }
+    for (i = 0; i < net->n_layers; i++) {
+        const nmz_layer *l = net->layers[i];
+        int m = 0;
+        if (l->ops == &nmz__residual_ops) l = nmz__residual_stateful(l);
+        if (l && l->ops == &nmz__posenc_ops) m = ((const pos_layer *)l->self)->max_len;
+        else if (l && l->ops == &nmz__rope_attention_ops) m = nmz__rope_max_len(l); /* rotary attention's maximum length */
+        if (m > 0 && (best == 0 || m < best)) best = m;
+    }
     return best;
 }
 
 /* gradcheck: the side of 0 of every relu input inside an ffn (also inside a
- * block), so a ±ε step across a kink is recognised (decision 45) */
+ * block), so a ±ε step across a kink is recognised */
 size_t nmz__kink_signature(const nmz_layer *l, float *out) {
     const ffn_layer *f;
     size_t e;

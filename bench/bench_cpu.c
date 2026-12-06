@@ -1,4 +1,4 @@
-/* bench_cpu.c — CPU benchmarks of the library (DESIGN decision 208).
+/* bench_cpu.c — CPU benchmarks of the library.
  *
  *   bench_cpu gemm [--kernels reference|fast] [--reps N]
  *       GFLOP/s of C = A·B (and A·Bᵀ, Aᵀ·B) at several sizes. The fast
@@ -6,7 +6,7 @@
  *       error is printed beside its speed.
  *   bench_cpu MODEL [--kernels reference|fast] [--epochs N]
  *       MODEL = mlp | cnn | lstm | transformer: an epoch of synthetic data,
- *       the same models as bench/torch_bench.py (sizes in DESIGN 208):
+ *       the same models as bench/torch_bench.py (sizes in docs/BENCHMARKS.md):
  *         mlp          784 → 256 relu → 128 relu → 10 softmax, 12 800 samples, batch 64
  *         cnn          1x28x28 conv 8 3x3 relu → pool 2 → conv 16 3x3 relu → pool 2 → 64 relu → 10, 3 200, batch 32
  *         lstm         32 steps x 16 features → lstm 64 → last → 1, 3 200, batch 32

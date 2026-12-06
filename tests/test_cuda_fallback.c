@@ -1,4 +1,4 @@
-/* test_cuda_fallback.c — the CPU fallback when the CUDA module loads but its GPU cannot be used (decision 226),
+/* test_cuda_fallback.c — the CPU fallback when the CUDA module loads but its GPU cannot be used,
  * without a GPU: tests/fake_cuda_noinit.c fails its init as the real module does for each case.
  *
  *   test_cuda_fallback MODULE CASE     CASE: no_driver | old_driver | old_gpu | old_ptx (the module reads

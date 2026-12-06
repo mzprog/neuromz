@@ -1,5 +1,5 @@
 /* bench_device.c — training time per epoch on a chosen backend, for the
- * models of the README's device table (README "Performance", DESIGN §11):
+ * models of the README's device table (README "Performance"):
  *
  *   mnist-cnn      the CLI preset: conv 8 → pool → conv 16 → pool → 64 → 10
  *                  (27.6 k weights), Adam, batch 32, 60 000 images

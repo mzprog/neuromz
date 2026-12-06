@@ -37,8 +37,8 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
         return NMZ_OK;
     }
     if (!w->perm) {
-        /* each window cut from the series now (decision 223), by the threads: every window is its own, computed
-         * the same whichever thread cuts it, so the numbers do not depend on the count (decision 225) */
+        /* each window cut from the series now, by the threads: every window is its own, computed
+         * the same whichever thread cuts it, so the numbers do not depend on the count */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (n > 1 && (double)n * (double)ni > 1e5)
 #endif
@@ -92,6 +92,79 @@ void nmz_dataset_free(nmz_dataset *ds) {
     free(ds->input_names);
     nmz_vocab_free(ds->vocab);
     free(ds);
+}
+
+nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, int n) {
+    nmz_dataset *d;
+    const nmz_dataset *a;
+    long long total = 0;
+    size_t yw, ox = 0, oy = 0;
+    int i, k;
+    if (!out || !ds || n < 1 || !ds[0]) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    a = ds[0];
+    for (i = 0; i < n; i++) {
+        const nmz_dataset *b = ds[i];
+        if (!b) return nmz__fail(NMZ_ERR_ARG, "NULL data set");
+        if (b->lazy || !b->x) return nmz__fail(NMZ_ERR_UNSUPPORTED, "data set %d is cut into windows as it is read: "
+                                                                    "it cannot be joined to another", i + 1);
+        if (b->time_steps > 0 && !b->y_index)
+            return nmz__fail(NMZ_ERR_UNSUPPORTED, "data set %d: sequences with value targets are not joined", i + 1);
+        if (b->n_inputs != a->n_inputs || b->n_outputs != a->n_outputs || b->time_steps != a->time_steps ||
+            b->y_index != a->y_index || b->n_classes != a->n_classes)
+            return nmz__fail(NMZ_ERR_SHAPE, "data set %d has %d input(s) and %d output(s)%s; the first has %d and %d", i + 1,
+                             b->n_inputs, b->n_outputs, b->n_classes != a->n_classes ? " (other classes)" : "",
+                             a->n_inputs, a->n_outputs);
+        for (k = 0; k < a->n_classes && a->class_names && b->class_names; k++)
+            if (strcmp(a->class_names[k], b->class_names[k]))
+                return nmz__fail(NMZ_ERR_SHAPE, "data set %d's class %d is '%s', the first's '%s'", i + 1, k + 1,
+                                 b->class_names[k], a->class_names[k]);
+        total += b->n_samples;
+    }
+    if (total > 0x7fffffff) return nmz__fail(NMZ_ERR_ARG, "more than 2^31 samples");
+    yw = a->y_index ? (size_t)(a->time_steps > 0 ? a->time_steps : 1) : (size_t)a->n_outputs;
+    if (!(d = calloc(1, sizeof *d))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    *d = *a; /* the scalars; the pointers are replaced below */
+    d->class_names = NULL;
+    d->input_names = NULL;
+    d->n_input_names = 0;
+    d->vocab = NULL;
+    d->n_tokens = d->invalid_utf8 = d->n_removed = 0;
+    d->masked = 0;
+    d->n_samples = (int)total;
+    d->x = malloc((size_t)total * (size_t)a->n_inputs * sizeof *d->x);
+    d->y = malloc((size_t)total * yw * sizeof *d->y);
+    if (!d->x || !d->y) goto nomem;
+    for (i = 0; i < n; i++) {
+        size_t nx = (size_t)ds[i]->n_samples * (size_t)a->n_inputs, ny = (size_t)ds[i]->n_samples * yw;
+        memcpy(d->x + ox, ds[i]->x, nx * sizeof *d->x);
+        if (ds[i]->y) memcpy(d->y + oy, ds[i]->y, ny * sizeof *d->y);
+        else memset(d->y + oy, 0, ny * sizeof *d->y);
+        ox += nx;
+        oy += ny;
+        d->masked |= ds[i]->masked;
+        d->n_tokens += ds[i]->n_tokens;
+        d->invalid_utf8 += ds[i]->invalid_utf8;
+        d->n_removed += ds[i]->n_removed;
+    }
+    if (a->class_names) {
+        if (!(d->class_names = calloc((size_t)a->n_classes, sizeof *d->class_names))) goto nomem;
+        for (k = 0; k < a->n_classes; k++)
+            if (!(d->class_names[k] = nmz__strdup(a->class_names[k]))) goto nomem;
+    }
+    if (a->input_names) {
+        if (!(d->input_names = calloc((size_t)a->n_input_names, sizeof *d->input_names))) goto nomem;
+        d->n_input_names = a->n_input_names;
+        for (k = 0; k < a->n_input_names; k++)
+            if (a->input_names[k] && !(d->input_names[k] = nmz__strdup(a->input_names[k]))) goto nomem;
+    }
+    if (a->vocab && nmz_vocab_copy(&d->vocab, a->vocab) != NMZ_OK) goto nomem;
+    *out = d;
+    return NMZ_OK;
+nomem:
+    if (!d->class_names) d->n_classes = 0;
+    nmz_dataset_free(d);
+    return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 }
 
 nmz_status nmz_dataset_create(nmz_dataset **out, int n_samples, int n_inputs, int n_outputs,
@@ -148,6 +221,18 @@ int nmz__csv_number_d(const char *s, double *out) {
     return 1;
 }
 
+/* a number, or a missing one (an empty or nan cell): NaN */
+int nmz__csv_value(const char *s, float *out) {
+    const char *f = s;
+    while (*f == ' ' || *f == '\t') f++;
+    if (*f == '-' || *f == '+') f++;
+    if (!*s || !*f || ((f[0] == 'n' || f[0] == 'N') && (f[1] == 'a' || f[1] == 'A') && (f[2] == 'n' || f[2] == 'N') && !f[3])) {
+        *out = NAN;
+        return 1;
+    }
+    return nmz__csv_number(s, out);
+}
+
 int nmz__csv_number(const char *s, float *out) {
     double v;
     if (!nmz__csv_number_d(s, &v)) return 0;
@@ -159,7 +244,7 @@ nmz_status nmz__csv_read_all(const char *path, char **out) {
     FILE *f = nmz__fopen(path, "rb");
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
-    if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+    if (!f) return nmz__open_fail(path, errno);
     for (;;) {
         if (cap - len < 4097) {
             size_t nc = cap ? cap * 2 : 8192;
@@ -314,7 +399,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
         categorical = o.categorical == 1;
         if (o.categorical == -1)
             for (i = first; i < n_rows; i++)
-                if (!nmz__csv_number(rows[i].f[n_in], &tmp)) categorical = 1;
+                if (!nmz__csv_value(rows[i].f[n_in], &tmp)) categorical = 1; /* a missing cell does not vote */
     } else if (o.categorical == 1) {
         s = nmz__fail(NMZ_ERR_ARG, "categorical labels need exactly one target column");
         goto done;
@@ -343,7 +428,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     for (i = first; i < n_rows; i++) {
         int r = i - first;
         for (k = 0; k < n_in; k++)
-            if (!nmz__csv_number(rows[i].f[k], &ds->x[(size_t)r * n_in + k])) {
+            if (!nmz__csv_value(rows[i].f[k], &ds->x[(size_t)r * n_in + k])) {
                 s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: column %d: '%s' is not a number", path, rows[i].line,
                               k + 1, rows[i].f[k]);
                 goto done;
@@ -386,7 +471,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
             ds->y[(size_t)r * ds->n_outputs + labels[r]] = 1.0f; /* one-hot */
         } else {
             for (k = 0; k < o.n_targets; k++)
-                if (!nmz__csv_number(rows[i].f[n_in + k], &ds->y[(size_t)r * ds->n_outputs + k])) {
+                if (!nmz__csv_value(rows[i].f[n_in + k], &ds->y[(size_t)r * ds->n_outputs + k])) {
                     s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", path,
                                   rows[i].line, n_in + k + 1, rows[i].f[n_in + k]);
                     goto done;
@@ -425,7 +510,7 @@ static nmz_status idx_open(const char *path, uint32_t magic, int ndims, uint32_t
     FILE *f = nmz__fopen(path, "rb");
     uint32_t m = 0;
     int i;
-    if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+    if (!f) return nmz__open_fail(path, errno);
     if (!read_be32(f, &m) || m != magic) {
         fclose(f);
         return nmz__fail(NMZ_ERR_FORMAT, "%s: not an IDX file of the expected kind (magic 0x%08x, wanted 0x%08x)",
@@ -540,7 +625,7 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
     for (p = 0; p < n_paths; p++) { /* sizes first: every file is whole records */
         FILE *f = paths[p] ? nmz__fopen(paths[p], "rb") : NULL;
         long long sz;
-        if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", paths[p] ? paths[p] : "(null)", strerror(errno));
+        if (!f) return nmz__open_fail(paths[p] ? paths[p] : "(null)", errno);
         sz = fseek(f, 0, SEEK_END) == 0 ? (long long)ftell(f) : -1;
         fclose(f);
         if (sz <= 0 || sz % REC != 0)
@@ -580,7 +665,7 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
         FILE *f = nmz__fopen(paths[p], "rb");
         long long r;
         if (!f) {
-            s = nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", paths[p], strerror(errno));
+            s = nmz__open_fail(paths[p], errno);
             goto done;
         }
         for (r = 0; r < sizes[p] && i < n; r++, i++) {

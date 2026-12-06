@@ -1,4 +1,4 @@
-/* nmz.c — portable .nmz model files (docs/DESIGN.md §7).
+/* nmz.c — portable .nmz model files (the format: docs/FORMATS.md).
  *
  * Every number is written byte by byte in little-endian order, so files are
  * identical on every platform; nothing is written with fwrite(&struct). */
@@ -172,9 +172,11 @@ static const nmz_layer_ops *const k_registry[] = {&nmz__dense_ops,     &nmz__act
                                                   &nmz__gru_ops,       &nmz__posenc_ops,    &nmz__layernorm_ops,
                                                   &nmz__attention_ops, &nmz__ffn_ops,       &nmz__block_ops,
                                                   &nmz__tied_output_ops,
-                                                  /* layers for time series and convolutions (decisions 181-189) */
+                                                  /* layers for time series and convolutions */
                                                   &nmz__pool2d_ops,    &nmz__batchnorm_ops, &nmz__residual_ops,
-                                                  &nmz__last_step_ops, &nmz__time_mean_ops};
+                                                  &nmz__last_step_ops, &nmz__time_mean_ops,
+                                                  /* decoder language models */
+                                                  &nmz__rmsnorm_ops,   &nmz__rope_attention_ops, &nmz__glu_ffn_ops};
 
 const nmz_layer_ops *nmz_layer_ops_find(const char *type) {
     size_t i;
@@ -185,7 +187,7 @@ const nmz_layer_ops *nmz_layer_ops_find(const char *type) {
 }
 
 /* ------------------------------------------------- nested layer configs
- * A composite layer (res, decision 185) stores its parts inside its own
+ * A composite layer (res) stores its parts inside its own
  * config the way the file stores layers: string type, u32 config length,
  * config bytes. Their parameters are the composite's own (prefixed names). */
 
@@ -276,11 +278,11 @@ static void sec_vocab(nmz_net *net, nmz_writer *w) {
     }
 }
 
-/* phase 4: text normalisation flags of the vocabulary (only when set, so
- * models without it are byte-identical to phase 3) */
+/* text normalisation flags of the vocabulary (only when set, so models
+ * without them stay byte-identical) */
 static void sec_text_norm(nmz_net *net, nmz_writer *w) { nmz_write_u32(w, net->vocab->normalize); }
 
-/* training settings added in phase 3 */
+/* training settings: validation, clipping, carried state, sequence length, patience */
 static void sec_train_ext(nmz_net *net, nmz_writer *w) {
     nmz_write_f32(w, net->train.val_fraction);
     nmz_write_f32(w, net->train.clip_norm);
@@ -289,7 +291,7 @@ static void sec_train_ext(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->train.patience);
 }
 
-/* phase 5: AdamW and warm-up settings (only when used, so older models stay
+/* AdamW and warm-up settings (only when used, so older models stay
  * byte-identical) */
 static int has_train_ext2(const nmz_net *net) {
     return net->train.weight_decay != 0.0f || net->train.decay_all || net->train.warmup_steps != 0;
@@ -300,7 +302,7 @@ static void sec_train_ext2(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->train.warmup_steps);
 }
 
-/* phase 6: where the model was trained from (decision 111): the path and
+/* where the model was trained from: the path and
  * the sorted hashes of line-per-item training data */
 static void sec_data_source(nmz_net *net, nmz_writer *w) {
     int i;
@@ -309,11 +311,11 @@ static void sec_data_source(nmz_net *net, nmz_writer *w) {
     for (i = 0; i < net->n_item_hash; i++) write_u64(w, net->item_hash[i]);
 }
 
-/* NMZ_NORM_GROUPS_FEATURE (decision 200; written only then, before
+/* NMZ_NORM_GROUPS_FEATURE (written only then, before
  * "normalize", so other models stay byte-identical) */
 static void sec_norm_groups(nmz_net *net, nmz_writer *w) { nmz_write_u32(w, (uint32_t)(net->norm_per_element != 0)); }
 
-/* NMZ_SCHED_STEPS (decision 199): u32 n, n × (f32 rate, u32 epochs) */
+/* NMZ_SCHED_STEPS: u32 n, n × (f32 rate, u32 epochs) */
 static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
     int i;
     nmz_write_u32(w, (uint32_t)net->train.n_lr_steps);
@@ -323,13 +325,20 @@ static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
     }
 }
 
-/* byte-level BPE models: the tokenizer (decision 174) */
+/* byte-level BPE models: the tokenizer */
 static void sec_bpe(nmz_net *net, nmz_writer *w) { nmz__bpe_write(net->bpe, w, put_bytes); }
 
 /* losses for forecasting: huber, gaussian_nll and heads with their
- * parameters (decision 194; only for those, so other models stay
+ * parameters (only for those, so other models stay
  * byte-identical) */
 static void sec_loss(nmz_net *net, nmz_writer *w) { nmz__loss_section_write(net, w); }
+
+/* text models' generation settings (only when one is set, so other models stay byte-identical) */
+static void sec_generate(nmz_net *net, nmz_writer *w) {
+    nmz_write_u32(w, (uint32_t)net->gen_length);
+    nmz_write_f32(w, net->gen_temperature);
+    write_str(w, net->gen_end ? net->gen_end : "");
+}
 
 static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*fn)(nmz_net *, nmz_writer *)) {
     writer_ext counter;
@@ -404,8 +413,9 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_steps = o->schedule == NMZ_SCHED_STEPS;
         int with_loss = NMZ__HOST_LOSS(net->loss);
         int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's (221) */
+        int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_opt_state + with_vocab + with_tnorm + 1 + with_ext2 +
-                                    with_src + with_bpe + with_groups + with_steps + with_loss));
+                                    with_src + with_bpe + with_groups + with_steps + with_loss + with_gen));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
@@ -418,6 +428,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_bpe) write_section(net, w, "bpe", sec_bpe);
         if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
         if (with_loss) write_section(net, w, "loss", sec_loss);
+        if (with_gen) write_section(net, w, "generate", sec_generate);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -673,6 +684,25 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
             nmz_status ls = nmz__loss_section_read(net, r); /* checked against the header's loss after the sections */
             if (ls != NMZ_OK && r->err == NMZ_OK) r->err = ls;
         }
+        else if (!strcmp(tag, "generate")) { /* generation settings */
+            uint32_t gl = 0;
+            float gt = 0;
+            char *ge = NULL;
+            nmz_read_u32(r, &gl);
+            nmz_read_f32(r, &gt);
+            if (r->err == NMZ_OK && read_str(r, &ge) == NMZ_OK) {
+                if (gl > 100000000u || !(gt >= 0.0f) || !isfinite(gt))
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt generate section");
+                else {
+                    net->gen_length = (int)gl;
+                    net->gen_temperature = gt;
+                    free(net->gen_end);
+                    net->gen_end = ge && *ge ? ge : NULL;
+                    if (net->gen_end) ge = NULL;
+                }
+            }
+            free(ge);
+        }
         else if (!strcmp(tag, "text_norm")) {
             uint32_t f = 0;
             if (nmz_read_u32(r, &f) == NMZ_OK) {
@@ -919,7 +949,7 @@ nmz_status nmz_net_load(nmz_net **out, const char *path) {
     *out = NULL;
     memset(&x, 0, sizeof x);
     x.r.f = nmz__fopen(path, "rb");
-    if (!x.r.f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+    if (!x.r.f) return nmz__open_fail(path, errno);
     s = load_body(&x.r, out);
     fclose(x.r.f);
     return s;

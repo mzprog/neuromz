@@ -1,9 +1,9 @@
-/* test_transformer.c — phase 5: the decoder-only Transformer. The blocked
+/* test_transformer.c — the decoder-only Transformer. The blocked
  * matrix product against the naive one, LayerNorm / positions / attention
  * by hand, numerical gradient checks of every building block and of a whole
  * multi-block model, the causal mask, weight tying, the KV cache against
  * full recomputation, AdamW and warm-up against hand-computed steps,
- * save/load, the phase-4 fixture. */
+ * save/load, an older library's model file (v3_phase4_names_en.nmz). */
 #include "test.h"
 #include "neuromz_layer.h"
 
@@ -54,7 +54,7 @@ static void randomize_params(nmz_net *net, nmz_rng *r, double scale) {
 /* ------------------------------------------------------------- matmul */
 
 static void test_matmul(void) {
-    /* the last ones are a few rows (generation: shared by columns, Bᵀ read in place; decision 179) */
+    /* the last ones are a few rows (generation: shared by columns, Bᵀ read in place) */
     static const int sizes[][3] = {{1, 1, 1},     {3, 5, 7},       {33, 300, 129}, {70, 257, 300}, {128, 64, 513},
                                    {2, 600, 3},   {1, 1000, 77},   {1, 2304, 768}, {4, 513, 300},  {8, 300, 129},
                                    {9, 300, 129}, {1, 7, 1}};
@@ -807,7 +807,7 @@ static void test_gpt_save_load(void) {
     nmz_net_free(net);
 }
 
-/* a model written by the last phase-4 commit (348bcaf): embed, lstm,
+/* a model written by an older library (commit 348bcaf): embed, lstm,
  * dropout, gru, dense — Adam state included */
 static void test_phase4_file_loads(void) {
     static const char *const want[4] = {"tgLalret\n", "rCcMlaaashdlJade\n", "WLasrSmd\n", "eFkiHbni\n"};
@@ -894,7 +894,7 @@ static void test_attention_trace(void) {
     nmz_net_free(net);
 }
 
-/* ------------------------------------------------ generation (decision 216) */
+/* ------------------------------------------------ generation */
 
 int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsigned char *seen, nmz_rng *rng,
                       double *probs); /* generate.c (internal) */

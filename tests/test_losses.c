@@ -1,4 +1,4 @@
-/* test_losses.c — the losses for forecasting (DESIGN decisions 190-195):
+/* test_losses.c — the losses for forecasting:
  * Huber, the Gaussian NLL and per-output heads. Values against numbers
  * computed by hand, gradient checks for every kind and a mixed model,
  * training that lowers the loss, save/load round trips, predictions with
@@ -425,6 +425,95 @@ static void test_heads_metrics_by_hand(void) {
     nmz_net_free(net);
 }
 
+/* a bce head with several outputs: each output decides; the accuracy is the mean of the decisions, and
+ * nmz_net_output_accuracy gives each output's */
+static void test_bce_accuracy_per_output(void) {
+    static const float x[6] = {2, -1, 3,   /* p >= 0.5: yes no yes */
+                               -2, 1, -3}; /*            no yes no */
+    static const float t[6] = {1, 0, 0,    /* right right wrong */
+                               0, 0, 0};   /* right wrong right */
+    nmz_net *net = identity_net(3, "bce");
+    nmz_dataset *ds = NULL;
+    double L, acc, hl[1], ha[1], per[3];
+    CHECK_OK(nmz_dataset_create(&ds, 2, 3, 3, x, t));
+    CHECK_OK(nmz_net_evaluate_heads(net, ds, &L, &acc, hl, ha));
+    CHECK_MSG(fabs(acc - 4.0 / 6.0) < 1e-12 && fabs(ha[0] - 4.0 / 6.0) < 1e-12, "accuracy %g (4 of 6 decisions)", acc);
+    CHECK(nmz_net_output_accuracy(net, ds, per, 3) == 3);
+    CHECK_MSG(per[0] == 1.0 && per[1] == 0.5 && per[2] == 0.5, "per output %g %g %g", per[0], per[1], per[2]);
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+}
+
+/* AUC per output (0.75 by hand; one class: NaN; all tied: 0.5) */
+static void test_bce_auc_per_output(void) {
+    static const float x[12] = {0.1f, 5, 1, 0.4f, 6, 1, 0.35f, 7, 1, 0.8f, 8, 1};
+    static const float t[12] = {0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1};
+    nmz_net *net = identity_net(3, "bce");
+    nmz_dataset *ds = NULL;
+    double auc[3];
+    CHECK_OK(nmz_dataset_create(&ds, 4, 3, 3, x, t));
+    CHECK(nmz_net_output_auc(net, ds, auc, 3) == 3);
+    CHECK_MSG(fabs(auc[0] - 0.75) < 1e-12 && isnan(auc[1]) && fabs(auc[2] - 0.5) < 1e-12, "auc %g %g %g", auc[0], auc[1],
+              auc[2]);
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+}
+
+/* one dead relu unit of two, a constant output, the largest pre-activation */
+static void test_net_health(void) {
+    static const float x[6] = {1, 2, 2, 3, 3, 1}, t[3] = {0, 1, 0};
+    int n_in = 2;
+    nmz_net *net = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_health h;
+    nmz_tensor *W;
+    CHECK_OK(nmz_net_create(&net, 1, &n_in, 1));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_XAVIER)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_RELU, 0)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_XAVIER)));
+    CHECK_OK(nmz_net_set_loss_spec(net, "mse"));
+    CHECK_OK(nmz_net_build(net));
+    W = nmz_layer_param_value(nmz_net_layer(net, 0), 0); /* z0 = x0, z1 = -x1 */
+    W->data[0] = 1;
+    W->data[1] = 0;
+    W->data[2] = 0;
+    W->data[3] = -1;
+    nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 0), 1));
+    nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 2), 0)); /* the output: 0 for every row */
+    nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 2), 1));
+    CHECK_OK(nmz_dataset_create(&ds, 3, 2, 1, x, t));
+    CHECK_OK(nmz_net_health(net, ds, 256, &h));
+    CHECK_MSG(h.relu_units == 2 && h.dead_units == 1 && h.dead_layer == 1, "dead %d of %d (layer %d)", h.dead_units,
+              h.relu_units, h.dead_layer);
+    CHECK_MSG(h.outputs == 1 && h.const_outputs == 1, "constant outputs %d of %d", h.const_outputs, h.outputs);
+    CHECK_MSG(fabs(h.max_preact - 3.0) < 1e-6 && h.preact_layer == 0, "max pre-activation %g (layer %d)", h.max_preact,
+              h.preact_layer);
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+}
+
+/* two data sets joined in order; another shape refused */
+static void test_dataset_concat(void) {
+    static const float x1[4] = {1, 2, 3, 4}, y1[2] = {0, 1}, x2[2] = {5, 6}, y2[1] = {1}, x3[3] = {1, 2, 3}, y3[1] = {0};
+    nmz_dataset *a = NULL, *b = NULL, *c = NULL, *d = NULL;
+    const nmz_dataset *ab[2], *ac[2];
+    CHECK_OK(nmz_dataset_create(&a, 2, 2, 1, x1, y1));
+    CHECK_OK(nmz_dataset_create(&b, 1, 2, 1, x2, y2));
+    CHECK_OK(nmz_dataset_create(&c, 1, 3, 1, x3, y3));
+    ab[0] = a;
+    ab[1] = b;
+    CHECK_OK(nmz_dataset_concat(&d, ab, 2));
+    CHECK(d && d->n_samples == 3 && d->x[4] == 5 && d->x[5] == 6 && d->y[2] == 1 && d->y[0] == 0);
+    ac[0] = a;
+    ac[1] = c;
+    nmz_dataset_free(d);
+    d = NULL;
+    CHECK(nmz_dataset_concat(&d, ac, 2) != NMZ_OK && !d);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+}
+
 static int files_equal(const char *a, const char *b) {
     FILE *fa = fopen(a, "rb"), *fb = fopen(b, "rb");
     int ca, cb, same = fa && fb;
@@ -671,6 +760,10 @@ static void test_model_new(void) {
 }
 
 const test_case loss_tests[] = {{"loss/values_by_hand", test_values_by_hand},
+                                {"loss/bce_accuracy_per_output", test_bce_accuracy_per_output},
+                                {"loss/bce_auc_per_output", test_bce_auc_per_output},
+                                {"loss/net_health", test_net_health},
+                                {"loss/dataset_concat", test_dataset_concat},
                                 {"loss/gradcheck_each_loss", test_gradcheck_each_loss},
                                 {"loss/gradcheck_mixed_heads", test_gradcheck_mixed_heads},
                                 {"loss/huber_large_delta_is_mse", test_huber_large_delta_is_mse},

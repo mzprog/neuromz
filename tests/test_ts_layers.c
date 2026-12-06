@@ -1,5 +1,5 @@
-/* test_ts_layers.c — layers for time series and convolutions (decisions
- * 181-189): pool2d (non-square, strides, average), batchnorm (training and
+/* test_ts_layers.c — layers for time series and convolutions:
+ * pool2d (non-square, strides, average), batchnorm (training and
  * evaluation, per feature / channel / step), res(...) (a composite layer),
  * last_step and time_mean, and the recurrent and Transformer layers on
  * numeric sequences. Hand-computed values, gradient checks, trace events,
@@ -799,17 +799,17 @@ static void test_grammar_errors(void) {
         {"16 res(16 3", "unbalanced parentheses"},
         {"16 res() 3", "needs its layers between the parentheses"},
         {"16 res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
-        {"16 res(embed:4) 3", "embed and vocab cannot be parts of res"},
+        {"16 res(embed:4) 3", "in res(embed:4): layer spec must be"},
         {"16 res(lstm:16) 3", "a sequence layer inside res(...) needs a sequence input"},
         {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "both carry state"},
         {"64x4 last:x 1", "last and tmean take no options"},
         {"16 last 1", "last and tmean need a sequence input"},
         {"16 proj:4 1", "proj:D is a dense layer on every step"},
         {"64x4 proj:8 pos:learned:32 block last 1", "the context window must hold the 64 steps"},
-        {"4 rnn:8 3", "need the `text` input"},
-        {"4 block 2", "need the `text` input"},
-        {"64x4 embed:4 lstm:4 1", "need the `text` input"},
-        {"64x4 lstm:4 vocab", "needs the `text` input"},
+        {"4 rnn:8 3", "need a sequence: numbers as STEPSxFEATURES"},
+        {"4 block 2", "need a sequence: numbers as STEPSxFEATURES"},
+        {"64x4 embed:4 lstm:4 1", "got 'embed:4'"},
+        {"64x4 lstm:4 vocab", "got 'vocab'"},
     };
     size_t i;
     int lines;

@@ -1,4 +1,4 @@
-/* backend_cuda.cu — the CUDA backend (DESIGN §11.7).
+/* backend_cuda.cu — the CUDA backend.
  *
  * The C library sees one function, nmz__cuda_backend(), returning the
  * nmz_backend table (neuromz_backend.h); everything else here is private.
@@ -16,10 +16,10 @@
  *     CPU sums in double (reductions, statistics, Adam).
  *   - One stream per host thread (with its own cuBLAS handle, work
  *     buffers and pending results), so nets trained in parallel threads
- *     run side by side on the GPU without sharing state (decision 158).
+ *     run side by side on the GPU without sharing state.
  *     These states come from a pool: a thread that ends gives its state
  *     back for the next thread, so a server's thread per request holds as
- *     many as run at once, never one per request (decision 203).
+ *     many as run at once, never one per request.
  *     Ops are asynchronous; scalars an op returns (losses, norms, counts)
  *     are written by a kernel to device memory, copied to pinned host
  *     memory on the thread's stream, and delivered at that thread's sync().
@@ -43,10 +43,10 @@
 #include <string.h>
 
 #include "neuromz_backend.h"
-#include "reasons.h" /* why the GPU is not used: the texts (decision 226) */
+#include "reasons.h" /* why the GPU is not used: the texts */
 
 extern "C" nmz_status nmz__op_failed(void);
-/* the portability layer (src/platform.c, decision 173) loads cuBLAS */
+/* the portability layer (src/platform.c) loads cuBLAS */
 extern "C" const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
 extern "C" void *nmz__cuda_lib_open(const char *file);
 extern "C" void *nmz__cuda_lib_symbol(void *lib, const char *name);
@@ -75,7 +75,7 @@ typedef int cublasOperation_t;
 /* The few cuDNN 9 declarations used here (the legacy convolution API of
  * cudnn_cnn.h and cudnn_ops.h, ABI values from cuDNN 9's headers), so that
  * building needs nothing of cuDNN: the library is loaded at run time when the
- * "cudnn" GPU driver first asks for it (decision 210). */
+ * "cudnn" GPU driver first asks for it. */
 typedef struct nmz_cudnn_context *cudnnHandle_t;
 typedef struct nmz_cudnn_tensor *cudnnTensorDescriptor_t;
 typedef struct nmz_cudnn_filter *cudnnFilterDescriptor_t;
@@ -159,7 +159,7 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperatio
                                                    long long, const float *, float *, int, long long, int);
 
 #define MAX_PENDING 64
-#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap (decision 203) */
+#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap */
 
 typedef struct alloc_slot {
     void *p;
@@ -180,14 +180,14 @@ static struct {
     pf_set_workspace set_workspace; /* cublasSetWorkspace_v2 (cuBLAS 11.6+), or NULL */
     int blas_version;
     size_t used, peak;
-    size_t limit, limit_default; /* what alloc may hand out (decision 142) */
+    size_t limit, limit_default; /* what alloc may hand out */
     alloc_slot *slots; /* open addressing: device pointer → bytes */
     size_t n_slots, n_live;
 } g;
 static std::mutex g_mu; /* the allocation table, used/peak/limit */
 
-/* one per host thread that computes (decision 158), from a pool (decision
- * 203): a thread takes a state on its first op and gives it back when it
+/* one per host thread that computes, from a pool:
+ * a thread takes a state on its first op and gives it back when it
  * ends, and the next thread takes it again. Nothing of CUDA happens at a
  * thread's end: on Windows that runs under the loader lock, where freeing
  * CUDA objects did not give the memory back (a server's thread per request
@@ -208,13 +208,13 @@ struct cu_thread {
     size_t scratch_cap = 0;
     float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots (212) */
     size_t work_cap[N_WORK] = {};
-    /* cuDNN (decision 210): this thread's handle, its workspace (counted), one entry per convolution shape */
+    /* cuDNN: this thread's handle, its workspace (counted), one entry per convolution shape */
     struct nmz_cudnn_context *dnn = NULL;
     void *dnn_ws = NULL;
     size_t dnn_ws_cap = 0;
     struct dnn_conv *convs = NULL;
     int n_convs = 0;
-    /* graphs of a training step (decision 211): recording now, and the optimizer's step numbers */
+    /* graphs of a training step: recording now, and the optimizer's step numbers */
     int capturing = 0;
     int capture_unsafe = 0;           /* the recording used the host (an upload, a download, the PRNG): discard it */
     float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read */
@@ -313,7 +313,7 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
                                                      : "the limit set with NMZ_CUDA_MEMORY or nmz_backend_memory_limit");
         return NULL;
     }
-    { /* and what the device has (decision 203): the cap counts this library's memory only, while the
+    { /* and what the device has: the cap counts this library's memory only, while the
        * context, the driver and other programs use the card too; beyond its memory WDDM would page */
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < bytes + DEVICE_RESERVE) {
@@ -390,8 +390,8 @@ static void teardown(cu_thread *t) {
     t->scratch_cap = 0;
     if (t->dscal) cu_release(&g_be, t->dscal);
     t->dscal = NULL;
-    dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace (decision 210) */
-    if (t->gscal) cu_release(&g_be, t->gscal); /* a graph's step numbers (decision 211) */
+    dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace */
+    if (t->gscal) cu_release(&g_be, t->gscal); /* a graph's step numbers */
     t->gscal = NULL;
     if (t->gscal_h) cudaFreeHost(t->gscal_h);
     t->gscal_h = NULL;
@@ -570,7 +570,7 @@ static float *work(int i, size_t floats) {
     return TS->work[i];
 }
 
-/* the layers' shared backward buffers (decision 212): slot k is work[5 + k] */
+/* the layers' shared backward buffers: slot k is work[5 + k] */
 static float *cu_workspace(const nmz_backend *be, int slot, size_t floats) {
     (void)be;
     if (slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) return NULL;
@@ -580,7 +580,7 @@ static float *cu_workspace(const nmz_backend *be, int slot, size_t floats) {
 static nmz_status cu_upload(const nmz_backend *be, void *dev, const void *host, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
-    if (TS->capturing) TS->capture_unsafe = 1; /* host data in a graph: the step does not repeat (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1; /* host data in a graph: the step does not repeat */
     if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         return cuda_fail(cudaGetLastError(), "copy to the device");
     return NMZ_OK;
@@ -591,7 +591,7 @@ static nmz_status cu_sync(const nmz_backend *be);
 static nmz_status cu_download(const nmz_backend *be, void *host, const void *dev, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
-    if (TS->capturing) { /* the host needs a value in the middle of the step: no graph (decision 211) */
+    if (TS->capturing) { /* the host needs a value in the middle of the step: no graph */
         TS->capture_unsafe = 1;
         return NMZ_OK;
     }
@@ -935,7 +935,7 @@ __global__ void k_correct(int mode, size_t rows, int cols, const float *y, const
     }
 }
 
-/* the three above against class ids (decision 212): row r's one-hot row is t[k] = (k == id), so these do the
+/* the three above against class ids: row r's one-hot row is t[k] = (k == id), so these do the
  * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit */
 __device__ __forceinline__ int row_class(const float *ids, size_t r, int cols) {
     int id = (int)ids[r];
@@ -1127,7 +1127,7 @@ __global__ void k_ln_fwd(size_t rows, int D, float eps, const float *x, const fl
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *xr = x + r * D;
         int lane = threadIdx.x & 31;
-        /* the row's sums in float64, each value's arithmetic in float (decision 212: float64 per value
+        /* the row's sums in float64, each value's arithmetic in float (float64 per value
          * was most of a Transformer's LayerNorm time on a GPU with slow float64) */
         double mu = 0, var = 0, rs;
         float mf, rf;
@@ -1600,7 +1600,7 @@ __global__ void k_gru_seq_bwd(int T, int H, const float *y, const float *h0, con
 __global__ void k_sgd(size_t n, float lr, float mu, int fresh, const float *g, const float *vp, float *vo) {
     GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
 }
-/* Adam in float (decision 211): in double it was most of a small net's step on a GPU whose float64 runs
+/* Adam in float: in double it was most of a small net's step on a GPU whose float64 runs
  * at 1/32 of float32 (a GTX 1660 Ti: 0.7 of 1.2 ms for an MLP of 0.98 M weights); m and v are stored as
  * float either way, so float math moves the results by float rounding only (the CPU's fast Adam is float
  * too). The coefficients are rounded to float once, on the host. */
@@ -1614,7 +1614,7 @@ __global__ void k_adam(size_t n, float lr, float b1, float b2, float eps, float 
         w[i] += -lr * ((mi / bc1) / (sqrtf(vi / bc2) + eps) + decay * w[i]);
     }
 }
-/* the same with the step's numbers read from the device (a graph's recording, decision 211): sc = [lr, bc1,
+/* the same with the step's numbers read from the device (a graph's recording): sc = [lr, bc1,
  * bc2], the values k_adam takes by value, so a graph's step is the same step bit for bit */
 __global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float eps, float b1c, float b2c, float decay,
                            float *w, const float *g, float *m, float *v) {
@@ -1663,7 +1663,7 @@ __global__ void k_gather(int rows, size_t width, const float *idx, const float *
         dst[i] = src[(size_t)idx[r] * width + i % width];
     }
 }
-/* a lazy dataset's windows (decision 225): each value as nmz__wsrc_fill computes it on the host, in double and
+/* a lazy dataset's windows: each value as nmz__wsrc_fill computes it on the host, in double and
  * with no fused multiply-add (the intrinsics round each step, whatever the flags), so the floats are the same */
 __global__ void k_windows(nmz_window_src w, int rows, const float *idx, int first, float *out) {
     size_t per = (size_t)w.window * (size_t)w.inputs;
@@ -1897,7 +1897,7 @@ static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows
     return check("loss gradient");
 }
 
-/* cross-entropy against class ids (decision 212): cu_loss_value / cu_loss_grad / cu_count_correct's numbers */
+/* cross-entropy against class ids: cu_loss_value / cu_loss_grad / cu_count_correct's numbers */
 static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                   const float *z, double *out) {
     unsigned nb = blocks_for(rows);
@@ -1998,7 +1998,7 @@ static nmz_status cu_dropout_mask(const nmz_backend *be, size_t n, float rate, n
     if (!n) return NMZ_OK;
     NEED(mask);
     key = ((uint64_t)nmz_rng_u32(rng) << 32) | nmz_rng_u32(rng); /* the net's PRNG decides the mask */
-    if (TS->capturing) TS->capture_unsafe = 1;                   /* a new mask every step: not a graph (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1;                   /* a new mask every step: not a graph */
     k_dropout<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rate, 1.0f / (1.0f - rate), key, mask);
     return check("dropout");
 }
@@ -2037,7 +2037,7 @@ static int *offsets(int B, const int *off, int *off0, nmz_status *s) {
         *s = nmz__op_failed();
         return NULL;
     }
-    if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph */
     if (cudaMemcpyAsync(d, off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         *s = check("offsets");
     return d;
@@ -2138,7 +2138,7 @@ static nmz_status gemm_bh(int B, int H, int ta, int tb, int M, int N, int K, flo
 }
 
 /* Keys and values are rows of 2E (kv, a copy), or read in place in the projection (kv == qkv + E: rows of 3E,
- * no copy; dkv == dqkv + E likewise), as the CPU's fast kernels read them (decisions 208, 212). dP NULL: the
+ * no copy; dkv == dqkv + E likewise), as the CPU's fast kernels read them. dP NULL: the
  * thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for every layer) */
 static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
                                   const float *qkv, const float *kv, float *P, float *S, float *ctx) {
@@ -2408,7 +2408,7 @@ static nmz_status cu_adam_update(const nmz_backend *be, size_t n, double lr, dou
     (void)be;
     if (!n) return NMZ_OK;
     NEED(w && gr && m && v);
-    if (TS->capturing) /* a graph's recording: the step's numbers come from graph_run (decision 211) */
+    if (TS->capturing) /* a graph's recording: the step's numbers come from graph_run */
         k_adam_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, (float)b1, (float)b2, (float)eps, (float)(1.0 - b1),
                                                       (float)(1.0 - b2), (float)decay, w, gr, m, v);
     else
@@ -2529,7 +2529,7 @@ static const char *cublas_lib(void) {
 }
 #define CUBLAS_LIB cublas_lib()
 
-/* ---------------------------------------------------- cuDNN (decision 210) */
+/* ---------------------------------------------------- cuDNN */
 
 /* cuDNN, loaded once per process when the "cudnn" driver first asks for it (or show device does) */
 static struct {
@@ -2778,7 +2778,7 @@ static nmz_status cu_conv_bwd(const nmz_backend *be, const nmz_conv_shape *s, in
     return check("conv2d backward (cuDNN)");
 }
 
-/* ------------------------------------------- graphs of a step (decision 211) */
+/* ------------------------------------------- graphs of a step */
 
 /* a recorded graph and the scalars its ops return (their slots are the recording's) */
 struct cu_graph {
@@ -2968,7 +2968,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     cudaMemGetInfo(&fr, &tot);
     out->mem_total = tot ? tot : g.prop.totalGlobalMem;
     out->mem_free = fr;
-    { /* the per-thread states (decision 203) */
+    { /* the per-thread states */
         int i, j;
         std::lock_guard<std::mutex> lock(tmu());
         for (i = 0; i < g_n_states; i++) {
@@ -2981,7 +2981,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
             for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
         }
     }
-    /* the GPU driver of the calling thread, and whether cuDNN is there (decision 210) */
+    /* the GPU driver of the calling thread, and whether cuDNN is there */
     snprintf(out->gpu_driver, sizeof out->gpu_driver, "%s", nmz_gpu_driver_name(nmz_gpu_driver_get()));
     if (dnn_load())
         snprintf(out->cudnn, sizeof out->cudnn, "%zu.%zu.%zu", g_dnn.version / 10000, g_dnn.version % 10000 / 100,
@@ -2996,7 +2996,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     out->mem_limit = g.limit;
 }
 
-/* --------------------------- pool2d, batchnorm, last/tmean (decision 204) */
+/* --------------------------- pool2d, batchnorm, last/tmean */
 
 /* pool2d: one output per thread, the loops of pool2d.c (the same numbers bit for bit) */
 template <typename I>
@@ -3268,15 +3268,15 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->download = cu_download;
     b->sync = cu_sync;
     b->trim = cu_trim;
-    b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 (decision 204) */
+    b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 */
     b->pool2d_backward = cu_pool2d_bwd;
     b->batchnorm_forward = cu_bn_fwd;
     b->batchnorm_backward = cu_bn_bwd;
     b->steps_forward = cu_steps_fwd;
     b->steps_backward = cu_steps_bwd;
-    b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined (decision 210) */
+    b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined */
     b->conv_backward = cu_conv_bwd;
-    b->graph_begin = cu_graph_begin; /* ABI 4 (decision 211) */
+    b->graph_begin = cu_graph_begin; /* ABI 4 */
     b->graph_end = cu_graph_end;
     b->graph_run = cu_graph_run;
     b->graph_free = cu_graph_free;
@@ -3330,7 +3330,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->gather_rows = cu_gather_rows;
     b->onehot = cu_onehot;
     b->count_correct = cu_count_correct;
-    b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device (decision 225) */
+    b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device */
     b->rnn_forward = cu_rnn_forward; /* the recurrences: one launch per sequence */
     b->rnn_backward = cu_rnn_backward;
     b->lstm_forward = cu_lstm_forward;

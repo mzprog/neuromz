@@ -267,6 +267,24 @@ static void test_trace(void) {
               strstr(line, "\"W\":{\"shape\":[2,3]"));
         fclose(f);
     }
+    /* one event as an object of a larger document: no phase, step or newline; only what applies */
+    f = fopen(test_path("t_trace_obj.json"), "w+");
+    CHECK(f != NULL);
+    if (f) {
+        char doc[8192];
+        size_t n;
+        for (i = 0; i < nmz_trace_recorder_count(rec); i++) {
+            const nmz_trace_event *e = nmz_trace_recorder_get(rec, i);
+            if (e->phase == NMZ_TRACE_LOSS) CHECK_OK(nmz_trace_event_write_json_obj(e, f));
+        }
+        rewind(f);
+        n = fread(doc, 1, sizeof doc - 1, f);
+        doc[n] = '\0';
+        CHECK(n > 0 && doc[0] == '{' && doc[n - 1] == '}' && !strchr(doc, '\n'));
+        CHECK(!strstr(doc, "\"phase\"") && !strstr(doc, "\"step\"") && !strstr(doc, "\"time_step\":-1") &&
+              !strstr(doc, "\"detail\":\"\"") && !strstr(doc, "\"layer\":-1") && strstr(doc, "\"L\":"));
+        fclose(f);
+    }
     nmz_trace_recorder_free(rec);
     nmz_tensor_free(&x);
     nmz_tensor_free(&t);

@@ -1,7 +1,7 @@
 /* predict.c — the outputs of many samples, and permutation importance.
  *
  * Batch prediction runs the net in evaluation mode over chunks of rows,
- * with the loss's output links (decision 193),
+ * with the loss's output links,
  * (the evaluation's chunk size), so a file of a million rows is a few
  * thousand forward passes instead of a million.
  *
@@ -52,6 +52,7 @@ nmz_importance_opts nmz_importance_defaults(void) {
     o.limit = 0;
     o.on_pass = NULL;
     o.user = NULL;
+    o.sample = 0;
     return o;
 }
 
@@ -68,6 +69,7 @@ void nmz_importance_free(nmz_importance *imp) {
     free(imp->repeat_delta);
     free(imp->target_base);
     free(imp->target_delta);
+    free(imp->target_ci);
     free(imp);
 }
 
@@ -364,7 +366,7 @@ static int first_weights(nmz_net *net, const nmz_dataset *ds, double *w2) {
 }
 
 /* the smallest and largest standard deviation of the inputs as the first layer sees them: every input's sums
- * over the rows in order, a chunk of rows at a time (a lazy dataset's windows cut now, decision 223) */
+ * over the rows in order, a chunk of rows at a time (a lazy dataset's windows cut now) */
 static nmz_status input_spread(const nmz_net *net, const nmz_dataset *ds, int n_in, nmz_norm kind, int fitted,
                                const float *sc, double *lo, double *hi) {
     double *mm = calloc((size_t)n_in, sizeof *mm), *vv = calloc((size_t)n_in, sizeof *vv);
@@ -555,7 +557,7 @@ done:
     return s;
 }
 
-/* ------------------------------------------- importance sets (decision 206) */
+/* ------------------------------------------- importance sets */
 
 void nmz_importance_set_free(nmz_importance_set *set) {
     int g;
@@ -733,11 +735,11 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     nmz_importance_opts o = op ? *op : nmz_importance_defaults();
     nmz_importance *imp = NULL;
     nmz_dataset ds;
-    float *x = NULL, *saved = NULL;
-    double *w2 = NULL, *terms = NULL, *sq = NULL;
+    float *x = NULL, *saved = NULL, *xsub = NULL, *ysub = NULL;
+    double *w2 = NULL, *terms = NULL, *sq = NULL, *rt = NULL, *tsq = NULL;
     nmz__wsrc view;
     int lazy;
-    int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes;
+    int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes, finished = 0;
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !set || !out || set->n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
@@ -760,6 +762,39 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
                 return nmz__fail(NMZ_ERR_ARG, "group %d names input %d of %d", g + 1, set->members[k], n_in);
     total_passes = 1 + n_groups * o.repeats;
     imp = calloc(1, sizeof *imp);
+    if (o.sample > 0 && o.sample < ds.n_samples) { /* rows drawn at random, read into a copy */
+        int *idx = malloc((size_t)ds.n_samples * sizeof *idx), j;
+        nmz_rng rs;
+        if (!idx || !(xsub = malloc((size_t)o.sample * n_in * sizeof *xsub + 1)) ||
+            !(ysub = malloc((size_t)o.sample * tcols * sizeof *ysub + 1))) {
+            free(idx);
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        nmz_rng_seed(&rs, o.seed, 0x5a3bu);
+        for (i = 0; i < ds.n_samples; i++) idx[i] = i;
+        for (i = 0; i < o.sample; i++) { /* a partial Fisher-Yates: the first `sample` are the draw */
+            j = i + (int)nmz_rng_below(&rs, (uint32_t)(ds.n_samples - i));
+            k = idx[i];
+            idx[i] = idx[j];
+            idx[j] = k;
+        }
+        for (i = 0; i < o.sample; i++) /* in file order: the draw, read front to back */
+            for (j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+                k = idx[j];
+                idx[j] = idx[j - 1];
+                idx[j - 1] = k;
+            }
+        s = nmz__dataset_rows(&ds, idx, 0, o.sample, xsub);
+        for (i = 0; s == NMZ_OK && i < o.sample; i++)
+            memcpy(ysub + (size_t)i * tcols, ds.y + (size_t)idx[i] * tcols, (size_t)tcols * sizeof *ysub);
+        free(idx);
+        if (s != NMZ_OK) goto done;
+        ds.x = xsub;
+        ds.y = ysub;
+        ds.lazy = NULL;
+        ds.n_samples = o.sample;
+    }
     lazy = ds.lazy != NULL; /* lazy windows (223): no copy of the inputs; the permutation is the view's */
     x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
     saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
@@ -767,7 +802,9 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     terms = malloc((size_t)tcols * sizeof *terms + 1);
     sq = calloc((size_t)n_groups, sizeof *sq);
-    if (!imp || !x || !saved || !w2 || !perm || !terms || !sq) {
+    rt = calloc((size_t)n_groups * tcols + 1, sizeof *rt);  /* this repeat's term increases, kept when it ends */
+    tsq = calloc((size_t)n_groups * tcols + 1, sizeof *tsq); /* their squares over the repeats */
+    if (!imp || !x || !saved || !w2 || !perm || !terms || !sq || !rt || !tsq) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
@@ -784,8 +821,9 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     imp->repeat_delta = calloc((size_t)n_groups * o.repeats, sizeof *imp->repeat_delta);
     imp->target_base = calloc((size_t)tcols + 1, sizeof *imp->target_base);
     imp->target_delta = calloc((size_t)n_groups * tcols + 1, sizeof *imp->target_delta);
+    imp->target_ci = malloc((size_t)n_groups * tcols * sizeof *imp->target_ci + 1);
     if (!imp->names || !imp->size || !imp->delta || !imp->ci || !imp->weight || !imp->seeds || !imp->repeat_delta ||
-        !imp->target_base || !imp->target_delta) {
+        !imp->target_base || !imp->target_delta || !imp->target_ci) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
@@ -806,7 +844,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         memset(saved, 0, (size_t)n_in);
         ds.lazy = &view;
     } else {
-        memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
+        memcpy(x, ds.x, (size_t)ds.n_samples * n_in * sizeof *x); /* the rows (a sample's copy, or the data's) */
         ds.x = x;
     }
     if ((s = loss_terms(net, &ds, lazy ? NULL : x, imp->target_base, tcols, &imp->base_loss)) != NMZ_OK) goto done;
@@ -850,22 +888,50 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             if (s != NMZ_OK) goto done;
             d = L - imp->base_loss;
             imp->repeat_delta[(size_t)g * o.repeats + r] = d;
-            imp->delta[g] += d;
-            sq[g] += d * d;
-            for (k = 0; k < tcols; k++) imp->target_delta[(size_t)g * tcols + k] += terms[k] - imp->target_base[k];
-            if (o.on_pass && o.on_pass(++done, total_passes, o.user)) {
-                s = nmz__fail(NMZ_ERR_ARG, "stopped");
-                goto done;
+            for (k = 0; k < tcols; k++) rt[(size_t)g * tcols + k] = terms[k] - imp->target_base[k];
+            if (o.on_pass && g + 1 < n_groups && o.on_pass(++done, total_passes, o.user)) {
+                imp->stopped = 1; /* mid-repeat: this repeat does not count */
+                break;
             }
         }
+        if (imp->stopped) break;
+        for (g = 0; g < n_groups; g++) { /* the repeat is whole: it counts */
+            double d = imp->repeat_delta[(size_t)g * o.repeats + r];
+            imp->delta[g] += d;
+            sq[g] += d * d;
+            for (k = 0; k < tcols; k++) {
+                double t = rt[(size_t)g * tcols + k];
+                imp->target_delta[(size_t)g * tcols + k] += t;
+                tsq[(size_t)g * tcols + k] += t * t;
+            }
+        }
+        finished = r + 1;
+        if (o.on_pass && o.on_pass(++done, total_passes, o.user) && r + 1 < o.repeats) {
+            imp->stopped = 1;
+            break;
+        }
     }
+    if (imp->stopped && finished < 1) {
+        s = nmz__fail(NMZ_ERR_ARG, "stopped before a whole repeat");
+        goto done;
+    }
+    imp->repeats = finished; /* all of them, or those before the stop */
     for (g = 0; g < n_groups; g++) {
         double sum = imp->delta[g];
-        imp->delta[g] = sum / o.repeats;
-        for (k = 0; k < tcols; k++) imp->target_delta[(size_t)g * tcols + k] /= o.repeats;
-        if (o.repeats > 1) {
-            double var = (sq[g] - sum * sum / o.repeats) / (o.repeats - 1);
-            imp->ci[g] = t975(o.repeats - 1) * sqrt(var > 0.0 ? var : 0.0) / sqrt((double)o.repeats);
+        imp->delta[g] = sum / finished;
+        for (k = 0; k < tcols; k++) {
+            double ts = imp->target_delta[(size_t)g * tcols + k];
+            imp->target_delta[(size_t)g * tcols + k] = ts / finished;
+            if (finished > 1) {
+                double v = (tsq[(size_t)g * tcols + k] - ts * ts / finished) / (finished - 1);
+                imp->target_ci[(size_t)g * tcols + k] = t975(finished - 1) * sqrt(v > 0.0 ? v : 0.0) / sqrt((double)finished);
+            } else {
+                imp->target_ci[(size_t)g * tcols + k] = NAN;
+            }
+        }
+        if (finished > 1) {
+            double var = (sq[g] - sum * sum / finished) / (finished - 1);
+            imp->ci[g] = t975(finished - 1) * sqrt(var > 0.0 ? var : 0.0) / sqrt((double)finished);
         } else {
             imp->ci[g] = NAN;
         }
@@ -893,5 +959,9 @@ done:
     free(perm);
     free(terms);
     free(sq);
+    free(rt);
+    free(tsq);
+    free(xsub); /* a sample's rows */
+    free(ysub);
     return s;
 }

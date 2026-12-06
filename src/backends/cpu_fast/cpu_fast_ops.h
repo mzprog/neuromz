@@ -1,5 +1,5 @@
-/* cpu_fast_ops.h — the fast CPU kernels other than the GEMM (DESIGN
- * decisions 208 and 217), written once and compiled twice: cpu_fast_ops_c.c
+/* cpu_fast_ops.h — the fast CPU kernels other than the GEMM,
+ * written once and compiled twice: cpu_fast_ops_c.c
  * for any CPU and cpu_fast_ops_avx2.c with AVX2, chosen at run time. FAST(x)
  * names this compilation's copy (x_c, x_avx2).
  *
@@ -13,7 +13,7 @@
  *    in a fixed order: deterministic, though no longer the reference order.
  *  - Every intermediate stays in float.
  *
- * Vectors are explicit (decision 217): every kernel works on v8, eight
+ * Vectors are explicit: every kernel works on v8, eight
  * floats, eight elements at a time, and the elements left over one at a time
  * with the scalar helpers. In the AVX2 compilation v8 is a __m256 and its
  * operations are AVX2 intrinsics, so the speed no longer depends on a
@@ -415,7 +415,7 @@ static void FAST(lstm_backward)(int B, int H, nmz_rows gates, nmz_rows c, nmz_ro
     }
 }
 
-/* GRU (decision 217): z, r = σ; r ⊙ h_prev for the candidate's product; n = tanh; h = z·h_prev + (1 − z)·n */
+/* GRU: z, r = σ; r ⊙ h_prev for the candidate's product; n = tanh; h = z·h_prev + (1 − z)·n */
 static void FAST(gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
     int b, j;
     for (b = 0; b < B; b++) {
@@ -736,7 +736,7 @@ static void FAST(softmax)(size_t rows, int cols, const float *z, float *p) {
     }
 }
 
-/* the losses (decision 217): MSE ½ Σ (y − t)² and cross-entropy −Σ t·log p, averaged over rows; sums in float
+/* the losses: MSE ½ Σ (y − t)² and cross-entropy −Σ t·log p, averaged over rows; sums in float
  * lanes. kind: 0 MSE, 1 cross-entropy; z (cross-entropy): the logits, else log p from y */
 static double FAST(loss_value)(int kind, size_t rows, int cols, const float *y, const float *t, const float *z) {
     double total = 0.0;

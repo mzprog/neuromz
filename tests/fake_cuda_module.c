@@ -1,4 +1,4 @@
-/* fake_cuda_module.c — a CUDA module of another ABI (decision 224), for the loader's test
+/* fake_cuda_module.c — a CUDA module of another ABI, for the loader's test
  * (backend/cuda_module): the loader must refuse it, naming both ABIs, before anything of it runs. */
 #include "backends/cuda/module.h"
 

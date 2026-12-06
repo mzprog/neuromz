@@ -321,7 +321,7 @@ static void test_table_windows(void) {
 }
 
 
-/* decision 207: a minmax range, a scale-only column, a mode per target, the
+/* a minmax range, a scale-only column, a mode per target, the
  * rows that end a window (the references computed by hand) */
 static void test_table_windows_study(void) {
     nmz_table *t = NULL;
@@ -460,7 +460,7 @@ static int same_windows(const nmz_dataset *a, const nmz_dataset *b) {
            !memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float));
 }
 
-/* float64 columns (decision 215): kept from a CSV where float32 is not exact, written as .nmzd version 2,
+/* float64 columns: kept from a CSV where float32 is not exact, written as .nmzd version 2,
  * read back exactly; windows scaled from them in double equal the CSV's */
 static void test_table_f64(void) {
     static const char *csv = "time,open,high,low,close,vol,dir,next\n"
@@ -605,7 +605,7 @@ static void test_table_f64(void) {
     nmz_table_free(cache);
 }
 
-/* decision 223: lazy windows equal the windows made at once, bit for bit: the inputs and targets, every
+/* lazy windows equal the windows made at once, bit for bit: the inputs and targets, every
  * scaling (minmax with a range, zscore, last, scale-only columns, target modes), a float64 column, a series
  * column and a column of window ends; then training (shuffled, with validation and a fitted
  * normalization), evaluation, batch prediction and permutation importance give the same numbers */

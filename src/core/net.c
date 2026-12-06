@@ -11,7 +11,7 @@
  * Every computation goes through the backend the net is on (net->be, which
  * follows nmz_backend_select): layers get it in their nmz_ctx, and the
  * optimizer and clipping call its ops. On the CPU these are the reference
- * loops; nothing else changes (DESIGN §11). */
+ * loops; nothing else changes. */
 #include "internal.h"
 
 #include <math.h>
@@ -184,6 +184,7 @@ void nmz_net_free(nmz_net *net) {
     nmz_bpe_free(net->bpe);
     free(net->data_path);
     free(net->item_hash);
+    free(net->gen_end);
     nmz__loss_heads_free(net);
     free(net);
 }
@@ -425,7 +426,7 @@ int nmz_layer_param_decays(const nmz_layer *l, int i, int decay_all) {
     if (!l || i < 0 || i >= nmz_layer_param_count(l)) return 0;
     if (decay_all) return 1;
     /* embeddings and position tables are looked up, not multiplied: decaying
-     * them pulls rarely seen characters/positions towards 0 (decision 94) */
+     * them pulls rarely seen characters/positions towards 0 */
     if (l->ops->flags & (NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_NO_DECAY)) return 0;
     v = layer_param(l, i).value;
     return v && v->rank >= 2; /* weight matrices; biases and LayerNorm gains are vectors */
@@ -644,7 +645,7 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
     int i, shape[NMZ_MAX_RANK];
     nmz_status s;
     if (!net || !x) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    if (net->structure_only) return nmz__fail(NMZ_ERR_STATE, NMZ__STRUCTURE_ONLY); /* decision 221 */
+    if (net->structure_only) return nmz__fail(NMZ_ERR_STATE, NMZ__STRUCTURE_ONLY); /* no parameter values */
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     nmz__net_backend(net);
     if (!input_fits(net, x)) {
@@ -690,7 +691,7 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
         if (net->be == &nmz__cpu_fast_backend && !net->trace && i + 1 < net->n_layers && l->ops == &nmz__dense_ops &&
             net->layers[i + 1]->ops == &nmz__activation_ops &&
             nmz__activation_layer_act(net->layers[i + 1]) != NMZ_ACT_SOFTMAX) {
-            /* the fast kernels: dense and its activation in one pass (decision 208); acts[i+1] is z, acts[i+2] act(z) */
+            /* the fast kernels: dense and its activation in one pass; acts[i+1] is z, acts[i+2] act(z) */
             nmz_layer *an = net->layers[i + 1];
             if ((s = nmz_tensor_reshape(&net->acts[i + 2], an->out_rank + 1, shape)) != NMZ_OK) return s;
             nmz__dense_act_fused(l, an, &net->acts[i], &net->acts[i + 1], &net->acts[i + 2], &s);
@@ -726,7 +727,7 @@ nmz_status nmz_net_forward_mode(nmz_net *net, const nmz_tensor *x, int training,
     return s;
 }
 
-/* links: apply the loss's output links (huber, gaussian_nll, heads; decision 193) */
+/* links: apply the loss's output links (huber, gaussian_nll, heads) */
 static nmz_status predict(nmz_net *net, const float *x, float *y, int links) {
     const nmz_tensor *out;
     int shape[NMZ_MAX_RANK];
@@ -751,7 +752,7 @@ nmz_status nmz_net_predict_raw(nmz_net *net, const float *x, float *y) { return 
 static nmz_status check_target(const nmz_net *net, const nmz_tensor *t) {
     const nmz_tensor *y = &net->acts[net->n_layers];
     if (!t) return nmz__fail(NMZ_ERR_ARG, "target is NULL");
-    if (NMZ__HOST_LOSS(net->loss)) { /* the output's shape with the targets per row last (decision 191) */
+    if (NMZ__HOST_LOSS(net->loss)) { /* the output's shape with the targets per row last */
         int shape[NMZ_MAX_RANK], d;
         for (d = 0; d < y->rank; d++) shape[d] = y->shape[d];
         if (y->rank > 0) shape[y->rank - 1] = nmz__net_target_cols(net);
@@ -801,17 +802,34 @@ static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *
             NMZ_OK)
             return s;
     if ((s = nmz__host_loss_grad(net, t, L)) != NMZ_OK) return s;
-    if (net->trace) {
+    if (net->trace) { /* the detail is the loss's spec ("bce", "mse:0-1,bce:2"): what a reader needs to show each head */
         nmz_ctx ctx = make_ctx(net, -1, net->training);
         nmz_trace_scalar sc = {"L", *L};
         nmz_trace_item it[2] = {{"y", y}, {"t", t}}, it3[3] = {{"y", y}, {"t", t}, {"dL/dy", &net->dacts[net->n_layers]}};
-        nmz_trace_emit(&ctx, NMZ_TRACE_LOSS, "loss", nmz_loss_name(net->loss), 1, &sc, 2, it);
-        nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", nmz_loss_name(net->loss), 0, NULL, 3, it3);
+        char spec[160];
+        if (nmz_net_loss_spec(net, spec, sizeof spec) <= 0) snprintf(spec, sizeof spec, "%s", nmz_loss_name(net->loss));
+        nmz_trace_emit(&ctx, NMZ_TRACE_LOSS, "loss", spec, 1, &sc, 2, it);
+        nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", spec, 0, NULL, 3, it3);
     }
     return NMZ_OK;
 }
 
-/* ids: t holds one class id per output row on the device (the training loop's, decision 212) */
+/* masked targets: the backend's loss and gradient are means over all the rows, and a target
+ * row of zeros adds nothing to either; the loss is the mean over the counted rows, so both are scaled by
+ * rows / counted */
+static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
+    double f;
+    float *p;
+    size_t n;
+    if (net->loss_count <= 0.0) return NMZ_OK;
+    f = (double)nmz_tensor_rows(&net->acts[net->n_layers]) / net->loss_count;
+    *L *= f;
+    if (!(p = nmz__u(net->be, g)) && g->size) return nmz__op_failed();
+    n = g->size;
+    return net->be->scale(net->be, 1, &p, &n, f);
+}
+
+/* ids: t holds one class id per output row on the device (the training loop's) */
 static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
     int i, start, fused;
     double L = 0.0;
@@ -843,7 +861,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
             if ((s = nmz__zero_on(net->be, layer_param(net->layers[net->param_refs[i].layer], net->param_refs[i].index)
                                           .grad)) != NMZ_OK)
                 return s;
-        /* 2. loss and its gradient (while a graph is recorded, decision 211, the value is queued: it arrives
+        /* 2. loss and its gradient (while a graph is recorded the value is queued: it arrives
          * at the sync after the graph ran) */
         if (ids) {
             s = nmz__ce_ids_value_queued(net->be, y, t, &net->acts[net->n_layers - 1],
@@ -871,6 +889,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
                      : nmz__loss_grad(net->be, net->loss, y, target_on(net, t, &s), &net->dacts[net->n_layers - 1])) !=
             NMZ_OK)
             return s;
+        if ((s = masked_scale(net, &net->dacts[net->n_layers - 1], &L)) != NMZ_OK) return s;
         if (net->trace) {
             nmz_ctx ctx = make_ctx(net, -1, net->training);
             nmz_trace_item it[3] = {{"p", y}, {"t", t}, {"dL/dz", &net->dacts[net->n_layers - 1]}};
@@ -880,6 +899,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
         start = net->n_layers - 1;
         if ((s = nmz__loss_grad(net->be, net->loss, y, target_on(net, t, &s), &net->dacts[net->n_layers])) != NMZ_OK)
             return s;
+        if ((s = masked_scale(net, &net->dacts[net->n_layers], &L)) != NMZ_OK) return s;
         if (net->trace) {
             nmz_ctx ctx = make_ctx(net, -1, net->training);
             nmz_trace_item it[3] = {{"y", y}, {"t", t}, {"dL/dy", &net->dacts[net->n_layers]}};
@@ -914,6 +934,13 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
 }
 
 nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) { return net_backward(net, t, loss, 0); }
+
+nmz_status nmz_net_backward_view(nmz_net *net, const nmz_tensor *t, double *loss) {
+    long step = net ? net->step : 0;
+    nmz_status s = net_backward(net, t, loss, 0);
+    if (net) net->step = step; /* a view, not a training step */
+    return s;
+}
 
 nmz_status nmz__net_backward_ids(nmz_net *net, const nmz_tensor *ids, double *loss) {
     return net_backward(net, ids, loss, 1);
@@ -1248,6 +1275,92 @@ nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *c
 const char *nmz_net_data_path(const nmz_net *net) { return net ? net->data_path : NULL; }
 
 int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; }
+
+/* ---------------------------------------------- a text model in a line */
+
+/* "text 320 -> embed 64 -> block 64 -> block 64 -> out 96": the length, then the layers as `new text`
+ * writes them (positions, dropout and the output's LayerNorm are parts of the others); three or more equal ones in a
+ * row as "block 768 x12" */
+int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
+    char items[64][48];
+    int ni = 0, i, len, w = 0, k;
+    if (n) buf[0] = '\0';
+    if (!net || (!net->vocab && !net->bpe) || !nmz_net_is_sequence(net)) return 0;
+    len = nmz_net_context_length(net);
+    if (len <= 0) len = net->train.seq_len;
+    for (i = 0; i < net->n_layers && ni < 64; i++) {
+        const nmz_layer *l = net->layers[i];
+        const char *t = l->ops->type;
+        int last = l->out_rank > 0 ? l->out_shape[l->out_rank - 1] : 0, inw = l->in_rank > 0 ? l->in_shape[l->in_rank - 1] : 0;
+        int is_last = i == net->n_layers - 1 || (i == net->n_layers - 2 && !strcmp(net->layers[i + 1]->ops->type, "activation"));
+        if (!strcmp(t, "posenc") || !strcmp(t, "dropout") || !strcmp(t, "activation")) continue;
+        if ((!strcmp(t, "layernorm") || !strcmp(t, "rmsnorm")) && i + 1 < net->n_layers &&
+            (!strcmp(net->layers[i + 1]->ops->type, "tied_output") || !strcmp(net->layers[i + 1]->ops->type, "dense")))
+            continue; /* the output's */
+        if (!strcmp(t, "embedding")) snprintf(items[ni], sizeof items[ni], "embed %d", last);
+        else if (!strcmp(t, "block")) snprintf(items[ni], sizeof items[ni], "block %d", inw);
+        else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru")) snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
+        else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense"))) snprintf(items[ni], sizeof items[ni], "out %d", last);
+        else snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
+        ni++;
+    }
+    w = snprintf(buf, n, "text %d", len);
+    for (i = 0; i < ni; i = k) {
+        for (k = i + 1; k < ni && !strcmp(items[k], items[i]); k++) {
+        }
+        if (k - i >= 3)
+            w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " -> %s x%d", items[i], k - i);
+        else {
+            int r;
+            for (r = i; r < k; r++)
+                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " -> %s", items[r]);
+        }
+    }
+    return w;
+}
+
+/* ------------------------------------------- generation settings (247) */
+
+nmz_status nmz_net_set_gen_length(nmz_net *net, int length) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (length < 0 || length > 100000000) return nmz__fail(NMZ_ERR_ARG, "the output length is 1 .. 100000000 (0: none), got %d", length);
+    net->gen_length = length;
+    return NMZ_OK;
+}
+
+nmz_status nmz_net_set_gen_temperature(nmz_net *net, float temperature) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (!(temperature >= 0.0f) || !isfinite(temperature))
+        return nmz__fail(NMZ_ERR_ARG, "the temperature is > 0 (0: none), got %g", (double)temperature);
+    net->gen_temperature = temperature;
+    return NMZ_OK;
+}
+
+nmz_status nmz_net_set_gen_end(nmz_net *net, const char *end) {
+    char *p = NULL;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (end && *end) {
+        size_t n = strlen(end);
+        if (n > 4096) return nmz__fail(NMZ_ERR_ARG, "the end text is at most 4096 bytes, got %zu", n);
+        if (!(p = malloc(n + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        memcpy(p, end, n + 1);
+    }
+    free(net->gen_end);
+    net->gen_end = p;
+    return NMZ_OK;
+}
+
+int nmz_net_gen_length(const nmz_net *net) { return net ? net->gen_length : 0; }
+float nmz_net_gen_temperature(const nmz_net *net) { return net ? net->gen_temperature : 0.0f; }
+const char *nmz_net_gen_end(const nmz_net *net) { return net ? net->gen_end : NULL; }
+
+nmz_gen_opts nmz_net_gen_opts(const nmz_net *net) {
+    nmz_gen_opts o = nmz_gen_defaults();
+    o.length = net ? net->gen_length : 0;
+    o.temperature = net && net->gen_temperature > 0.0f ? net->gen_temperature : NMZ_GEN_TEMPERATURE;
+    o.stop = net ? net->gen_end : NULL;
+    return o;
+}
 
 int nmz_net_knows_item(const nmz_net *net, const char *item) {
     uint64_t h;

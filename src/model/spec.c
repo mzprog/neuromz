@@ -1,25 +1,22 @@
 /* spec.c — the layer grammar of `neuromz new`; model.c builds and
- * explains the net from what it parses (decision 219).
+ * explains the net from what it parses.
  *
  *   input:   N  |  CxHxW  |  HxW (= 1xHxW)
  *   dense:   N[:ACT][:INIT]            or dense:N[:ACT][:INIT]
  *   conv:    conv:FILTERS:K[:ACT][:INIT][:stride=S][:pad=P|same]   K = 3 or 3x5
  *   pool:    pool:K[:stride=S]          (also maxpool:K)
  *   other:   flatten | dropout:RATE
- *   text:    input `text` (+ --data FILE for the vocabulary), embed:D[:INIT],
- *            rnn:H[:INIT], lstm:H[:INIT][:forget_bias=F], gru:H[:INIT]
- *            (INIT: auto = orthogonal, orthogonal, xavier, he), and
- *            `vocab[:ACT]` = a dense output with one unit per character
- *            (applied at every time step); recurrent layers can be stacked,
- *            with dropout:RATE between them
- *   transformer (text input):
+ *   text:    new text LEN embed:D[:pos=learned|sin][:INIT] LAYER... V:out[:untied|:nobias]
+ *            (nmz__model_parse_text below): LAYER = W[:heads=H][:ff=F]
+ *            [:head_dim=K][:gelu|gelu_tanh|relu][:dropout=R] (a block), W:rnn|lstm|gru[:INIT]
+ *            [:forget_bias=F], dropout:R
+ *   sequences of numbers (parse_seq_layer): rnn|lstm|gru:H[:INIT],
  *            pos:learned:CTX | pos:sin:CTX      position encoding, context CTX
  *            block[:heads=H][:head_dim=K][:ff=F][:gelu|gelu_tanh|relu][:dropout=R]
  *                                               pre-LN Transformer block
  *            attn[:heads=H][:head_dim=K]  ffn[:F][:gelu|gelu_tanh|relu]  ln
  *                                               the block's parts on their own
- *            vocab:tied                         output = embedding matrix, transposed
- *   time series and convolutions (decisions 181-189, parse_layer_ext):
+ *   time series and convolutions (parse_layer_ext):
  *            input STEPSxFEATURES (e.g. 500x4) = a numeric sequence [T, F]
  *            when the net has a sequence layer (rnn, lstm, gru, proj, pos,
  *            block, attn, ffn, ln, last, tmean) and no conv/pool layer
@@ -74,8 +71,8 @@ out:
     return ok;
 }
 
-/* ------------------------------ layers for time series and convolutions
- * (decisions 181-189): pool with any window, stride and kind; batchnorm;
+/* ------------------------------ layers for time series and convolutions:
+ * pool with any window, stride and kind; batchnorm;
  * res(SPEC,...); proj:D; last; tmean. Their own functions, so the grammar
  * of the older layers above and below is untouched. */
 
@@ -327,14 +324,6 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
         return fail1("'%s': see `help new` (block:heads=H:head_dim=K:ff=F:gelu|gelu_tanh|relu:dropout=R, attn:heads=H, "
                         "ffn:F:gelu|gelu_tanh|relu, pos:learned|sin:CTX, ln)", whole), 0;
     }
-    if (sp->kind == LS_DENSE && sp->n == VOCAB_UNITS && !eq && !strcmp(buf, "tied")) {
-        sp->tied = 1;
-        return 1;
-    }
-    if (sp->kind == LS_DENSE && sp->tied && !eq && !strcmp(buf, "nobias")) { /* GPT-2's head: z = x*E^T */
-        sp->tied = 2;
-        return 1;
-    }
     if (sp->kind == LS_EMBED || IS_RECURRENT(sp->kind)) {
         nmz_init in;
         if (sp->kind == LS_RNN && !strcmp(buf, "tanh") && !eq) return 1; /* the only RNN activation */
@@ -401,29 +390,16 @@ static int parse_kernel(const char *s, int *kh, int *kw) {
     return 1;
 }
 
-/* embed:D[:init], rnn|lstm|gru:H[:init][:forget_bias=F], vocab[:act][:init] */
-static int parse_text_layer(char **tok, int nt, const char *s, lspec *sp, int *first) {
+/* the layers of numeric sequences: rnn|lstm|gru:H[:init][:forget_bias=F], pos:KIND:CTX, block,
+ * attn, ffn[:F], ln (text models have their own grammar: nmz__model_parse_text) */
+static int parse_seq_layer(char **tok, int nt, const char *s, lspec *sp, int *first) {
     long n;
-    if (!strcmp(tok[0], "embed") || !strcmp(tok[0], "embedding")) {
-        if (nt < 2 || !parse_int(tok[1], 1, 100000, &n))
-            return fail1("embed needs a vector size: embed:32, got '%s'", s), 0;
-        sp->kind = LS_EMBED;
-        sp->n = (int)n;
-        *first = 2;
-        return 1;
-    }
     if (!strcmp(tok[0], "rnn") || !strcmp(tok[0], "lstm") || !strcmp(tok[0], "gru")) {
         if (nt < 2 || !parse_int(tok[1], 1, 100000, &n))
             return nmz__fail(NMZ_ERR_ARG, "%s needs a number of hidden units: %s:64, got '%s'", tok[0], tok[0], s), 0;
         sp->kind = !strcmp(tok[0], "rnn") ? LS_RNN : !strcmp(tok[0], "lstm") ? LS_LSTM : LS_GRU;
         sp->n = (int)n;
         *first = 2;
-        return 1;
-    }
-    if (!strcmp(tok[0], "vocab")) {
-        sp->kind = LS_DENSE;
-        sp->n = VOCAB_UNITS;
-        *first = 1;
         return 1;
     }
     if (!strcmp(tok[0], "pos")) {
@@ -481,7 +457,7 @@ int nmz__model_parse_layer(const char *s, lspec *sp) {
         }
     {
         int r = parse_layer_ext(tok, nt, s, sp, &first);
-        if (r < 0) r = parse_text_layer(tok, nt, s, sp, &first);
+        if (r < 0) r = parse_seq_layer(tok, nt, s, sp, &first);
         if (r == 0) goto out;
         if (r == 1) goto modifiers;
     }
@@ -517,7 +493,7 @@ int nmz__model_parse_layer(const char *s, lspec *sp) {
         first = 2;
     } else {
         nmz__fail(NMZ_ERR_ARG, "layer spec must be a positive integer size (e.g. 64:relu) or start with dense:, conv:, pool:, "
-                               "flatten, dropout:, embed:, rnn:, lstm:, gru:, pos:, block, attn, ffn, ln or vocab — got '%s'"
+                               "flatten, dropout:, rnn:, lstm:, gru:, pos:, block, attn, ffn or ln — got '%s'"
                                " (also: avgpool:, bn, res(...), proj:, last, tmean)", s);
         goto out;
     }
@@ -529,5 +505,277 @@ modifiers:
     ok = 1;
 out:
     free(copy);
+    return ok;
+}
+
+/* ------------------------------------------------- text models (246) */
+
+/* the old text grammar's words, refused with the new spelling */
+static int old_text_word(const char *t) {
+    static const char *const w[] = {"pos", "block", "attn", "attention", "ffn", "ln", "layernorm", "vocab",
+                                    "rnn", "lstm", "gru", "embed", "embedding", "dense", "proj", "last", "tmean"};
+    size_t i, n = strcspn(t, ":");
+    for (i = 0; i < sizeof w / sizeof w[0]; i++)
+        if (strlen(w[i]) == n && !strncmp(t, w[i], n)) return 1;
+    return 0;
+}
+
+/* the old text grammar (embed:64 pos:learned:1024 block:heads=4 ln vocab:tied): refused with
+ * the whole command written in the current form. Returns 1 (the error set) when args are the old form, else 0. */
+static int old_text_form(char *const *args, int na) {
+    char out[1200], part[200];
+    int i, old = 0, width = 0, embed_w = 0, len = 0, sin = 0, n = 0;
+    size_t w = 0;
+    const char *embed_opts = "";
+    for (i = 0; i < na; i++) /* an embed out of place alone is a missing length, said as such */
+        if (old_text_word(args[i]) && strncmp(args[i], "embed", 5)) old = 1;
+    if (!old) return 0;
+    for (i = 0; i < na; i++) { /* the context and the position kind */
+        long c;
+        char kind[16];
+        if (!strncmp(args[i], "pos:", 4) && sscanf(args[i], "pos:%15[a-z]:%ld", kind, &c) == 2) {
+            len = (int)c;
+            sin = strcmp(kind, "learned") != 0;
+        }
+    }
+    if (!len && na > 0) {
+        long l0;
+        if (parse_int(args[0], 1, 1000000, &l0)) len = (int)l0; /* written first already */
+    }
+    w += (size_t)snprintf(out + w, sizeof out - w, "new text %d", len ? len : 64);
+    for (i = 0; i < na && w < sizeof out - 200; i++) {
+        const char *a = args[i], *colon = strchr(a, ':');
+        long v;
+        part[0] = '\0';
+        if (!strncmp(a, "embed:", 6) || !strncmp(a, "embedding:", 10)) {
+            embed_w = width = atoi(colon + 1);
+            embed_opts = strchr(colon + 1, ':') ? strchr(colon + 1, ':') : "";
+            snprintf(part, sizeof part, "embed:%d%s%s", embed_w, sin ? ":pos=sin" : "", embed_opts);
+        } else if (!strncmp(a, "rnn:", 4) || !strncmp(a, "lstm:", 5) || !strncmp(a, "gru:", 4)) {
+            int k = (int)(colon - a);
+            v = atol(colon + 1);
+            width = (int)v;
+            snprintf(part, sizeof part, "%ld:%.*s%s", v, k, a, strchr(colon + 1, ':') ? strchr(colon + 1, ':') : "");
+        } else if (!strncmp(a, "block", 5) || !strncmp(a, "attn", 4)) {
+            const char *opts = colon ? colon : "";
+            snprintf(part, sizeof part, "%d%s%s", width, strstr(opts, "heads=") ? "" : ":heads=4", opts);
+        } else if (!strncmp(a, "vocab", 5)) {
+            int tied = strstr(a, "tied") != NULL;
+            snprintf(part, sizeof part, "SIZE:out%s", strstr(a, "nobias") ? ":nobias" : tied || width != embed_w ? "" : ":untied");
+        } else if (!strncmp(a, "dropout:", 8)) {
+            snprintf(part, sizeof part, "%s", a);
+        } else if (parse_int(a, 1, 1000000, &v) && i == 0) {
+            continue; /* a length already written */
+        } else if (strncmp(a, "pos:", 4) && strcmp(a, "ln") && strcmp(a, "layernorm") && strncmp(a, "ffn", 3)) {
+            snprintf(part, sizeof part, "%s", a); /* already the new form (64, 64:heads=2, 96:out) */
+        } /* pos, ln, ffn: inside embed, the output and the block now */
+        if (part[0]) w += (size_t)snprintf(out + w, sizeof out - w, " %s", part), n++;
+    }
+    nmz__fail(NMZ_ERR_ARG,
+              "this is the old text syntax; a text model is now written with every layer as a number:\n"
+              "       %s\n"
+              "       (SIZE: the vocabulary's size, 96 for --vocab ascii, the default; --data FILE is now --vocab FILE;"
+              " see `help new`)",
+              out);
+    (void)n;
+    return 1;
+}
+
+/* split "a:b:c" (at most 16 parts) into tok; the copy is returned (free it) */
+static char *split_colons(const char *s, char **tok, int *nt) {
+    char *copy = nmz__strdup(s);
+    int i;
+    *nt = 0;
+    if (!copy) return NULL;
+    tok[(*nt)++] = copy;
+    for (i = 0; copy[i] && *nt < 16; i++)
+        if (copy[i] == ':') {
+            copy[i] = '\0';
+            tok[(*nt)++] = copy + i + 1;
+        }
+    return copy;
+}
+
+int nmz__model_parse_text(char *const *args, const char *const *whys, int na, int from_preset, lspec *specs, int *n_specs,
+                          text_layout *tl) {
+    char *tok[16], *copy = NULL;
+    int nt, k, i, cur, ns = 0, ok = 0, n_layers = 0, have_out = 0, nobias = 0;
+    long n;
+    lspec embed, out;
+    lspec *layers = NULL;
+    memset(tl, 0, sizeof *tl);
+    memset(&embed, 0, sizeof embed);
+    memset(&out, 0, sizeof out);
+    if (!from_preset && old_text_form(args, na)) return 0;
+    if (na < 1 || !parse_int(args[0], 1, 1000000, &n)) {
+        return fail1("a text model needs its maximum text length first, e.g. new text 320 embed:64 64 64 96:out%s", ""), 0;
+    }
+    tl->length = (int)n;
+    if (na < 2 || (strncmp(args[1], "embed:", 6) && strncmp(args[1], "embedding:", 10)))
+        return fail1("a text model needs embed:N after its length, e.g. new text 320 embed:64 64 64 96:out%s", ""), 0;
+    if (!(copy = split_colons(args[1], tok, &nt))) return fail1("out of memory%s", NULL), 0;
+    if (nt < 2 || !parse_int(tok[1], 1, 100000, &n)) {
+        fail1("embed needs the model's width: embed:64, got '%s'", args[1]);
+        goto out;
+    }
+    embed.kind = LS_EMBED;
+    embed.n = (int)n;
+    embed.why = whys ? whys[1] : NULL;
+    tl->pos_kind = NMZ_POS_LEARNED;
+    for (k = 2; k < nt; k++) {
+        if (!strncmp(tok[k], "pos=", 4)) {
+            if (!strcmp(tok[k] + 4, "learned")) tl->pos_kind = NMZ_POS_LEARNED;
+            else if (!strcmp(tok[k] + 4, "sin") || !strcmp(tok[k] + 4, "sinusoidal")) tl->pos_kind = NMZ_POS_SINUSOIDAL;
+            else {
+                fail1("'%s': pos=learned (a learned vector per position, the default) or pos=sin (fixed waves)", args[1]);
+                goto out;
+            }
+            tl->pos_set = 1;
+        } else if (*tok[k] && !parse_modifier(tok[k], &embed, args[1])) {
+            goto out;
+        }
+    }
+    free(copy);
+    copy = NULL;
+    tl->width = embed.n;
+    cur = embed.n;
+    if (!(layers = calloc((size_t)na + 1, sizeof *layers))) {
+        fail1("out of memory%s", NULL);
+        goto out;
+    }
+    for (i = 2; i < na; i++) {
+        const char *a = args[i];
+        lspec *sp = &layers[n_layers];
+        if (have_out) {
+            fail1("'%s' after the output: N:out is the last layer", a);
+            goto out;
+        }
+        if (!strncmp(a, "dropout:", 8)) {
+            if (!nmz__model_parse_layer(a, sp)) goto out;
+            sp->why = whys ? whys[i] : NULL;
+            n_layers++;
+            continue;
+        }
+        if (!(copy = split_colons(a, tok, &nt))) {
+            fail1("out of memory%s", NULL);
+            goto out;
+        }
+        if ((from_preset && !strcmp(tok[0], "out")) || (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n))) {
+            int first = !strcmp(tok[0], "out") ? 1 : 2;
+            tl->out_n = first == 1 ? 0 : (int)n;
+            out.kind = LS_DENSE;
+            out.n = VOCAB_UNITS;
+            out.tied = 1;
+            out.why = whys ? whys[i] : NULL;
+            for (k = first; k < nt; k++) {
+                if (!strcmp(tok[k], "untied")) out.tied = 0;
+                else if (!strcmp(tok[k], "nobias")) nobias = 1; /* GPT-2's head: z = x*E^T */
+                else if (*tok[k]) {
+                    fail1("'%s': the output's options are untied (a table of its own instead of embed's) and nobias "
+                          "(embed's table without a bias, GPT-2's head)", a);
+                    goto out;
+                }
+            }
+            if (nobias && !out.tied) {
+                fail1("'%s': nobias is for an output that reuses embed's table (leave untied out)", a);
+                goto out;
+            }
+            if (nobias && cur != embed.n) {
+                fail1("'%s': nobias reuses embed's table, which needs the width that reaches the output to be embed's", a);
+                goto out;
+            }
+            if (nobias) out.tied = 2;
+            if (out.tied && cur != embed.n) { /* the embed table cannot be read backwards at another width */
+                out.tied = 0;
+                tl->out_auto_untied = cur;
+            }
+            have_out = 1;
+        } else if (!parse_int(tok[0], 1, 100000, &n)) {
+            fail1("'%s' is not a layer of a text model: WIDTH (a Transformer block), WIDTH:rnn|lstm|gru, dropout:R, "
+                      "N:out (see `help new`)",
+                      a);
+            goto out;
+        } else if (nt >= 2 && (!strcmp(tok[1], "rnn") || !strcmp(tok[1], "lstm") || !strcmp(tok[1], "gru"))) {
+            sp->kind = !strcmp(tok[1], "rnn") ? LS_RNN : !strcmp(tok[1], "lstm") ? LS_LSTM : LS_GRU;
+            sp->n = (int)n;
+            for (k = 2; k < nt; k++)
+                if (*tok[k] && !parse_modifier(tok[k], sp, a)) goto out;
+            sp->why = whys ? whys[i] : NULL;
+            cur = sp->n;
+            tl->recurrent++;
+            n_layers++;
+        } else { /* a Transformer block of this width */
+            sp->kind = LS_BLOCK;
+            sp->n = (int)n;
+            sp->heads = 1;
+            sp->act = NMZ_ACT_GELU;
+            for (k = 1; k < nt; k++) {
+                const char *o = tok[k];
+                if (!*o) continue;
+                if (strncmp(o, "heads=", 6) && strncmp(o, "ff=", 3) && strncmp(o, "head_dim=", 9) && strncmp(o, "dropout=", 8) &&
+                    strcmp(o, "gelu") && strcmp(o, "gelu_tanh") && strcmp(o, "relu")) {
+                    nmz__fail(NMZ_ERR_ARG, "'%s' in '%s' is not an option of a Transformer block (heads=H, ff=F, head_dim=K, "
+                                           "dropout=R, gelu|gelu_tanh|relu); a recurrent layer is WIDTH:rnn, WIDTH:lstm "
+                                           "or WIDTH:gru",
+                              o, a);
+                    goto out;
+                }
+                if (!parse_modifier(o, sp, a)) goto out;
+            }
+            if (sp->n != cur) {
+                char msg[400];
+                snprintf(msg, sizeof msg,
+                         "block %d: a Transformer block keeps the width it receives (%d, from %s); write %d, or change %s",
+                         sp->n, cur, cur == embed.n && !tl->recurrent ? "embed" : "the layer before it", cur,
+                         cur == embed.n && !tl->recurrent ? "embed" : "that layer");
+                nmz__fail(NMZ_ERR_ARG, "%s", msg);
+                goto out;
+            }
+            if (!sp->head_dim && sp->n % sp->heads) {
+                char msg[300];
+                snprintf(msg, sizeof msg, "'%s': %d heads do not split the width %d evenly (heads must divide it)", a,
+                         sp->heads, sp->n);
+                nmz__fail(NMZ_ERR_ARG, "%s", msg);
+                goto out;
+            }
+            sp->why = whys ? whys[i] : NULL;
+            tl->blocks++;
+            n_layers++;
+        }
+        free(copy);
+        copy = NULL;
+    }
+    if (!have_out) {
+        fail1("a text model ends with its output layer, N:out: one score per character of the vocabulary (96:out for "
+              "--vocab ascii), e.g. new text 320 embed:64 64 64 96:out%s",
+              "");
+        goto out;
+    }
+    if (tl->pos_set && !tl->blocks) {
+        fail1("'%s': positions are for Transformer blocks; recurrent layers read the characters in order (leave pos= out)",
+              args[1]);
+        goto out;
+    }
+    /* embed, its positions (Transformers), the layers, the output's LayerNorm and the output */
+    specs[ns++] = embed;
+    if (tl->blocks) {
+        lspec *p = &specs[ns++];
+        memset(p, 0, sizeof *p);
+        p->kind = LS_POS;
+        p->posk = (nmz_posenc)tl->pos_kind;
+        p->n = tl->length;
+        p->why = whys ? whys[0] : NULL;
+    }
+    for (k = 0; k < n_layers; k++) specs[ns++] = layers[k];
+    memset(&specs[ns], 0, sizeof specs[ns]);
+    specs[ns].kind = LS_LN;
+    tl->ln_index = ns++;
+    specs[ns] = out;
+    tl->out_index = ns++;
+    *n_specs = ns;
+    ok = 1;
+out:
+    free(copy);
+    free(layers);
     return ok;
 }

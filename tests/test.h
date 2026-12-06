@@ -68,6 +68,7 @@ extern const test_case math_tests[];
 extern const test_case train_tests[];
 extern const test_case io_tests[];
 extern const test_case layer_tests[];
+extern const test_case decoder_tests[];
 extern const test_case optim_tests[];
 extern const test_case text_tests[];
 extern const test_case seq_tests[];

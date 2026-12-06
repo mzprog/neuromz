@@ -1,4 +1,4 @@
-/* cpu_fast_ops_c.c — the kernels of cpu_fast_ops.h for any CPU: v8 is eight floats and loops (DESIGN decisions 208, 217) */
+/* cpu_fast_ops_c.c — the kernels of cpu_fast_ops.h for any CPU: v8 is eight floats and loops */
 #include "internal.h"
 
 #include <math.h>

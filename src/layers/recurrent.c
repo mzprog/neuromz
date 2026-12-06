@@ -15,7 +15,7 @@
  *                 ∂L/∂x_t  = δ_t·W_xhᵀ   ∂L/∂h_{t−1} = δ_t·W_hhᵀ  (→ step t−1)
  *             The gradient that would flow into the carried state h_{−1} is
  *             dropped: that is the truncation. The time loop and BPTT live
- *             entirely inside this layer (DESIGN §3); the engine sees one
+ *             entirely inside this layer; the engine sees one
  *             forward and one backward call.
  *
  * Also the helpers shared with lstm.c and gru.c: orthogonal initialisation,

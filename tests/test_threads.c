@@ -1,5 +1,4 @@
-/* test_threads.c — several nets used from several threads at once
- * (DESIGN §11.8, decision 158):
+/* test_threads.c — several nets used from several threads at once:
  *   - four model types trained concurrently give the same files, byte for
  *     byte, as when they are trained one after another;
  *   - a thread's own backend selection does not leak into other threads;

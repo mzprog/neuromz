@@ -1,6 +1,6 @@
 /* time_layers.c — one vector per sequence, for a dense head after a
- * recurrent layer or a Transformer block (DESIGN decision 186). On a device
- * with the steps ops (decision 204) it runs there, bit for bit the host's
+ * recurrent layer or a Transformer block. On a device
+ * with the steps ops it runs there, bit for bit the host's
  * numbers; otherwise the loops below run on the host.
  *
  *   last_step   x [T, H] → y [H],  y = x_{T−1}
@@ -68,7 +68,7 @@ static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, co
     float *py;
     int b, s, h, done = 0;
     if (T < 1) return nmz__fail(NMZ_ERR_SHAPE, "%s: the sequence has no steps", t->mean ? "tmean" : "last");
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_forward)) { /* a device kernel (decision 204) */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dxp = nmz__r(be, x);
         float *dyp = nmz__w(be, y);
@@ -109,7 +109,7 @@ static nmz_status t_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor
     int b, s, h, done = 0;
     (void)y;
     if (!dx) return NMZ_OK;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_backward)) { /* decision 204 */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_backward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dgp = nmz__r(be, dy);
         float *ddx = nmz__w(be, dx);

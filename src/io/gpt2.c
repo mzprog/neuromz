@@ -1,4 +1,4 @@
-/* gpt2.c — import a Hugging Face GPT-2 checkpoint (DESIGN decision 176):
+/* gpt2.c — import a Hugging Face GPT-2 checkpoint:
  * config.json, model.safetensors, vocab.json and merges.txt in one directory
  * (openai-community/gpt2 and its larger siblings) become a NeuroMZ net with
  * the same arithmetic:
@@ -16,14 +16,16 @@
  *                                     are NeuroMZ's layout as well
  *   h.i.attn.c_proj                   attn.W_o, b_o
  *   h.i.mlp.c_fc / c_proj             ffn.W1, b1 / ffn.W2, b2
- *   activation "gelu_new"             gelu_tanh (decision 176); "gelu" = gelu
+ *   activation "gelu_new"             gelu_tanh; "gelu" = gelu
  *   ln_f                              the final ln
  *   the LM head (tied, no bias)       vocab:tied:nobias
  *
  * h.i.attn.bias (the causal mask buffer) is not a weight and is skipped; a
  * "transformer." prefix on the names is accepted. */
 #include "internal.h"
+#include "weights.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -72,31 +74,64 @@ static void tell(nmz_line_fn print, void *user, const char *fmt, ...) {
 }
 
 /* copy tensor `name` (with or without "transformer.") into param `t` */
-static nmz_status fill(const nmz_safetensors *st, const char *name, nmz_tensor *t) {
+static nmz_status fill(const nmz__weights *st, const char *name, nmz_tensor *t) {
     char full[160];
-    int i = nmz_safetensors_find(st, name), rank = 0, k;
+    int i = nmz__weights_find(st, name), rank = 0, k;
     int64_t shape[8];
     if (i < 0) {
         snprintf(full, sizeof full, "transformer.%s", name);
-        i = nmz_safetensors_find(st, full);
+        i = nmz__weights_find(st, full);
     }
     if (i < 0) return nmz__fail(NMZ_ERR_FORMAT, "the checkpoint has no tensor '%s'", name);
-    nmz_safetensors_info(st, i, &rank, shape, NULL);
+    nmz__weights_info(st, i, &rank, shape, NULL);
     if (rank != t->rank) return nmz__fail(NMZ_ERR_SHAPE, "'%s' has rank %d, the NeuroMZ parameter %d", name, rank, t->rank);
     for (k = 0; k < rank; k++)
         if (shape[k] != t->shape[k])
             return nmz__fail(NMZ_ERR_SHAPE, "'%s' has dimension %d = %lld, the NeuroMZ parameter %d", name, k,
                              (long long)shape[k], t->shape[k]);
-    return nmz_safetensors_read_f32(st, i, nmz__hw(t), t->size);
+    return nmz__weights_read_f32(st, i, nmz__hw(t), t->size);
 }
 
 nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, void *user) {
+    char path[1100];
+    if (!out || !dir) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    snprintf(path, sizeof path, "%.1000s/model.safetensors", dir);
+    return nmz__import_gpt2(out, dir, path, print, user);
+}
+
+static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user);
+
+/* the GPT-2 architecture of the import registry (import.c): config.json in dir, the
+ * weights in a safetensors file */
+nmz_status nmz__import_gpt2(nmz_net **out, const char *dir, const char *weights, nmz_line_fn print, void *user) {
+    nmz__weights *w = NULL;
+    nmz_status s;
+    if (!out || !dir) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if ((s = nmz__weights_open(&w, weights, "safetensors")) != NMZ_OK) return s;
+    s = build(out, dir, w, weights, print, user);
+    nmz__weights_close(w);
+    return s;
+}
+
+/* GPT-2's layout of tensors (the fused attention of block 0), with or without "transformer." */
+int nmz__probe_gpt2(const nmz__import_src *src) {
+    return !src->gguf && (nmz__weights_find(src->w, "h.0.attn.c_attn.weight") >= 0 ||
+                          nmz__weights_find(src->w, "transformer.h.0.attn.c_attn.weight") >= 0);
+}
+
+/* the same from any weights file the registry reads (PyTorch .bin, ONNX initializers ...) */
+nmz_status nmz__import_gpt2_src(nmz_net **out, const nmz__import_src *src, nmz_line_fn print, void *user) {
+    if (src->gguf) return nmz__fail(NMZ_ERR_UNSUPPORTED, "GPT-2 from a GGUF file is not read; import its safetensors checkpoint");
+    return build(out, src->dir, src->w, src->weights, print, user);
+}
+
+static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user) {
     char path[1100], vj[1100], mt[1100], act_name[32] = "", *cfg = NULL;
     double v;
     int L = 0, H = 0, D = 0, P = 0, V = 0, i, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-5;
     nmz_act act = NMZ_ACT_GELU_TANH;
-    nmz_safetensors *st = NULL;
     nmz_net *net = NULL;
     nmz_bpe *bpe = NULL;
     nmz_status s;
@@ -106,7 +141,7 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
     *out = NULL;
     /* config.json */
     snprintf(path, sizeof path, "%.1000s/config.json", dir);
-    if (!(f = nmz__fopen(path, "rb"))) return nmz__fail(NMZ_ERR_IO, "%s: no config.json (a Hugging Face GPT-2 directory)", dir);
+    if (!(f = nmz__fopen(path, "rb"))) return nmz__open_fail(path, errno);
     fseek(f, 0, SEEK_END);
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -133,7 +168,7 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
     if (!strcmp(act_name, "gelu")) act = NMZ_ACT_GELU;
     else if (act_name[0] && strcmp(act_name, "gelu_new") && strcmp(act_name, "gelu_pytorch_tanh"))
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "activation_function '%s' (gelu_new, gelu_pytorch_tanh and gelu are known)", act_name);
-    tell(print, user, "GPT-2 configuration: %d layers, %d heads, width %d, context %d, vocabulary %d, %s", L, H, D, P, V,
+    tell(print, user, "configuration: %d layers, %d heads, width %d, context %d, vocabulary %d, %s", L, H, D, P, V,
          nmz_act_name(act));
     /* the net */
     if ((s = nmz_net_create(&net, 1, shape, 1)) != NMZ_OK) return s;
@@ -149,8 +184,7 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
         goto done;
     tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
     /* the weights */
-    snprintf(path, sizeof path, "%.1000s/model.safetensors", dir);
-    if ((s = nmz_safetensors_open(&st, path)) != NMZ_OK) goto done;
+    snprintf(path, sizeof path, "%.1000s", weights);
     if ((s = fill(st, "wte.weight", nmz_layer_param_value(nmz_net_layer(net, 0), 0))) != NMZ_OK ||
         (s = fill(st, "wpe.weight", nmz_layer_param_value(nmz_net_layer(net, 1), 0))) != NMZ_OK)
         goto done;
@@ -182,6 +216,7 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
         s = nmz__fail(NMZ_ERR_FORMAT, "vocab.json has %d tokens, the model %d", nmz_bpe_size(bpe), V);
         goto done;
     }
+    nmz__import_digits(dir, bpe, print, user); /* from tokenizer.json, or the vocabulary */
     if ((s = nmz_net_set_tokenizer(net, bpe)) != NMZ_OK) goto done;
     tell(print, user, "tokenizer: byte-level BPE, %d tokens, %d merges, %d special", nmz_bpe_size(bpe), nmz_bpe_merge_count(bpe),
          nmz_bpe_special_count(bpe));
@@ -207,7 +242,6 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
     *out = net;
     net = NULL;
 done:
-    nmz_safetensors_close(st);
     nmz_bpe_free(bpe);
     nmz_net_free(net);
     return s;

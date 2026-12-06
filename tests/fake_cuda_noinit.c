@@ -1,4 +1,4 @@
-/* fake_cuda_noinit.c — a CUDA module of this ABI whose GPU cannot be used (decision 226), for
+/* fake_cuda_noinit.c — a CUDA module of this ABI whose GPU cannot be used, for
  * tests/test_cuda_fallback.c: its init fails as the real module's does on a machine without a driver, with a
  * driver older than CUDA 13, with a GPU older than the code, or with a driver that cannot compile the code's PTX
  * (NMZ_FAKE_CUDA_CASE = no_driver | old_driver | old_gpu | old_ptx). The texts come from reasons.c, as the real

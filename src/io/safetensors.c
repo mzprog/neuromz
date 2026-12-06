@@ -1,5 +1,5 @@
-/* safetensors.c — read Hugging Face's .safetensors files (DESIGN decision
- * 175): 8 bytes of little-endian u64 header length N, N bytes of JSON
+/* safetensors.c — read Hugging Face's .safetensors files:
+ * 8 bytes of little-endian u64 header length N, N bytes of JSON
  *     {"name": {"dtype": "F32", "shape": [768, 2304], "data_offsets": [a, b]},
  *      ..., "__metadata__": {...}}
  * then the tensors' bytes (offsets relative to the end of the header), each
@@ -225,7 +225,7 @@ nmz_status nmz_safetensors_open(nmz_safetensors **out, const char *path) {
     if (!(st = calloc(1, sizeof *st))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (!(st->f = nmz__fopen(path, "rb"))) {
         free(st);
-        return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+        return nmz__open_fail(path, errno);
     }
     if (fread(hb, 1, 8, st->f) != 8) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: not a safetensors file (too short)", path);

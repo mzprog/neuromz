@@ -1,4 +1,4 @@
-/* bench_windows.c — lazy windows against windows made at once (DESIGN decision 223): a synthetic series of
+/* bench_windows.c — lazy windows against windows made at once: a synthetic series of
  * ROWS bars x FEATURES features (a random walk per feature, a next-bar target), WINDOW-bar windows at stride 1,
  * one epoch of a small net (flatten, dense 16 tanh, dense 1; MSE, Adam, batch 64). Prints the windows' memory
  * (the dataset's bytes), the process's resident memory after the dataset is made and at most, and the epoch.

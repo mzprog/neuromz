@@ -128,7 +128,7 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
     return NMZ_OK;
 }
 
-/* Warm-up + cosine, per batch (DESIGN decision 95): the first W updates ramp
+/* Warm-up + cosine, per batch: the first W updates ramp
  * linearly up to η (Adam's second-moment estimates are still noisy, and a
  * Transformer's early updates through LayerNorm and attention can be large),
  * then a cosine from η towards η_min: batch W+1 uses η, batch S uses a rate

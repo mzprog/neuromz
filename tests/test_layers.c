@@ -327,6 +327,31 @@ static void test_shape_errors(void) {
     nmz_net_free(net);
 }
 
+/* the second look at 10 eps does not hide a disagreement: a tanh net checked with tolerances no float quotient meets
+ * fails, at eps and at 10 eps alike */
+static void test_gradcheck_reports(void) {
+    nmz_net *net = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result r;
+    int in = 2, xs[2] = {1, 2}, ts[2] = {1, 1};
+    CHECK_OK(nmz_net_create(&net, 1, &in, 3));
+    CHECK_OK(nmz_net_add_dense(net, 3, NMZ_ACT_TANH, NMZ_INIT_XAVIER));
+    CHECK_OK(nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_XAVIER));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    x.data[0] = 0.7f;
+    x.data[1] = -1.2f;
+    t.data[0] = 2.0f;
+    CHECK_OK(nmz_net_gradcheck(net, &x, &t, 0.1, 1e-12, 1e-12, &r));
+    CHECK_MSG(r.failures > 0, "failures %zu", r.failures);
+    CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &r)); /* and the usual check passes */
+    CHECK_MSG(r.failures == 0, "failures %zu", r.failures);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+}
+
 /* a relu input placed right at the kink: the check must skip, not fail */
 static void test_gradcheck_kink(void) {
     nmz_net *net = NULL;
@@ -401,8 +426,8 @@ static void test_conv_algos_agree(void) {
 }
 
 /* ---------------------------------------------- the CPU kernels with threads
- * With OpenMP the im2col kernels share one sample's work among threads
- * (DESIGN decision 178); every number must still come out of the loops of
+ * With OpenMP the im2col kernels share one sample's work among threads;
+ * every number must still come out of the loops of
  * one thread bit for bit. The reference below is the single-threaded code
  * as it was before (one sample at a time, the same sum orders). */
 
@@ -540,6 +565,7 @@ const test_case layer_tests[] = {
     {"layers/conv_im2col_equals_naive", test_conv_algos_agree},
     {"layers/conv_cpu_threads_bit_identical", test_conv_cpu_threads},
     {"layers/gradcheck_skips_kinks", test_gradcheck_kink},
+    {"layers/gradcheck_reports", test_gradcheck_reports},
     {"layers/gradcheck_conv2d", test_gradcheck_conv},
     {"layers/gradcheck_pool_flatten_cnn", test_gradcheck_pool_flatten},
     {"layers/gradcheck_dropout", test_gradcheck_dropout},

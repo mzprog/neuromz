@@ -1,5 +1,5 @@
 /* model_internal.h — private to the model sources (model.c, spec.c,
- * presets.c, train_opts.c; decision 219): the parsed layer spec, the
+ * presets.c, train_opts.c): the parsed layer spec, the
  * preset, and the helpers they share. */
 #ifndef NMZ_MODEL_INTERNAL_H
 #define NMZ_MODEL_INTERNAL_H
@@ -62,7 +62,7 @@ static inline const char *opt_value(int argc, char *const *argv, int *i) {
 typedef enum {
     LS_DENSE, LS_CONV, LS_POOL, LS_FLATTEN, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
     LS_POS, LS_BLOCK, LS_ATTN, LS_FFN, LS_LN,
-    LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* decisions 181-189 */
+    LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* time series and convolutions */
 } ls_kind;
 #define IS_RECURRENT(k) ((k) == LS_RNN || (k) == LS_LSTM || (k) == LS_GRU)
 #define IS_TF(k) ((k) >= LS_POS && (k) <= LS_LN)
@@ -81,7 +81,7 @@ typedef struct lspec {
     int heads, head_dim, ff, tied; /* transformer: block/attn/ffn sizes; vocab:tied */
     nmz_posenc posk;
     const char *why; /* preset explanation */
-    /* decisions 181-189: pool2d, batchnorm, res(...) */
+    /* pool2d, batchnorm, res(...) */
     int pool_avg, sh, sw; /* average pooling; strides (0 = the window) */
     float momentum, eps;  /* batchnorm (0 = the defaults) */
     int n_sub;            /* res: the parts of f */
@@ -105,7 +105,7 @@ typedef struct preset {
     double target;
     const char *why_target;
     /* text presets */
-    const char *data;     /* default --data file for the vocabulary */
+    const char *data;     /* the default --vocab FILE (text presets) */
     int items, seq_len, carry, patience;
     float val, clip;
     const char *why_seq;
@@ -115,6 +115,17 @@ typedef struct preset {
 int nmz__model_parse_input(const char *s, int *rank, int *shape);
 int nmz__model_parse_layer(const char *s, lspec *sp);
 void nmz__model_free_spec_parts(lspec *sp);
+/* new text LEN embed:D[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
+ * embed, pos (when there are blocks), the layers, a LayerNorm and the output (n = VOCAB_UNITS; out_n holds the
+ * number written, 0 in a preset). whys (may be NULL): each argument's explanation (presets). Returns 1, or 0 with
+ * the error set. */
+typedef struct text_layout {
+    int length, width, out_n, out_index, ln_index;
+    int out_auto_untied; /* the width that reached the output when it could not reuse embed's table (0: none) */
+    int blocks, recurrent, pos_kind, pos_set;
+} text_layout;
+int nmz__model_parse_text(char *const *args, const char *const *whys, int na, int from_preset, lspec *specs, int *n_specs,
+                          text_layout *tl);
 /* presets.c */
 const preset *nmz__model_find_preset(const char *name);
 

@@ -1,4 +1,4 @@
-/* cpu_fast.c — the fast CPU kernels (DESIGN decision 208).
+/* cpu_fast.c — the fast CPU kernels.
  *
  * The reference kernels (matmul.c, backend_cpu.c) compute every product as
  * one running float sum per output, in increasing k: easy to follow, the
@@ -32,7 +32,7 @@
  * block after block — not the reference's one float addition per k. The
  * result is deterministic (the same machine and build give the same bits,
  * at any thread count), but not bit-equal to the reference: FMA rounds once
- * where the reference rounds twice. The tolerances are in decision 208 and
+ * where the reference rounds twice. The tolerances are in docs/DESIGN.md and
  * tests/test_cpu_fast.c.
  *
  * The AVX2 micro-kernel is in cpu_fast_avx2.c, compiled for AVX2 and FMA
@@ -337,7 +337,7 @@ static void ws_give(ws *w) {
     nmz__unlock();
 }
 
-/* the pool for the fused ops' buffers (decision 217): *p gets n floats; the handle goes back with give */
+/* the pool for the fused ops' buffers: *p gets n floats; the handle goes back with give */
 void *nmz__fast_scratch_take(size_t n, float **p) {
     ws *w = ws_take(n ? n : 1, 0);
     *p = w ? w->a : NULL;
@@ -350,7 +350,7 @@ void nmz__fast_scratch_give(void *h) {
 
 /* -------------------------------------------------------------- the GEMM */
 
-/* the fused epilogue (decision 208): after the last depth block a tile is
+/* the fused epilogue: after the last depth block a tile is
  * final, and still in L1 — the place to add the bias and apply the
  * activation, instead of two more passes over C in memory. z keeps the sum
  * plus bias (the activation's backward needs it), out receives act(z). */

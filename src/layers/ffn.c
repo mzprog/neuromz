@@ -40,7 +40,7 @@ static nmz_status ffn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
 static nmz_status ffn_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     ffn_layer *f = l->self;
     (void)next;
-    /* He before relu (decision 12), Glorot otherwise; W2 feeds the residual sum: Glorot */
+    /* He before relu, Glorot otherwise; W2 feeds the residual sum: Glorot */
     uniform(&f->W1, f->act == NMZ_ACT_RELU ? sqrt(6.0 / f->D) : sqrt(6.0 / (f->D + f->F)), rng);
     uniform(&f->W2, sqrt(6.0 / (f->D + f->F)), rng);
     nmz_tensor_zero(&f->b1);

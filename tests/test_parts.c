@@ -150,7 +150,7 @@ static void test_parts_shuffle_and_stop(void) {
     CHECK_OK(nmz_net_train_parts(n3, parts, 4, v, &o, &po, &r3));
     CHECK(!same_params(n1, n3));
     CHECK(r1.epochs >= 1 && r1.epochs <= 8 && isfinite(r1.val_loss));
-    CHECK(r1.early_stopped == (r1.epochs < 8)); /* patience ended it, or the epoch limit did (decision 205) */
+    CHECK(r1.early_stopped == (r1.epochs < 8)); /* patience ended it, or the epoch limit did */
     if (r1.best_epoch > 0) CHECK(r1.best_epoch <= r1.epochs);
     /* a validation split from each part */
     o.val_fraction = 0.25f;
@@ -176,7 +176,7 @@ static void test_parts_shuffle_and_stop(void) {
 }
 
 
-/* decision 205: shuffle_from keeps the listed order before that epoch */
+/* shuffle_from keeps the listed order before that epoch */
 static void test_parts_shuffle_from(void) {
     nmz_dataset *p[4];
     const nmz_dataset *parts[4];

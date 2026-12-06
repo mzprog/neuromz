@@ -26,7 +26,7 @@
  * (one full pass), then single steps continue — positions are absolute, so
  * a cached key cannot simply be shifted to a new position. With no_cache
  * the whole window is recomputed at every step instead; the window rule is
- * the same, so the text is bit-identical (tested, decision 98). */
+ * the same, so the text is bit-identical (tested). */
 #include "internal.h"
 
 #include <math.h>
@@ -103,8 +103,8 @@ int nmz__sample_next(const float *z, int V, double temperature, int top_k, nmz_r
 }
 
 /* Keep only the streams keep[0..n) (old row numbers, ascending) in every
- * layer's carried state. A state tensor holds one row per stream ([B, ...],
- * DESIGN §3), so this works for any recurrent layer without knowing it. */
+ * layer's carried state. A state tensor holds one row per stream ([B, ...]),
+ * so this works for any recurrent layer without knowing it. */
 static void compact_states(nmz_net *net, int B, const int *keep, int n) {
     int i, k;
     for (i = 0; i < net->n_layers; i++) {
@@ -155,7 +155,7 @@ static nmz_status row_append(gen_row *g, uint32_t cp) {
     return row_append_bytes(g, u, (size_t)nb);
 }
 
-/* ------------------------------------------- sampling: top-p and the penalty (decision 216) */
+/* ------------------------------------------- sampling: top-p and the penalty */
 
 typedef struct gen_pair {
     double p;
@@ -293,7 +293,7 @@ static int stream_out(gen_row *g, const nmz_gen_opts *o, const stops *st) {
     return 0;
 }
 
-/* ----------------------------------------------- sessions: the KV cache kept (decision 216) */
+/* ----------------------------------------------- sessions: the KV cache kept */
 
 struct nmz_gen_session {
     nmz_net *net;

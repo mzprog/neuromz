@@ -3,7 +3,7 @@
     python torch_bench.py MODEL --threads N [--epochs E]
 
 Same sizes, data shapes, batch sizes, optimizer (Adam, lr 1e-3) and float32
-as bench_cpu.c (DESIGN decision 208). Two times, like bench_cpu: the updates
+as bench_cpu.c. Two times, like bench_cpu: the updates
 of an epoch (the training loop over shuffled mini-batches) and the whole
 epoch with an evaluation of the training set, as NeuroMZ's training loop
 does after every epoch. The first epoch is a warm-up; the best of the others

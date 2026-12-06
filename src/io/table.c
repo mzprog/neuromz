@@ -1,5 +1,5 @@
 /* table.c — tables: a data file's columns as float32 (and float64 where
- * kept, decision 215), parsed once.
+ * kept), parsed once.
  *
  * A table is what a CSV or .nmzd file holds: rows × cols floats, the column
  * names, and for a column of class labels the class names (its values are
@@ -14,7 +14,7 @@
  * are inputs is known only then. Deciding it the same way here makes a
  * dataset from a table equal to the one read directly.
  *
- * Float64 columns (decision 215): a column may also hold its values in
+ * Float64 columns: a column may also hold its values in
  * double precision (v64[c]): a CSV's numeric column whose values float32
  * cannot hold exactly (prices such as 2650.123), or a .nmzd column stored
  * as float64. Datasets take (float) of that value, the same float32 a CSV
@@ -88,6 +88,7 @@ void nmz_table_free(nmz_table *t) {
     free_strs(t->bad_text, t->cols);
     free(t->bad_line);
     free(t->empty_line);
+    free(t->digits);
     free(t->line);
     free(t->v);
     free(t->path);
@@ -141,10 +142,37 @@ nmz_status nmz__table_alloc(nmz_table **out, int rows, int cols, const char *pat
     t->bad_line = calloc((size_t)cols, sizeof *t->bad_line);
     t->bad_text = calloc((size_t)cols, sizeof *t->bad_text);
     t->empty_line = calloc((size_t)cols, sizeof *t->empty_line);
+    t->digits = calloc((size_t)cols, 1);
     t->path = nmz__strdup(path ? path : "");
-    if (!t->v || !t->nclass || !t->v64 || !t->classes || !t->bad_line || !t->bad_text || !t->empty_line || !t->path) {
+    if (!t->v || !t->nclass || !t->v64 || !t->classes || !t->bad_line || !t->bad_text || !t->empty_line || !t->digits ||
+        !t->path) {
         nmz_table_free(t);
         return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    *out = t;
+    return NMZ_OK;
+}
+
+nmz_status nmz_table_create(nmz_table **out, int rows, int cols, const float *values, const char *const *names) {
+    nmz_table *t = NULL;
+    nmz_status s;
+    int c;
+    if (!out || rows < 1 || cols < 1 || cols > NMZ_TABLE_MAX_COLS || !values)
+        return nmz__fail(NMZ_ERR_ARG, "a table needs rows, 1..%d columns and values", NMZ_TABLE_MAX_COLS);
+    *out = NULL;
+    if ((s = nmz__table_alloc(&t, rows, cols, "")) != NMZ_OK) return s;
+    memcpy(t->v, values, (size_t)rows * (size_t)cols * sizeof(float));
+    if (!(t->names = calloc((size_t)cols, sizeof *t->names))) {
+        nmz_table_free(t);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (c = 0; c < cols; c++) {
+        char nm[24];
+        snprintf(nm, sizeof nm, "c%d", c);
+        if (!(t->names[c] = nmz__strdup(names && names[c] ? names[c] : nm))) {
+            nmz_table_free(t);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
     }
     *out = t;
     return NMZ_OK;
@@ -357,7 +385,7 @@ static int label_id(const view *v, const labels *l, int c, int r) {
 
 /* the value at row r of a numeric column */
 static float num_at(const view *v, int c, int r) { return v->t->v[(size_t)r * v->t->cols + c]; }
-/* the value in double precision: a float64 column's own, else the float32 one (decision 215) */
+/* the value in double precision: a float64 column's own, else the float32 one */
 static double num64_at(const view *v, int c, int r) {
     return v->t->v64[c] ? v->t->v64[c][r] : (double)v->t->v[(size_t)r * v->t->cols + c];
 }
@@ -368,7 +396,7 @@ static int first_bad(const view *v, const int *cols, int n, int *line, const cha
     for (k = 0; k < n; k++) {
         int c = cols[k], ln = 0;
         const char *tx = NULL;
-        if (v->t->undecided && !v->header && !row0_number(v->t, c)) {
+        if (v->t->undecided && !v->header && !row0_value(v->t, c)) {
             ln = line_of(v, 0);
             tx = v->t->row0[c];
         } else if (v->t->nclass[c] && !v->t->bad_line[c]) { /* a .nmzd label column: no line to name */
@@ -598,7 +626,7 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     }
     if (nt == 0) {
         /* inputs only */
-    } else if (nt == 1 && (t->nclass[tc[0]] || (t->undecided && !v.header && !row0_number(t, tc[0])))) {
+    } else if (nt == 1 && (t->nclass[tc[0]] || (t->undecided && !v.header && !row0_value(t, tc[0])))) {
         if (!t->nclass[tc[0]]) { /* a first-row label in a column of numbers: not a class list */
             s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", v.name, line_of(&v, 0),
                           tc[0] + 1, t->row0[tc[0]]);
@@ -645,7 +673,7 @@ static float series_key(const view *v, int c, int r) {
     return num_at(v, c, r);
 }
 
-/* --- a set of windows' series (decision 223): its values, a window's scale, a window's inputs */
+/* --- a set of windows' series: its values, a window's scale, a window's inputs */
 size_t nmz__wsrc_bytes(const nmz__wsrc *x) {
     size_t b = 0;
     int k;
@@ -724,7 +752,7 @@ void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs) {
         }
 }
 
-/* the series of a set of windows (decision 223): the columns they read, copied once from the table in the
+/* the series of a set of windows: the columns they read, copied once from the table in the
  * precision it holds them (a float64 column as double, else float: nmz__wsrc_val gives num64_at's double) */
 static nmz_status wsrc_make(const view *v, const int *ic, int ni, const int *sc, int ns, const int *so, int nso, int ref,
                             const nmz_window_opts *w, int *starts, int n_win, nmz__wsrc **out) {
@@ -968,7 +996,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         s = nmz__fail(NMZ_ERR_ARG, "a window of %d x %d values is too large", w.window, ni);
         goto done;
     }
-    /* the series the windows are cut from (decision 223): the input, scale, reference and scale-only columns,
+    /* the series the windows are cut from: the input, scale, reference and scale-only columns,
      * one copy, in the precision the table holds them; every window is computed from it by nmz__wsrc_fill,
      * all at once here, or each when a batch needs it (a lazy dataset) */
     if ((s = wsrc_make(&v, ic, ni, sc, ns, so, nso, ref, &w, starts, n_win, &src)) != NMZ_OK) goto done;

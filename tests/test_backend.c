@@ -1,4 +1,4 @@
-/* test_backend.c — the backend layer (DESIGN §11), without a GPU.
+/* test_backend.c — the backend layer, without a GPU.
  *
  *   - selection and information (auto falls back to the CPU here);
  *   - every layer type on "cpu" (the reference kernels) against
@@ -55,7 +55,7 @@ static nmz_status fake_move(const nmz_backend *be, void *dst, const void *src, s
     return NMZ_OK;
 }
 
-/* a lazy dataset's windows cut "on the device" (backend ABI 5, decision 225): the op as the CUDA kernel does it */
+/* a lazy dataset's windows cut "on the device" (backend ABI 5): the op as the CUDA kernel does it */
 static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
                                    float *out) {
     int i, r, j;
@@ -527,7 +527,7 @@ static void test_fake_device_generate(void) {
     nmz_backend_select("cpu");
 }
 
-/* a net kept between uses (decision 218): its device memory given back and its size on the host */
+/* a net kept between uses: its device memory given back and its size on the host */
 static void test_release_device(void) {
     char *a = NULL, *b = NULL, *c = NULL;
     nmz_net *net = NULL;
@@ -593,8 +593,8 @@ static void test_release_device(void) {
     free(c);
 }
 
-/* lazy windows on a device: cut there from the series (window_rows, decision 225), or on the host and uploaded
- * per batch (without the op, decision 223), where windows made at once live on the device (resident); the same
+/* lazy windows on a device: cut there from the series (window_rows), or on the host and uploaded
+ * per batch (without the op), where windows made at once live on the device (resident); the same
  * weights, bit for bit, and the cut on the device moves far less */
 static void test_lazy_windows_device(void) {
     FILE *f = fopen(test_path("t_lazy_dev.csv"), "w");
@@ -659,7 +659,7 @@ static void test_lazy_windows_device(void) {
          * every batch's inputs */
         CHECK_MSG(moves[1] <= moves[0] + 8 && moves[2] > moves[1] + 30,
                   "transfers: made at once %zu, cut on the device %zu, on the host %zu", moves[0], moves[1], moves[2]);
-        (void)held; /* (memory: measured on a long series, decision 223; this one is 23 KB) */
+        (void)held; /* (the memory saving is measured on a long series by bench/bench_windows.c; this one is 23 KB) */
     }
     nmz_backend_select("cpu");
     nmz_net_free(nets[0]);
@@ -670,7 +670,7 @@ static void test_lazy_windows_device(void) {
     nmz_table_free(t);
 }
 
-/* device memory per thread (decision 222): this thread's allocations, now and at most since its reset; the
+/* device memory per thread: this thread's allocations, now and at most since its reset; the
  * fake device's own count agrees; a reset starts from what is held now */
 static void test_thread_peak(void) {
     nmz_net *net = NULL;
@@ -703,7 +703,7 @@ static void test_thread_peak(void) {
     free(a);
 }
 
-/* nmz_net_release_device leaves nothing on the device (decision 220). Two things stayed: the tied output
+/* nmz_net_release_device leaves nothing on the device. Two things stayed: the tied output
  * without a bias (GPT-2's head) read its unused bias on the device at every forward pass, and predict's
  * input buffer; on CUDA either kept the context alive through every idle release of a server whose model
  * cache held such a net. */
@@ -951,7 +951,7 @@ static void test_fake_device_oom(void) {
     nmz_backend_select("cpu");
 }
 
-/* the CUDA backend's module (decision 224, src/internal.h's loader): a module of another ABI is refused with
+/* the CUDA backend's module (src/internal.h's loader): a module of another ABI is refused with
  * both numbers; a file that is no module cannot be loaded; with no module next to the program "cuda" says
  * what is missing and how to add it; a CUDA build's module (next to the tests) loads. */
 const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n);
@@ -981,7 +981,7 @@ static void test_cuda_module(void) {
     }
 }
 
-/* the texts of the module's init when the GPU cannot be used (decision 226; reasons.c), and which of them are
+/* the texts of the module's init when the GPU cannot be used (reasons.c), and which of them are
  * a machine without a GPU ("auto" notes them short) */
 static void test_cuda_reasons(void) {
     char w[512];
