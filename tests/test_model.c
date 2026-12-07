@@ -36,17 +36,16 @@ static nmz_status build(int argc, char **argv, lines *l, nmz_net **net) {
 
 static void test_presets_and_specs(void) {
     char *xor_args[] = {"2", "4", "1"};
-    char *cnn[] = {"--preset", "mnist-cnn", "--lr", "0.002"};
+    char *cnn[] = {"1x28x28", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax", "--lr", "0.002"};
     char *text[] = {"text", "16", "embed:8", "16:lstm", "53:out", "--vocab", "examples/names_en.txt"};
     lines l;
     nmz_net *net = NULL;
-    int i, found = 0;
     CHECK_OK(build(3, xor_args, &l, &net));
     CHECK(net && nmz_net_param_count(net) == 17);
     CHECK(l.saw_seed && l.saw_created && l.saw_extra && l.n > 8);
     nmz_net_free(net);
     net = NULL;
-    CHECK_OK(build(4, cnn, &l, &net));
+    CHECK_OK(build(9, cnn, &l, &net));
     CHECK(net && nmz_net_param_count(net) == 27562);
     CHECK(net && fabs(nmz_net_train_config(net)->learning_rate - 0.002f) < 1e-9);
     nmz_net_free(net);
@@ -54,8 +53,6 @@ static void test_presets_and_specs(void) {
     CHECK_OK(build(7, text, &l, &net));
     CHECK(net && nmz_net_vocab(net) && nmz_net_is_sequence(net) && nmz_net_vocab(net)->size == 53);
     nmz_net_free(net);
-    for (i = 0; i < nmz_preset_count(); i++) found += !strcmp(nmz_preset_name(i), "char-gpt");
-    CHECK(found == 1 && nmz_preset_count() == 12);
     { /* a text model with a byte-level BPE tokenizer learned from --vocab FILE: the output's
        * number is the tokenizer's size (300: 256 bytes, 43 merges of these names, <|endoftext|>) */
         char *bp[11] = {"text", "32", "embed:16", "16:heads=2", "300:out", "--vocab",
@@ -74,18 +71,13 @@ static void test_presets_and_specs(void) {
         nmz_net_free(net);
         net = NULL;
     }
-    { /* the CIFAR-10 presets: the mnist-cnn layers on 3x32x32, and the VGG-style net */
-        char *c1[2] = {"--preset", "cifar10-cnn"}, *c2[2] = {"--preset", "cifar10-vgg"};
-        CHECK_OK(build(2, c1, &l, &net));
+    { /* the mnist-cnn layers on CIFAR-10's 3x32x32 */
+        char *c1[7] = {"3x32x32", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax"};
+        CHECK_OK(build(7, c1, &l, &net));
         CHECK(net && nmz_net_param_count(net) == 38970 && nmz_net_input_size(net) == 3072);
         nmz_net_free(net);
         net = NULL;
-        CHECK_OK(build(2, c2, &l, &net));
-        CHECK(net && nmz_net_param_count(net) == 2196810 && nmz_net_train_config(net)->batch_size == 64);
-        nmz_net_free(net);
-        net = NULL;
     }
-    CHECK(nmz_preset_name(nmz_preset_count()) == NULL);
 }
 
 static void test_errors_are_messages(void) {
@@ -97,7 +89,7 @@ static void test_errors_are_messages(void) {
     CHECK_STATUS(build(3, bad1, &l, &net), NMZ_ERR_ARG);
     CHECK(net == NULL && strstr(nmz_last_error(), "layer spec") != NULL);
     CHECK_STATUS(build(2, bad2, &l, &net), NMZ_ERR_ARG);
-    CHECK(strstr(nmz_last_error(), "unknown preset 'nope'") != NULL && l.n == 0);
+    CHECK(strstr(nmz_last_error(), "unknown option '--preset'") != NULL && l.n == 0); /* presets are the program's */
     CHECK(build(5, bad3, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "new text 64 embed") == NULL &&
           strstr(nmz_last_error(), "old text syntax") != NULL);
     {
@@ -116,12 +108,12 @@ static int no_data(const char *name, char *path, size_t n, char *err, size_t err
 }
 
 static void test_data_path_callback(void) {
-    char *text[] = {"--preset", "names", "--vocab", "names-en"};
+    char *text[] = {"text", "16", "embed:16", "64:lstm", "53:out", "--vocab", "names-en"};
     nmz_model_env env;
     nmz_net *net = NULL;
     memset(&env, 0, sizeof env);
     env.data_path = no_data;
-    CHECK(nmz_model_new(4, text, &env, &net) != NMZ_OK);
+    CHECK(nmz_model_new(7, text, &env, &net) != NMZ_OK);
     CHECK(strstr(nmz_last_error(), "no data set named 'names-en'") != NULL);
 }
 

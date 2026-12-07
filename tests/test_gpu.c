@@ -2670,11 +2670,11 @@ static nmz_status b_text(nmz_net **net, const nmz_dataset *ds) {
     nmz_status s;
     if ((s = nmz_net_create(net, 1, shape, 42)) != NMZ_OK) return s;
     nmz_net_set_vocab(*net, ds->vocab);
-    if (g_text_kind == 0) { /* the names preset: embed 16, rnn 128 */
+    if (g_text_kind == 0) { /* a names RNN: embed 16, rnn 128 */
         nmz_net_add(*net, nmz_layer_embedding(V, 16, NMZ_INIT_AUTO));
         nmz_net_add(*net, nmz_layer_rnn(128, NMZ_INIT_XAVIER));
         nmz_net_add_dense(*net, V, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
-    } else if (g_text_kind == 1) { /* char-lstm */
+    } else if (g_text_kind == 1) { /* a character LSTM: embed 32, lstm 64 */
         nmz_net_add(*net, nmz_layer_embedding(V, 32, NMZ_INIT_AUTO));
         nmz_net_add(*net, nmz_layer_lstm(64, NMZ_INIT_AUTO, 1.0f));
         nmz_net_add_dense(*net, V, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);

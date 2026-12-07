@@ -17,7 +17,7 @@ their own design documents.
 6. [Layers](#6-layers)
 7. [Losses, links and metrics](#7-losses-links-and-metrics)
 8. [Training](#8-training)
-9. [Defaults and presets](#9-defaults-and-presets)
+9. [Defaults](#9-defaults)
 10. [Data](#10-data)
 11. [Text models](#11-text-models)
 12. [Imports](#12-imports)
@@ -87,7 +87,7 @@ src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, c
 src/io/         nmz.c, table.c, csv.c, nmzd.c, table_internal.h, dataset.c (CSV, IDX, CIFAR-10),
                 safetensors.c, weights.c/.h, pytorch_zip.c, onnx.c, dequant.c, import.c, gpt2.c, llama.c
 src/text/       text.c (UTF-8, vocabularies, text datasets), bpe.c (+ unicode_tables.h), generate.c
-src/model/      model.c (`new`), spec.c (layer grammar), presets.c, train_opts.c, defaults.c
+src/model/      model.c (`new`), spec.c (layer grammar), train_opts.c, defaults.c
 src/platform/   platform.c
 tests/          test_*.c, data/ (fixtures), package/ (a find_package consumer)
 examples/       xor.csv, xor_and.csv, iris*.csv, names_en.txt, names_ar.txt, DATASETS.md, api_xor.c,
@@ -421,7 +421,7 @@ typedef struct nmz_tensor {
   callbacks come one step late, and a stop takes effect after the step already queued behind. Evaluation is not traced and runs in chunks of 64 rows on the
   host, at most the training batch on a device (what trained must evaluate).
 
-## 9. Defaults and presets
+## 9. Defaults
 
 Defaults live in the library (`defaults.c`, `nmz_quick_defaults`, `nmz_quick_train_defaults`)
 with one-line reasons, so every program gets the same.
@@ -438,15 +438,13 @@ with one-line reasons, so every program gets the same.
   single output (a forecast is any number; `:sigmoid` suggested for 0/1). **Forecasting
   losses**: Adam 0.001, ≤ 1000 epochs, no target. **`res` parts**: dense/conv relu, the last
   linear (a correction must go negative).
-- **Presets** (`nmz_preset_count/name/summary`) are specs + options + reasons, compared at
-  equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; names-gpt beside names-lstm,
-  char-gpt — two blocks of 32, 4 heads, tied — beside char-lstm), since equal units give an
-  LSTM 4× the weights. Swept rates: names-lstm/char-lstm 0.01 (char-lstm 30 epochs),
-  arabic-text (two LSTMs of 96) 0.005, RNN presets 0.003/0.004, names-gpt 0.01 batch 16
-  dropout 0.1, char-gpt 0.01 batch 8 (tiny Transformers want ~10× Adam's usual 0.001). Also
-  mnist-mlp, mnist-cnn, names, char-rnn, arabic-gpt, cifar10-cnn (mnist-cnn on 3×32×32),
-  cifar10-vgg (two padded 3×3 convolutions at 64, 128, 256 channels, dense 256, dropout 0.5;
-  2.2 M weights, no batchnorm). Descriptions quote measured times.
+- **No presets in the library:** a preset is a file of `new`'s arguments that the program
+  ships and the user owns (the program's docs/DESIGN.md), so `nmz_model_new` has no `--preset`
+  and the library no list of models. Comparisons are made at equal parameter budgets
+  (128:rnn ≈ 64:lstm ≈ 75:gru; two Transformer blocks of 32, 4 heads, tied, beside 64:lstm),
+  since equal units give an LSTM 4× the weights. Swept rates: one 64-cell LSTM 0.01, two
+  LSTMs of 96 0.005, a 128-unit RNN 0.003 (names) / 0.004 (books), small Transformers 0.01 at
+  batch 8–16 (tiny Transformers want ~10× Adam's usual 0.001).
 
 ## 10. Data
 

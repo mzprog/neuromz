@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of `new`; without `--seed` a text model's weights are new each time;
   `nmz_net_text_line`. Removed: `embed` and `vocab` from the
   generic layer grammar.
+- **Presets are the program's files, not the library's:** `nmz_model_new`
+  no longer takes `--preset`, and `nmz_preset_count`, `_name`, `_summary`,
+  `_input` and `_data` are removed (a program ships its presets as files of
+  these arguments).
 - **A text model stores its chat turn format:** `nmz_net_set_chat_user`,
   `nmz_net_set_chat_agent` and their getters; `nmz_model_new` takes
   `--chat-user TEXT` and `--chat-agent TEXT`; saved in a `chat` section of

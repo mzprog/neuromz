@@ -367,8 +367,8 @@ static int parse_kernel(const char *s, int *kh, int *kw) {
     return 1;
 }
 
-/* the layers of numeric sequences: rnn|lstm|gru:H[:init][:forget_bias=F], pos:KIND:CTX, block,
- * attn, ffn[:F], ln (text models have their own grammar: nmz__model_parse_text) */
+/* one layer of a numeric or image model (text and time-series models have their own grammars:
+ * nmz__model_parse_text, nmz__model_parse_series) */
 int nmz__model_parse_layer(const char *s, lspec *sp) {
     char *copy = nmz__strdup(s), *tok[16];
     int nt = 0, i, first = 1, ok = 0;
@@ -572,7 +572,7 @@ static int parse_block(char **tok, int nt, long n, const char *a, int cur, const
     return 1;
 }
 
-int nmz__model_parse_text(char *const *args, const char *const *whys, int na, int from_preset, lspec *specs, int *n_specs,
+int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                           text_layout *tl) {
     char *tok[16], *copy = NULL;
     int nt, k, i, cur, ns = 0, ok = 0, n_layers = 0, have_out = 0, nobias = 0;
@@ -582,7 +582,7 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
     memset(tl, 0, sizeof *tl);
     memset(&embed, 0, sizeof embed);
     memset(&out, 0, sizeof out);
-    if (!from_preset && old_text_form(args, na)) return 0;
+    if (old_text_form(args, na)) return 0;
     if (na < 1 || !parse_int(args[0], 1, 1000000, &n)) {
         return fail1("a text model needs its maximum text length first, e.g. new text 320 embed:64 64 64 96:out%s", ""), 0;
     }
@@ -596,7 +596,6 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
     }
     embed.kind = LS_EMBED;
     embed.n = (int)n;
-    embed.why = whys ? whys[1] : NULL;
     tl->pos_kind = NMZ_POS_LEARNED;
     for (k = 2; k < nt; k++) {
         if (!strncmp(tok[k], "pos=", 4)) {
@@ -628,7 +627,6 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
         }
         if (!strncmp(a, "dropout:", 8)) {
             if (!nmz__model_parse_layer(a, sp)) goto out;
-            sp->why = whys ? whys[i] : NULL;
             n_layers++;
             continue;
         }
@@ -636,13 +634,12 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
             fail1("out of memory%s", NULL);
             goto out;
         }
-        if ((from_preset && !strcmp(tok[0], "out")) || (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n))) {
-            int first = !strcmp(tok[0], "out") ? 1 : 2;
-            tl->out_n = first == 1 ? 0 : (int)n;
+        if (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n)) {
+            int first = 2;
+            tl->out_n = (int)n;
             out.kind = LS_DENSE;
             out.n = VOCAB_UNITS;
             out.tied = 1;
-            out.why = whys ? whys[i] : NULL;
             for (k = first; k < nt; k++) {
                 if (!strcmp(tok[k], "untied")) out.tied = 0;
                 else if (!strcmp(tok[k], "nobias")) nobias = 1; /* GPT-2's head: z = x*E^T */
@@ -677,7 +674,6 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
             if (r < 0 && !parse_block(tok, nt, n, a, cur, cur == embed.n && !tl->recurrent ? "embed" : "the layer before it",
                                       sp))
                 goto out;
-            sp->why = whys ? whys[i] : NULL;
             if (r > 0) {
                 cur = sp->n;
                 tl->recurrent++;
@@ -708,7 +704,6 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
         p->kind = LS_POS;
         p->posk = (nmz_posenc)tl->pos_kind;
         p->n = tl->length;
-        p->why = whys ? whys[0] : NULL;
     }
     for (k = 0; k < n_layers; k++) specs[ns++] = layers[k];
     memset(&specs[ns], 0, sizeof specs[ns]);

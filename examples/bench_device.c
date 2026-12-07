@@ -3,9 +3,9 @@
  *
  *   mnist-cnn      the CLI preset: conv 8 → pool → conv 16 → pool → 64 → 10
  *                  (27.6 k weights), Adam, batch 32, 60 000 images
- *   alice-lstm     the char-lstm preset: embed 32 → lstm 64 → softmax
+ *   alice-lstm     a character LSTM: embed 32 → lstm 64 → softmax
  *                  (32 k), 16 streams of 64 characters, carried state
- *   alice-gpt      the char-gpt preset: 2 blocks of 32, context 128 (32 k)
+ *   alice-gpt      the program's char-gpt preset: 2 blocks of 32, context 128 (32 k)
  *   alice-gpt-213k 4 blocks of 64, 4 heads, dropout 0.2, context 128 (213 k)
  *   alice-gpt-big  8 blocks of 512, 8 heads, context 256, batch 16 (25 M):
  *                  sized for a 6 GB GPU (about half of it)

@@ -1646,7 +1646,7 @@ int nmz_net_summary(const nmz_net *net, char *buf, size_t n);
 
 /* ------------------------------------------- models described in words */
 
-/* The layer grammar, presets and explained defaults of the program's `new`
+/* The layer grammar and explained defaults of the program's `new`
  * command, so that every program building a model
  * from a description builds the same model and explains it in the same
  * words: the command-line program, neuromz-server and its clients. */
@@ -1669,8 +1669,9 @@ typedef struct nmz_model_env {
 /* Build a net from the arguments of `neuromz new` without the command name:
  *   an input (784 | 1x28x28 | 28x28 | text) and layer specs
  *   (64:relu conv:8:3:relu pool:2 ...; a text model as `new text` writes it:
- *   text 320 embed:64 64 64:lstm 96:out), or --preset NAME; options --vocab ascii|FILE (text),
- *   --length --temperature --end (a text model's generation settings),
+ *   text 320 embed:64 64 64:lstm 96:out; a time series as 64x4 32:proj 32 32:last 1); options
+ *   --vocab ascii|FILE (text), --length --temperature --end --chat-user --chat-agent (a text model's generation
+ *   settings),
  *   --loss, --normalize, --seed, --items/--no-items, --vocab ascii, --strip-diacritics,
  *   --unify-alef, and every training option of nmz_train_option.
  * Every choice is explained through env->print, one line each. On success
@@ -1706,12 +1707,6 @@ int nmz_import_formats(const char **names, int max);
 int nmz_import_architectures(const char **names, int max);
 #define NMZ_HAVE_IMPORT 1
 #define NMZ_HAVE_GPT2_IMPORT 1
-/* The presets of nmz_model_new (--preset NAME). */
-int nmz_preset_count(void);
-const char *nmz_preset_name(int i);
-const char *nmz_preset_summary(int i);
-const char *nmz_preset_input(int i); /* "text" presets read --data (default: nmz_preset_data) */
-const char *nmz_preset_data(int i);  /* the preset's default text, or NULL */
 
 /* Training options as the program spells them: argv[*i] (and its value)
  * into *o; *mask records which were given. Returns 1 if consumed (*i then

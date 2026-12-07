@@ -41,8 +41,8 @@ the `2.1.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
 * **Threads**: several nets train at once in several threads, each
   on its own device (`nmz_backend_select_thread`), with the results of
   sequential runs — on the CPU and on the GPU; and models **described in
-  words** (`nmz_model_new`: the layer grammar and presets of the program's
-  `new`, with the explanation of every default)
+  words** (`nmz_model_new`: the layer grammar of the program's `new`, with
+  the explanation of every default)
 * **Byte-level BPE** (GPT-2's scheme: its pre-tokenizer pattern, merges by
   rank, special tokens): trained on any UTF-8 text, Arabic included, saved in
   the model, and compatible with GPT-2's `vocab.json` + `merges.txt` both ways;
@@ -58,8 +58,7 @@ the `2.1.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
   dequantised on import), PyTorch's `.bin` (read without running its
   pickle) or an ONNX model's initializers; the structure is recognised from
   the tensors, never from a model's name
-* **CIFAR-10** (`nmz_dataset_load_cifar10`, `--target data-cifar10`) and the
-  presets `cifar10-cnn` and `cifar10-vgg`
+* **CIFAR-10** (`nmz_dataset_load_cifar10`, `--target data-cifar10`)
 * Builds with GCC, Clang and MSVC (Windows natively), optional OpenMP;
   tested on Linux, Windows and macOS, under ASan + UBSan
 
@@ -240,8 +239,7 @@ char *const argv[] = {"2", "8:tanh", "1:sigmoid", "--loss", "mse"};
 nmz_model_env env = {0};
 env.print = line;
 if (nmz_model_new(5, argv, &env, &net) != NMZ_OK) fprintf(stderr, "%s\n", nmz_last_error());
-/* presets: nmz_preset_count / nmz_preset_name / nmz_preset_summary;
- * training options as the program spells them: nmz_train_option, nmz_train_describe */
+/* training options as the program spells them: nmz_train_option, nmz_train_describe */
 ```
 
 All functions are documented in [`include/neuromz.h`](include/neuromz.h).
@@ -340,7 +338,7 @@ arithmetic, which is one reason the CPU stays the default.
 the updates and the rest is evaluating the text step by step, at 10–15 µs
 per launch under Windows' display driver. OpenMP helps the Transformers
 (their time is in the blocked product and the attention heads) and larger
-CNNs (cifar10-vgg 4.3× on six threads), not the small MNIST CNN, whose
+CNNs (the VGG-style CIFAR-10 net 4.3× on six threads), not the small MNIST CNN, whose
 layers are too small to share (this table was measured before the
 convolutions used the threads), or the LSTM. The GPU pays off as models
 grow: 10× at
@@ -480,8 +478,8 @@ present), and in CI a consumer of the installed package:
   not leak into other threads; errors stay per thread; eight threads use
   the backend registry at once; training stopped after three batches
   equals one epoch over those three batches, bit for bit;
-* **models in words**: every preset and the layer grammar build the
-  models the program builds, errors are messages, data paths go through
+* **models in words**: the layer grammar builds the models the program
+  builds, errors are messages, data paths go through
   the caller's callback, training options parse as the program's;
 * **the fast CPU kernels**: the GEMM within 1e-5 of the reference (every
   transpose, accumulation, stride and edge), whole nets and a training

@@ -1,11 +1,11 @@
 /* model.c — models described in words: the
- * layer grammar, the presets and the explained defaults of `neuromz new`,
+ * layer grammar and the explained defaults of `neuromz new`,
  * moved here from the command-line program so that every program that
  * builds a model from a description (the program, neuromz-server) builds
  * the same model and explains it with the same lines.
  *
- * The layer grammar is in spec.c, the presets in presets.c, the training
- * options in train_opts.c.
+ * The layer grammar is in spec.c, the training options in train_opts.c.
+ * Presets are the program's: files of these arguments.
  *
  * The library never prints: every line of the explanation goes to the
  * caller's callback, every error to nmz_last_error (the program prints it
@@ -117,7 +117,7 @@ static void explain(const nmz_model_env *env, const char *what, const char *valu
     if (env && env->print) env->print(line, env->user);
 }
 
-static const char *tag_of(int set, int from_preset) { return set ? "[yours]" : from_preset ? "[preset]" : "[default]"; }
+static const char *tag_of(int set) { return set ? "[yours]" : "[default]"; }
 
 static void shape_str(char *b, size_t n, const nmz_layer *l, int out) {
     int r = out ? l->out_rank : l->in_rank, i, w = 0;
@@ -539,7 +539,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     nmz_quick q, qt;
     nmz_train_opts o, user;
     nmz_net *net = NULL;
-    const preset *pre = NULL;
     const char *input_text = NULL;
     char buf[160], what[200];
     const nmz_layer *prev;
@@ -556,7 +555,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     unsigned tnorm = 0;
     char data_file[1024];
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
-    const char **pos_whys = NULL;
     int n_pos = 0;
     text_layout tl;
     int gen_length = 0, gen_set = 0, data_flag = 0;
@@ -571,8 +569,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     specs = calloc((size_t)argc + 16, sizeof *specs);
     dense_sizes = calloc((size_t)argc + 16, sizeof *dense_sizes);
     pos_args = calloc((size_t)argc + 20, sizeof *pos_args);
-    pos_whys = calloc((size_t)argc + 20, sizeof *pos_whys);
-    if (!specs || !dense_sizes || !pos_args || !pos_whys) {
+    if (!specs || !dense_sizes || !pos_args) {
         fail1("out of memory%s", NULL);
         goto out;
     }
@@ -585,14 +582,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             const char *v;
             if (r < 0) goto out;
             if (r) continue;
-            if (!strcmp(a, "--preset")) {
-                if (!(v = opt_value(argc, argv, &i))) goto out;
-                if (!(pre = nmz__model_find_preset(v))) {
-                    fail1("unknown preset '%s' (available: mnist-cnn, mnist-mlp, cifar10-cnn, cifar10-vgg, names, char-rnn, "
-                             "names-lstm, char-lstm, arabic-text, names-gpt, char-gpt, arabic-gpt)", v);
-                    goto out;
-                }
-            } else if (!strcmp(a, "--data")) { /* not needed to create a model (refused after the layers, so an
+            if (!strcmp(a, "--data")) { /* not needed to create a model (refused after the layers, so an
                                                 * old command hears its new form first) */
                 if (!opt_value(argc, argv, &i)) goto out;
                 data_flag = 1;
@@ -690,21 +680,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         nmz__fail(NMZ_ERR_STATE, "%s", "");
         goto out;
     }
-    if (pre) {
-        if (input_text) {
-            fail1("--preset defines the layers; do not also give sizes (got '%s')", input_text);
-            goto out;
-        }
-        input_text = pre->input;
-        for (i = 0; pre->layers[i][0]; i++) {
-            pos_args[n_pos] = (char *)pre->layers[i][0];
-            pos_whys[n_pos++] = pre->layers[i][1];
-        }
-    }
     if (input_text && !strcmp(input_text, "text")) { /* new text LEN embed:D LAYER... V:out */
-        if (!nmz__model_parse_text(pos_args, pre ? pos_whys : NULL, n_pos, pre != NULL, specs, &n_specs, &tl)) goto out;
-        if (pre)
-            for (i = 0; i < n_specs; i++) specs[i].act_set = specs[i].init_set = 0;
+        if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
     } else if (nmz__model_old_series(input_text, pos_args, n_pos)) {
         goto out;
     } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
@@ -718,10 +695,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     } else {
         for (i = 0; i < n_pos; i++) {
             if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
-            if (pre) {
-                specs[n_specs].why = pos_whys[i];
-                specs[n_specs].act_set = specs[n_specs].init_set = 0;
-            }
             n_specs++;
         }
     }
@@ -745,8 +718,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (is_text) {
         rank = 1;
         shape[0] = NMZ_ANY_LENGTH;
-        if (!data && !vocab_ascii && pre) data = pre->data;
-        if (!items_set && pre && pre->data && data == pre->data) items = pre->items;
         if (!data && !tok_path && !bpe_size) vocab_ascii = 1; /* printable ASCII and newline by default */
         if (tok_path || bpe_size) { /* byte-level BPE instead of characters */
             if (tok_path && bpe_size) {
@@ -807,12 +778,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             }
         }
         if (text_vocab(data_file, items, tnorm, &vocab, &items_used, &n_chars, &n_bad, &n_removed)) {
-            if (pre && data == pre->data && !strncmp(data, "data/", 5)) {
+            if (!strncmp(data, "data/", 5)) { /* the books the program's data-text target downloads */
                 char msg[600];
                 nmz_status ls = nmz__last_status();
                 snprintf(msg, sizeof msg, "%s", nmz_last_error());
-                nmz__fail(ls, "%s\n       (the %s preset uses %s: run `cmake --build build --target data-text`, or pass --vocab FILE)",
-                          msg, pre->name, data);
+                nmz__fail(ls, "%s\n       (%s comes with `cmake --build build --target data-text`, or pass another --vocab FILE)",
+                          msg, data);
             }
             goto out;
         }
@@ -902,16 +873,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (NMZ__HOST_LOSS(loss) && forecast_loss_layers(is_text, &specs[last_dense], loss_spec)) goto out;
     nmz_quick_train_defaults(loss, &qt);
     o = qt.train;
-    if (pre) {
-        o.optimizer = pre->opt;
-        o.learning_rate = pre->lr;
-        o.batch_size = pre->batch;
-        o.max_epochs = pre->epochs;
-        o.schedule = pre->sched;
-        o.min_lr = 0.0f;
-        o.target_loss = pre->target;
-        if (!norm_set) norm = pre->norm;
-    } else if (has_conv) {
+    if (has_conv) {
         o.optimizer = NMZ_OPT_ADAM;
         o.learning_rate = 0.001f;
         o.max_epochs = 10;
@@ -929,21 +891,19 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     if (is_text) { /* recurrent defaults: clipping, validation, early stopping */
         o.seq_len = tl.length; /* the text length written first (a Transformer's context) */
-        o.carry_state = pre && pre->data ? pre->carry : !items_used;
+        o.carry_state = !items_used;
         o.val_fraction = 0.1f;
         o.clip_norm = has_rnn ? 5.0f : 0.0f;
         o.patience = 3;
         o.shuffle = !o.carry_state;
     }
     if (is_text && has_tf) { /* Transformer defaults */
-        if (!pre) {
-            o.optimizer = NMZ_OPT_ADAMW;
-            o.learning_rate = 0.001f;
-            o.max_epochs = 20;
-            o.schedule = NMZ_SCHED_WARMUP_COSINE;
-            o.batch_size = 32;
-            if (ctx_len) o.seq_len = ctx_len;
-        }
+        o.optimizer = NMZ_OPT_ADAMW;
+        o.learning_rate = 0.001f;
+        o.max_epochs = 20;
+        o.schedule = NMZ_SCHED_WARMUP_COSINE;
+        o.batch_size = 32;
+        if (ctx_len) o.seq_len = ctx_len;
         o.carry_state = 0; /* attention sees its whole window; nothing to carry between batches */
         o.shuffle = 1;
         o.clip_norm = 1.0f;
@@ -1015,10 +975,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         lib_fail("new");
         goto out;
     }
-    if (pre) say(env, "Preset %s: %s\n", pre->name, pre->summary);
-    if (pre)
-        say(env, "Input %s   %s\n", input_text, pre->why_input);
-    else if (is_text)
+    if (is_text)
         say(env, "Input text   %s as ids 0..%d\n", bpe ? "byte-level BPE tokens" : "characters (Unicode code points)", V - 1);
     else if (rank == 3)
         say(env, "Input %s   %d channel(s) of %dx%d per sample\n", input_text, shape[0], shape[1], shape[2]);
@@ -1071,7 +1028,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             goto libfail;
         {
             char in[48], outs[48], val[64];
-            const char *why = sp->why;
+            const char *why = NULL;
             shape_str(in, sizeof in, l, 0);
             shape_str(outs, sizeof outs, l, 1);
             switch (sp->kind) {
@@ -1177,7 +1134,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 break;
             default: explain_ext(sp, l, in, outs, what, sizeof what, val, sizeof val, &why); break;
             }
-            explain(env, what, val, tag_of(sp->act_set, sp->why != NULL), why);
+            explain(env, what, val, tag_of(sp->act_set), why);
             if (sp->kind == LS_RES) explain_res_parts(env, l, 1);
             if (sp->kind == LS_BLOCK) {
                 char fwhy[200];
@@ -1237,20 +1194,18 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (NMZ__HOST_LOSS(loss))
         explain_forecast_loss(env, net);
     else
-        explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set, 0),
+        explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set),
                 loss_set ? (loss == NMZ_LOSS_MSE ? "L = 1/2 sum (y-t)^2, averaged over the batch"
                                                  : "L = -sum t*log(p), fused with softmax: delta = p - t")
                          : loss == q.loss && !seq_linear ? q.why_loss
                          : (loss == NMZ_LOSS_CROSS_ENTROPY ? "softmax output: cross-entropy, gradient p - t"
                                                            : "the output is not softmax, so squared error"));
-    explain(env, "normalize", nmz_norm_name(norm), tag_of(norm_set, pre != NULL),
-            pre && !norm_set ? pre->why_norm
-                             : norm == NMZ_NORM_ZSCORE ? "inputs -> mean 0, std 1 (fitted at the first train, stored in the model)"
+    explain(env, "normalize", nmz_norm_name(norm), tag_of(norm_set),
+            norm == NMZ_NORM_ZSCORE ? "inputs -> mean 0, std 1 (fitted at the first train, stored in the model)"
                              : norm == NMZ_NORM_MINMAX ? "inputs -> [0, 1] (fitted at the first train, stored in the model)"
                                                        : "inputs are used as they are");
-    explain(env, "optimizer", nmz_optimizer_name(o.optimizer), tag_of(mask & NMZ_SET_OPTIMIZER, pre != NULL),
-            pre && !(mask & NMZ_SET_OPTIMIZER) ? pre->why_opt
-            : o.optimizer == NMZ_OPT_ADAMW
+    explain(env, "optimizer", nmz_optimizer_name(o.optimizer), tag_of(mask & NMZ_SET_OPTIMIZER),
+            o.optimizer == NMZ_OPT_ADAMW
                 ? "AdamW: Adam plus weight decay that is not mixed into the adaptive step (decoupled)"
             : o.optimizer == NMZ_OPT_ADAM
                 ? (has_conv ? "Adam: per-weight step sizes, robust for conv nets"
@@ -1259,9 +1214,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                              : "Adam: per-weight step sizes from running gradient averages")
                 : "gradient descent with momentum: the textbook method");
     snprintf(buf, sizeof buf, "%g", (double)o.learning_rate);
-    explain(env, "learning rate", buf, tag_of(mask & NMZ_SET_LR, pre != NULL),
+    explain(env, "learning rate", buf, tag_of(mask & NMZ_SET_LR),
             (mask & NMZ_SET_LR) ? "your step size: each update moves the weights by the rate times the gradient"
-            : pre ? pre->why_lr
             : has_tf && !is_seq ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
             : o.optimizer == NMZ_OPT_ADAM
                 ? (is_text && o.learning_rate > 0.0015f ? "a bit above Adam's usual 0.001: fine for a small RNN with clipping"
@@ -1269,42 +1223,40 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 : qt.why_learning_rate);
     if (o.optimizer == NMZ_OPT_ADAMW) {
         snprintf(buf, sizeof buf, "%g", (double)o.weight_decay);
-        explain(env, "weight decay", buf, tag_of(mask & NMZ_SET_DECAY, 0),
+        explain(env, "weight decay", buf, tag_of(mask & NMZ_SET_DECAY),
                 o.decay_all ? "w <- w - lr*lambda*w for every parameter (--decay-all)"
                             : "w <- w - lr*lambda*w for weight matrices only; not biases, LayerNorm, embeddings, positions");
     }
     if (o.optimizer == NMZ_OPT_SGD) {
         snprintf(buf, sizeof buf, "%g", (double)o.momentum);
-        explain(env, "momentum", buf, tag_of(mask & NMZ_SET_MOMENTUM, 0),
+        explain(env, "momentum", buf, tag_of(mask & NMZ_SET_MOMENTUM),
                 (mask & NMZ_SET_MOMENTUM) ? "your share of the previous step kept in each update (0 = plain gradient descent)"
                                           : qt.why_momentum);
     } else {
         snprintf(buf, sizeof buf, "%g/%g/%g", (double)o.beta1, (double)o.beta2, (double)o.epsilon);
-        explain(env, "beta1/beta2/eps", buf, tag_of(mask & NMZ_SET_BETAS, 0),
+        explain(env, "beta1/beta2/eps", buf, tag_of(mask & NMZ_SET_BETAS),
                 "averaging rates of the gradient (m) and squared gradient (v), and a guard against /0");
     }
     snprintf(buf, sizeof buf, "%s", nmz_schedule_name(o.schedule));
-    explain(env, "schedule", buf, tag_of(mask & NMZ_SET_SCHEDULE, pre != NULL),
-            pre && !(mask & NMZ_SET_SCHEDULE) ? pre->why_sched
-            : o.schedule == NMZ_SCHED_COSINE ? "cosine decay of the learning rate over the epochs"
+    explain(env, "schedule", buf, tag_of(mask & NMZ_SET_SCHEDULE),
+            o.schedule == NMZ_SCHED_COSINE ? "cosine decay of the learning rate over the epochs"
             : o.schedule == NMZ_SCHED_WARMUP_COSINE
                 ? "per batch: rise linearly to the rate, then a cosine down to rate/10 (Transformers need the warm-up)"
             : o.schedule == NMZ_SCHED_STEP   ? "multiply the learning rate by gamma every step-size epochs"
                                              : "the same learning rate in every epoch");
     if (o.schedule == NMZ_SCHED_WARMUP_COSINE) {
         snprintf(buf, sizeof buf, "%d", o.warmup_steps);
-        explain(env, "  warm-up batches", buf, tag_of(mask & NMZ_SET_WARMUP, 0),
+        explain(env, "  warm-up batches", buf, tag_of(mask & NMZ_SET_WARMUP),
                 "about 5% of all updates: early Adam steps are noisy, and big early updates can stall attention");
     }
     snprintf(buf, sizeof buf, "%d", o.batch_size);
     snprintf(what, sizeof what, "mini-batches of %d (the whole set when it is smaller): one update per batch", o.batch_size);
-    explain(env, "batch size", buf, tag_of(mask & NMZ_SET_BATCH, pre != NULL),
-            (mask & NMZ_SET_BATCH) ? what : pre ? pre->why_batch : qt.why_batch);
+    explain(env, "batch size", buf, tag_of(mask & NMZ_SET_BATCH),
+            (mask & NMZ_SET_BATCH) ? what : qt.why_batch);
     snprintf(buf, sizeof buf, "%d", o.max_epochs);
     snprintf(what, sizeof what, "at most %d passes over the data", o.max_epochs);
-    explain(env, "max epochs", buf, tag_of(mask & NMZ_SET_EPOCHS, pre != NULL),
+    explain(env, "max epochs", buf, tag_of(mask & NMZ_SET_EPOCHS),
             (mask & NMZ_SET_EPOCHS) ? what
-            : pre ? pre->why_epochs
             : has_conv ? "at most 10 passes; use --limit while experimenting"
             : is_text  ? (has_tf ? "at most 20 passes; early stopping usually ends sooner"
                                  : "at most 30 passes; early stopping usually ends sooner")
@@ -1316,12 +1268,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     else
         snprintf(what, sizeof what, "stop when the average %s <= %g",
                  NMZ__HOST_LOSS(loss) ? "loss" : loss == NMZ_LOSS_MSE ? "1/2*error^2" : "cross-entropy", o.target_loss);
-    explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET, pre != NULL),
+    explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET),
             (mask & NMZ_SET_TARGET) ? what
-            : pre ? pre->why_target
             : is_text && !(mask & NMZ_SET_TARGET) ? "0 = no loss target; the validation loss decides (patience)"
                                                   : qt.why_target_loss);
-    explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE, 0),
+    explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE),
             "visit samples in a new random order every epoch");
     if (is_seq) explain_seq_settings(env, &o, mask);
     if (is_text) {
@@ -1357,29 +1308,28 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                      n_removed);
             explain(env, "text normalization", buf, "[yours]", what);
         }
-        explain(env, "items", items_used ? "one per line" : "running text", items_set ? "[yours]" : pre && pre->data ? "[preset]" : "[auto]",
+        explain(env, "items", items_used ? "one per line" : "running text", items_set ? "[yours]" : "[auto]",
                 items_used ? "newline = end of an item: `generate --count N` makes N separate items"
                            : "the text is one long stream");
         snprintf(buf, sizeof buf, "%d", o.seq_len);
-        explain(env, "sequence length", buf, tag_of(mask & NMZ_SET_SEQLEN, pre != NULL),
-                pre && !(mask & NMZ_SET_SEQLEN) && pre->why_seq ? pre->why_seq
-                : has_attn ? (bpe ? "tokens per training sequence = the context window: every position is a prediction"
+        explain(env, "sequence length", buf, tag_of(mask & NMZ_SET_SEQLEN),
+                has_attn ? (bpe ? "tokens per training sequence = the context window: every position is a prediction"
                                   : "characters per training sequence = the context window: every position is a prediction")
                            : "characters per training sequence = steps of backpropagation through time");
-        explain(env, "carry state", o.carry_state ? "on" : "off", tag_of(mask & NMZ_SET_CARRY, pre != NULL),
+        explain(env, "carry state", o.carry_state ? "on" : "off", tag_of(mask & NMZ_SET_CARRY),
                 has_attn ? "attention sees the whole window of each sequence; sequences are shuffled"
                 : o.carry_state ? "batch k+1 continues batch k: the state (h; and c in an LSTM) is carried over "
                                   "(truncated BPTT), no shuffling"
                                 : "every sequence starts from a zero state; sequences are shuffled");
         snprintf(buf, sizeof buf, "%g%%", 100.0 * o.val_fraction);
-        explain(env, "validation", buf, tag_of(mask & NMZ_SET_VAL, pre != NULL),
+        explain(env, "validation", buf, tag_of(mask & NMZ_SET_VAL),
                 "the last part of the text is held out: train and validation loss are reported every epoch");
         snprintf(buf, sizeof buf, "%g", (double)o.clip_norm);
-        explain(env, "clip norm", buf, tag_of(mask & NMZ_SET_CLIP, pre != NULL),
+        explain(env, "clip norm", buf, tag_of(mask & NMZ_SET_CLIP),
                 o.clip_norm > 0 ? "if the gradient's global L2 norm exceeds this, scale it down (exploding gradients)"
                                 : "no gradient clipping");
         snprintf(buf, sizeof buf, "%d", o.patience);
-        explain(env, "patience", buf, tag_of(mask & NMZ_SET_PATIENCE, pre != NULL),
+        explain(env, "patience", buf, tag_of(mask & NMZ_SET_PATIENCE),
                 o.patience > 0 ? "stop when the validation loss has not improved for this many epochs; keep the best"
                                : "no early stopping");
     }
@@ -1439,7 +1389,6 @@ out:
     free(specs);
     free(dense_sizes);
     free(pos_args);
-    free(pos_whys);
     if (rc == 0) return NMZ_OK;
     return nmz__last_status() != NMZ_OK ? nmz__last_status() : NMZ_ERR_ARG;
 }

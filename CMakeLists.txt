@@ -89,7 +89,7 @@ set(NMZ_LIB_SOURCES # by directory
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
     src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c
     src/text/text.c src/text/generate.c src/text/bpe.c
-    src/model/defaults.c src/model/model.c src/model/spec.c src/model/presets.c src/model/train_opts.c
+    src/model/defaults.c src/model/model.c src/model/spec.c src/model/train_opts.c
     src/platform/platform.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel: only its own

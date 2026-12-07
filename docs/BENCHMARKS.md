@@ -477,8 +477,8 @@ Tiny Transformers want about ten times Adam's usual 0.001. The LSTM was still im
 at 20 epochs on Alice. The Arabic names overfit after about 7–15 epochs (recurrent) and
 after nine (Transformer).
 
-At equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; names-gpt 24 085 weights,
-names-lstm 25 029; char-gpt 32 043, char-lstm 32 107):
+At equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; the names Transformer 24 085 weights,
+names-lstm 25 029; char-gpt 32 043, the 64-cell character LSTM 32 107):
 
 | data | RNN | LSTM | GRU | Transformer |
 |---|---|---|---|---|
@@ -515,8 +515,8 @@ names-lstm 25 029; char-gpt 32 043, char-lstm 32 107):
   Without removing finished rows, 500 names took 4× as long. On one thread the arithmetic
   per row does not change; reusing each weight row across the batch's rows would.
 - Preset times (one laptop core, two epochs each): mnist-cnn ~30 s per epoch, mnist-mlp
-  ~20 s, names / names-lstm ~2 s, names-gpt ~1.5 s, char-rnn / char-lstm / char-gpt
-  ~9–10 s, arabic-text ~1 min, arabic-gpt ~50 s. cifar10-vgg: ≈ 70 % test accuracy after
+  ~20 s, the names RNN / names-lstm ~2 s, the names Transformer ~1.5 s, the character RNN / LSTM / char-gpt
+  ~9–10 s, two LSTMs of 96 on Kalila ~1 min, arabic-gpt ~50 s. The VGG-style CIFAR-10 net: ≈ 70 % test accuracy after
   two epochs with He init and Adam. `examples/api_mnist.c` (mnist-cnn, one epoch on 20 000
   images): 96.6 % test accuracy.
 - Quick-mode rates: for softmax + cross-entropy, lr 0.05 stalled at 66.7 % on some Iris
@@ -535,7 +535,7 @@ names-lstm 25 029; char-gpt 32 043, char-lstm 32 107):
 | im2col against the naive convolution, MNIST CNN | 2.1–2.4× faster at -O3; ~1.1× at -O2 (GCC 12 does not vectorise the inner loops there); the two agree to 1e-5 |
 | four partial sums in the recurrent backward dot products | the LSTM backward about a third faster (gprof, Alice) |
 | OpenMP, laptop (2 cores, 4 threads) | matrix products 1.1–2× faster with 2 threads; an epoch of a 113 k-parameter model 16.2 s → 11.2 s at 2 threads, 14.6 s at 4 |
-| convolution threads, 6 cores | cifar10-vgg 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
+| convolution threads, 6 cores | the VGG-style CIFAR-10 net 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
 | GPT-2 generation, reference, products of a few rows | reading Bᵀ in place and sharing by columns: 5.2 → 15.0 tokens/s on one thread, 5.1 → 24.2 on six (copying Bᵀ cost 154 MB per token); PyTorch 24.4 |
 | fast GEMM, 1024³ | 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, 4.2 at the default; ~80 GFLOP/s at 512³ on one core |
 | fast GEMM packing | 8 allocations per epoch (all in the run's setup) against 1 608 per-product transposes for the reference Transformer |
@@ -576,8 +576,8 @@ batch. On the CPU OpenMP speeds up the Transformers 2.1–2.5× on six threads.
 | attention, batched cuBLAS products against warp kernels (per epoch) | 0.53 vs 0.47 s (32 k Transformer, T = 128); 1.04 vs 1.10 s (213 k); 8.9 vs 15.2 s of updates (25 M, T = 256); one call per batch row made ~190 launches per layer and step |
 | time-series layers on the host path (data moved twice per pass) against device kernels | `conv bn res(conv,bn,conv) avgpool:2` 19.6 s against 0.56 s per epoch (35×, `res` also ran its convolutions on the CPU); non-square pooling 8.4×; `lstm bn last` 9.3×; `lstm last` 1.75×; a Transformer with `tmean` 1.5× |
 | forecasting losses on the host, an MLP of 2 000 inputs | batch 64: Huber 0.075 s, Gauss 0.080 s, MSE 0.065 s per epoch; batch 512: 0.015–0.020 s for all |
-| 32-bit index arithmetic in the convolution helpers | im2col 851 → 567 ms in 100 cifar10-vgg batches; an epoch 32.9 → 30.2 s |
-| cifar10-vgg kernel time (Nsight Systems, 3 200 images) | 2 482 ms native (616 ms of it im2col, col2im and transposes), 902 ms with cuDNN; pooling 43 ms in both (1.7 % / 4.8 %) |
+| 32-bit index arithmetic in the convolution helpers | im2col 851 → 567 ms in 100 batches of the VGG-style CIFAR-10 net; an epoch 32.9 → 30.2 s |
+| VGG-style CIFAR-10 kernel time (Nsight Systems, 3 200 images) | 2 482 ms native (616 ms of it im2col, col2im and transposes), 902 ms with cuDNN; pooling 43 ms in both (1.7 % / 4.8 %) |
 | the GPU's Adam in double | 118 µs per call, three quarters of an MLP step's GPU time (2000-480-32-5, batch 32: 1.21 ms, 0.49 ms in float) |
 | GPT-2 124M generation on the GPU | 83 tokens/s against 66 for transformers' `generate` |
 | cuDNN's column buffers avoided | 151 MiB for 64 images of 64×32×32 with 3×3 filters |
