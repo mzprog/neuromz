@@ -65,6 +65,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   lazy dataset's windows are cut there) and the device is waited for once per
   16,384 rows instead of once per 256: 863,951 windows of a small forecaster
   on a GTX 1660 Ti are predicted in 0.52 s instead of 0.92 s.
+- **Training steps on the GPU do not wait for the device:** where a step runs
+  as CUDA graphs, the device checks its loss; a loss that is not finite stops
+  that step's update and everything the steps queued behind it would change,
+  and the run ends there with the same message and the same net as before.
+  The host queues the epoch's full batches and reads each loss one step
+  later. The batch callbacks come in order, one step late; one that asks to
+  stop ends the run after the step already queued behind it (applied, without
+  a callback). `NMZ_STEP_QUEUE=0` waits for every step, as before. A
+  forecaster of 897 parameters on 60 series (10,140 batches of 256 an epoch)
+  on a GTX 1660 Ti: 173.7 µs a step instead of 196.9 µs, the same weights bit
+  for bit.
+- **The re-evaluation of the training set each epoch, and
+  `nmz_net_evaluate`, run as CUDA graphs:** eight chunks of rows per graph,
+  each chunk's loss and count kept on the device and read once at the end of
+  the pass, so no chunk waits for the one before; the same numbers bit for
+  bit. The forecaster above: 0.615 s a pass instead of 1.314 s, an epoch
+  2.38 s instead of 3.31 s.
+- **`nmz_net_predict_dataset` runs as CUDA graphs:** a block of 64 passes of
+  256 rows is one graph, the same outputs bit for bit; 863,951 windows in
+  0.31 µs a window instead of 0.48 µs.
+- **Backend ABI 7:** `keep_begin`, `keep`, `keep_end` (results kept on the
+  device), `step_check`, `step_reset`, `step_mark`, `step_wait` (a step's loss
+  checked on the device) and `sgd_update` (SGD with momentum as one op). All
+  optional; a backend without them waits for the device as before.
 - **Model files are read and written five times faster:** the parameters and
   the optimizer's state move in blocks of 16 KiB instead of one number per
   call, and the file's CRC-32 takes eight bytes a step. SmolLM-135M with its

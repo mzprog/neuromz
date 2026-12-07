@@ -1831,10 +1831,13 @@ enum { G_MLP_ADAM, G_MLP_SGD, G_CNN_BN, G_LSTM, G_BLOCK, G_DROPOUT, G_COUNT };
 static const char *const k_gname[G_COUNT] = {"mlp (adam)", "mlp (sgd + momentum, step schedule)", "cnn + batchnorm",
                                               "lstm + last (adamw)", "transformer block", "dropout (no graphs)"};
 
-/* a net of kind k and its data (8 × 7 samples: 7 full batches of 8 per epoch, then none partial) */
+/* the samples gmake makes (56: 7 full batches of 8 per epoch, then none partial) */
+static int g_rows = 56;
+
+/* a net of kind k and its data (g_rows samples) */
 static int gmake(int k, nmz_net **net, nmz_dataset **ds, nmz_train_opts *o) {
     nmz_rng r;
-    int shape[3], n = 56, nin, nout, i;
+    int shape[3], n = g_rows, nin, nout, i;
     float *x, *y;
     nmz_rng_seed(&r, 300 + (uint64_t)k, 9);
     *o = nmz_train_defaults();
@@ -1992,6 +1995,212 @@ static void set_env(const char *name, const char *value) {
 #else
     setenv(name, value, 1);
 #endif
+}
+
+/* the weights of a net, one after the other (malloc'd; *n of them) */
+static float *all_weights(nmz_net *net, size_t *n) {
+    float *w = NULL;
+    int i, j;
+    *n = 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
+            const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(net, i), j);
+            float *m = realloc(w, (*n + p->size) * sizeof(float));
+            if (!m) {
+                free(w);
+                *n = 0;
+                return NULL;
+            }
+            w = m;
+            memcpy(w + *n, p->data, p->size * sizeof(float));
+            *n += p->size;
+        }
+    return w;
+}
+
+/* the passes over a set as graphs (the re-evaluation of every epoch, nmz_net_evaluate) give the same bits as op
+ * by op: 20 chunks of 256 rows, the first op by op, a group of 8 recorded, the group again, the rest op by op;
+ * with an accuracy (cross-entropy) and without (MSE) */
+static void test_pass_graphs_identical(void) {
+    static const int kinds[] = {G_MLP_ADAM, G_CNN_BN, G_LSTM};
+    int i;
+    g_rows = 20 * 256;
+    for (i = 0; i < 3; i++) {
+        int k = kinds[i], g;
+        double res[2][4];
+        float *w[2] = {NULL, NULL};
+        size_t n[2] = {0, 0};
+        unsigned long long runs[2] = {0, 0};
+        memset(res, 0, sizeof res);
+        for (g = 0; g < 2; g++) {
+            nmz_net *net = NULL;
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o;
+            nmz_train_result r;
+            unsigned long long before;
+            nmz_cuda_graphs_set(g);
+            nmz_backend_select("cuda");
+            if (!gmake(k, &net, &ds, &o)) {
+                CHECK_MSG(0, "%s: %s", k_gname[k], nmz_last_error());
+                nmz_net_free(net);
+                nmz_dataset_free(ds);
+                break;
+            }
+            o.batch_size = 64;
+            o.max_epochs = 2;
+            before = graph_runs();
+            nmz_backend_select("cuda");
+            CHECK_OK(nmz_net_train(net, ds, &o, &r));
+            res[g][0] = r.loss, res[g][1] = r.accuracy;
+            CHECK_OK(nmz_net_evaluate(net, ds, &res[g][2], &res[g][3]));
+            runs[g] = graph_runs() - before;
+            w[g] = all_weights(net, &n[g]);
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+        }
+        CHECK_MSG(n[0] == n[1] && n[0] > 0 && w[0] && w[1] && !memcmp(w[0], w[1], n[0] * sizeof(float)),
+                  "%s: the same %zu weights with the passes' graphs on and off", k_gname[k], n[0]);
+        CHECK_MSG(!memcmp(res[0], res[1], sizeof res[0]),
+                  "%s: the same losses and accuracies, graphs off and on (re-evaluation %.17g vs %.17g, %.17g vs "
+                  "%.17g; nmz_net_evaluate %.17g vs %.17g, %.17g vs %.17g)",
+                  k_gname[k], res[0][0], res[1][0], res[0][1], res[1][1], res[0][2], res[1][2], res[0][3], res[1][3]);
+        /* the steps': 79 full batches after the first of each epoch, 2 graphs each; the passes': 2 or more each */
+        CHECK_MSG(runs[0] == 0 && runs[1] >= 2 * 79 * 2 + 2 * 2,
+                  "%s: %llu graph runs with graphs on (expected the steps' 316 and the passes'), %llu off", k_gname[k],
+                  runs[1], runs[0]);
+        test_note("%-36s re-evaluation %.9g (accuracy %.4g): the same bits; %llu graph runs", k_gname[k], res[1][0],
+                  res[1][1], runs[1]);
+        free(w[0]), free(w[1]);
+    }
+    g_rows = 56;
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
+/* a loss that is not finite (an infinite target in the 5th batch) ends the run at once, with the same message and
+ * the same net (weights, running statistics, optimizer state, step: the saved file's bytes) whether every step
+ * waits (graphs off; graphs on with NMZ_STEP_QUEUE=0) or the steps are queued; for Adam, SGD with momentum and
+ * batch normalization */
+static void test_step_queue_nonfinite(void) {
+    static const int kinds[] = {G_MLP_ADAM, G_MLP_SGD, G_CNN_BN};
+    int i;
+    for (i = 0; i < 3; i++) {
+        int k = kinds[i], m;
+        unsigned long long h[3] = {0, 0, 0};
+        char msg[3][200];
+        long step[3] = {0, 0, 0};
+        nmz_status st[3] = {NMZ_OK, NMZ_OK, NMZ_OK};
+        for (m = 0; m < 3; m++) { /* 0: graphs off; 1: graphs on, every step waits; 2: queued */
+            nmz_net *net = NULL;
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o;
+            nmz_train_result r;
+            char name[40];
+            msg[m][0] = 0;
+            nmz_cuda_graphs_set(m > 0);
+            set_env("NMZ_STEP_QUEUE", m == 1 ? "0" : "1");
+            nmz_backend_select("cuda");
+            if (!gmake(k, &net, &ds, &o)) {
+                CHECK_MSG(0, "%s: %s", k_gname[k], nmz_last_error());
+                nmz_net_free(net);
+                nmz_dataset_free(ds);
+                break;
+            }
+            o.shuffle = 0;
+            ds->y[(size_t)(4 * 8 + 3) * ds->n_outputs] = INFINITY; /* a target of the 5th batch */
+            st[m] = nmz_net_train(net, ds, &o, &r);
+            snprintf(msg[m], sizeof msg[m], "%s", nmz_last_error());
+            step[m] = nmz_net_step(net);
+            snprintf(name, sizeof name, "gpu_nonfinite_%d.nmz", m);
+            CHECK_OK(nmz_net_save(net, test_path(name)));
+            h[m] = file_hash(test_path(name));
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+        }
+        CHECK_MSG(st[0] == NMZ_ERR_NUMERIC && st[1] == st[0] && st[2] == st[0], "%s: NMZ_ERR_NUMERIC each time (%d %d %d)",
+                  k_gname[k], (int)st[0], (int)st[1], (int)st[2]);
+        CHECK_MSG(!strcmp(msg[0], msg[1]) && !strcmp(msg[0], msg[2]), "%s: the same message: \"%s\" | \"%s\" | \"%s\"",
+                  k_gname[k], msg[0], msg[1], msg[2]);
+        CHECK_MSG(step[0] == 5 && step[1] == 5 && step[2] == 5, "%s: the net's step 5 each time (%ld %ld %ld)",
+                  k_gname[k], step[0], step[1], step[2]);
+        CHECK_MSG(h[0] && h[1] == h[0] && h[2] == h[0], "%s: the same saved net, byte for byte (%llx %llx %llx)",
+                  k_gname[k], h[0], h[1], h[2]);
+        test_note("%-36s stopped at the 5th batch: \"%s\"", k_gname[k], msg[2]);
+    }
+    set_env("NMZ_STEP_QUEUE", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
+typedef struct batch_log {
+    int n, stop_epoch, stop_batch;
+    int epoch[32], batch[32];
+    double loss[32];
+    float lr[32];
+} batch_log;
+
+static int log_batch(const nmz_batch_info *bi, void *user) {
+    batch_log *l = user;
+    if (l->n < 32) {
+        l->epoch[l->n] = bi->epoch, l->batch[l->n] = bi->batch;
+        l->loss[l->n] = bi->loss, l->lr[l->n] = bi->learning_rate;
+        l->n++;
+    }
+    return bi->epoch == l->stop_epoch && bi->batch == l->stop_batch;
+}
+
+static int same_batches(const batch_log *a, const batch_log *b, int n) {
+    return !memcmp(a->epoch, b->epoch, n * sizeof(int)) && !memcmp(a->batch, b->batch, n * sizeof(int)) &&
+           !memcmp(a->loss, b->loss, n * sizeof(double)) && !memcmp(a->lr, b->lr, n * sizeof(float));
+}
+
+/* the batch callbacks with the steps queued: the same calls, in order, with the same losses and learning rates;
+ * one that asks to stop ends the run after the step queued behind it, which has run (the net as when the steps
+ * wait and the stop comes one batch later) */
+static void test_step_queue_callbacks(void) {
+    batch_log L[4];
+    unsigned long long h[4] = {0, 0, 0, 0};
+    long step[4] = {0, 0, 0, 0};
+    int m;
+    memset(L, 0, sizeof L);
+    for (m = 0; m < 4; m++) { /* 0, 1: graphs off, queued; 2: queued, stop at epoch 2's 4th batch; 3: off, at its 5th */
+        nmz_net *net = NULL;
+        nmz_dataset *ds = NULL;
+        nmz_train_opts o;
+        nmz_train_result r;
+        char name[40];
+        nmz_cuda_graphs_set(m == 1 || m == 2);
+        nmz_backend_select("cuda");
+        if (!gmake(G_MLP_SGD, &net, &ds, &o)) {
+            CHECK_MSG(0, "%s", nmz_last_error());
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+            break;
+        }
+        o.schedule = NMZ_SCHED_STEP;
+        o.step_size = 1;
+        o.gamma = 0.5f;
+        o.on_batch = log_batch;
+        o.user = &L[m];
+        L[m].stop_epoch = m >= 2 ? 2 : 0;
+        L[m].stop_batch = m == 2 ? 4 : 5;
+        CHECK_OK(nmz_net_train(net, ds, &o, &r));
+        step[m] = nmz_net_step(net);
+        snprintf(name, sizeof name, "gpu_callbacks_%d.nmz", m);
+        CHECK_OK(nmz_net_save(net, test_path(name)));
+        h[m] = file_hash(test_path(name));
+        nmz_net_free(net);
+        nmz_dataset_free(ds);
+    }
+    CHECK_MSG(L[0].n == 21 && L[1].n == 21 && same_batches(&L[0], &L[1], 21) && h[0] && h[1] == h[0],
+              "21 callbacks each, the same in the same order (%d, %d), the same net", L[0].n, L[1].n);
+    CHECK_MSG(L[2].n == 11 && same_batches(&L[0], &L[2], 11) && step[2] == 12,
+              "queued, a stop at epoch 2's 4th batch: 11 callbacks (%d), 12 steps (%ld)", L[2].n, step[2]);
+    CHECK_MSG(L[3].n == 12 && step[3] == 12 && h[2] && h[3] == h[2],
+              "the net as when the steps wait and the stop comes at the 5th batch (%d callbacks, %ld steps)", L[3].n,
+              step[3]);
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
 }
 
 /* the most device memory the library held at the end of a batch */
@@ -2199,6 +2408,7 @@ static void test_predict_dataset_gpu(void) {
     nmz_net *net = NULL;
     float *x = NULL, *y[5] = {NULL, NULL, NULL, NULL, NULL};
     double t_batch = 0, t_dev = 0, cpu_rel = 1.0;
+    unsigned long long runs = 0;
     int r, n = 0, k, done = 0, same = 1;
     if (!backends()) return;
     if (!(f = fopen(test_path("t_pred_gpu.csv"), "w"))) return;
@@ -2235,11 +2445,19 @@ static void test_predict_dataset_gpu(void) {
         CHECK_OK(nmz_dataset_inputs(b, NULL, 0, n, x));
         CHECK_OK(nmz_net_predict_batch(net, x, n, y[0]));
         t_batch = pd_now() - t0;
+        runs = graph_runs();
+        nmz_backend_select("cuda");
         t0 = pd_now();
         CHECK_OK(nmz_net_predict_dataset(net, b, y[1], NULL, NULL, &done));
         t_dev = pd_now() - t0;
+        runs = graph_runs() - runs;
     }
     CHECK(done == n);
+    CHECK_MSG(runs == 1, "the second block of 16384 windows as a graph (%llu graph runs)", runs);
+    nmz_cuda_graphs_set(0); /* every block op by op: the same outputs */
+    CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
+    nmz_cuda_graphs_set(1);
+    CHECK_MSG(!memcmp(y[1], y[3], (size_t)n * sizeof(float)), "the outputs with the graphs and without are the same");
     CHECK_OK(nmz_net_predict_dataset(net, a, y[2], NULL, NULL, NULL));
     set_env("NMZ_LAZY_DEVICE", "0");
     CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
@@ -2289,6 +2507,9 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},
                                {"gpu/graphs_bit_identical", test_graphs_bit_identical},
+                               {"gpu/pass_graphs_bit_identical", test_pass_graphs_identical},
+                               {"gpu/step_queue_nonfinite_stop", test_step_queue_nonfinite},
+                               {"gpu/step_queue_callbacks", test_step_queue_callbacks},
                                {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
                                {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},

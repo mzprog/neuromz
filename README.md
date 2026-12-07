@@ -227,7 +227,8 @@ static int worker(void *arg) {             /* one per job, e.g. in a server */
 The CUDA backend gives every thread its own stream, cuBLAS handle and
 buffers; the device and its memory cap are shared. Returning non-zero from
 `opts.on_batch` or `opts.on_epoch` stops training cleanly after that batch
-(`res.stopped`): that is how a server cancels a job. The rules are at the
+(`res.stopped`; on a GPU whose steps are queued, after the step queued
+behind it): that is how a server cancels a job. The rules are at the
 top of [`include/neuromz.h`](include/neuromz.h) and in
 [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -470,8 +471,10 @@ present), and in CI a consumer of the installed package:
   several GPU nets and a CPU net trained at once in four threads, every
   file identical to the sequential runs; cuDNN's convolutions against the
   CPU, its gradient checks and determinism; CUDA graphs bit-identical to
-  op-by-op training; class-id targets (23 tests in `gpu`, 7 parity runs in
-  `gpu_parity`);
+  op-by-op training, evaluation and prediction; queued steps stopped by a
+  non-finite loss leave the net byte for byte as waiting steps do, and their
+  callbacks come in order; class-id targets (29 tests in `gpu`, 7 parity
+  runs in `gpu_parity`);
 * **threads**: six nets of four kinds trained in six threads give model
   files byte-identical to sequential runs; a thread's device choice does
   not leak into other threads; errors stay per thread; eight threads use

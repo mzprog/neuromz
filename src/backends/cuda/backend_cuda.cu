@@ -159,6 +159,7 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperatio
                                                    long long, const float *, float *, int, long long, int);
 
 #define MAX_PENDING 64
+#define GSCAL_RING 16 /* graph_run's blocks of step numbers: a run does not wait for the one before */
 #define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap */
 
 typedef struct alloc_slot {
@@ -204,6 +205,10 @@ struct cu_thread {
     double *dscal = NULL;             /* the same on the device                       */
     double *pend_dst[MAX_PENDING] = {};
     int n_pending = 0;
+    double sink = 0.0;                /* where a scalar keep or step_check took goes, if not the last one queued */
+    double *kept = NULL;              /* keep's list on the device, room for kept_cap, its count in kcount */
+    size_t kept_cap = 0;
+    int *kcount = NULL;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
     float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots (212) */
@@ -217,8 +222,17 @@ struct cu_thread {
     /* graphs of a training step: recording now, and the optimizer's step numbers */
     int capturing = 0;
     int capture_unsafe = 0;           /* the recording used the host (an upload, a download, the PRNG): discard it */
-    float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read */
-    float *gscal_h = NULL;            /* pinned: what graph_run copies there                            */
+    float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read; [3]: the
+                                         stop of step_check (0: off), read by the recorded ops that change state */
+    float *gscal_h = NULL;            /* pinned: GSCAL_RING blocks of 4, what graph_run copies there   */
+    cudaEvent_t gscal_ev[GSCAL_RING] = {}; /* recorded after each block's copy: the block is free again once it ran */
+    int gscal_next = 0;
+    /* steps that do not wait (ABI 7): a checked scalar goes to sring[count % NMZ_STEP_RING] */
+    int *scount = NULL;               /* on the device: the checks run since step_reset                    */
+    double *sring = NULL;             /* mapped pinned memory: the host's address ...                    */
+    double *sring_d = NULL;           /* ... and the device's                                              */
+    cudaEvent_t sev[NMZ_STEP_RING] = {}; /* step_mark's events, by k % NMZ_STEP_RING                        */
+    long smark[NMZ_STEP_RING] = {};   /* the check each event marks + 1 (0: none)                          */
 };
 /* the calling thread's claim on a state: its end gives the state back */
 struct cu_claim {
@@ -395,6 +409,25 @@ static void teardown(cu_thread *t) {
     t->gscal = NULL;
     if (t->gscal_h) cudaFreeHost(t->gscal_h);
     t->gscal_h = NULL;
+    for (i = 0; i < GSCAL_RING; i++) {
+        if (t->gscal_ev[i]) cudaEventDestroy(t->gscal_ev[i]);
+        t->gscal_ev[i] = NULL;
+    }
+    t->gscal_next = 0;
+    if (t->kept) cu_release(&g_be, t->kept); /* keep's list */
+    t->kept = NULL;
+    t->kept_cap = 0;
+    if (t->kcount) cu_release(&g_be, t->kcount);
+    t->kcount = NULL;
+    if (t->scount) cu_release(&g_be, t->scount); /* the step ring */
+    t->scount = NULL;
+    if (t->sring) cudaFreeHost(t->sring);
+    t->sring = t->sring_d = NULL;
+    for (i = 0; i < NMZ_STEP_RING; i++) {
+        if (t->sev[i]) cudaEventDestroy(t->sev[i]);
+        t->sev[i] = NULL;
+        t->smark[i] = 0;
+    }
     if (t->pinned) cudaFreeHost(t->pinned);
     t->pinned = NULL;
     if (t->blas && g.destroy) g.destroy(t->blas);
@@ -1713,6 +1746,7 @@ __global__ void k_adam(size_t n, float lr, float b1, float b2, float eps, float 
 __global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float eps, float b1c, float b2c, float decay,
                            float *w, const float *g, float *m, float *v) {
     const float lr = sc[0], bc1 = sc[1], bc2 = sc[2];
+    if (sc[3] != 0.0f) return; /* a step's loss was not finite (step_check): no update from it on */
     GRID_STRIDE(i, n) {
         float gi = g[i];
         float mi = b1 * m[i] + b1c * gi, vi = b2 * v[i] + b2c * gi * gi;
@@ -1724,6 +1758,40 @@ __global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float 
 __global__ void k_sgd_dev(size_t n, const float *sc, float mu, int fresh, const float *g, const float *vp, float *vo) {
     const float lr = sc[0];
     GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
+}
+/* k_sgd, then k_add of the velocity to the weights, in one kernel: the same two roundings, so the same numbers. A
+ * recorded step (sc: the learning rate and the stop, as k_adam_dev) has its velocity and its weights in one op, so
+ * the stop leaves both as they were */
+__global__ void k_sgd_update(size_t n, float lr, float mu, int fresh, const float *g, float *v, float *w) {
+    GRID_STRIDE(i, n) {
+        float vi = (fresh ? 0.0f : mu * v[i]) - lr * g[i];
+        v[i] = vi;
+        w[i] = w[i] + vi;
+    }
+}
+__global__ void k_sgd_update_dev(size_t n, const float *sc, float mu, int fresh, const float *g, float *v, float *w) {
+    const float lr = sc[0];
+    if (sc[3] != 0.0f) return;
+    GRID_STRIDE(i, n) {
+        float vi = (fresh ? 0.0f : mu * v[i]) - lr * g[i];
+        v[i] = vi;
+        w[i] = w[i] + vi;
+    }
+}
+/* keep: the scalar an op queued, to the end of the list (cap: its room) */
+__global__ void k_keep(const double *x, double *list, int *count, int cap) {
+    int k = *count;
+    if (k < cap) list[k] = *x;
+    *count = k + 1;
+}
+/* step_check: the scalar a recorded op queued, to the ring; one that is not finite sets the stop */
+__global__ void k_step_check(const double *x, double *ring, int *count, float *stop) {
+    int k = *count;
+    double v = *x;
+    ring[k % NMZ_STEP_RING] = v;
+    if (!isfinite(v)) *stop = 1.0f;
+    *count = k + 1;
+    __threadfence_system(); /* the ring is the host's memory */
 }
 __global__ void k_adam_preview(size_t n, double lr, double b1, double b2, double eps, double bc1, double bc2,
                                double decay, int fresh, const float *w, const float *g, const float *m, const float *v,
@@ -2558,6 +2626,16 @@ static nmz_status cu_sgd_velocity(const nmz_backend *be, size_t n, float lr, flo
     return check("sgd");
 }
 
+static nmz_status cu_sgd_update(const nmz_backend *be, size_t n, float lr, float mu, int fresh, const float *gr, float *v,
+                                float *w) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gr && v && w);
+    if (TS->capturing) k_sgd_update_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, mu, fresh, gr, v, w);
+    else k_sgd_update<<<blocks_for(n), TPB, 0, TS->stream>>>(n, lr, mu, fresh, gr, v, w);
+    return check("sgd");
+}
+
 static nmz_status cu_adam_update(const nmz_backend *be, size_t n, double lr, double b1, double b2, double eps,
                                  double bc1, double bc2, double decay, float *w, const float *gr, float *m, float *v) {
     (void)be;
@@ -2943,17 +3021,43 @@ struct cu_graph {
 };
 static std::atomic<unsigned long long> g_graph_runs(0); /* steps run as graphs (the device info's graph_runs) */
 
+/* what graph_run and the recorded optimizer ops use: the step numbers' block on the device (zeroed: the stop
+ * off) and the ring of host blocks with their events, made the first time. 0 = they could not be made */
+static int graph_state(cu_thread *t) {
+    int i;
+    if (!t->stream) return 0;
+    if (!t->gscal) {
+        if (!(t->gscal = (float *)cu_alloc(&g_be, 4 * sizeof(float)))) return 0;
+        if (cudaMemsetAsync(t->gscal, 0, 4 * sizeof(float), t->stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cu_release(&g_be, t->gscal);
+            t->gscal = NULL;
+            return 0;
+        }
+    }
+    if (!t->gscal_h) {
+        for (i = 0; i < GSCAL_RING; i++)
+            if (!t->gscal_ev[i] && cudaEventCreateWithFlags(&t->gscal_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                t->gscal_ev[i] = NULL; /* those made are kept: the teardown destroys them */
+                return 0;
+            }
+        if (cudaMallocHost((void **)&t->gscal_h, GSCAL_RING * 4 * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            t->gscal_h = NULL;
+            return 0;
+        }
+        t->gscal_next = 0;
+    }
+    return 1;
+}
+
 static nmz_status cu_graph_begin(const nmz_backend *be) {
     cu_thread *t = TS;
     (void)be;
     if (!t->stream || t->capturing) return NMZ_ERR_UNSUPPORTED;
     if (t->n_pending && cu_sync(&g_be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED; /* the slots start at 0 in a graph */
-    if (!t->gscal && !(t->gscal = (float *)cu_alloc(&g_be, 4 * sizeof(float)))) return NMZ_ERR_UNSUPPORTED;
-    if (!t->gscal_h && cudaMallocHost((void **)&t->gscal_h, 4 * sizeof(float)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        t->gscal_h = NULL;
-        return NMZ_ERR_UNSUPPORTED;
-    }
+    if (!graph_state(t)) return NMZ_ERR_UNSUPPORTED;
     /* relaxed: an op that allocates (it should not, after a warm step) does not break the recording */
     if (cudaStreamBeginCapture(t->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -2995,20 +3099,158 @@ static nmz_status cu_graph_run(const nmz_backend *be, void *gp, const float *sc,
     cu_thread *t = TS;
     cu_graph *cg = (cu_graph *)gp;
     nmz_status s;
+    int i;
     (void)be;
     if (!cg || !t->stream) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: no graph to run");
     if (t->n_pending && (s = cu_sync(&g_be)) != NMZ_OK) return s; /* its scalars use the slots from 0 */
-    if (n_sc > 0) {
-        if (n_sc > 4 || !t->gscal || !t->gscal_h) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: graph scalars");
-        memcpy(t->gscal_h, sc, (size_t)n_sc * sizeof(float)); /* the last copy from it ended at the last sync */
-        if (cudaMemcpyAsync(t->gscal, t->gscal_h, (size_t)n_sc * sizeof(float), cudaMemcpyHostToDevice, t->stream) !=
-            cudaSuccess)
+    if (n_sc > 0) { /* into the next block of the ring: the run before may not have read its own yet */
+        float *h;
+        int b = t->gscal_next;
+        if (n_sc > 3 || !t->gscal || !t->gscal_h) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: graph scalars");
+        if (cudaEventSynchronize(t->gscal_ev[b]) != cudaSuccess) /* the block's last copy (long done, as a rule) */
             return cuda_fail(cudaGetLastError(), "the graph's step numbers");
+        h = t->gscal_h + 4 * b;
+        memcpy(h, sc, (size_t)n_sc * sizeof(float));
+        if (cudaMemcpyAsync(t->gscal, h, (size_t)n_sc * sizeof(float), cudaMemcpyHostToDevice, t->stream) != cudaSuccess ||
+            cudaEventRecord(t->gscal_ev[b], t->stream) != cudaSuccess)
+            return cuda_fail(cudaGetLastError(), "the graph's step numbers");
+        t->gscal_next = (b + 1) % GSCAL_RING;
     }
     if (cudaGraphLaunch(cg->exec, t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a graph");
-    memcpy(t->pend_dst, cg->pend_dst, sizeof cg->pend_dst);
+    for (i = 0; i < cg->n_pending; i++) t->pend_dst[i] = cg->pend_dst[i];
     t->n_pending = cg->n_pending;
     g_graph_runs++;
+    return NMZ_OK;
+}
+
+/* the pending scalar last queued for dst, or -1 */
+static int pending_of(const cu_thread *t, const double *dst) {
+    int i;
+    for (i = t->n_pending - 1; i >= 0 && t->pend_dst[i] != dst; i--) {
+    }
+    return i;
+}
+
+/* that scalar no longer goes to the host: the last one queued leaves the queue (a run of a graph that kept it
+ * leaves nothing for the host), an earlier one goes to the sink */
+static void pending_drop(cu_thread *t, int i) {
+    if (i == t->n_pending - 1) t->n_pending--;
+    else t->pend_dst[i] = &t->sink;
+}
+
+static nmz_status cu_keep_begin(const nmz_backend *be, size_t n) {
+    cu_thread *t = TS;
+    (void)be;
+    if (t->capturing || !t->stream) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep_begin while recording");
+    if (n < 1) n = 1;
+    if (n > t->kept_cap) {
+        if (t->kept) cu_release(&g_be, t->kept);
+        t->kept_cap = 0;
+        if (!(t->kept = (double *)cu_alloc(&g_be, n * sizeof(double)))) return nmz__op_failed();
+        t->kept_cap = n;
+    }
+    if (!t->kcount && !(t->kcount = (int *)cu_alloc(&g_be, sizeof(int)))) return nmz__op_failed();
+    if (cudaMemsetAsync(t->kcount, 0, sizeof(int), t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "keep_begin");
+    return NMZ_OK;
+}
+
+static nmz_status cu_keep(const nmz_backend *be, double *dst) {
+    cu_thread *t = TS;
+    int i = pending_of(t, dst);
+    (void)be;
+    if (i < 0 || !t->kept || !t->kcount) {
+        if (t->capturing) t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep: %s", i < 0 ? "no scalar was queued for that place" : "no keep_begin");
+    }
+    k_keep<<<1, 1, 0, t->stream>>>(t->dscal + i, t->kept, t->kcount, (int)(t->kept_cap < 0x7fffffff ? t->kept_cap : 0x7fffffff));
+    pending_drop(t, i);
+    return check("keep");
+}
+
+static nmz_status cu_keep_end(const nmz_backend *be, double *out, size_t n) {
+    cu_thread *t = TS;
+    (void)be;
+    if (t->capturing || n > t->kept_cap) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep_end of %zu", n);
+    if (!n) return cu_sync(&g_be);
+    if (cudaMemcpyAsync(out, t->kept, n * sizeof(double), cudaMemcpyDeviceToHost, t->stream) != cudaSuccess)
+        return cuda_fail(cudaGetLastError(), "copy the kept results to the host");
+    return cu_sync(&g_be);
+}
+
+/* the step ring, its count and its events, made the first time */
+static nmz_status step_ready(cu_thread *t) {
+    int i;
+    if (t->sring) return NMZ_OK;
+    if (!graph_state(t)) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: no graph state for the step checks");
+    if (!t->scount && !(t->scount = (int *)cu_alloc(&g_be, sizeof(int)))) return nmz__op_failed();
+    for (i = 0; i < NMZ_STEP_RING; i++)
+        if (!t->sev[i] && cudaEventCreateWithFlags(&t->sev[i], cudaEventDisableTiming) != cudaSuccess) {
+            t->sev[i] = NULL;
+            return cuda_fail(cudaGetLastError(), "the step checks' events");
+        }
+    if (cudaHostAlloc((void **)&t->sring, NMZ_STEP_RING * sizeof(double), cudaHostAllocMapped) != cudaSuccess) {
+        t->sring = NULL;
+        return cuda_fail(cudaGetLastError(), "the step checks' ring");
+    }
+    if (cudaHostGetDevicePointer((void **)&t->sring_d, t->sring, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaFreeHost(t->sring);
+        t->sring = t->sring_d = NULL;
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "CUDA: no device address for the step checks' ring");
+    }
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_reset(const nmz_backend *be) {
+    cu_thread *t = TS;
+    nmz_status s;
+    int i;
+    (void)be;
+    if (t->capturing) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_reset while recording");
+    if ((s = step_ready(t)) != NMZ_OK) return s;
+    if (cudaMemsetAsync(t->scount, 0, sizeof(int), t->stream) != cudaSuccess ||
+        cudaMemsetAsync(t->gscal + 3, 0, sizeof(float), t->stream) != cudaSuccess)
+        return cuda_fail(cudaGetLastError(), "step_reset");
+    for (i = 0; i < NMZ_STEP_RING; i++) t->smark[i] = 0;
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_check(const nmz_backend *be, double *dst) {
+    cu_thread *t = TS;
+    int i;
+    (void)be;
+    if (!t->capturing) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check outside a recording");
+    if (!t->sring || !t->gscal) { /* step_reset made them: without it no check */
+        t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check before step_reset");
+    }
+    if ((i = pending_of(t, dst)) < 0) {
+        t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check: no scalar was queued for that place");
+    }
+    k_step_check<<<1, 1, 0, t->stream>>>(t->dscal + i, t->sring_d, t->scount, t->gscal + 3);
+    pending_drop(t, i);
+    return check("step_check");
+}
+
+static nmz_status cu_step_mark(const nmz_backend *be, long k) {
+    cu_thread *t = TS;
+    int slot = (int)(k % NMZ_STEP_RING);
+    (void)be;
+    if (t->capturing || !t->sring || k < 0) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_mark %ld", k);
+    if (cudaEventRecord(t->sev[slot], t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "step_mark");
+    t->smark[slot] = k + 1;
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_wait(const nmz_backend *be, long k, double *value) {
+    cu_thread *t = TS;
+    int slot = (int)(k % NMZ_STEP_RING);
+    (void)be;
+    if (t->capturing || !t->sring || k < 0 || t->smark[slot] != k + 1)
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_wait: check %ld is not marked", k);
+    if (cudaEventSynchronize(t->sev[slot]) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a kernel failed");
+    if (value) *value = ((volatile double *)t->sring)[slot];
     return NMZ_OK;
 }
 
@@ -3297,7 +3539,7 @@ __device__ double block_sumd(double v, double *red) {
 /* one block per feature: the batch's mean and biased variance (two passes, as
  * batchnorm.c), the running statistics moved, μ and 1/σ kept in double (d) */
 __global__ void k_bn_stats(size_t outer, int F, size_t inner, double momentum, double eps, const float *x, float *mean,
-                           float *var, float *rstd, float *rm, float *rv, double *d) {
+                           float *var, float *rstd, float *rm, float *rv, double *d, const float *stop) {
     __shared__ double red[33];
     const int f = blockIdx.x;
     const size_t N = outer * inner;
@@ -3311,8 +3553,10 @@ __global__ void k_bn_stats(size_t outer, int F, size_t inner, double momentum, d
     sq = block_sumd(sq, red);
     if (threadIdx.x == 0) {
         double v = sq / (double)N, rs = 1.0 / sqrt(v + eps);
-        rm[f] = (float)((1.0 - momentum) * rm[f] + momentum * mu);
-        rv[f] = (float)((1.0 - momentum) * rv[f] + momentum * (sq / (double)(N - 1)));
+        if (!stop || *stop == 0.0f) { /* a recorded step after one whose loss was not finite moves nothing */
+            rm[f] = (float)((1.0 - momentum) * rm[f] + momentum * mu);
+            rv[f] = (float)((1.0 - momentum) * rv[f] + momentum * (sq / (double)(N - 1)));
+        }
         mean[f] = (float)mu;
         var[f] = (float)v;
         rstd[f] = (float)rs;
@@ -3386,7 +3630,8 @@ static nmz_status cu_bn_fwd(const nmz_backend *be, size_t outer, int F, size_t i
     NEED(x && gamma && beta && y && xhat && mean && var && rstd && rmean && rvar);
     NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
     if (batch_stats)
-        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d);
+        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d,
+                                              TS->capturing ? TS->gscal + 3 : NULL);
     else
         k_bn_running<<<blocks_for((size_t)F), TPB, 0, TS->stream>>>(F, eps, rmean, rvar, mean, var, rstd, d);
     k_bn_apply<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, x, gamma, beta, d, xhat, y);
@@ -3492,6 +3737,14 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->glu_forward = cu_glu_forward;
     b->glu_backward = cu_glu_backward;
     b->kv_heads = cu_kv_heads;
+    b->keep_begin = cu_keep_begin; /* ABI 7: graphs that do not wait */
+    b->keep = cu_keep;
+    b->keep_end = cu_keep_end;
+    b->step_check = cu_step_check;
+    b->step_reset = cu_step_reset;
+    b->step_mark = cu_step_mark;
+    b->step_wait = cu_step_wait;
+    b->sgd_update = cu_sgd_update;
     b->rnn_forward = cu_rnn_forward; /* the recurrences: one launch per sequence */
     b->rnn_backward = cu_rnn_backward;
     b->lstm_forward = cu_lstm_forward;

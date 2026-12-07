@@ -969,6 +969,13 @@ static nmz_status sgd_param(nmz_net *net, int k, float lr, float mu, int apply, 
     float *pn;
     nmz_status s;
     if (!w || !g) return nmz__fail(NMZ_ERR_STATE, "layer %d returned no parameter %d", net->param_refs[k].layer, pi);
+    if (net->recording && apply && !net->trace && net->be->sgd_update) { /* a recorded step: the velocity and the
+                                                                              weights in one op (the same numbers) */
+        float *pw = nmz__u(be, w), *pu = nmz__u(be, v);
+        pg = nmz__r(be, g);
+        if (!pw || !pu || !pg) return nmz__op_failed();
+        return be->sgd_update(be, w->size, lr, mu, fresh, pg, pu, pw);
+    }
     if (net->trace) {
         /* keep a copy of the old velocity (apply) or compute the new one aside (preview) */
         if ((s = nmz_tensor_copy(&net->scratch[0], v)) != NMZ_OK) return s;

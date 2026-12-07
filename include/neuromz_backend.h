@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 6 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers) */
+#define NMZ_BACKEND_ABI 7 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -395,8 +395,31 @@ struct nmz_backend {
      * heads' rows summed back into the K heads they share (dst = the sums) */
     nmz_status (*kv_heads)(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
                            float *dst);
+
+    /* ---- ABI 7: graphs run without waiting for the host. NULL (any of them): the caller waits as before.
+     * keep_begin (queued): the list of kept scalars emptied, with room for n; keep: the scalar queued last for dst
+     * goes to the end of that list in this memory instead of reaching dst (also while recording: each run of the
+     * graph adds its scalar again); keep_end: waits, then the first n kept scalars into out, in the order kept.
+     * step_check (while recording): the scalar queued last for dst (a training step's loss) stays in this
+     * memory instead of reaching dst: each run writes it to the next place of a ring of NMZ_STEP_RING, and
+     * a value that is not finite stops what the recorded ops would change for good (the optimizer's update,
+     * the running statistics) in that run and in every later run, until step_reset. step_reset (queued): the
+     * ring's count to 0 and the stop off. step_mark (k-th check since step_reset, its ops queued): marks it;
+     * step_wait: waits until the ops of marked check k have run, *value the scalar it checked. At most
+     * NMZ_STEP_RING checks may be marked and not yet waited for. sgd_update: sgd_velocity, then w += v, the
+     * same numbers; recorded, it reads the learning rate as sgd_velocity does and the stop as above. */
+    nmz_status (*keep_begin)(const nmz_backend *be, size_t n);
+    nmz_status (*keep)(const nmz_backend *be, double *dst);
+    nmz_status (*keep_end)(const nmz_backend *be, double *out, size_t n);
+    nmz_status (*step_check)(const nmz_backend *be, double *dst);
+    nmz_status (*step_reset)(const nmz_backend *be);
+    nmz_status (*step_mark)(const nmz_backend *be, long k);
+    nmz_status (*step_wait)(const nmz_backend *be, long k, double *value);
+    nmz_status (*sgd_update)(const nmz_backend *be, size_t n, float lr, float mu, int fresh, const float *g, float *v,
+                             float *w);
 };
 #define NMZ_WORKSPACE_SLOTS 8
+#define NMZ_STEP_RING 64
 
 /* Add a backend to the registry (selectable by name with
  * nmz_backend_select). `be` must stay valid for the life of the program.

@@ -410,7 +410,8 @@ typedef struct nmz_tensor {
   sample-weighted losses, patience over epochs; `nmz_net_train_val` is one part, bit for bit;
   `shuffle_from` keeps the listed order until that epoch, whose draw is epoch 1's.
 - **Stopping**: a non-zero `on_batch`/`on_epoch` return stops after the batch, keeping its
-  weights (`res.stopped`). Evaluation is not traced and runs in chunks of 64 rows on the
+  weights (`res.stopped`); where the steps are queued on a device (section 12, CUDA graphs) the
+  callbacks come one step late, and a stop takes effect after the step already queued behind. Evaluation is not traced and runs in chunks of 64 rows on the
   host, at most the training batch on a device (what trained must evaluate).
 
 ## 9. Defaults and presets
@@ -624,8 +625,9 @@ file format's. `nmz_net_text_line` prints a model in that grammar's one line.
   once a block, when the block comes to the host for the links and the progress callback (`on_rows`,
   which may stop the run). Without room or `window_rows` it is the host's cut and
   `nmz_net_predict_batch`, block by block. 863,951 windows of 50 x 5 (a 897-parameter forecaster) on
-  a GTX 1660 Ti: 0.92 s -> 0.52 s, 864 MB uploaded -> 52 MB, 3,375 waits -> 55; the kernels are still
-  short launches (27 % busy), as 256-row passes without graphs are.
+  a GTX 1660 Ti: 0.92 s -> 0.52 s, 864 MB uploaded -> 52 MB, 3,375 waits -> 55. Every block after the
+  first runs as one CUDA graph of its 64 passes (section 12), the same outputs: 0.48 -> 0.31 µs a
+  window.
 - **Permutation importance** (`nmz_net_importance`): a group's columns shuffled together
   (keeping their joint distribution) `repeats` times from an own generator; mean loss
   increase, a 95 % t interval, the first layer's weight RMS over the group and the inputs'
@@ -798,7 +800,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   whole recurrent sequence is one kernel (as cuDNN), so each backend picks its schedule.
 - **Optional ops by ABI**: `trim` (2); `pool2d_*`, `batchnorm_*`, `steps_*` (3); `graph_*`,
   `workspace`, `ce_ids_*` (4); `window_rows` + `nmz_window_src` (5); `rmsnorm_*`, `rope_rotate`,
-  `glu_*`, `kv_heads` (6: the decoder layers on the device); `conv_forward/backward`
+  `glu_*`, `kv_heads` (6: the decoder layers on the device); `keep_*`, `step_*`,
+  `sgd_update` (7: results kept on the device, a step's loss checked there); `conv_forward/backward`
   (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
@@ -970,9 +973,25 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   `NMZ_CUDA_GRAPHS=0`; `graph_runs`): per epoch and part the first full batch runs op by op,
   the second records two graphs (forward + backward; update), the loss checked between so a
   non-finite step is never applied; the rest replay (indices copied to the recorded gather,
-  lr and bias corrections from a device block, `k_adam_dev`/`k_sgd_dev`), bit-identical.
-  Not used with non-resident data, dropout, carried state, clipping, host losses or traces;
-  a recording that touched the host is discarded; the last partial batch runs op by op.
+  lr and bias corrections from a ring of device blocks, `k_adam_dev`/`k_sgd_update_dev`),
+  bit-identical. Not used with non-resident data, dropout, carried state, clipping, host
+  losses or traces; a recording that touched the host is discarded; the last partial batch
+  runs op by op.
+- **Queued steps** (ABI 7, `NMZ_STEP_QUEUE=0` turns them off): the recorded pass ends with
+  `k_step_check`, which writes the loss to a mapped host ring (64 slots, an event each) and,
+  when it is not finite, sets a stop flag that the recorded updates (`k_adam_dev`,
+  `k_sgd_update_dev`) and running statistics (`k_bn_stats`, while recording) honour. The
+  host queues every full batch and reads loss k after queueing step k + 1: on a non-finite
+  loss nothing after that step's pass has changed the net, the host puts back its step and
+  the optimizer's t, and the run fails with the usual message. 196.9 -> 173.7 µs a step for
+  an 897-parameter forecaster (GTX 1660 Ti); the waiting version is 202 µs.
+- **Pass graphs**: an evaluation (the per-epoch re-evaluation, `nmz_net_evaluate`) records
+  eight full chunks as one graph whose gathers read rows from a block of indices (the
+  identity order), and replays it for every later group of eight; each chunk's count and loss
+  are appended to a device list (`keep`) and read once at the end (`keep_end`), then summed on
+  the host in the same order, so the numbers are the same bit for bit. A prediction records a
+  block of 64 passes the same way. 1.314 -> 0.615 s a re-evaluation of 2.6 M windows;
+  0.48 -> 0.31 µs a predicted window.
 - **cuDNN, an optional per-thread driver for convolutions** (`nmz_gpu_driver_set[_thread]`:
   `native` im2col + cuBLAS by default, or `cudnn`): loaded at run time (`cudnn64_9.dll` /
   `libcudnn.so.9` from `nmz_cudnn_path_set`, `NMZ_CUDNN_PATH` or the system; first in PATH

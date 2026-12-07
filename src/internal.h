@@ -469,8 +469,10 @@ typedef struct nmz__param_ref {
 
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
-    int recording;       /* a training step is being recorded as a graph: the loss is queued */
-    double loss_pending; /* ... into here, delivered at the sync after the graph ran */
+    int recording;       /* a training step is being recorded as a graph: the loss is queued; the optimizer's
+                            SGD update is one op (sgd_update) */
+    double loss_pending; /* ... into here, delivered at the sync after the graph ran (or checked on the device:
+                            step_check) */
     double loss_count;   /* > 0: the targets of this pass are masked: the loss is a mean over this
                             many counted rows, not over all of them (the training loop sets it per batch) */
     int in_rank;

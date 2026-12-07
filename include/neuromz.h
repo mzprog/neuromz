@@ -174,7 +174,12 @@ nmz_status nmz_cudnn_path_set(const char *dir);
  * them for the epoch's other full batches: one launch each instead of one per op, the same numbers bit for
  * bit. Only where nothing in the step depends on the host between ops: data resident on the device, no
  * dropout, no carried state, no gradient clipping, a loss the device computes, no trace; elsewhere, and
- * wherever recording fails, the ops run one by one. On by default; NMZ_CUDA_GRAPHS=0 turns them off. */
+ * wherever recording fails, the ops run one by one. There the steps are queued without waiting: the
+ * device checks each loss (a loss that is not finite stops that step's update and every later step's, and
+ * training fails as always), the host reads it one step later, and on_batch comes one step late
+ * (NMZ_STEP_QUEUE=0: every step waits). The passes over a set (the re-evaluation of each epoch,
+ * nmz_net_evaluate, nmz_net_predict_dataset) run as graphs of several chunks the same way. On by default;
+ * NMZ_CUDA_GRAPHS=0 turns them off. */
 #define NMZ_HAVE_CUDA_GRAPHS 1
 nmz_status nmz_cuda_graphs_set(int on); /* process-wide */
 int nmz_cuda_graphs_get(void);
@@ -558,7 +563,9 @@ typedef struct nmz_batch_info {
     float learning_rate; /* η used for this batch's update      */
 } nmz_batch_info;
 
-/* Return non-zero from a callback to stop training early. */
+/* Return non-zero from a callback to stop training early. Where the steps are queued on a device
+ * (see the graphs above) on_batch comes one step late, and a stop takes effect after the step already
+ * queued behind that batch (applied, without a callback of its own). */
 typedef int (*nmz_epoch_fn)(const nmz_epoch_info *info, void *user);
 typedef int (*nmz_batch_fn)(const nmz_batch_info *info, void *user);
 
