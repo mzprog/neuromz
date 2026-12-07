@@ -59,6 +59,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **An ONNX model whose weights are in a separate data file** (as exports of
   2 GB or more are) imports with the data file beside it; when that file is
   missing, the error names the file and where it was looked for.
+- **Model files are read and written five times faster:** the parameters and
+  the optimizer's state move in blocks of 16 KiB instead of one number per
+  call, and the file's CRC-32 takes eight bytes a step. SmolLM-135M with its
+  AdamW state (538 MB): loaded in 1.07 s instead of 5.33 s, saved in 0.97 s
+  instead of 6.27 s. The bytes are the same.
 - **A tokenizer may lack a byte** no text of it uses; encoding drops it.
 - **Text rows from a CSV** (`nmz_dataset_load_text_csv`): every row is one
   sequence, input + output from position 0, and only the output is

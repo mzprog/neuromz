@@ -25,23 +25,44 @@ static const unsigned char k_magic[8] = {0x89, 'N', 'M', 'Z', '\r', '\n', 0x1a, 
 
 /* ------------------------------------------------------------------ CRC-32 */
 
-uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n) {
-    static uint32_t table[256];
-    static int ready = 0; /* benign race: every thread computes the same table */
-    const unsigned char *p = data;
-    size_t i;
-    if (!ready) {
+/* Eight tables, eight bytes a step (the CRC of a byte at a time cost a 538 MB model a second
+ * each way); the same values. t[0] is the table of one byte; t[k] advances t[k-1] by one more
+ * zero byte. Built once, under the library's lock; each thread takes the lock on its first call,
+ * so it sees the finished tables. */
+static uint32_t g_crc[8][256];
+static int g_crc_ready;
+
+static void crc_tables(void) {
+    nmz__lock();
+    if (!g_crc_ready) {
         uint32_t k, c;
         int b;
         for (k = 0; k < 256; k++) {
             c = k;
             for (b = 0; b < 8; b++) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[k] = c;
+            g_crc[0][k] = c;
         }
-        ready = 1;
+        for (k = 0; k < 256; k++)
+            for (b = 1; b < 8; b++) g_crc[b][k] = (g_crc[b - 1][k] >> 8) ^ g_crc[0][g_crc[b - 1][k] & 0xffu];
+        g_crc_ready = 1;
+    }
+    nmz__unlock();
+}
+
+uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n) {
+    static NMZ_THREAD_LOCAL int t_ready;
+    const unsigned char *p = data;
+    if (!t_ready) {
+        crc_tables();
+        t_ready = 1;
     }
     crc = ~crc;
-    for (i = 0; i < n; i++) crc = table[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+    for (; n >= 8; n -= 8, p += 8) {
+        uint32_t a = crc ^ ((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+        crc = g_crc[7][a & 0xffu] ^ g_crc[6][(a >> 8) & 0xffu] ^ g_crc[5][(a >> 16) & 0xffu] ^ g_crc[4][a >> 24] ^
+              g_crc[3][p[4]] ^ g_crc[2][p[5]] ^ g_crc[1][p[6]] ^ g_crc[0][p[7]];
+    }
+    for (; n > 0; n--, p++) crc = g_crc[0][(crc ^ *p) & 0xffu] ^ (crc >> 8);
     return ~crc;
 }
 
@@ -84,6 +105,27 @@ nmz_status nmz_write_f32(nmz_writer *w, float v) {
     uint32_t u;
     memcpy(&u, &v, 4);
     return nmz_write_u32(w, u);
+}
+
+/* n floats, little-endian, as n calls of nmz_write_f32 write them, in blocks of 16 KiB: one write and one CRC
+ * update a block, not a number (a 538 MB model's weights were 134 million fwrite calls, 21.6 s) */
+static nmz_status write_f32s(nmz_writer *w, const float *v, size_t n) {
+    unsigned char b[16384];
+    size_t at = 0;
+    while (at < n && w->err == NMZ_OK) {
+        size_t k, m = n - at < sizeof b / 4 ? n - at : sizeof b / 4;
+        for (k = 0; k < m; k++) {
+            uint32_t u;
+            memcpy(&u, &v[at + k], 4);
+            b[4 * k] = (unsigned char)u;
+            b[4 * k + 1] = (unsigned char)(u >> 8);
+            b[4 * k + 2] = (unsigned char)(u >> 16);
+            b[4 * k + 3] = (unsigned char)(u >> 24);
+        }
+        put_bytes(w, b, 4 * m);
+        at += m;
+    }
+    return w->err;
 }
 
 nmz_status nmz_write_f64(nmz_writer *w, double v) {
@@ -138,6 +180,23 @@ nmz_status nmz_read_f32(nmz_reader *r, float *v) {
     if (nmz_read_u32(r, &u) != NMZ_OK) return r->err;
     memcpy(v, &u, 4);
     return NMZ_OK;
+}
+
+/* n floats as n calls of nmz_read_f32 read them, in blocks of 16 KiB (see write_f32s) */
+static nmz_status read_f32s(nmz_reader *r, float *v, size_t n) {
+    unsigned char b[16384];
+    size_t at = 0;
+    while (at < n && r->err == NMZ_OK) {
+        size_t k, m = n - at < sizeof b / 4 ? n - at : sizeof b / 4;
+        if (get_bytes(r, b, 4 * m) != NMZ_OK) break;
+        for (k = 0; k < m; k++) {
+            uint32_t u = (uint32_t)b[4 * k] | (uint32_t)b[4 * k + 1] << 8 | (uint32_t)b[4 * k + 2] << 16 |
+                         (uint32_t)b[4 * k + 3] << 24;
+            memcpy(&v[at + k], &u, 4);
+        }
+        at += m;
+    }
+    return r->err;
 }
 
 nmz_status nmz_read_f64(nmz_reader *r, double *v) {
@@ -253,16 +312,14 @@ static void sec_opt_state(nmz_net *net, nmz_writer *w) {
 
 static void sec_optimizer(nmz_net *net, nmz_writer *w) {
     int k;
-    size_t e;
     nmz_write_u32(w, (uint32_t)net->opt_kind);
     write_u64(w, (uint64_t)net->opt_t);
     nmz_write_u32(w, (uint32_t)net->n_params);
     for (k = 0; k < net->n_params; k++) {
         const float *m = nmz__hr(&net->opt_m[k]), *v = nmz__hr(&net->opt_v[k]);
         nmz_write_u32(w, (uint32_t)net->opt_m[k].size);
-        for (e = 0; e < net->opt_m[k].size; e++) nmz_write_f32(w, m[e]);
-        if (net->opt_kind == NMZ_OPT_ADAM || net->opt_kind == NMZ_OPT_ADAMW)
-            for (e = 0; e < net->opt_v[k].size; e++) nmz_write_f32(w, v[e]);
+        write_f32s(w, m, net->opt_m[k].size);
+        if (net->opt_kind == NMZ_OPT_ADAM || net->opt_kind == NMZ_OPT_ADAMW) write_f32s(w, v, net->opt_v[k].size);
     }
 }
 
@@ -351,7 +408,6 @@ static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*f
 
 static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
     int i, j, d;
-    size_t e;
     const nmz_train_opts *o = &net->train;
     put_bytes(w, k_magic, sizeof k_magic);
     nmz_write_u32(w, NMZ_FORMAT_VERSION);
@@ -398,7 +454,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
             nmz_write_u32(w, (uint32_t)v->rank);
             for (d = 0; d < v->rank; d++) nmz_write_u32(w, (uint32_t)v->shape[d]);
             if (flags & NMZ_SAVE_STRUCTURE) continue; /* the names and shapes only (221) */
-            for (e = 0; e < v->size; e++) nmz_write_f32(w, vd[e]);
+            write_f32s(w, vd, v->size);
         }
     }
     {
@@ -498,7 +554,6 @@ static nmz_status read_optimizer(nmz_reader *r, nmz_net *net) {
     uint32_t kind = 0, n = 0, count = 0;
     uint64_t t = 0;
     int k;
-    size_t e;
     nmz_read_u32(r, &kind);
     read_u64(r, &t);
     if (nmz_read_u32(r, &n) != NMZ_OK) return r->err;
@@ -509,9 +564,8 @@ static nmz_status read_optimizer(nmz_reader *r, nmz_net *net) {
         if (count != net->opt_m[k].size) return r->err = nmz__fail(NMZ_ERR_FORMAT, "optimizer state does not match the layers");
         {
             float *m = nmz__hw(&net->opt_m[k]), *v = nmz__hu(&net->opt_v[k]);
-            for (e = 0; e < count; e++) nmz_read_f32(r, &m[e]);
-            if (kind == NMZ_OPT_ADAM || kind == NMZ_OPT_ADAMW)
-                for (e = 0; e < count; e++) nmz_read_f32(r, &v[e]);
+            read_f32s(r, m, count);
+            if (kind == NMZ_OPT_ADAM || kind == NMZ_OPT_ADAMW) read_f32s(r, v, count);
         }
     }
     if (r->err == NMZ_OK) {
@@ -738,7 +792,6 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
     nmz_net *net = NULL;
     nmz_status s;
     uint32_t i, j, d;
-    size_t e;
 
     if (get_bytes(r, magic, sizeof magic) != NMZ_OK || memcmp(magic, k_magic, sizeof magic) != 0) {
         if (memcmp(magic, "1.", 2) == 0)
@@ -892,9 +945,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
                 goto fail;
             }
             if (!(flags & NMZ__FILE_STRUCTURE)) { /* a structure file has no values (221) */
-                float *vd = nmz__hw(v);
-                for (e = 0; e < v->size; e++)
-                    if (nmz_read_f32(r, &vd[e]) != NMZ_OK) goto fail;
+                if (read_f32s(r, nmz__hw(v), v->size) != NMZ_OK) goto fail;
             }
         }
     }

@@ -360,7 +360,132 @@ static void test_missing_cells(void) {
     nmz_dataset_free(ds);
 }
 
+uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n); /* io/nmz.c (internal) */
+
+static uint32_t crc_bytewise(uint32_t crc, const unsigned char *p, size_t n) {
+    size_t i;
+    int b;
+    crc = ~crc;
+    for (i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (b = 0; b < 8; b++) crc = (crc & 1u) ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+    }
+    return ~crc;
+}
+
+/* the file footer's CRC-32, eight bytes a step: what a byte at a time gives, for every start, length and split */
+static void test_crc32(void) {
+    enum { N = 70001 };
+    unsigned char *buf = malloc(N);
+    unsigned x = 2463534242u;
+    size_t i, start, len;
+    int ok = 1;
+    CHECK(nmz__crc32(0, "123456789", 9) == 0xCBF43926u); /* the standard check value */
+    CHECK(nmz__crc32(0, "", 0) == 0);
+    if (!buf) return;
+    for (i = 0; i < N; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        buf[i] = (unsigned char)x;
+    }
+    for (start = 0; start < 8; start++)
+        for (len = 0; len < 40; len++) ok &= nmz__crc32(0, buf + start, len) == crc_bytewise(0, buf + start, len);
+    CHECK(ok);
+    CHECK(nmz__crc32(0, buf, N) == crc_bytewise(0, buf, N));
+    for (i = 1; i < 20; i++) /* in two calls, split anywhere */
+        ok &= nmz__crc32(nmz__crc32(0, buf, i * 3001), buf + i * 3001, N - i * 3001) == crc_bytewise(0, buf, N);
+    CHECK(ok);
+    free(buf);
+}
+
+/* tensors larger than one block of the writer and the reader (4096 numbers), of sizes that are not a multiple
+ * of it, with Adam's state: save, load and save again give the same bytes and the same values, and training
+ * goes on from the loaded copy exactly as from the original (the state was read back whole) */
+static void test_large_tensors(void) {
+    enum { IN = 70, ROWS = 64 };
+    static float X[ROWS * IN], Y[ROWS];
+    nmz_net *a = NULL, *b = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_train_opts o;
+    nmz_train_result r0, ra, rb;
+    const char *p = test_path("t_large.nmz"), *q = test_path("t_large2.nmz");
+    int in = IN, i, j, same = 1;
+    unsigned x = 88172645u;
+    for (i = 0; i < ROWS * IN; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        X[i] = (float)(x % 2001u) / 1000.0f - 1.0f;
+    }
+    for (i = 0; i < ROWS; i++) Y[i] = 0.5f * X[i * IN] - X[i * IN + 3];
+    CHECK_OK(nmz_dataset_create(&ds, ROWS, IN, 1, X, Y));
+    CHECK_OK(nmz_net_create(&a, 1, &in, 77));
+    if (!a || !ds) goto done;
+    nmz_net_add_dense(a, 70, NMZ_ACT_TANH, NMZ_INIT_AUTO); /* 4900 weights: a block and 804 */
+    nmz_net_add_dense(a, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    nmz_net_set_loss(a, NMZ_LOSS_MSE);
+    CHECK_OK(nmz_net_build(a));
+    o = *nmz_net_train_config(a);
+    o.optimizer = NMZ_OPT_ADAM;
+    o.learning_rate = 0.01f;
+    o.batch_size = 16;
+    o.max_epochs = 3;
+    o.target_loss = 0;
+    CHECK_OK(nmz_net_train(a, ds, &o, &r0)); /* Adam's m and v are not zero now */
+    CHECK_OK(nmz_net_save(a, p));
+    CHECK_OK(nmz_net_load(&b, p));
+    if (!b) goto done;
+    CHECK_OK(nmz_net_save(b, q));
+    {
+        long n1, n2;
+        unsigned char *b1 = slurp(p, &n1), *b2 = slurp(q, &n2);
+        CHECK(b1 && b2 && n1 == n2 && n1 > 4 * 4900 * 3 && memcmp(b1, b2, (size_t)n1) == 0); /* weights, m and v */
+        free(b1);
+        free(b2);
+    }
+    for (i = 0; i < nmz_net_layer_count(a); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(a, i)); j++) {
+            nmz_tensor *ta = nmz_layer_param_value(nmz_net_layer(a, i), j);
+            nmz_tensor *tb = nmz_layer_param_value(nmz_net_layer(b, i), j);
+            same &= ta->size == tb->size && memcmp(ta->data, tb->data, ta->size * sizeof(float)) == 0;
+        }
+    CHECK(same);
+    o.max_epochs = 2;
+    CHECK_OK(nmz_net_train(a, ds, &o, &ra));
+    CHECK_OK(nmz_net_train(b, ds, &o, &rb));
+    CHECK_MSG(ra.loss == rb.loss, "%.9g vs %.9g", ra.loss, rb.loss);
+done:
+    nmz_net_free(a);
+    nmz_net_free(b);
+    nmz_dataset_free(ds);
+}
+
+/* the checked-in version-3 files that carry every section this version writes: loading and saving them again
+ * gives their bytes (the encoding of the numbers did not change) */
+static void test_resave_same_bytes(void) {
+    static const char *const files[] = {"tests/data/v3_phase3_names_ar.nmz", "tests/data/v3_phase4_names_en.nmz"};
+    int k;
+    for (k = 0; k < 2; k++) {
+        nmz_net *net = NULL;
+        long n1 = 0, n2 = 0;
+        unsigned char *b1, *b2;
+        CHECK_OK(nmz_net_load(&net, files[k]));
+        if (!net) continue;
+        CHECK_OK(nmz_net_save(net, test_path("t_resave.nmz")));
+        b1 = slurp(files[k], &n1);
+        b2 = slurp(test_path("t_resave.nmz"), &n2);
+        CHECK_MSG(b1 && b2 && n1 == n2 && memcmp(b1, b2, (size_t)n1) == 0, "%s: %ld and %ld bytes", files[k], n1, n2);
+        free(b1);
+        free(b2);
+        nmz_net_free(net);
+    }
+}
+
 const test_case io_tests[] = {
+    {"io/crc32", test_crc32},
+    {"io/large_tensors_with_adam", test_large_tensors},
+    {"io/resave_same_bytes", test_resave_same_bytes},
     {"io/data_source_roundtrip", test_data_source},
     {"io/missing_cells_are_nan", test_missing_cells},
     {"io/save_load_roundtrip", test_roundtrip},
