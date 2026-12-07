@@ -175,21 +175,22 @@ static const char *dtype_name(int t, int *w, int64_t *es) {
     }
 }
 
-/* the index of the external file name in files[] (opened beside the model), -1 when there is no room or it cannot open */
-static int ext_file(nmz__weights *w, const char *dir, const char *loc, char names[W_MAX_FILES][512]) {
-    char path[1200];
+/* the index of the external file name in files[] (opened beside the model); -1: a name outside the model's folder,
+ * -2: more data files than there is room for, -3: it cannot be opened (*path: where it was looked for) */
+static int ext_file(nmz__weights *w, const char *dir, const char *loc, char names[W_MAX_FILES][512], char *path,
+                    size_t pn) {
     int i;
+    snprintf(path, pn, "%.600s/%.500s", dir, loc);
     if (strstr(loc, "..") || loc[0] == '/' || loc[0] == '\\' || strchr(loc, ':')) return -1; /* beside the model only */
     for (i = 1; i < W_MAX_FILES; i++)
         if (w->files[i] && !strcmp(names[i], loc)) return i;
     for (i = 1; i < W_MAX_FILES; i++)
         if (!w->files[i]) {
-            snprintf(path, sizeof path, "%.600s/%.500s", dir, loc);
-            if (!(w->files[i] = nmz__fopen(path, "rb"))) return -1;
+            if (!(w->files[i] = nmz__fopen(path, "rb"))) return -3;
             snprintf(names[i], sizeof names[i], "%s", loc);
             return i;
         }
-    return -1;
+    return -2;
 }
 
 /* a MatMul node's name and its second input */
@@ -294,12 +295,23 @@ nmz_status nmz__onnx_open(nmz__weights *w, const char *path) {
             snprintf(wt2->dtype_name, sizeof wt2->dtype_name, "%s", dtype_name(t.dtype, &wtype, &es));
             wt2->dtype = wtype;
             if (t.packed_floats && t.dtype != 1) wt2->dtype = W_OTHER; /* float_data holds FLOAT only */
-            if (t.external) {
-                int fi = t.location[0] ? ext_file(w, dir, t.location, names) : -1;
+            if (t.external) { /* its values in a data file beside the model (an export of 2 GB or more) */
+                char ep[1200], eabs[1200];
+                int fi = t.location[0] ? ext_file(w, dir, t.location, names, ep, sizeof ep) : -1;
                 if (fi < 0) {
-                    wt2->dtype = W_OTHER;
-                    snprintf(wt2->dtype_name, sizeof wt2->dtype_name, "missing external");
-                    continue;
+                    free(mm);
+                    if (!t.location[0])
+                        return nmz__fail(NMZ_ERR_FORMAT, "%s: tensor '%s' is in an external data file it does not name",
+                                         abs, t.name);
+                    if (fi == -1)
+                        return nmz__fail(NMZ_ERR_FORMAT, "%s: tensor '%s' is in '%s', outside the model's folder: only "
+                                                         "data files beside the model are read", abs, t.name, t.location);
+                    if (fi == -2)
+                        return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: the weights are in more than %d data files", abs,
+                                         W_MAX_FILES - 1);
+                    return nmz__fail(NMZ_ERR_IO, "%s: tensor '%s' is in the data file %s, which cannot be opened (an ONNX "
+                                                 "model's data file stays beside it, under the name the model gives)",
+                                     abs, t.name, nmz__abspath(ep, eabs, sizeof eabs));
                 }
                 wt2->file = fi;
                 wt2->offset = t.ext_offset;

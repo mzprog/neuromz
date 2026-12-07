@@ -1,0 +1,35 @@
+:í	weights*fŽBmodel.embed_tokens.weightj#
+locationtiny-external.onnx.dataj
+offset0j
+length8640p*pB%model.layers.0.input_layernorm.weightj#
+locationtiny-external.onnx.dataj
+offset8640j
+length32p*tB&model.layers.0.self_attn.q_proj.weightj#
+locationtiny-external.onnx.dataj
+offset8704j
+length256p*tB&model.layers.0.self_attn.k_proj.weightj#
+locationtiny-external.onnx.dataj
+offset8960j
+length128p*tB&model.layers.0.self_attn.v_proj.weightj#
+locationtiny-external.onnx.dataj
+offset9088j
+length128p*tB&model.layers.0.self_attn.o_proj.weightj#
+locationtiny-external.onnx.dataj
+offset9216j
+length256p*yB.model.layers.0.post_attention_layernorm.weightj#
+locationtiny-external.onnx.dataj
+offset9472j
+length32p*q
+B#model.layers.0.mlp.gate_proj.weightj#
+locationtiny-external.onnx.dataj
+offset9536j
+length192p*oB!model.layers.0.mlp.up_proj.weightj#
+locationtiny-external.onnx.dataj
+offset9728j
+length384p*rB#model.layers.0.mlp.down_proj.weightj#
+locationtiny-external.onnx.dataj
+offset10112j
+length384p*]Bmodel.norm.weightj#
+locationtiny-external.onnx.dataj
+offset10496j
+length32pB

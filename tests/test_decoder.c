@@ -501,6 +501,35 @@ static void test_import(void) {
             nmz_net_free(other);
             remove(p);
         }
+        /* the values in a separate data file beside the model (make_external.py; as exports of 2 GB or more
+         * are), by a path with backslashes too on Windows; without that file, refused, naming it */
+        snprintf(p, sizeof p, "%s/model.onnx", d);
+        snprintf(g, sizeof g, "%s/tiny-external.onnx.data", d);
+        CHECK(copy_file("tests/data/decoder/tiny-external.onnx", p));
+        CHECK(copy_file("tests/data/decoder/tiny-external.onnx.data", g));
+        other = NULL;
+        CHECK_OK(nmz_import(&other, d, NULL, NULL));
+        CHECK_MSG(other && same_net(st, other), "tiny-external.onnx and its data file give the safetensors checkpoint's net");
+        nmz_net_free(other);
+#if defined(_WIN32)
+        {
+            char bs[1200];
+            size_t i;
+            snprintf(bs, sizeof bs, "%s", p);
+            for (i = 0; bs[i]; i++)
+                if (bs[i] == '/') bs[i] = '\\';
+            other = NULL;
+            CHECK_OK(nmz_import(&other, bs, NULL, NULL));
+            CHECK_MSG(other && same_net(st, other), "%s (backslashes) gives the same net", bs);
+            nmz_net_free(other);
+        }
+#endif
+        remove(g);
+        other = NULL;
+        CHECK_STATUS(nmz_import(&other, d, NULL, NULL), NMZ_ERR_IO);
+        CHECK_MSG(other == NULL && strstr(nmz_last_error(), "tiny-external.onnx.data, which cannot be opened"), "%s",
+                  nmz_last_error());
+        remove(p);
         snprintf(p, sizeof p, "%s/model.safetensors", d);
         rename(test_path("decoder-tiny.safetensors"), p);
     }

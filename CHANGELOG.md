@@ -56,6 +56,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   sets are gathered on the host batch by batch. `nmz_dataset_truncate` now
   checks again whether any target is left uncounted, so a limited set without
   the padded piece trains on the device (with class-id targets).
+- **An ONNX model whose weights are in a separate data file** (as exports of
+  2 GB or more are) imports with the data file beside it; when that file is
+  missing, the error names the file and where it was looked for.
 - **A tokenizer may lack a byte** no text of it uses; encoding drops it.
 - **Text rows from a CSV** (`nmz_dataset_load_text_csv`): every row is one
   sequence, input + output from position 0, and only the output is
