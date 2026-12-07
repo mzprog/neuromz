@@ -59,6 +59,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **An ONNX model whose weights are in a separate data file** (as exports of
   2 GB or more are) imports with the data file beside it; when that file is
   missing, the error names the file and where it was looked for.
+- **`nmz_net_predict_dataset`:** every sample's outputs of a dataset, the
+  numbers of `nmz_net_predict_batch` (the same 256-row passes), with progress
+  and a stop every 16,384 rows. On a GPU the inputs stay on the device (a
+  lazy dataset's windows are cut there) and the device is waited for once per
+  16,384 rows instead of once per 256: 863,951 windows of a small forecaster
+  on a GTX 1660 Ti are predicted in 0.52 s instead of 0.92 s.
 - **Model files are read and written five times faster:** the parameters and
   the optimizer's state move in blocks of 16 KiB instead of one number per
   call, and the file's CRC-32 takes eight bytes a step. SmolLM-135M with its

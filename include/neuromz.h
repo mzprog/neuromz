@@ -1391,6 +1391,13 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
 /* The outputs of n samples: x [n × inputs] -> y [n × outputs], in
  * evaluation mode, a chunk of rows at a time (on a device, chunks there). */
 nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y);
+/* The outputs of every sample of a dataset, y [samples × outputs]: the numbers nmz_net_predict_batch gives for
+ * its inputs (the same chunks). On a device the inputs stay there (a lazy dataset's windows are cut there) and
+ * the device is waited for once per 16,384 rows. After each such block on_rows (may be NULL) is told the rows done
+ * of the total; a non-zero return stops the run (NMZ_OK; *done, may be NULL, says how many rows have their outputs). */
+typedef int (*nmz_rows_fn)(int done, int total, void *user);
+nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y, nmz_rows_fn on_rows, void *user,
+                                   int *done);
 
 /* ------------------------------------------------------------ importance */
 

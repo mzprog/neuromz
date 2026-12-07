@@ -617,6 +617,15 @@ file format's. `nmz_net_text_line` prints a model in that grammar's one line.
 ## 13. Prediction and analysis
 
 - **`nmz_net_predict_batch`**: 256 rows per pass with links, equal to row-by-row prediction.
+- **`nmz_net_predict_dataset`**: a dataset's outputs in the same 256-row passes, so the same numbers.
+  On a device the inputs stay there: a lazy dataset's windows are cut by `window_rows` from the
+  resident series (the scales computed once, as training does), other inputs are uploaded once, and
+  each pass's outputs are copied into a block of 16,384 rows on the device; the device is waited for
+  once a block, when the block comes to the host for the links and the progress callback (`on_rows`,
+  which may stop the run). Without room or `window_rows` it is the host's cut and
+  `nmz_net_predict_batch`, block by block. 863,951 windows of 50 x 5 (a 897-parameter forecaster) on
+  a GTX 1660 Ti: 0.92 s -> 0.52 s, 864 MB uploaded -> 52 MB, 3,375 waits -> 55; the kernels are still
+  short launches (27 % busy), as 256-row passes without graphs are.
 - **Permutation importance** (`nmz_net_importance`): a group's columns shuffled together
   (keeping their joint distribution) `repeats` times from an own generator; mean loss
   increase, a 95 % t interval, the first layer's weight RMS over the group and the inputs'

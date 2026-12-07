@@ -2180,6 +2180,93 @@ static void test_lazy_windows_gpu(void) {
     nmz_table_free(t);
 }
 
+/* nmz_net_predict_dataset on the GPU: a lazy dataset's windows cut on the device, the same windows made at once
+ * (uploaded once), and the windows cut on the host (NMZ_LAZY_DEVICE=0) give the outputs of nmz_net_predict_batch
+ * on the host-cut inputs, bit for bit (the same chunks of 256 rows); the CPU's within 1e-5. Three blocks of
+ * 16,384 rows and a last chunk shorter than 256; a float64 column, z-scored windows, two series. */
+static double pd_now(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void test_predict_dataset_gpu(void) {
+    FILE *f;
+    nmz_table *t = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *a = NULL, *b = NULL;
+    nmz_net *net = NULL;
+    float *x = NULL, *y[5] = {NULL, NULL, NULL, NULL, NULL};
+    double t_batch = 0, t_dev = 0, cpu_rel = 1.0;
+    int r, n = 0, k, done = 0, same = 1;
+    if (!backends()) return;
+    if (!(f = fopen(test_path("t_pred_gpu.csv"), "w"))) return;
+    fprintf(f, "sym,price,f1,f2,atr,y\n");
+    for (r = 0; r < 40100; r++) { /* two series; price needs float64 (2650.123...) */
+        double p = 2650.0 + 0.123 * (r % 997) + ((r * 37) % 11) * 0.5;
+        fprintf(f, "%s,%.3f,%g,%g,%g,%g\n", r < 23000 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0, sin(r * 0.1),
+                0.5 + (r % 5) * 0.25, cos(r * 0.07) * 3.0 + p * 0.001);
+    }
+    fclose(f);
+    CHECK_OK(nmz_table_load(&t, test_path("t_pred_gpu.csv"), NULL));
+    if (!t) return;
+    sel.inputs = "price,f1,f2,atr";
+    sel.targets = "y";
+    w.window = 12;
+    w.series = "sym";
+    w.scale = NMZ_WSCALE_ZSCORE;
+    w.scale_columns = "price,f1";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+    w.lazy = 1;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+    nmz_backend_select("cuda");
+    net = lazy_gpu_net(12, 4);
+    if (!a || !b || !net) goto out;
+    n = b->n_samples;
+    CHECK(n > 3 * 16384 / 2 && n % 256 != 0 && a->n_samples == n);
+    x = malloc((size_t)n * b->n_inputs * sizeof *x);
+    for (k = 0; k < 5; k++) y[k] = malloc((size_t)n * sizeof(float));
+    if (!x || !y[0] || !y[1] || !y[2] || !y[3] || !y[4]) goto out;
+    /* 0: the host's cut, nmz_net_predict_batch; 1: cut on the GPU; 2: made at once, uploaded once; 3: cut on the
+     * host (NMZ_LAZY_DEVICE=0); 4: on the CPU */
+    for (k = 0; k < 2; k++) { /* the second pass is the one timed (the first starts the device) */
+        double t0 = pd_now();
+        CHECK_OK(nmz_dataset_inputs(b, NULL, 0, n, x));
+        CHECK_OK(nmz_net_predict_batch(net, x, n, y[0]));
+        t_batch = pd_now() - t0;
+        t0 = pd_now();
+        CHECK_OK(nmz_net_predict_dataset(net, b, y[1], NULL, NULL, &done));
+        t_dev = pd_now() - t0;
+    }
+    CHECK(done == n);
+    CHECK_OK(nmz_net_predict_dataset(net, a, y[2], NULL, NULL, NULL));
+    set_env("NMZ_LAZY_DEVICE", "0");
+    CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
+    set_env("NMZ_LAZY_DEVICE", "1");
+    for (k = 1; k < 4; k++) same &= !memcmp(y[0], y[k], (size_t)n * sizeof(float));
+    CHECK_MSG(same, "the outputs differ from nmz_net_predict_batch's (%d windows)", n);
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    net = lazy_gpu_net(12, 4); /* the same weights (seed 9), on the CPU */
+    if (net) {
+        CHECK_OK(nmz_net_predict_dataset(net, b, y[4], NULL, NULL, NULL));
+        cpu_rel = rel(y[4], y[0], (size_t)n);
+    }
+    CHECK_MSG(cpu_rel <= 1e-5, "the CPU's outputs differ by %.3g of the largest", cpu_rel);
+    test_note("%d windows: the host's cut and nmz_net_predict_batch %.3f s, nmz_net_predict_dataset (cut on the GPU) "
+              "%.3f s, the same outputs; the CPU's within %.2g", n, t_batch, t_dev, cpu_rel);
+out:
+    set_env("NMZ_LAZY_DEVICE", "1");
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    free(x);
+    for (k = 0; k < 5; k++) free(y[k]);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_table_free(t);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -2204,6 +2291,8 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/graphs_bit_identical", test_graphs_bit_identical},
                                {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
+                               {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},
+                               {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

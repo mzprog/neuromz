@@ -557,6 +557,101 @@ nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *l
     return s;
 }
 
+/* Every sample's outputs. The rows go through the net in the chunks nmz_net_predict_batch uses (256), so the
+ * numbers are its numbers; on a device the inputs stay there: a lazy dataset's windows are cut on the device from
+ * its series (resident_windows, the floats of the host's cut), another dataset's inputs are uploaded once, and
+ * each chunk's outputs are copied into a block on the device. The device is waited for once a block (64 chunks),
+ * when the block's outputs come to the host for the output links, not once a chunk. */
+nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y, nmz_rows_fn on_rows, void *user,
+                                   int *done) {
+    enum { CHUNK = 256, BLOCK = 256 * 64 };
+    resident rd;
+    nmz_tensor xb = NMZ_TENSOR_EMPTY;
+    const nmz_backend *be;
+    float *xh = NULL, *raw = NULL, *ob = NULL;
+    int n_in, n_out, at, dev = 0, shape[NMZ_MAX_RANK + 1], i;
+    size_t bob = 0;
+    nmz_status s = NMZ_OK;
+    if (done) *done = 0;
+    if (!net || !ds || !y) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    if (nmz_net_is_sequence(net))
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "batch prediction takes fixed-size samples; a text model generates");
+    n_in = nmz_net_input_size(net);
+    n_out = nmz_net_output_size(net);
+    if (ds->n_inputs != n_in)
+        return nmz__fail(NMZ_ERR_SHAPE, "the dataset has %d inputs per sample, the net takes %d", ds->n_inputs, n_in);
+    nmz__net_backend(net);
+    be = net->be;
+    memset(&rd, 0, sizeof rd);
+    if (!be->host_memory && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) && ds->n_samples > 0) {
+        rd.be = be;
+        if (ds->lazy) {
+            dev = resident_windows(ds, &rd);
+        } else {
+            rd.bx = (size_t)ds->n_samples * n_in * sizeof(float);
+            dev = (rd.x = nmz__dev_alloc(be, rd.bx)) != NULL && be->upload(be, rd.x, ds->x, rd.bx) == NMZ_OK;
+        }
+        bob = (size_t)BLOCK * n_out * sizeof(float);
+        if (dev && !(ob = nmz__dev_alloc(be, bob))) dev = 0;
+        if (!dev) { /* it does not fit, or no such op: the inputs go up chunk by chunk, as before */
+            if (ob) nmz__dev_release(be, ob, bob);
+            ob = NULL;
+            resident_free(&rd);
+        }
+    }
+    if (dev ? !(raw = malloc((size_t)BLOCK * n_out * sizeof *raw + 1)) : !(xh = malloc((size_t)BLOCK * n_in * sizeof *xh + 1))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory for a block of %d rows", BLOCK);
+        goto out;
+    }
+    for (at = 0; at < ds->n_samples && s == NMZ_OK; at += BLOCK) {
+        int nb = ds->n_samples - at < BLOCK ? ds->n_samples - at : BLOCK, start;
+        if (!dev) { /* the host's way: the block's inputs (copied, or cut now from a lazy series) */
+            if ((s = nmz_dataset_inputs(ds, NULL, at, nb, xh)) != NMZ_OK ||
+                (s = nmz_net_predict_batch(net, xh, nb, y + (size_t)at * n_out)) != NMZ_OK)
+                break;
+        } else {
+            for (start = at; start < at + nb && s == NMZ_OK; start += CHUNK) {
+                int b = at + nb - start < CHUNK ? at + nb - start : CHUNK;
+                const nmz_tensor *out;
+                float *px;
+                shape[0] = b;
+                for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
+                if ((s = nmz_tensor_reshape(&xb, net->in_rank + 1, shape)) != NMZ_OK) break;
+                if (!(px = nmz__w(be, &xb))) {
+                    s = nmz__op_failed();
+                    break;
+                }
+                if ((s = rd.lazy ? be->window_rows(be, &rd.win, b, NULL, start, px)
+                                 : be->copy(be, 1, (size_t)b * n_in, rd.x + (size_t)start * n_in, (size_t)b * n_in, px,
+                                            (size_t)b * n_in)) != NMZ_OK ||
+                    (s = nmz__net_forward(net, &xb, 0, &out)) != NMZ_OK)
+                    break;
+                if (!nmz__r(be, out)) {
+                    s = nmz__op_failed();
+                    break;
+                }
+                s = be->copy(be, 1, (size_t)b * n_out, nmz__r(be, out), (size_t)b * n_out, ob + (size_t)(start - at) * n_out,
+                             (size_t)b * n_out);
+            }
+            /* the block's outputs to the host (the one wait), then the loss's links, as nmz_net_predict_batch */
+            if (s != NMZ_OK || (s = be->download(be, raw, ob, (size_t)nb * n_out * sizeof *raw)) != NMZ_OK ||
+                (s = nmz_net_output_links(net, (size_t)nb, raw, y + (size_t)at * n_out)) != NMZ_OK)
+                break;
+        }
+        if (done) *done = at + nb;
+        if (on_rows && on_rows(at + nb, ds->n_samples, user)) break;
+    }
+out:
+    if (ob) nmz__dev_release(be, ob, bob);
+    resident_free(&rd);
+    nmz_tensor_free(&xb);
+    free(xh);
+    free(raw);
+    if (s == NMZ_ERR_NOMEM) nmz__net_drop_buffers(net);
+    return s;
+}
+
 /* the running statistics of every layer (batchnorm), to and from one host
  * buffer: early stopping keeps them with the best weights */
 static nmz_status stats_copy(nmz_net *net, float **buf, size_t *len, int to_buf) {

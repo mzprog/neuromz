@@ -50,6 +50,100 @@ static void test_predict_batch(void) {
     nmz_dataset_free(d);
 }
 
+/* on_rows: the rows done, each call's; stops at the first call when *user's stop is set */
+typedef struct rows_seen {
+    int calls, last, total, stop;
+} rows_seen;
+
+static int on_rows_seen(int done, int total, void *user) {
+    rows_seen *r = user;
+    r->calls++;
+    r->last = done;
+    r->total = total;
+    return r->stop;
+}
+
+/* nmz_net_predict_dataset: the numbers nmz_net_predict_batch gives for the dataset's inputs, a plain dataset and a
+ * lazy one (windows cut from a series); progress every 16,384 rows; a stop after the first block keeps its rows */
+static void test_predict_dataset(void) {
+    enum { N = 40000 };
+    nmz_net *net = NULL;
+    int sizes[3] = {3, 8, 1}, done = -1, i;
+    nmz_dataset *d = make_ds(N, 7);
+    float *ya = malloc(N * sizeof *ya), *yb = malloc(N * sizeof *yb);
+    rows_seen seen = {0, 0, 0, 0};
+    CHECK_OK(nmz_net_create_quick(&net, 3, sizes, 3, NULL));
+    if (!net || !d || !ya || !yb) goto out;
+    CHECK_OK(nmz_net_predict_batch(net, d->x, N, ya));
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
+    CHECK(!memcmp(ya, yb, N * sizeof *ya));
+    CHECK_MSG(seen.calls == 3 && seen.last == N && seen.total == N && done == N, "%d calls, last %d of %d, done %d",
+              seen.calls, seen.last, seen.total, done);
+    seen.calls = 0;
+    seen.stop = 1;
+    for (i = 0; i < N; i++) yb[i] = -1.0f;
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
+    CHECK_MSG(seen.calls == 1 && done == 16384 && !memcmp(ya, yb, 16384 * sizeof *ya) && yb[16384] == -1.0f,
+              "stopped: %d calls, done %d", seen.calls, done);
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, NULL, NULL, NULL)); /* no callback, no count */
+    CHECK(!memcmp(ya, yb, N * sizeof *ya));
+    { /* a lazy dataset: windows of 4 rows of x0 and x2 from a series, z-scored per window */
+        nmz_net *wn = NULL;
+        nmz_dataset *lz = NULL;
+        nmz_table *t = NULL;
+        nmz_select sel = nmz_select_defaults();
+        nmz_window_opts w = nmz_window_defaults();
+        int shape[2] = {4, 2}, n;
+        float *x = NULL, *wa = NULL, *wb = NULL;
+        FILE *f = fopen(test_path("t_pred_lazy.csv"), "w");
+        if (f) {
+            fprintf(f, "a,b,y\n");
+            for (i = 0; i < 20000; i++) fprintf(f, "%.4f,%g,%g\n", d->x[3 * i], (double)(i % 7), (double)d->y[i]);
+            fclose(f);
+        }
+        CHECK_OK(nmz_table_load(&t, test_path("t_pred_lazy.csv"), NULL));
+        sel.inputs = "a,b";
+        sel.targets = "y";
+        w.window = 4;
+        w.scale = NMZ_WSCALE_ZSCORE;
+        w.lazy = 1;
+        if (t) CHECK_OK(nmz_table_windows(t, &sel, &w, &lz));
+        CHECK_OK(nmz_net_create(&wn, 2, shape, 4));
+        if (wn) {
+            nmz_net_add(wn, nmz_layer_flatten());
+            nmz_net_add_dense(wn, 5, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+            nmz_net_add_dense(wn, 1, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO);
+            nmz_net_set_loss(wn, NMZ_LOSS_MSE);
+        }
+        if (lz && wn && nmz_dataset_is_lazy(lz)) {
+            n = lz->n_samples;
+            x = malloc((size_t)n * lz->n_inputs * sizeof *x);
+            wa = malloc((size_t)n * sizeof *wa);
+            wb = malloc((size_t)n * sizeof *wb);
+            if (x && wa && wb) {
+                CHECK_OK(nmz_dataset_inputs(lz, NULL, 0, n, x));
+                CHECK_OK(nmz_net_predict_batch(wn, x, n, wa));
+                CHECK_OK(nmz_net_predict_dataset(wn, lz, wb, NULL, NULL, &done));
+                CHECK_MSG(done == n && !memcmp(wa, wb, (size_t)n * sizeof *wa), "lazy: done %d of %d", done, n);
+                CHECK(wb[0] > 0.0f && wb[0] < 1.0f); /* the sigmoid's outputs */
+            }
+        } else {
+            CHECK_MSG(0, "no lazy dataset: %s", nmz_last_error());
+        }
+        free(x);
+        free(wa);
+        free(wb);
+        nmz_dataset_free(lz);
+        nmz_table_free(t);
+        nmz_net_free(wn);
+    }
+out:
+    free(ya);
+    free(yb);
+    nmz_net_free(net);
+    nmz_dataset_free(d);
+}
+
 static void test_importance(void) {
     nmz_net *net = NULL;
     int sizes[3] = {3, 8, 1}, *go = NULL, ng = 0, g;
@@ -274,6 +368,7 @@ static void test_importance_groups_windows(void) {
 
 const test_case predict_tests[] = {
     {"predict_batch", test_predict_batch},
+    {"predict_dataset", test_predict_dataset},
     {"importance", test_importance},
     {"importance_set", test_importance_set},
     {"importance_groups_windows", test_importance_groups_windows},
