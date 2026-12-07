@@ -397,6 +397,12 @@ static void sec_generate(nmz_net *net, nmz_writer *w) {
     write_str(w, net->gen_end ? net->gen_end : "");
 }
 
+/* a text model's chat turn format (only when one is set) */
+static void sec_chat(nmz_net *net, nmz_writer *w) {
+    write_str(w, net->chat_user ? net->chat_user : "");
+    write_str(w, net->chat_agent ? net->chat_agent : "");
+}
+
 static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*fn)(nmz_net *, nmz_writer *)) {
     writer_ext counter;
     memset(&counter, 0, sizeof counter);
@@ -470,8 +476,9 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_loss = NMZ__HOST_LOSS(net->loss);
         int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's (221) */
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
+        int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
         nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_opt_state + with_vocab + with_tnorm + 1 + with_ext2 +
-                                    with_src + with_bpe + with_groups + with_steps + with_loss + with_gen));
+                                    with_src + with_bpe + with_groups + with_steps + with_loss + with_gen + with_chat));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
@@ -485,6 +492,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
         if (with_loss) write_section(net, w, "loss", sec_loss);
         if (with_gen) write_section(net, w, "generate", sec_generate);
+        if (with_chat) write_section(net, w, "chat", sec_chat);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -756,6 +764,19 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
                 }
             }
             free(ge);
+        }
+        else if (!strcmp(tag, "chat")) { /* the chat turn format */
+            char *u = NULL, *a = NULL;
+            if (read_str(r, &u) == NMZ_OK && read_str(r, &a) == NMZ_OK) {
+                free(net->chat_user);
+                free(net->chat_agent);
+                net->chat_user = u && *u ? u : NULL;
+                net->chat_agent = a && *a ? a : NULL;
+                if (net->chat_user) u = NULL;
+                if (net->chat_agent) a = NULL;
+            }
+            free(u);
+            free(a);
         }
         else if (!strcmp(tag, "text_norm")) {
             uint32_t f = 0;

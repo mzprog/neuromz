@@ -10,11 +10,12 @@
 typedef struct lines {
     int n;
     char last[1024];
-    int saw_seed, saw_created, saw_extra;
+    int saw_seed, saw_created, saw_extra, saw_chat;
 } lines;
 
 static void collect(const char *line, void *user) {
     lines *l = (lines *)user;
+    if (strstr(line, "chat user") && strstr(line, "User said:\\n")) l->saw_chat = 1;
     l->n++;
     snprintf(l->last, sizeof l->last, "%s", line);
     if (strstr(line, "  seed ")) l->saw_seed = 1;
@@ -323,9 +324,40 @@ static void test_gen_settings(void) {
     remove(path);
 }
 
+/* chat's turn format: --chat-user/--chat-agent at new, saved in its own section, removed with "" */
+static void test_chat_format(void) {
+    char *a[] = {"text", "8", "embed:4", "4", "96:out", "--seed", "1", "--chat-user", "User said:\n", "--chat-agent",
+                 "Agent said:\n"};
+    char *num[] = {"2", "4", "1", "--chat-user", "U:"};
+    const char *path = test_path("t_chat_format.nmz");
+    lines l;
+    nmz_net *net = NULL, *back = NULL;
+    CHECK_OK(build(7, a, &l, &net)); /* none set */
+    CHECK(net && nmz_net_chat_user(net) == NULL && nmz_net_chat_agent(net) == NULL);
+    nmz_net_free(net);
+    net = NULL;
+    CHECK_OK(build(11, a, &l, &net));
+    CHECK(net && !strcmp(nmz_net_chat_user(net), "User said:\n") && !strcmp(nmz_net_chat_agent(net), "Agent said:\n"));
+    CHECK(l.saw_chat); /* explained on one line, the newline as \\n */
+    CHECK_OK(nmz_net_save(net, path));
+    CHECK_OK(nmz_net_load(&back, path));
+    if (back) {
+        CHECK(!strcmp(nmz_net_chat_user(back), "User said:\n") && !strcmp(nmz_net_chat_agent(back), "Agent said:\n"));
+        CHECK(nmz_net_gen_length(back) == 0); /* no generate section needed */
+        CHECK_OK(nmz_net_set_chat_user(back, ""));
+        CHECK_OK(nmz_net_set_chat_agent(back, NULL));
+        CHECK(nmz_net_chat_user(back) == NULL && nmz_net_chat_agent(back) == NULL);
+    }
+    CHECK(build(5, num, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "--chat-user"));
+    nmz_net_free(back);
+    nmz_net_free(net);
+    remove(path);
+}
+
 const test_case model_tests[] = {{"model/text_syntax", test_text_syntax},
                                  {"model/text_seed", test_text_seed},
                                  {"model/gen_settings", test_gen_settings},
+                                 {"model/chat_format", test_chat_format},
 {"model/presets_and_specs", test_presets_and_specs},
                                  {"model/errors_are_messages", test_errors_are_messages},
                                  {"model/data_path_callback", test_data_path_callback},

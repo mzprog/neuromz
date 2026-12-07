@@ -572,6 +572,8 @@ file format's. `nmz_net_text_line` prints a model in that grammar's one line.
   result and never contain a stop.
 - **Batches**: row r uses seed + r and equals a single run; finished rows leave (their state
   rows removed). `--count N` retries with seed + attempt.
+- **Chat turn format** (a user prefix and an agent prefix; `chat` section, only when set): data
+  of the model, read by a program's chat; the library builds no conversation itself.
 - **Stored settings** (length, temperature, end; `generate` section): `nmz_net_gen_opts`
   starts from them (length 0 = the caller asks; temperature else 0.7; the end as `stop`, not
   returned, so callers' stops stay in `stops`).

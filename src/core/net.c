@@ -185,6 +185,8 @@ void nmz_net_free(nmz_net *net) {
     free(net->data_path);
     free(net->item_hash);
     free(net->gen_end);
+    free(net->chat_user);
+    free(net->chat_agent);
     nmz__loss_heads_free(net);
     free(net);
 }
@@ -1326,7 +1328,7 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     return w;
 }
 
-/* ------------------------------------------- generation settings (247) */
+/* ------------------------------------------------- generation settings */
 
 nmz_status nmz_net_set_gen_length(nmz_net *net, int length) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
@@ -1356,6 +1358,33 @@ nmz_status nmz_net_set_gen_end(nmz_net *net, const char *end) {
     net->gen_end = p;
     return NMZ_OK;
 }
+
+/* a stored text: a copy of s (NULL or "": none) */
+static nmz_status set_text(char **slot, const char *s, const char *what) {
+    char *p = NULL;
+    if (s && *s) {
+        size_t n = strlen(s);
+        if (n > 4096) return nmz__fail(NMZ_ERR_ARG, "the %s is at most 4096 bytes, got %zu", what, n);
+        if (!(p = malloc(n + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        memcpy(p, s, n + 1);
+    }
+    free(*slot);
+    *slot = p;
+    return NMZ_OK;
+}
+
+nmz_status nmz_net_set_chat_user(nmz_net *net, const char *prefix) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    return set_text(&net->chat_user, prefix, "user prefix");
+}
+
+nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    return set_text(&net->chat_agent, prefix, "agent prefix");
+}
+
+const char *nmz_net_chat_user(const nmz_net *net) { return net ? net->chat_user : NULL; }
+const char *nmz_net_chat_agent(const nmz_net *net) { return net ? net->chat_agent : NULL; }
 
 int nmz_net_gen_length(const nmz_net *net) { return net ? net->gen_length : 0; }
 float nmz_net_gen_temperature(const nmz_net *net) { return net ? net->gen_temperature : 0.0f; }

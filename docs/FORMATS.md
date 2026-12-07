@@ -136,6 +136,7 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
 | `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–4 only |
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
+| `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
 
 Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
 bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,

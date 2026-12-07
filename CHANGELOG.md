@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of `new`; without `--seed` a text model's weights are new each time;
   `nmz_net_text_line`. Removed: `embed` and `vocab` from the
   generic layer grammar.
+- **A text model stores its chat turn format:** `nmz_net_set_chat_user`,
+  `nmz_net_set_chat_agent` and their getters; `nmz_model_new` takes
+  `--chat-user TEXT` and `--chat-agent TEXT`; saved in a `chat` section of
+  the `.nmz` when set (older readers skip it).
 - **Every new model starts from random weights** unless `--seed N` is given
   (numeric and image models had seed 42): `nmz_random_seed`, the seed
   `--explain` shows as `[random]`; `reinit` without a seed uses one too.

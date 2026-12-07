@@ -913,6 +913,14 @@ float nmz_net_gen_temperature(const nmz_net *net);
 const char *nmz_net_gen_end(const nmz_net *net);
 nmz_gen_opts nmz_net_gen_opts(const nmz_net *net);
 #define NMZ_HAVE_GEN_SETTINGS 1
+/* A conversation's turn format, stored with a text model: the text before a user's line and the text before the
+ * model's answer (NULL or "" = none; at most 4096 bytes each). A chat writes each turn as user prefix + line +
+ * newline + agent prefix and lets the model continue. Saved in the .nmz (a "chat" section, only when one is set). */
+nmz_status nmz_net_set_chat_user(nmz_net *net, const char *prefix);
+nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix);
+const char *nmz_net_chat_user(const nmz_net *net);
+const char *nmz_net_chat_agent(const nmz_net *net);
+#define NMZ_HAVE_CHAT_FORMAT 1
 /* A text model in one line, as `new text` writes it: "text 320 -> embed 64 -> block 64 -> block 64 ->
  * out 96" (the text length or context, then the layers; three or more equal ones in a row as "block 768 x12").
  * Returns the length (like snprintf); 0 with buf "" for a net that is not a text model. */

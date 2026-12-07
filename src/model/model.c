@@ -89,6 +89,24 @@ uint64_t nmz_random_seed(void) {
 
 /* ----------------------------------------------------------- explaining */
 
+/* a stored text on one line: a newline as \n, a backslash as \\ ("none" for NULL) */
+static void shown_text(char *buf, size_t n, const char *s) {
+    size_t w = 0;
+    if (!s) {
+        snprintf(buf, n, "none");
+        return;
+    }
+    for (; *s && w + 3 < n; s++) {
+        if (*s == '\n' || *s == '\\') {
+            buf[w++] = '\\';
+            buf[w++] = *s == '\n' ? 'n' : '\\';
+        } else {
+            buf[w++] = *s;
+        }
+    }
+    buf[w] = '\0';
+}
+
 void nmz_model_format(char *buf, size_t n, const char *what, const char *value, const char *tag, const char *why) {
     if (buf && n) snprintf(buf, n, "  %-24s %-15s %-9s %s", what, value, tag, why ? why : "");
 }
@@ -543,7 +561,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     text_layout tl;
     int gen_length = 0, gen_set = 0, data_flag = 0;
     double gen_temp = 0;
-    const char *gen_end = NULL;
+    const char *gen_end = NULL, *chat_user = NULL, *chat_agent = NULL;
     memset(&tl, 0, sizeof tl);
 
     if (!result) return nmz__fail(NMZ_ERR_ARG, "nmz_model_new: result is NULL");
@@ -600,6 +618,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     fail1("--end needs a text: generation stops when the model writes it (e.g. --end \"_done_\")%s", "");
                     goto out;
                 }
+                gen_set = 1;
+            } else if (!strcmp(a, "--chat-user") || !strcmp(a, "--chat-agent")) { /* chat's turn format */
+                if (!(v = opt_value(argc, argv, &i))) goto out;
+                if (!*v) {
+                    fail1("%s needs a text, e.g. --chat-user \"User said:\\n\" --chat-agent \"Agent said:\\n\"", a);
+                    goto out;
+                }
+                if (a[7] == 'u') chat_user = v;
+                else chat_agent = v;
                 gen_set = 1;
             } else if (!strcmp(a, "--bpe")) { /* a byte-level BPE tokenizer of N tokens, trained on --data */
                 if (!(v = opt_value(argc, argv, &i))) goto out;
@@ -712,7 +739,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     is_text = !strcmp(input_text, "text");
     if (gen_set && !is_text) {
-        fail1("--length, --temperature and --end are a text model's generation settings%s", "");
+        fail1("--length, --temperature, --end, --chat-user and --chat-agent are a text model's generation settings%s", "");
         goto out;
     }
     if (is_text) {
@@ -1183,7 +1210,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     *nmz_net_train_config(net) = o;
     if (vocab && nmz_net_set_vocab(net, vocab) != NMZ_OK) goto libfail;
     if (gen_set && (nmz_net_set_gen_length(net, gen_length) != NMZ_OK ||
-                    nmz_net_set_gen_temperature(net, (float)gen_temp) != NMZ_OK || nmz_net_set_gen_end(net, gen_end) != NMZ_OK))
+                    nmz_net_set_gen_temperature(net, (float)gen_temp) != NMZ_OK || nmz_net_set_gen_end(net, gen_end) != NMZ_OK ||
+                    nmz_net_set_chat_user(net, chat_user) != NMZ_OK || nmz_net_set_chat_agent(net, chat_agent) != NMZ_OK))
         goto libfail;
     if (bpe && nmz_net_set_tokenizer(net, bpe) != NMZ_OK) goto libfail;
     {
@@ -1368,6 +1396,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         explain(env, "end", gen_end ? gen_end : "none", gen_end ? "[yours]" : "[default]",
                 gen_end ? "generation stops when the model writes this text (not printed)"
                         : "generation stops after the length (`set end TEXT` stores an end text)");
+        shown_text(buf, sizeof buf, chat_user);
+        explain(env, "chat user", buf, chat_user ? "[yours]" : "[default]",
+                chat_user ? "chat writes this before each of your lines" : "none: chat needs it (`set chat-user TEXT`)");
+        shown_text(buf, sizeof buf, chat_agent);
+        explain(env, "chat agent", buf, chat_agent ? "[yours]" : "[default]",
+                chat_agent ? "chat writes this before the model's answer" : "none: chat needs it (`set chat-agent TEXT`)");
     }
     snprintf(buf, sizeof buf, "%llu", (unsigned long long)seed);
     explain(env, "seed", buf, seed_set ? "[yours]" : "[random]",

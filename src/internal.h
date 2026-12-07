@@ -533,6 +533,8 @@ struct nmz_net {
     int gen_length;        /* 0 = none                                   */
     float gen_temperature; /* 0 = none                                   */
     char *gen_end;         /* NULL = none                                */
+    char *chat_user;       /* chat's turn prefixes (NULL = none)         */
+    char *chat_agent;
 
     /* losses for forecasting (loss_heads.c): huber and
      * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */
