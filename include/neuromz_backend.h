@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 5 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows) */
+#define NMZ_BACKEND_ABI 6 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -371,6 +371,30 @@ struct nmz_backend {
      * rounded to float. NULL: the windows are cut on the host and copied batch by batch. */
     nmz_status (*window_rows)(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
                               float *out);
+
+    /* ---- ABI 6: the decoder layers (RMSNorm, rotary attention with shared key/value heads, the gated
+     * feed-forward) in this memory. NULL (any of them): those layers compute on the host.
+     * rmsnorm_forward: r[row] = 1/√(mean(x²) + eps), xn = x·r, y = g ⊙ xn.
+     * rmsnorm_backward: dg += Σ dy ⊙ xn; dx (optional) = r·(g ⊙ dy − xn·(Σ g ⊙ dy ⊙ xn)/D). */
+    nmz_status (*rmsnorm_forward)(const nmz_backend *be, size_t rows, int D, double eps, const float *x,
+                                  const float *g, float *y, float *xn, float *r);
+    nmz_status (*rmsnorm_backward)(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+                                   const float *r, const float *g, float *dx, float *dg);
+    /* the rotary turn: row (b, t) of B×T rows, at x + (b·T + t)·ld, holds n heads of d values; in each head the
+     * pairs (i, i + d/2) turn by the angle of position p0 + t, from cs [positions][d/2][cos, sin]; sign −1 turns
+     * them back */
+    nmz_status (*rope_rotate)(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
+                              size_t ld, int sign);
+    /* the gated feed-forward's product: a = act(g) ⊙ u (act: silu, given as NMZ_ACT_SIGMOID, or gelu_tanh);
+     * backward: du = da ⊙ act(g), dg = da ⊙ u ⊙ act′(g) */
+    nmz_status (*glu_forward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u, float *a);
+    nmz_status (*glu_backward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u,
+                               const float *da, float *dg, float *du);
+    /* shared key/value heads: rows of [K keys | K values] (src, 2·K·d floats each) to rows of [H keys | H values]
+     * (dst, 2·H·d), key/value head j serving heads j·H/K … (j+1)·H/K − 1 (expand = 1); or (expand = 0) the H
+     * heads' rows summed back into the K heads they share (dst = the sums) */
+    nmz_status (*kv_heads)(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
+                           float *dst);
 };
 #define NMZ_WORKSPACE_SLOTS 8
 

@@ -1169,6 +1169,100 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
     }
 }
 
+/* ------------------------------------------------------------ decoder layers (backend ABI 6): RMSNorm, the
+ * rotary turn, shared key/value heads, the gated feed-forward */
+
+/* one warp per row: the sum of squares in float64, each value's arithmetic in float (as LayerNorm) */
+__global__ void k_rms_fwd(size_t rows, int D, double eps, const float *x, const float *g, float *y, float *xn,
+                          float *r) {
+    for (size_t row = WARP_ID(); row < rows; row += WARP_STRIDE()) {
+        const float *xr = x + row * D;
+        int lane = threadIdx.x & 31;
+        double ss = 0;
+        float rf;
+        for (int k = lane; k < D; k += 32) ss += (double)xr[k] * xr[k];
+        rf = (float)(1.0 / sqrt(warp_sumd(ss) / D + eps));
+        if (lane == 0) r[row] = rf;
+        for (int k = lane; k < D; k += 32) {
+            float h = xr[k] * rf;
+            xn[row * D + k] = h;
+            y[row * D + k] = g[k] * h;
+        }
+    }
+}
+/* dx = r·(g ⊙ dy − xn·m), m = (Σ g ⊙ dy ⊙ xn)/D; one warp per row */
+__global__ void k_rms_bwd(size_t rows, int D, const float *dy, const float *xn, const float *r, const float *g,
+                          float *dx) {
+    for (size_t row = WARP_ID(); row < rows; row += WARP_STRIDE()) {
+        const float *d = dy + row * D, *h = xn + row * D;
+        int lane = threadIdx.x & 31;
+        double m = 0;
+        float rf = r[row], mf;
+        for (int k = lane; k < D; k += 32) m += (double)(g[k] * d[k]) * h[k];
+        mf = (float)(warp_sumd(m) / D);
+        for (int k = lane; k < D; k += 32) dx[row * D + k] = rf * (g[k] * d[k] - h[k] * mf);
+    }
+}
+/* one thread per pair (i, i + d/2) of a head; the host's float arithmetic (no fused multiply-add: --fmad=false) */
+__global__ void k_rope(size_t pairs, int T, int n, int d, int p0, const float *cs, float *x, size_t ld, float sign) {
+    const int h = d / 2;
+    GRID_STRIDE(e, pairs) {
+        size_t row = e / ((size_t)n * h);
+        int head = (int)((e / h) % n), i = (int)(e % h), t = (int)(row % T);
+        const float *c = cs + ((size_t)(p0 + t) * h + i) * 2;
+        float *v = x + row * ld + (size_t)head * d;
+        float co = c[0], si = sign * c[1], x1 = v[i], x2 = v[i + h];
+        v[i] = x1 * co - x2 * si;
+        v[i + h] = x2 * co + x1 * si;
+    }
+}
+__device__ __forceinline__ float glu_act(int gelu, float z) {
+    if (gelu) return 0.5f * z * (1.0f + tanhf(0.7978845608028654f * (z + 0.044715f * z * z * z)));
+    return z / (1.0f + expf(-z));
+}
+__device__ __forceinline__ float glu_dact(int gelu, float z) {
+    if (gelu) {
+        const float c = 0.7978845608028654f, t = tanhf(c * (z + 0.044715f * z * z * z));
+        return 0.5f * (1.0f + t) + 0.5f * z * (1.0f - t * t) * c * (1.0f + 3.0f * 0.044715f * z * z);
+    } else {
+        const float s = 1.0f / (1.0f + expf(-z));
+        return s * (1.0f + z * (1.0f - s));
+    }
+}
+__global__ void k_glu_fwd(size_t n, int gelu, const float *g, const float *u, float *a) {
+    GRID_STRIDE(i, n) a[i] = glu_act(gelu, g[i]) * u[i];
+}
+__global__ void k_glu_bwd(size_t n, int gelu, const float *g, const float *u, const float *da, float *dg, float *du) {
+    GRID_STRIDE(i, n) {
+        const float z = g[i], d = da[i];
+        du[i] = d * glu_act(gelu, z);
+        dg[i] = d * u[i] * glu_dact(gelu, z);
+    }
+}
+/* expand: dst [rows, 2·H·d] from src [rows, 2·K·d], head h reading key/value head h / (H/K) */
+__global__ void k_kv_expand(size_t n, int K, int H, int d, const float *src, float *dst) {
+    const int G = H / K;
+    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
+    GRID_STRIDE(i, n) {
+        size_t row = i / (2 * HD), c = i % (2 * HD), part = c / HD, rest = c % HD;
+        int h = (int)(rest / d), e = (int)(rest % d);
+        dst[i] = src[row * 2 * KD + part * KD + (size_t)(h / G) * d + e];
+    }
+}
+/* reduce: dst [rows, 2·K·d] = the sums over the H/K heads that share each key/value head, in head order */
+__global__ void k_kv_reduce(size_t n, int K, int H, int d, const float *src, float *dst) {
+    const int G = H / K;
+    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
+    GRID_STRIDE(i, n) {
+        size_t row = i / (2 * KD), c = i % (2 * KD), part = c / KD, rest = c % KD;
+        int j = (int)(rest / d), e = (int)(rest % d);
+        const float *s = src + row * 2 * HD + part * HD + (size_t)j * G * d + e;
+        float sum = 0.0f;
+        for (int k = 0; k < G; k++) sum += s[(size_t)k * d];
+        dst[i] = sum;
+    }
+}
+
 /* ------------------------------------------------------------ attention */
 
 /* one warp per query row (b, h, t): scores, softmax over keys 0 … Tp+t, context */
@@ -2091,6 +2185,67 @@ static nmz_status cu_ln_backward(const nmz_backend *be, size_t rows, int D, cons
     if ((s = check("layernorm backward")) != NMZ_OK) return s;
     if ((s = colsum(rows, D, dy, xh, dg)) != NMZ_OK) return s; /* dg += Σ dy ⊙ x̂ */
     return colsum(rows, D, dy, NULL, db);                       /* db += Σ dy     */
+}
+
+/* ---- the decoder layers' ops (backend ABI 6) */
+static nmz_status cu_rms_forward(const nmz_backend *be, size_t rows, int D, double eps, const float *x, const float *gn,
+                                 float *y, float *xn, float *r) {
+    (void)be;
+    if (!rows) return NMZ_OK;
+    NEED(x && gn && y && xn && r);
+    k_rms_fwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, eps, x, gn, y, xn, r);
+    return check("rmsnorm");
+}
+
+static nmz_status cu_rms_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+                                  const float *r, const float *gn, float *dx, float *dg) {
+    nmz_status s;
+    (void)be;
+    if (!rows) return NMZ_OK;
+    NEED(dy && xn && r && gn && dg);
+    if (dx) {
+        k_rms_bwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, dy, xn, r, gn, dx);
+        if ((s = check("rmsnorm backward")) != NMZ_OK) return s;
+    }
+    return colsum(rows, D, dy, xn, dg); /* dg += Σ dy ⊙ xn */
+}
+
+static nmz_status cu_rope_rotate(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
+                                 size_t ld, int sign) {
+    const size_t pairs = (size_t)B * T * n * (d / 2);
+    (void)be;
+    if (!pairs) return NMZ_OK;
+    NEED(cs && x);
+    k_rope<<<blocks_for(pairs), TPB, 0, TS->stream>>>(pairs, T, n, d, p0, cs, x, ld, sign < 0 ? -1.0f : 1.0f);
+    return check("rotary positions");
+}
+
+static nmz_status cu_glu_forward(const nmz_backend *be, nmz_act act, size_t n, const float *gt, const float *u, float *a) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gt && u && a);
+    k_glu_fwd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, act == NMZ_ACT_GELU_TANH, gt, u, a);
+    return check("gated feed-forward");
+}
+
+static nmz_status cu_glu_backward(const nmz_backend *be, nmz_act act, size_t n, const float *gt, const float *u,
+                                  const float *da, float *dg, float *du) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gt && u && da && dg && du);
+    k_glu_bwd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, act == NMZ_ACT_GELU_TANH, gt, u, da, dg, du);
+    return check("gated feed-forward backward");
+}
+
+static nmz_status cu_kv_heads(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
+                              float *dst) {
+    const size_t n = rows * 2 * (size_t)(expand ? H : K) * d;
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(src && dst && K >= 1 && H % K == 0);
+    if (expand) k_kv_expand<<<blocks_for(n), TPB, 0, TS->stream>>>(n, K, H, d, src, dst);
+    else k_kv_reduce<<<blocks_for(n), TPB, 0, TS->stream>>>(n, K, H, d, src, dst);
+    return check(expand ? "key/value heads" : "key/value heads backward");
 }
 
 /* row-major, strided batched: C_i = α·op(A_i)·op(B_i) + β·C_i, i = 0 … batch−1 */
@@ -3331,6 +3486,12 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->onehot = cu_onehot;
     b->count_correct = cu_count_correct;
     b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device */
+    b->rmsnorm_forward = cu_rms_forward; /* ABI 6: the decoder layers */
+    b->rmsnorm_backward = cu_rms_backward;
+    b->rope_rotate = cu_rope_rotate;
+    b->glu_forward = cu_glu_forward;
+    b->glu_backward = cu_glu_backward;
+    b->kv_heads = cu_kv_heads;
     b->rnn_forward = cu_rnn_forward; /* the recurrences: one launch per sequence */
     b->rnn_backward = cu_rnn_backward;
     b->lstm_forward = cu_lstm_forward;

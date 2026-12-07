@@ -519,6 +519,134 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
 #define OP_SGD_VELOCITY cpu_sgd_velocity
 #define OP_LOSS_VALUE nmz__cpu_loss_value
 #define OP_LOSS_GRAD nmz__cpu_loss_grad
+/* ---- the decoder layers' ops (backend ABI 6). The CPU itself keeps the layers' host code (host_memory); these
+ * serve a device that borrows this table, such as the test suite's fake device, so that the device path's
+ * plumbing is tested where there is no GPU. The same math as the layers' host code. */
+static nmz_status cpu_rms_forward(const nmz_backend *be, size_t rows, int D, double eps, const float *x, const float *g,
+                                  float *y, float *xn, float *r) {
+    size_t i;
+    (void)be;
+    for (i = 0; i < rows; i++) {
+        const float *xr = x + i * D;
+        double ss = 0.0;
+        float rf;
+        int j;
+        for (j = 0; j < D; j++) ss += (double)xr[j] * xr[j];
+        rf = (float)(1.0 / sqrt(ss / D + eps));
+        r[i] = rf;
+        for (j = 0; j < D; j++) {
+            xn[i * D + j] = xr[j] * rf;
+            y[i * D + j] = g[j] * xn[i * D + j];
+        }
+    }
+    return NMZ_OK;
+}
+
+static nmz_status cpu_rms_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+                                   const float *r, const float *g, float *dx, float *dg) {
+    double *acc = calloc((size_t)D + 1, sizeof *acc);
+    size_t i;
+    int j;
+    (void)be;
+    if (!acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < rows; i++) {
+        const float *d = dy + i * D, *h = xn + i * D;
+        double m = 0.0;
+        for (j = 0; j < D; j++) {
+            acc[j] += (double)d[j] * h[j];
+            m += (double)g[j] * d[j] * h[j];
+        }
+        if (dx) {
+            const float mf = (float)(m / D);
+            for (j = 0; j < D; j++) dx[i * D + j] = r[i] * (g[j] * d[j] - h[j] * mf);
+        }
+    }
+    for (j = 0; j < D; j++) dg[j] += (float)acc[j];
+    free(acc);
+    return NMZ_OK;
+}
+
+static nmz_status cpu_rope_rotate(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
+                                  size_t ld, int sign) {
+    const int h = d / 2;
+    int b, t, e, i;
+    (void)be;
+    for (b = 0; b < B; b++)
+        for (t = 0; t < T; t++) {
+            const float *c = cs + (size_t)(p0 + t) * h * 2;
+            float *v = x + ((size_t)b * T + t) * ld;
+            for (e = 0; e < n; e++, v += d)
+                for (i = 0; i < h; i++) {
+                    const float co = c[2 * i], si = sign * c[2 * i + 1], x1 = v[i], x2 = v[i + h];
+                    v[i] = x1 * co - x2 * si;
+                    v[i + h] = x2 * co + x1 * si;
+                }
+        }
+    return NMZ_OK;
+}
+
+static double cpu_glu_act(int gelu, double z) {
+    if (gelu) return 0.5 * z * (1.0 + tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)));
+    return z / (1.0 + exp(-z));
+}
+
+static double cpu_glu_dact(int gelu, double z) {
+    if (gelu) {
+        const double c = 0.7978845608028654, t = tanh(c * (z + 0.044715 * z * z * z));
+        return 0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * c * (1.0 + 3.0 * 0.044715 * z * z);
+    } else {
+        const double s = 1.0 / (1.0 + exp(-z));
+        return s * (1.0 + z * (1.0 - s));
+    }
+}
+
+static nmz_status cpu_glu_forward(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u, float *a) {
+    const int gelu = act == NMZ_ACT_GELU_TANH;
+    size_t i;
+    (void)be;
+    for (i = 0; i < n; i++) a[i] = (float)cpu_glu_act(gelu, g[i]) * u[i];
+    return NMZ_OK;
+}
+
+static nmz_status cpu_glu_backward(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u,
+                                   const float *da, float *dg, float *du) {
+    const int gelu = act == NMZ_ACT_GELU_TANH;
+    size_t i;
+    (void)be;
+    for (i = 0; i < n; i++) {
+        const double d = da[i], z = g[i];
+        du[i] = (float)(d * cpu_glu_act(gelu, z));
+        dg[i] = (float)(d * u[i] * cpu_glu_dact(gelu, z));
+    }
+    return NMZ_OK;
+}
+
+static nmz_status cpu_kv_heads(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
+                               float *dst) {
+    const int G = H / K;
+    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
+    size_t r;
+    int part, h, e;
+    (void)be;
+    for (r = 0; r < rows; r++)
+        for (part = 0; part < 2; part++)
+            if (expand) {
+                for (h = 0; h < H; h++)
+                    memcpy(dst + r * 2 * HD + part * HD + (size_t)h * d, src + r * 2 * KD + part * KD + (size_t)(h / G) * d,
+                           (size_t)d * sizeof(float));
+            } else {
+                for (h = 0; h < K; h++)
+                    for (e = 0; e < d; e++) {
+                        const float *s = src + r * 2 * HD + part * HD + (size_t)h * G * d + e;
+                        float sum = 0.0f;
+                        int k;
+                        for (k = 0; k < G; k++) sum += s[(size_t)k * d];
+                        dst[r * 2 * KD + part * KD + (size_t)h * d + e] = sum;
+                    }
+            }
+    return NMZ_OK;
+}
+
 #define CPU_OPS                                                                                                      \
     .abi = NMZ_BACKEND_ABI, .host_memory = 1, .impl = NULL, .init = cpu_init, .info = cpu_info, .alloc = NULL,         \
     .release = NULL, .upload = NULL, .download = NULL, .sync = cpu_sync, .fill = cpu_fill, .copy = cpu_copy,           \
@@ -538,7 +666,9 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
     .gru_cell_forward2 = OP_GRU_F2, .gru_cell_backward1 = OP_GRU_B1,                                                   \
     .gru_cell_backward2 = OP_GRU_B2, .sgd_velocity = OP_SGD_VELOCITY, .adam_update = OP_ADAM_UPDATE,                  \
     .adam_preview = cpu_adam_preview, .sumsq = cpu_sumsq, .scale = cpu_scale, .norm_apply = OP_NORM_APPLY,           \
-    .gather_rows = cpu_gather_rows, .onehot = cpu_onehot, .count_correct = cpu_count_correct
+    .gather_rows = cpu_gather_rows, .onehot = cpu_onehot, .count_correct = cpu_count_correct,                    \
+    .rmsnorm_forward = cpu_rms_forward, .rmsnorm_backward = cpu_rms_backward, .rope_rotate = cpu_rope_rotate,    \
+    .glu_forward = cpu_glu_forward, .glu_backward = cpu_glu_backward, .kv_heads = cpu_kv_heads
 
 const nmz_backend nmz__cpu_backend = {
     CPU_OPS,

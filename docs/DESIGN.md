@@ -322,9 +322,13 @@ typedef struct nmz_tensor {
   reads h/(H/K)); rotary pairs (i, i + d/2) ("rotate half") turned by p·θ^(−2i/d), angles in
   float32 as the reference computes them, from a table grown on demand. The cache holds
   rotated keys, so carried passes and session cuts work; its context is the net's.
-- **rmsnorm, rope_attention, glu_ffn are host code** (moved to the CPU on a device); `res`
-  composes them into pre-norm blocks, and `nmz_layer_has_attention` /
-  `nmz_net_context_length` look inside `res`.
+- **On a device they compute there** (backend ABI 6): the projections are device matrix
+  products, `rope_rotate` turns q and k, `kv_heads` gives each query head its key/value head
+  (and sums their gradients back), the attention core is the backend's fused one (the cache
+  kept as `[B, T, 2·K·d]`), and `rmsnorm_*`, `glu_*` are fused kernels. A backend without these
+  ops, or a traced pass, runs the host code, which is the CPU's arithmetic. `res` composes
+  them into pre-norm blocks, and `nmz_layer_has_attention` / `nmz_net_context_length` look
+  inside `res`.
 
 ## 7. Losses, links and metrics
 
@@ -784,7 +788,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   devices. They are fused because they keep double intermediate sums a split would round; a
   whole recurrent sequence is one kernel (as cuDNN), so each backend picks its schedule.
 - **Optional ops by ABI**: `trim` (2); `pool2d_*`, `batchnorm_*`, `steps_*` (3); `graph_*`,
-  `workspace`, `ce_ids_*` (4); `window_rows` + `nmz_window_src` (5); `conv_forward/backward`
+  `workspace`, `ce_ids_*` (4); `window_rows` + `nmz_window_src` (5); `rmsnorm_*`, `rope_rotate`,
+  `glu_*`, `kv_heads` (6: the decoder layers on the device); `conv_forward/backward`
   (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.

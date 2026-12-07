@@ -282,6 +282,100 @@ static double rel_diff(const result *a, const result *b) {
     return worst / scale;
 }
 
+/* ------------------------------------------------- the decoder layers on a device (backend ABI 6) */
+
+/* embedding, res(rmsnorm, rope_attention H heads over K key/value heads), res(rmsnorm, glu_ffn), rmsnorm, dense,
+ * softmax over 11 tokens */
+static nmz_net *dec_net(int H, int K, int bias, int gelu) {
+    nmz_net *net = NULL;
+    nmz_layer *att[2], *ffn[2];
+    int shape[1] = {NMZ_ANY_LENGTH};
+    if (nmz_net_create(&net, 1, shape, 31) != NMZ_OK) return NULL;
+    nmz_net_add(net, nmz_layer_embedding(11, 8, NMZ_INIT_AUTO));
+    att[0] = nmz_layer_rmsnorm(1e-5);
+    att[1] = nmz_layer_rope_attention(H, K, 0, 10000.0, 16, bias);
+    nmz_net_add(net, nmz_layer_residual(2, att));
+    ffn[0] = nmz_layer_rmsnorm(1e-5);
+    ffn[1] = nmz_layer_glu_ffn(12, gelu);
+    nmz_net_add(net, nmz_layer_residual(2, ffn));
+    nmz_net_add(net, nmz_layer_rmsnorm(1e-6));
+    nmz_net_add(net, nmz_layer_dense(11, NMZ_INIT_AUTO));
+    nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+    nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY);
+    if (nmz_net_build(net) != NMZ_OK) {
+        nmz_net_free(net);
+        return NULL;
+    }
+    return net;
+}
+
+/* one training pass of the decoder on a backend: the output, every parameter's gradient, the input's; *moves: the
+ * transfers of a second pass (the weights are in the device's memory by then) */
+static int dec_pass(const char *backend, int variant, result *out, size_t *moves) {
+    nmz_net *net;
+    nmz_tensor x, t;
+    nmz_rng r;
+    const nmz_tensor *y;
+    int shape[3], i, j;
+    size_t e, m0;
+    memset(out, 0, sizeof *out);
+    if (nmz_backend_select(backend) != NMZ_OK) return 0;
+    if (!(net = variant ? dec_net(2, 2, 1, 1) : dec_net(4, 2, 0, 0))) return 0;
+    nmz_rng_seed(&r, 5, 9);
+    shape[0] = 3, shape[1] = 6, shape[2] = 11;
+    nmz_tensor_init(&x, 2, shape);
+    nmz_tensor_init(&t, 3, shape);
+    for (e = 0; e < x.size; e++) x.data[e] = (float)nmz_rng_below(&r, 11);
+    for (e = 0; e < 18; e++) t.data[e * 11 + nmz_rng_below(&r, 11)] = 1.0f;
+    if (nmz_net_forward_mode(net, &x, 1, &y) != NMZ_OK) return 0;
+    push(out, y);
+    if (nmz_net_backward(net, &t, &out->loss) != NMZ_OK) return 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++)
+            push(out, nmz_layer_param_grad(nmz_net_layer(net, i), j));
+    push(out, nmz_net_input_grad(net));
+    m0 = g_fake_moves;
+    if (nmz_net_forward_mode(net, &x, 1, &y) != NMZ_OK || nmz_net_backward(net, &t, NULL) != NMZ_OK) return 0;
+    if (moves) *moves = g_fake_moves - m0;
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+    nmz_backend_select("cpu");
+    return 1;
+}
+
+/* the decoder layers' device path on the fake device (its decoder ops are the CPU table's): a decoder with shared
+ * key/value heads and SwiGLU, and one with q/k/v biases and GeGLU, give the CPU's pass within float rounding (the
+ * attention core sums in another order), as their host code on that device does; and the device path keeps the
+ * layers' tensors in the device's memory (far fewer transfers than the host code) */
+static void test_fake_device_decoder(void) {
+    int variant;
+    if (!use_fake()) return;
+    for (variant = 0; variant < 2; variant++) {
+        result a, b, c;
+        size_t mb = 0, mc = 0;
+        nmz_status (*saved)(const nmz_backend *, size_t, int, double, const float *, const float *, float *, float *,
+                            float *) = g_fake.rmsnorm_forward;
+        CHECK_MSG(dec_pass("cpu", variant, &a, NULL), "decoder %d on the CPU: %s", variant, nmz_last_error());
+        CHECK_MSG(dec_pass("fake-device", variant, &b, &mb), "decoder %d on the fake device: %s", variant,
+                  nmz_last_error());
+        g_fake.rmsnorm_forward = NULL; /* without the decoder ops: the layers' host code on the device */
+        CHECK_MSG(dec_pass("fake-device", variant, &c, &mc), "decoder %d on the fake device, host code: %s", variant,
+                  nmz_last_error());
+        g_fake.rmsnorm_forward = saved;
+        CHECK_MSG(rel_diff(&a, &b) < 1e-5 && fabs(a.loss - b.loss) < 1e-6 * (1 + fabs(a.loss)),
+                  "decoder %d: the device path differs from the CPU (rel %.3g, loss %.9g vs %.9g)", variant,
+                  rel_diff(&a, &b), a.loss, b.loss);
+        CHECK_MSG(rel_diff(&a, &c) < 1e-5, "decoder %d: the host code on the device differs from the CPU (rel %.3g)",
+                  variant, rel_diff(&a, &c));
+        CHECK_MSG(mb * 2 < mc, "decoder %d: a pass moved %zu times on the device path, %zu with the host code", variant,
+                  mb, mc);
+        test_note("decoder %d: %zu numbers, device path rel %.1e; a pass's transfers %zu (host code %zu)", variant, a.n,
+                  rel_diff(&a, &b), mb, mc);
+        free(a.v), free(b.v), free(c.v);
+    }
+}
+
 /* ----------------------------------------------------------------- tests */
 
 static void test_select(void) {
@@ -1023,4 +1117,5 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},
                                    {"backend/fake_device_oom", test_fake_device_oom},
+                                   {"backend/fake_device_decoder", test_fake_device_decoder},
                                    {NULL, NULL}};

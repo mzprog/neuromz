@@ -41,6 +41,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Decoders with RMSNorm, rotary attention and gated feed-forward
   imported** (config.json `llama`, or a GGUF file): SmolLM-135M gives
   transformers' greedy text.
+- **The decoder layers compute on the GPU:** RMSNorm, rotary attention
+  (shared key/value heads, the KV cache) and the gated feed-forward run
+  forward and backward on the CUDA backend (backend ABI 6: `rmsnorm_forward`,
+  `rmsnorm_backward`, `rope_rotate`, `glu_forward`, `glu_backward`,
+  `kv_heads`); the projections are device matrix products and the attention
+  core is the backend's fused one. They agree with the CPU to 2·10⁻⁷, pass
+  the gradient checks on the device, and the KV cache gives what a whole
+  pass gives. The CPU's arithmetic is unchanged. SmolLM-135M on a GTX 1660 Ti:
+  51 tokens/s generated (22 on the CPU), and a training step of 4 × 128
+  tokens with AdamW in 0.29 s (4.4 s on the CPU).
 - **A tokenizer may lack a byte** no text of it uses; encoding drops it.
 - **Text rows from a CSV** (`nmz_dataset_load_text_csv`): every row is one
   sequence, input + output from position 0, and only the output is

@@ -712,10 +712,27 @@ static void test_ops_optim_loop(void) {
  * gradient check): recurrent layers wider than the CUDA sequence kernels
  * take (lstm H > 256, gru H > 512, rnn H > 1024), which the layers then
  * compose step by step on the GPU */
-enum { Z_DENSE, Z_ACTS, Z_CONV, Z_RNN, Z_LSTM, Z_GRU, Z_GPT, Z_PARTS, Z_CNN_BIG, Z_COUNT, Z_WIDE = Z_COUNT };
-static const char *const k_zoo[Z_COUNT] = {"dense+softmax/ce", "activations/mse", "conv+pool+dropout",
-                                           "embed+rnn (carry)", "lstm+dropout+lstm", "gru (carry)",
-                                           "transformer (tied)", "sinusoid+ln+attention+ffn", "mnist-like cnn"};
+enum { Z_DENSE, Z_ACTS, Z_CONV, Z_RNN, Z_LSTM, Z_GRU, Z_GPT, Z_PARTS, Z_LLAMA, Z_LLAMA2, Z_CNN_BIG, Z_COUNT,
+       Z_WIDE = Z_COUNT };
+static const char *const k_zoo[Z_COUNT] = {"dense+softmax/ce",   "activations/mse",
+                                           "conv+pool+dropout",  "embed+rnn (carry)",
+                                           "lstm+dropout+lstm",  "gru (carry)",
+                                           "transformer (tied)", "sinusoid+ln+attention+ffn",
+                                           "rmsnorm+rope gqa+swiglu", "rope 2 heads+bias+geglu",
+                                           "mnist-like cnn"};
+
+/* a decoder block of the Llama family: RMSNorm, rotary attention (H heads, K key/value heads, biases or not), RMSNorm,
+ * gated feed-forward (SwiGLU or GeGLU), each in a residual; then the final RMSNorm */
+static void add_llama_block(nmz_net *net, int H, int K, int bias, int gelu) {
+    nmz_layer *att[2], *ffn[2];
+    att[0] = nmz_layer_rmsnorm(1e-5);
+    att[1] = nmz_layer_rope_attention(H, K, 0, 10000.0, 16, bias);
+    nmz_net_add(net, nmz_layer_residual(2, att));
+    ffn[0] = nmz_layer_rmsnorm(1e-5);
+    ffn[1] = nmz_layer_glu_ffn(12, gelu);
+    nmz_net_add(net, nmz_layer_residual(2, ffn));
+    nmz_net_add(net, nmz_layer_rmsnorm(1e-6));
+}
 
 typedef struct model {
     nmz_net *net;
@@ -781,7 +798,7 @@ static int make(int k, model *m) {
     default:
         shape[0] = NMZ_ANY_LENGTH;
         if (nmz_net_create(&m->net, 1, shape, 8 + (uint64_t)k) != NMZ_OK) return 0;
-        nmz_net_add(m->net, nmz_layer_embedding(V, 6, NMZ_INIT_AUTO));
+        nmz_net_add(m->net, nmz_layer_embedding(V, k == Z_LLAMA || k == Z_LLAMA2 ? 8 : 6, NMZ_INIT_AUTO));
         if (k == Z_RNN) {
             nmz_net_add(m->net, nmz_layer_rnn(7, NMZ_INIT_AUTO));
             m->carry = 1;
@@ -797,6 +814,10 @@ static int make(int k, model *m) {
         } else if (k == Z_GRU) {
             nmz_net_add(m->net, nmz_layer_gru(6, NMZ_INIT_AUTO));
             m->carry = 1;
+        } else if (k == Z_LLAMA) {
+            add_llama_block(m->net, 4, 2, 0, 0); /* 4 heads of 2 sharing 2 key/value heads; SwiGLU */
+        } else if (k == Z_LLAMA2) {
+            add_llama_block(m->net, 2, 2, 1, 1); /* 2 heads of 4 with q/k/v biases; GeGLU */
         } else if (k == Z_GPT) {
             nmz_net_add(m->net, nmz_layer_posenc(NMZ_POS_LEARNED, 16));
             nmz_net_add(m->net, nmz_layer_block(2, 0, 12, NMZ_ACT_GELU, 0.2f));
@@ -921,6 +942,60 @@ static void test_layers_match_cpu(void) {
         test_note("%-28s %6zu numbers, max rel diff %.1e", "wide lstm/gru/rnn (composed)", a.n, d);
         free(a.v);
         free(b.v);
+    }
+}
+
+/* the decoder layers' KV cache: a prefix of 4 positions with the cache on, then one position at a time, gives the
+ * outputs of one forward over the whole sequence (on each device), and the GPU's are the CPU's within the models'
+ * tolerance; both decoder nets of the zoo (shared key/value heads and SwiGLU; biases and GeGLU) */
+static void test_decoder_cache_gpu(void) {
+    int variant;
+    if (!backends()) return;
+    for (variant = 0; variant < 2; variant++) {
+        const int k = variant ? Z_LLAMA2 : Z_LLAMA, V = 11, n = 3 * 2 * 11;
+        float last[2][2][3 * 2 * 11]; /* [device][one forward | the cache][row, positions 4 and 5, V] */
+        double d_cpu, d_gpu, d_dev;
+        int dev;
+        memset(last, 0, sizeof last);
+        for (dev = 0; dev < 2; dev++) {
+            const int from[3] = {0, 4, 5}, len[3] = {4, 1, 1};
+            model m;
+            const nmz_tensor *y = NULL;
+            int b, t, step, shape[2];
+            nmz_backend_select(dev ? "cuda" : "cpu");
+            if (!make(k, &m)) {
+                CHECK_MSG(0, "%s: %s", k_zoo[k], nmz_last_error());
+                continue;
+            }
+            CHECK_OK(nmz_net_forward_mode(m.net, &m.x, 0, &y));
+            for (b = 0; y && b < 3; b++)
+                for (t = 4; t < 6; t++)
+                    memcpy(&last[dev][0][(b * 2 + t - 4) * V], y->data + ((size_t)b * 6 + t) * V, V * sizeof(float));
+            nmz_net_set_carry(m.net, 1);
+            nmz_net_reset_state(m.net);
+            for (step = 0; step < 3; step++) {
+                nmz_tensor part;
+                shape[0] = 3;
+                shape[1] = len[step];
+                nmz_tensor_init(&part, 2, shape);
+                for (b = 0; b < 3; b++)
+                    for (t = 0; t < len[step]; t++) part.data[b * len[step] + t] = m.x.data[b * 6 + from[step] + t];
+                y = NULL;
+                CHECK_OK(nmz_net_forward_mode(m.net, &part, 0, &y));
+                for (b = 0; y && step > 0 && b < 3; b++)
+                    memcpy(&last[dev][1][(b * 2 + from[step] - 4) * V], y->data + (size_t)b * V, V * sizeof(float));
+                nmz_tensor_free(&part);
+            }
+            unmake(&m);
+        }
+        nmz_backend_select("cpu");
+        d_cpu = rel(last[0][0], last[0][1], (size_t)n);
+        d_gpu = rel(last[1][0], last[1][1], (size_t)n);
+        d_dev = rel(last[0][1], last[1][1], (size_t)n);
+        CHECK_MSG(d_cpu < 1e-5 && d_gpu < 1e-5 && d_dev < 1e-4,
+                  "%s: the cache against one forward %.3g (CPU), %.3g (GPU); GPU vs CPU %.3g", k_zoo[k], d_cpu, d_gpu,
+                  d_dev);
+        test_note("%-28s cache vs one forward: CPU %.1e, GPU %.1e; GPU vs CPU %.1e", k_zoo[k], d_cpu, d_gpu, d_dev);
     }
 }
 

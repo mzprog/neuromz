@@ -1,8 +1,9 @@
 /* decoder_parts.c — three layers that decoder language models of the last
  * years are built from, for imported models first
  * and usable like any layer. Every one works on [B, T, D]
- * and is host code (the engine brings a device's tensors to the host, so a
- * net with them runs anywhere; device kernels are for later).
+ * and runs on the host, or on a device whose backend has the decoder layers'
+ * ops (backend ABI 6: CUDA): the same math, the projections by the device's
+ * matrix products and the attention core shared with the Transformer's.
  *
  * rmsnorm         y = g ⊙ x / √(mean(x²) + ε)   (no centring, no bias)
  *                 backward, r = 1/√(mean(x²)+ε), u = g ⊙ ∂L/∂y:
@@ -48,13 +49,34 @@ static void glorot(nmz_tensor *W, int fan_in, int fan_out, nmz_rng *rng) {
     uniform(W, sqrt(6.0 / (fan_in + fan_out)), rng);
 }
 
+/* The device path (backend ABI 6): a backend whose memory is its own and that has the decoder layers' ops, and no
+ * trace (a trace reads the host path's values). A layer remembers which path its forward took, and its backward
+ * takes the same one. */
+static const nmz_backend *dec_device(const nmz_ctx *ctx) {
+    const nmz_backend *be = ctx->backend;
+    if (!be || be->host_memory || NMZ_TRACING(ctx) || !be->rmsnorm_forward || !be->rmsnorm_backward ||
+        !be->rope_rotate || !be->glu_forward || !be->glu_backward || !be->kv_heads || !be->attention_forward ||
+        !be->attention_backward)
+        return NULL;
+    return be;
+}
+
+/* C [M×N] (+)= op(A)·op(B) in the device's memory */
+static nmz_status dmm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
+                      const float *B, int ldb, float *C, int ldc) {
+    if (!A || !B || !C) return nmz__op_failed();
+    return be->gemm(be, flags, M, N, K, A, lda, B, ldb, C, ldc);
+}
+
 /* ================================================================ rmsnorm */
 
 typedef struct rms_layer {
     int D;
     double eps;
     nmz_tensor g, dg;
-    nmz_tensor r; /* [rows]: 1/√(mean(x²)+ε) of the last forward */
+    nmz_tensor r;  /* [rows]: 1/√(mean(x²)+ε) of the last forward */
+    nmz_tensor xn; /* x·r, kept by the device path for the backward */
+    int dev;       /* the last forward ran on the device */
 } rms_layer;
 
 static nmz_status rms_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
@@ -83,12 +105,30 @@ static nmz_status rms_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
     const int D = k->D;
     const size_t rows = x->size / (size_t)D;
     int shape[1];
-    const float *px = nmz__hr(x), *g = nmz__hr(&k->g);
-    float *py = nmz__hw(y), *pr;
+    const float *px, *g;
+    float *py, *pr;
     long i;
     nmz_status s;
+    const nmz_backend *be;
     shape[0] = (int)rows;
     if ((s = nmz_tensor_reshape(&k->r, 1, shape)) != NMZ_OK) return s;
+    if ((be = dec_device(ctx)) != NULL) {
+        const float *dx, *dg;
+        float *dy, *dxn, *dr;
+        if ((s = shape_like(&k->xn, x)) != NMZ_OK) return s;
+        dx = nmz__r(be, x);
+        dg = nmz__r(be, &k->g);
+        dy = nmz__w(be, y);
+        dxn = nmz__w(be, &k->xn);
+        dr = nmz__w(be, &k->r);
+        if (!dx || !dg || !dy || !dxn || !dr) return nmz__op_failed();
+        k->dev = 1;
+        return be->rmsnorm_forward(be, rows, D, k->eps, dx, dg, dy, dxn, dr);
+    }
+    k->dev = 0;
+    px = nmz__hr(x);
+    g = nmz__hr(&k->g);
+    py = nmz__hw(y);
     pr = nmz__hw(&k->r);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (rows > 64)
@@ -116,12 +156,24 @@ static nmz_status rms_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
     rms_layer *k = l->self;
     const int D = k->D;
     const size_t rows = x->size / (size_t)D;
-    const float *px = nmz__hr(x), *pdy = nmz__hr(dy), *g = nmz__hr(&k->g), *pr = nmz__hr(&k->r);
-    float *dg = nmz__hu(&k->dg), *pdx = dx ? nmz__hw(dx) : NULL;
+    const float *px, *pdy, *g, *pr;
+    float *dg, *pdx;
     size_t i;
     (void)y;
-    (void)ctx;
     if (k->r.size != rows) return nmz__fail(NMZ_ERR_STATE, "rmsnorm: backward without a matching forward");
+    if (k->dev) {
+        const nmz_backend *be = ctx->backend;
+        const float *ddy = nmz__r(be, dy), *dxn = nmz__r(be, &k->xn), *dr = nmz__r(be, &k->r), *dgn = nmz__r(be, &k->g);
+        float *ddg = nmz__u(be, &k->dg), *ddx = dx ? nmz__w(be, dx) : NULL;
+        if (!be->rmsnorm_backward || !ddy || !dxn || !dr || !dgn || !ddg || (dx && !ddx)) return nmz__op_failed();
+        return be->rmsnorm_backward(be, rows, D, ddy, dxn, dr, dgn, ddx, ddg);
+    }
+    px = nmz__hr(x);
+    pdy = nmz__hr(dy);
+    g = nmz__hr(&k->g);
+    pr = nmz__hr(&k->r);
+    dg = nmz__hu(&k->dg);
+    pdx = dx ? nmz__hw(dx) : NULL;
     for (i = 0; i < rows; i++) {
         const float *xr = px + i * D, *d = pdy + i * D;
         const double r = pr[i];
@@ -175,13 +227,14 @@ static void rms_destroy(nmz_layer *l) {
     nmz_tensor_free(&k->g);
     nmz_tensor_free(&k->dg);
     nmz_tensor_free(&k->r);
+    nmz_tensor_free(&k->xn);
     free(k);
 }
 
 static int rms_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     rms_layer *k = l->self;
-    nmz_tensor *all[] = {&k->r};
-    return nmz__list(out, max, 1, all);
+    nmz_tensor *all[] = {&k->r, &k->xn};
+    return nmz__list(out, max, 2, all);
 }
 
 const nmz_layer_ops nmz__rmsnorm_ops = {"rmsnorm",       rms_setup, rms_init, rms_forward, rms_backward,
@@ -220,6 +273,11 @@ typedef struct rope_layer {
     float *cs;        /* cos | sin of each position's angles: [positions][d/2] each */
     int cs_n;         /* positions in the table                                    */
     int past;
+    /* the device path: queries in the Transformer core's [B, T, 3·H·d] rows, keys and values repeated for every
+     * head [B, Tk, 2·H·d] (shared key/value heads), their gradients, the cos | sin table in the device's memory */
+    nmz_tensor q3, kvf, dq3, dkvf, cst;
+    nmz_tensor dP; /* ∂L/∂scores [B, H, T, Tk], for a backend without its own buffer for them (no workspace op) */
+    int dev;       /* the last forward ran on the device */
 } rope_layer;
 
 static nmz_status rope_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
@@ -291,6 +349,209 @@ static nmz_status rope_table(rope_layer *a, int n) {
     return NMZ_OK;
 }
 
+/* the cos | sin table in the device's memory (a copy of the host's, refreshed when the host's grew) */
+static const float *rope_table_dev(rope_layer *a, const nmz_backend *be) {
+    const size_t n = (size_t)a->cs_n * (a->d / 2) * 2;
+    int shape[1];
+    if (a->cst.size != n) {
+        float *t;
+        shape[0] = (int)n;
+        if (nmz_tensor_reshape(&a->cst, 1, shape) != NMZ_OK || !(t = nmz__hw(&a->cst))) return NULL;
+        memcpy(t, a->cs, n * sizeof *t);
+    }
+    return nmz__r(be, &a->cst);
+}
+
+/* new positions' rows [B, T, w] (stride w) into rows of a [B, Tk, ld] buffer at position Tp, or back (to_new) */
+static nmz_status rope_rows(const nmz_backend *be, int B, int T, int Tk, int Tp, int w, float *rows, float *buf,
+                            int ld, int to_new) {
+    nmz_status s;
+    int b;
+    if (Tp == 0) /* the buffer holds just the new positions: one strided copy */
+        return to_new ? be->copy(be, (size_t)B * T, (size_t)w, buf, (size_t)ld, rows, (size_t)w)
+                      : be->copy(be, (size_t)B * T, (size_t)w, rows, (size_t)w, buf, (size_t)ld);
+    for (b = 0; b < B; b++) {
+        float *r = rows + (size_t)b * T * w, *q = buf + ((size_t)b * Tk + Tp) * ld;
+        if ((s = to_new ? be->copy(be, (size_t)T, (size_t)w, q, (size_t)ld, r, (size_t)w)
+                        : be->copy(be, (size_t)T, (size_t)w, r, (size_t)w, q, (size_t)ld)) != NMZ_OK)
+            return s;
+    }
+    return NMZ_OK;
+}
+
+/* the forward on a device: the projections by the device's products, the turn, the cache, shared key/value heads
+ * repeated for the attention core (the same core as the Transformer's), the output projection */
+static nmz_status rope_forward_dev(rope_layer *a, const nmz_backend *be, const nmz_tensor *x, nmz_tensor *y,
+                                   const nmz_ctx *ctx, int Tp) {
+    const int B = x->shape[0], T = x->shape[1], D = a->D, H = a->H, K = a->K, d = a->d, HD = H * d, KD = K * d;
+    const int Tk = Tp + T, rows = B * T;
+    int shape[4];
+    const float *px, *pcs, *pkvp;
+    float *pq, *pk, *pv, *pkv, *pq3, *pP, *pcv;
+    nmz_status s;
+    shape[0] = B;
+    shape[1] = T;
+    shape[2] = HD;
+    if ((s = nmz_tensor_reshape(&a->q, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->cv, 3, shape)) != NMZ_OK)
+        return s;
+    shape[2] = 3 * HD;
+    if ((s = nmz_tensor_reshape(&a->q3, 3, shape)) != NMZ_OK) return s;
+    shape[2] = KD;
+    if ((s = nmz_tensor_reshape(&a->kn, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->vn, 3, shape)) != NMZ_OK)
+        return s;
+    shape[1] = Tk;
+    shape[2] = 2 * KD;
+    if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) return s;
+    shape[2] = 2 * HD;
+    if (K < H && (s = nmz_tensor_reshape(&a->kvf, 3, shape)) != NMZ_OK) return s;
+    shape[1] = H;
+    shape[2] = T;
+    shape[3] = Tk;
+    if ((s = nmz_tensor_reshape(&a->P, 4, shape)) != NMZ_OK) return s;
+    if (!(pcs = rope_table_dev(a, be))) return nmz__op_failed();
+    px = nmz__r(be, x);
+    pq = nmz__w(be, &a->q);
+    pk = nmz__w(be, &a->kn);
+    pv = nmz__w(be, &a->vn);
+    pkv = Tp ? nmz__u(be, &a->kv) : nmz__w(be, &a->kv);
+    pq3 = nmz__w(be, &a->q3);
+    pP = nmz__w(be, &a->P);
+    pcv = nmz__w(be, &a->cv);
+    if (!px || !pq || !pk || !pv || !pkv || !pq3 || !pP || !pcv) return nmz__op_failed();
+    if ((s = dmm(be, 0, rows, HD, D, px, D, nmz__r(be, &a->Wq), HD, pq, HD)) != NMZ_OK ||
+        (s = dmm(be, 0, rows, KD, D, px, D, nmz__r(be, &a->Wk), KD, pk, KD)) != NMZ_OK ||
+        (s = dmm(be, 0, rows, KD, D, px, D, nmz__r(be, &a->Wv), KD, pv, KD)) != NMZ_OK)
+        return s;
+    if (a->bias) {
+        const float *bq = nmz__r(be, &a->bq), *bk = nmz__r(be, &a->bk), *bv = nmz__r(be, &a->bv);
+        if (!bq || !bk || !bv) return nmz__op_failed();
+        if ((s = be->add_bias(be, (size_t)rows, HD, pq, bq)) != NMZ_OK ||
+            (s = be->add_bias(be, (size_t)rows, KD, pk, bk)) != NMZ_OK ||
+            (s = be->add_bias(be, (size_t)rows, KD, pv, bv)) != NMZ_OK)
+            return s;
+    }
+    if ((s = be->rope_rotate(be, B, T, H, d, Tp, pcs, pq, (size_t)HD, 1)) != NMZ_OK ||
+        (s = be->rope_rotate(be, B, T, K, d, Tp, pcs, pk, (size_t)KD, 1)) != NMZ_OK)
+        return s;
+    /* the cache's positions, then the new ones: [B, Tk, keys | values] */
+    if (Tp) {
+        const float *st = nmz__r(be, &a->state);
+        if (!st) return nmz__op_failed();
+        if ((s = be->copy(be, (size_t)B, (size_t)Tp * 2 * KD, st, (size_t)Tp * 2 * KD, pkv, (size_t)Tk * 2 * KD)) != NMZ_OK)
+            return s;
+    }
+    if ((s = rope_rows(be, B, T, Tk, Tp, KD, pk, pkv, 2 * KD, 0)) != NMZ_OK ||
+        (s = rope_rows(be, B, T, Tk, Tp, KD, pv, pkv + KD, 2 * KD, 0)) != NMZ_OK)
+        return s;
+    /* the core reads the queries from [B, T, 3·HD] rows (the Transformer's layout) and every head's keys and values */
+    if ((s = be->copy(be, (size_t)rows, (size_t)HD, pq, (size_t)HD, pq3, (size_t)3 * HD)) != NMZ_OK) return s;
+    pkvp = pkv;
+    if (K < H) {
+        float *pkvf = nmz__w(be, &a->kvf);
+        if (!pkvf) return nmz__op_failed();
+        if ((s = be->kv_heads(be, 1, (size_t)B * Tk, K, H, d, pkv, pkvf)) != NMZ_OK) return s;
+        pkvp = pkvf;
+    }
+    if ((s = be->attention_forward(be, B, H, T, Tk, Tp, d, HD, pq3, pkvp, pP, NULL, pcv)) != NMZ_OK) return s;
+    if ((s = dmm(be, 0, rows, D, HD, pcv, HD, nmz__r(be, &a->Wo), D, nmz__w(be, y), D)) != NMZ_OK) return s;
+    if (ctx->carry) {
+        float *st;
+        shape[0] = B;
+        shape[1] = Tk;
+        shape[2] = 2 * KD;
+        if ((s = nmz_tensor_reshape(&a->state, 3, shape)) != NMZ_OK) return s;
+        if (!(st = nmz__w(be, &a->state))) return nmz__op_failed();
+        if ((s = be->copy(be, (size_t)B * Tk, (size_t)2 * KD, pkv, (size_t)2 * KD, st, (size_t)2 * KD)) != NMZ_OK) return s;
+    }
+    a->dev = 1;
+    return NMZ_OK;
+}
+
+static nmz_status rope_backward_dev(rope_layer *a, const nmz_backend *be, const nmz_tensor *x, const nmz_tensor *dy,
+                                    nmz_tensor *dx) {
+    const int B = x->shape[0], T = x->shape[1], D = a->D, H = a->H, K = a->K, d = a->d, HD = H * d, KD = K * d;
+    const int Tp = a->past, Tk = Tp + T, rows = B * T;
+    int shape[3];
+    const float *px, *pdy, *pcs, *pq3, *pkvp, *pP, *pcv;
+    float *pdq, *pdcv, *pdkv, *pdq3, *pdkvp, *pdk, *pdv, *pdP = NULL;
+    nmz_status s;
+    shape[0] = B;
+    shape[1] = T;
+    shape[2] = HD;
+    if ((s = nmz_tensor_reshape(&a->dq, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->dcv, 3, shape)) != NMZ_OK)
+        return s;
+    shape[2] = 3 * HD;
+    if ((s = nmz_tensor_reshape(&a->dq3, 3, shape)) != NMZ_OK) return s;
+    shape[1] = Tk;
+    shape[2] = 2 * KD;
+    if ((s = nmz_tensor_reshape(&a->dkv, 3, shape)) != NMZ_OK) return s;
+    shape[2] = 2 * HD;
+    if (K < H && (s = nmz_tensor_reshape(&a->dkvf, 3, shape)) != NMZ_OK) return s;
+    if (!(pcs = rope_table_dev(a, be))) return nmz__op_failed();
+    px = nmz__r(be, x);
+    pdy = nmz__r(be, dy);
+    pq3 = nmz__r(be, &a->q3);
+    pkvp = K < H ? nmz__r(be, &a->kvf) : nmz__r(be, &a->kv);
+    pP = nmz__r(be, &a->P);
+    pcv = nmz__r(be, &a->cv);
+    pdq = nmz__w(be, &a->dq);
+    pdcv = nmz__w(be, &a->dcv);
+    pdkv = nmz__w(be, &a->dkv);
+    pdq3 = nmz__w(be, &a->dq3);
+    pdkvp = K < H ? nmz__w(be, &a->dkvf) : pdkv;
+    pdk = nmz__w(be, &a->kn); /* the new positions' ∂L/∂k, ∂L/∂v (the forward's buffers) */
+    pdv = nmz__w(be, &a->vn);
+    if (!px || !pdy || !pq3 || !pkvp || !pP || !pcv || !pdq || !pdcv || !pdkv || !pdq3 || !pdkvp || !pdk || !pdv)
+        return nmz__op_failed();
+    /* ∂L/∂Wo += cᵀ·∂L/∂y, ∂L/∂c = ∂L/∂y·Woᵀ */
+    if ((s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, HD, D, rows, pcv, HD, pdy, D, nmz__u(be, &a->dWo), D)) != NMZ_OK ||
+        (s = dmm(be, NMZ_MM_TRANS_B, rows, HD, D, pdy, D, nmz__r(be, &a->Wo), D, pdcv, HD)) != NMZ_OK)
+        return s;
+    if ((s = be->fill(be, a->dq3.size, 0.0f, pdq3)) != NMZ_OK ||
+        (s = be->fill(be, (size_t)B * Tk * 2 * HD, 0.0f, pdkvp)) != NMZ_OK)
+        return s;
+    if (!be->workspace) { /* dP == NULL is the score gradients' own buffer only for a backend with a workspace */
+        int s4[4];
+        s4[0] = B;
+        s4[1] = H;
+        s4[2] = T;
+        s4[3] = Tk;
+        if ((s = nmz_tensor_reshape(&a->dP, 4, s4)) != NMZ_OK) return s;
+        if (!(pdP = nmz__w(be, &a->dP))) return nmz__op_failed();
+    }
+    if ((s = be->attention_backward(be, B, H, T, Tk, Tp, d, HD, pq3, pkvp, pP, pdcv, pdP, pdq3, pdkvp)) != NMZ_OK)
+        return s;
+    if (K < H && (s = be->kv_heads(be, 0, (size_t)B * Tk, K, H, d, pdkvp, pdkv)) != NMZ_OK) return s;
+    /* back through the turns; then the projections (only the new positions have an input) */
+    if ((s = be->copy(be, (size_t)rows, (size_t)HD, pdq3, (size_t)3 * HD, pdq, (size_t)HD)) != NMZ_OK ||
+        (s = rope_rows(be, B, T, Tk, Tp, KD, pdk, pdkv, 2 * KD, 1)) != NMZ_OK ||
+        (s = rope_rows(be, B, T, Tk, Tp, KD, pdv, pdkv + KD, 2 * KD, 1)) != NMZ_OK)
+        return s;
+    if ((s = be->rope_rotate(be, B, T, H, d, Tp, pcs, pdq, (size_t)HD, -1)) != NMZ_OK ||
+        (s = be->rope_rotate(be, B, T, K, d, Tp, pcs, pdk, (size_t)KD, -1)) != NMZ_OK)
+        return s;
+    if ((s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, HD, rows, px, D, pdq, HD, nmz__u(be, &a->dWq), HD)) != NMZ_OK ||
+        (s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, KD, rows, px, D, pdk, KD, nmz__u(be, &a->dWk), KD)) != NMZ_OK ||
+        (s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, KD, rows, px, D, pdv, KD, nmz__u(be, &a->dWv), KD)) != NMZ_OK)
+        return s;
+    if (a->bias) {
+        float *dbq = nmz__u(be, &a->dbq), *dbk = nmz__u(be, &a->dbk), *dbv = nmz__u(be, &a->dbv);
+        if (!dbq || !dbk || !dbv) return nmz__op_failed();
+        if ((s = be->colsum_add(be, (size_t)rows, HD, pdq, dbq)) != NMZ_OK ||
+            (s = be->colsum_add(be, (size_t)rows, KD, pdk, dbk)) != NMZ_OK ||
+            (s = be->colsum_add(be, (size_t)rows, KD, pdv, dbv)) != NMZ_OK)
+            return s;
+    }
+    if (dx) {
+        float *pdx = nmz__w(be, dx);
+        if ((s = dmm(be, NMZ_MM_TRANS_B, rows, D, HD, pdq, HD, nmz__r(be, &a->Wq), HD, pdx, D)) != NMZ_OK ||
+            (s = dmm(be, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, rows, D, KD, pdk, KD, nmz__r(be, &a->Wk), KD, pdx, D)) != NMZ_OK ||
+            (s = dmm(be, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, rows, D, KD, pdv, KD, nmz__r(be, &a->Wv), KD, pdx, D)) != NMZ_OK)
+            return s;
+    }
+    return NMZ_OK;
+}
+
 /* turn n heads of d values at position p (sign −1: back) */
 static void rotate(const rope_layer *a, float *v, int n, int p, int sign) {
     const int h = a->d / 2;
@@ -312,7 +573,8 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     int Tp = 0, Tk, shape[4], b;
     long bh;
     float *pq, *pkv, *pP, *pcv, *pk, *pv;
-    const float *px = nmz__hr(x);
+    const float *px;
+    const nmz_backend *dbe;
     nmz_status s;
     if (ctx->carry && ctx->training)
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "attention layers do not carry state in training; train with carry_state = 0");
@@ -320,6 +582,9 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     Tk = Tp + T;
     a->past = Tp;
     if ((s = rope_table(a, Tk)) != NMZ_OK) return s;
+    if ((dbe = dec_device(ctx)) != NULL) return rope_forward_dev(a, dbe, x, y, ctx, Tp);
+    a->dev = 0;
+    px = nmz__hr(x);
     shape[0] = B;
     shape[1] = T;
     shape[2] = HD;
@@ -413,7 +678,7 @@ static nmz_status rope_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     const int B = x->shape[0], T = x->shape[1], D = a->D, H = a->H, K = a->K, d = a->d, HD = H * d, KD = K * d;
     const int G = H / K, Tp = a->past, Tk = Tp + T;
     const double scale = 1.0 / sqrt((double)d);
-    const float *px = nmz__hr(x), *pq, *pkv, *pP, *pcv;
+    const float *px, *pq, *pkv, *pP, *pcv;
     float *pdq, *pdkv, *pdcv;
     int shape[3], b;
     long bb;
@@ -421,6 +686,8 @@ static nmz_status rope_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     (void)y;
     if (a->P.rank != 4 || a->P.shape[0] != B || a->P.shape[2] != T || a->P.shape[3] != Tk)
         return nmz__fail(NMZ_ERR_STATE, "rope_attention: backward without a matching forward");
+    if (a->dev) return rope_backward_dev(a, ctx->backend, x, dy, dx);
+    px = nmz__hr(x);
     shape[0] = B;
     shape[1] = T;
     shape[2] = HD;
@@ -579,7 +846,7 @@ static void rope_destroy(nmz_layer *l) {
     rope_layer *a = l->self;
     nmz_tensor *all[] = {&a->Wq,  &a->Wk,  &a->Wv,  &a->Wo,    &a->bq, &a->bk, &a->bv, &a->dWq, &a->dWk, &a->dWv,
                          &a->dWo, &a->dbq, &a->dbk, &a->dbv,   &a->q,  &a->kv, &a->P,  &a->cv,  &a->state, &a->kn,
-                         &a->vn,  &a->dq,  &a->dkv, &a->dcv};
+                         &a->vn,  &a->dq,  &a->dkv, &a->dcv, &a->q3, &a->kvf, &a->dq3, &a->dkvf, &a->cst, &a->dP};
     size_t i;
     if (!a) return;
     for (i = 0; i < sizeof all / sizeof all[0]; i++) nmz_tensor_free(all[i]);
@@ -589,7 +856,8 @@ static void rope_destroy(nmz_layer *l) {
 
 static int rope_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     rope_layer *a = l->self;
-    nmz_tensor *all[] = {&a->q, &a->kv, &a->P, &a->cv, &a->state, &a->kn, &a->vn, &a->dq, &a->dkv, &a->dcv};
+    nmz_tensor *all[] = {&a->q,  &a->kv, &a->P,   &a->cv,  &a->state, &a->kn,  &a->vn,
+                         &a->dq, &a->dkv, &a->dcv, &a->q3, &a->kvf,  &a->dq3, &a->dkvf, &a->cst, &a->dP};
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
@@ -632,6 +900,7 @@ typedef struct glu_layer {
     nmz_act act; /* NMZ_ACT_SIGMOID stands for silu here (z·σ(z)); or NMZ_ACT_GELU_TANH */
     nmz_tensor Wg, Wu, Wd, dWg, dWu, dWd;
     nmz_tensor g, u, a, dg, du; /* [B, T, F] */
+    int dev;                    /* the last forward ran on the device */
 } glu_layer;
 
 static double silu(double z) { return z / (1.0 + exp(-z)); }
@@ -687,12 +956,25 @@ static nmz_status glu_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
     float *pg, *pu, *pa;
     long i;
     nmz_status s;
+    const nmz_backend *be;
     shape[0] = B;
     shape[1] = T;
     shape[2] = F;
     if ((s = nmz_tensor_reshape(&k->g, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&k->u, 3, shape)) != NMZ_OK ||
         (s = nmz_tensor_reshape(&k->a, 3, shape)) != NMZ_OK)
         return s;
+    if ((be = dec_device(ctx)) != NULL) {
+        const float *dx = nmz__r(be, x);
+        float *dg = nmz__w(be, &k->g), *du = nmz__w(be, &k->u), *da = nmz__w(be, &k->a);
+        if (!dx || !dg || !du || !da) return nmz__op_failed();
+        if ((s = dmm(be, 0, rows, F, D, dx, D, nmz__r(be, &k->Wg), F, dg, F)) != NMZ_OK ||
+            (s = dmm(be, 0, rows, F, D, dx, D, nmz__r(be, &k->Wu), F, du, F)) != NMZ_OK ||
+            (s = be->glu_forward(be, k->act, k->a.size, dg, du, da)) != NMZ_OK)
+            return s;
+        k->dev = 1;
+        return dmm(be, 0, rows, D, F, da, F, nmz__r(be, &k->Wd), D, nmz__w(be, y), D);
+    }
+    k->dev = 0;
     pg = nmz__hw(&k->g);
     pu = nmz__hw(&k->u);
     pa = nmz__hw(&k->a);
@@ -722,6 +1004,27 @@ static nmz_status glu_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
     (void)y;
     if (k->a.size != (size_t)rows * F) return nmz__fail(NMZ_ERR_STATE, "glu_ffn: backward without a matching forward");
     if ((s = shape_like(&k->dg, &k->g)) != NMZ_OK || (s = shape_like(&k->du, &k->g)) != NMZ_OK) return s;
+    if (k->dev) {
+        const nmz_backend *be = ctx->backend;
+        const float *bx = nmz__r(be, x), *bdy = nmz__r(be, dy), *bg = nmz__r(be, &k->g), *bu = nmz__r(be, &k->u),
+                    *ba = nmz__r(be, &k->a);
+        float *bdg = nmz__w(be, &k->dg), *bdu = nmz__w(be, &k->du);
+        if (!be->glu_backward || !bx || !bdy || !bg || !bu || !ba || !bdg || !bdu) return nmz__op_failed();
+        /* ∂L/∂Wd += aᵀ·∂L/∂y; ∂L/∂a = ∂L/∂y·Wdᵀ (into dg, which the product's backward overwrites) */
+        if ((s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, F, D, rows, ba, F, bdy, D, nmz__u(be, &k->dWd), D)) != NMZ_OK ||
+            (s = dmm(be, NMZ_MM_TRANS_B, rows, F, D, bdy, D, nmz__r(be, &k->Wd), D, bdg, F)) != NMZ_OK ||
+            (s = be->glu_backward(be, k->act, k->a.size, bg, bu, bdg, bdg, bdu)) != NMZ_OK ||
+            (s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, rows, bx, D, bdg, F, nmz__u(be, &k->dWg), F)) != NMZ_OK ||
+            (s = dmm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, rows, bx, D, bdu, F, nmz__u(be, &k->dWu), F)) != NMZ_OK)
+            return s;
+        if (dx) {
+            float *bdx = nmz__w(be, dx);
+            if ((s = dmm(be, NMZ_MM_TRANS_B, rows, D, F, bdg, F, nmz__r(be, &k->Wg), F, bdx, D)) != NMZ_OK ||
+                (s = dmm(be, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, rows, D, F, bdu, F, nmz__r(be, &k->Wu), F, bdx, D)) != NMZ_OK)
+                return s;
+        }
+        return NMZ_OK;
+    }
     pg = nmz__hr(&k->g);
     pu = nmz__hr(&k->u);
     pa = nmz__hr(&k->a);
