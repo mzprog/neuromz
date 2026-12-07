@@ -1105,6 +1105,18 @@ static nmz_dataset *names(int n) {
     return ds;
 }
 
+/* the names as one running text (windows of 16), its first n windows: the limit cuts off the last, padded piece,
+ * so nothing is masked and the set lives on the GPU while it trains (a set of items, padded and masked, is
+ * gathered on the host batch by batch) */
+static nmz_dataset *names_running(int n) {
+    nmz_dataset *ds = NULL;
+    nmz_text_opts to = nmz_text_defaults();
+    to.seq_len = 16;
+    if (nmz_dataset_load_text(&ds, "examples/names_en.txt", &to) != NMZ_OK) return NULL;
+    if (n) nmz_dataset_truncate(ds, n);
+    return ds;
+}
+
 static nmz_net *text_net(const nmz_dataset *ds, int kind) {
     nmz_net *net = NULL;
     int shape[1] = {NMZ_ANY_LENGTH}, V = ds->vocab->size;
@@ -1994,9 +2006,10 @@ static int most_used(const nmz_batch_info *bi, void *user) {
 
 /* class ids as the cross-entropy targets give the same bits as the one-hot rows (training
  * and evaluation, graphs on and off, with and without dropout), with less memory held while training; the
- * backward buffers in the shared workspace keep the stacked blocks' numbers */
+ * backward buffers in the shared workspace keep the stacked blocks' numbers. A running text: class ids serve a
+ * set that lives on the GPU (a set of items is masked and gathered on the host) */
 static void test_class_ids_and_workspace(void) {
-    nmz_dataset *ds = names(600);
+    nmz_dataset *ds = names_running(600);
     int kind;
     if (!ds) {
         CHECK_MSG(0, "examples/names_en.txt: %s", nmz_last_error());

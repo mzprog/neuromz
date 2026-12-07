@@ -196,6 +196,8 @@ static void test_text_last_piece(void) {
     CHECK(ds->masked == 1 && ds->items == 0);
     CHECK(ds->x[8] == (float)nmz_vocab_index(ds->vocab, 'i') && ds->y[10] == (float)nmz_vocab_index(ds->vocab, 'l'));
     CHECK(ds->y[11] == -1.0f); /* nothing follows 'l' */
+    CHECK_OK(nmz_dataset_truncate(ds, 2)); /* the padded last piece cut off: every target left counts */
+    CHECK_MSG(ds->n_samples == 2 && ds->masked == 0, "masked %d after a limit of 2", ds->masked);
     nmz_dataset_free(ds);
     ds = NULL;
     write_bytes(p, "abcdefghi", 9); /* exactly two windows and the one character after: nothing masked */
@@ -249,6 +251,8 @@ static void test_text_csv_rows(void) {
     first = 29;                                       /* the input's last character, '\n' */
     CHECK(ds->y[T + first - 1] == -1.0f && ds->y[T + first] == (float)nmz_vocab_index(ds->vocab, 'o'));
     CHECK(nmz_vocab_index(ds->vocab, '"') >= 0 && nmz_vocab_index(ds->vocab, ',') < 0); /* fields, not the file */
+    CHECK_OK(nmz_dataset_truncate(ds, 1)); /* row 1's input is still not counted */
+    CHECK(ds->n_samples == 1 && ds->masked == 1);
     {
         nmz_dataset *d2 = NULL;
         o.max_len = 30;

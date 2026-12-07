@@ -51,6 +51,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pass gives. The CPU's arithmetic is unchanged. SmolLM-135M on a GTX 1660 Ti:
   51 tokens/s generated (22 on the CPU), and a training step of 4 × 128
   tokens with AdamW in 0.29 s (4.4 s on the CPU).
+- **Fixed: a limited text set stayed off the GPU.** A running text's last,
+  shorter piece is padded, which marks the whole set as masked, and masked
+  sets are gathered on the host batch by batch. `nmz_dataset_truncate` now
+  checks again whether any target is left uncounted, so a limited set without
+  the padded piece trains on the device (with class-id targets).
 - **A tokenizer may lack a byte** no text of it uses; encoding drops it.
 - **Text rows from a CSV** (`nmz_dataset_load_text_csv`): every row is one
   sequence, input + output from position 0, and only the output is

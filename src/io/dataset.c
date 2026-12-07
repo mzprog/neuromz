@@ -495,7 +495,17 @@ done:
 
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n) {
     if (!ds || n < 1) return nmz__fail(NMZ_ERR_ARG, "limit must be >= 1");
-    if (n < ds->n_samples) ds->n_samples = n;
+    if (n < ds->n_samples) {
+        ds->n_samples = n;
+        /* the rows cut off may have held every target not counted (a text's last, padded piece): a set with
+         * none left is not masked, so it trains on the device like any other (masked sets are gathered on the
+         * host, batch by batch) */
+        if (ds->masked && ds->y_index && ds->y && !ds->lazy) {
+            size_t i, m = (size_t)n * (size_t)(ds->time_steps > 0 ? ds->time_steps : 1);
+            ds->masked = 0;
+            for (i = 0; i < m && !ds->masked; i++) ds->masked = ds->y[i] < 0.0f;
+        }
+    }
     return NMZ_OK;
 }
 
