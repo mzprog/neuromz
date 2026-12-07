@@ -74,11 +74,9 @@ static void say(const nmz_model_env *env, const char *fmt, ...) {
     env->print(line, env->user);
 }
 
-#define DEFAULT_SEED 42u
-
-/* a seed of its own for every new text model without --seed (246): the clock, the time, an address and a counter,
+/* a seed of its own for every new model without --seed: the clock, the time, an address and a counter,
  * mixed (splitmix64); printed by `new --explain`, so a model can be made again */
-static uint64_t nmz__random_seed(void) {
+uint64_t nmz_random_seed(void) {
     static unsigned long calls;
     int local = 0;
     uint64_t z = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ull ^ (uint64_t)clock() << 20 ^ (uint64_t)(size_t)&local ^
@@ -515,7 +513,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     lspec *specs = NULL;
     int n_specs = 0, i, rank = 0, shape[NMZ_MAX_RANK], loss_set = 0, rc = 1, has_conv = 0, last_dense = -1;
     int norm_set = 0, seed_set = 0, n_dense = 0, *dense_sizes = NULL;
-    uint64_t seed = DEFAULT_SEED;
+    uint64_t seed = 0;
     unsigned mask = 0;
     nmz_loss loss = NMZ_LOSS_MSE;
     const char *loss_spec = NULL; /* huber, gaussian_nll, heads: the spec */
@@ -576,11 +574,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                              "names-lstm, char-lstm, arabic-text, names-gpt, char-gpt, arabic-gpt)", v);
                     goto out;
                 }
-            } else if (!strcmp(a, "--data")) { /* 246: not needed to create a model (refused after the layers, so an
+            } else if (!strcmp(a, "--data")) { /* not needed to create a model (refused after the layers, so an
                                                 * old command hears its new form first) */
                 if (!opt_value(argc, argv, &i)) goto out;
                 data_flag = 1;
-            } else if (!strcmp(a, "--length")) { /* 247: generation settings stored with the model */
+            } else if (!strcmp(a, "--length")) { /* generation settings stored with the model */
                 long gl;
                 if (!(v = opt_value(argc, argv, &i))) goto out;
                 if (!parse_int(v, 1, 100000000, &gl)) {
@@ -625,7 +623,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     goto out;
                 }
                 vocab_ascii = !strcmp(v, "ascii");
-                data = vocab_ascii ? NULL : v; /* 246: --vocab FILE builds it from the file */
+                data = vocab_ascii ? NULL : v; /* --vocab FILE builds it from the file */
             } else if (!strcmp(a, "--items") || !strcmp(a, "--no-items")) {
                 items = !strcmp(a, "--items");
                 items_set = 1;
@@ -722,7 +720,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         shape[0] = NMZ_ANY_LENGTH;
         if (!data && !vocab_ascii && pre) data = pre->data;
         if (!items_set && pre && pre->data && data == pre->data) items = pre->items;
-        if (!data && !tok_path && !bpe_size) vocab_ascii = 1; /* 246: printable ASCII and newline by default */
+        if (!data && !tok_path && !bpe_size) vocab_ascii = 1; /* printable ASCII and newline by default */
         if (tok_path || bpe_size) { /* byte-level BPE instead of characters */
             if (tok_path && bpe_size) {
                 fail1("give --bpe N (train a tokenizer on --vocab FILE) or --tokenizer PATH (use one), not both%s", NULL);
@@ -793,7 +791,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
         V = vocab->size;
     text_ready:
-        if (tl.out_n && tl.out_n != V) { /* 246: the output's number is the vocabulary's size */
+        if (tl.out_n && tl.out_n != V) { /* the output's number is the vocabulary's size */
             char msg[600];
             if (bpe)
                 snprintf(msg, sizeof msg, "%d:out: the tokenizer has %d tokens; write %d:out", tl.out_n, V, V);
@@ -806,7 +804,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             nmz__fail(NMZ_ERR_ARG, "%s", msg);
             goto out;
         }
-        if (!seed_set) seed = nmz__random_seed(); /* 246: new weights each time unless --seed N */
     } else if (!nmz__model_parse_input(input_text, &rank, shape)) {
         fail1("the input must be a size like 784, a shape like 1x28x28, or `text`, got '%s'", input_text);
         goto out;
@@ -825,7 +822,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
         has_rnn |= IS_RECURRENT(specs[i].kind);
         tied |= specs[i].tied;
-        if (specs[i].kind == LS_DENSE && specs[i].n == VOCAB_UNITS) { /* a text model's output (246) */
+        if (specs[i].kind == LS_DENSE && specs[i].n == VOCAB_UNITS) { /* a text model's output */
             specs[i].n = V;
             specs[i].act = NMZ_ACT_SOFTMAX;
         }
@@ -842,7 +839,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             has_attn |= f.attn;
         }
     }
-    if (is_text && !tl.blocks) has_tf = has_attn = 0; /* 246: the output's LayerNorm alone is not a Transformer */
+    if (is_text && !tl.blocks) has_tf = has_attn = 0; /* the output's LayerNorm alone is not a Transformer */
     for (i = 0; i < n_specs; i++) {
         if (specs[i].kind == LS_CONV || specs[i].kind == LS_POOL) has_conv = 1;
         if (specs[i].kind == LS_DENSE) {
@@ -904,7 +901,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.clip_norm = has_rnn ? 5.0f : 1.0f;
     }
     if (is_text) { /* recurrent defaults: clipping, validation, early stopping */
-        o.seq_len = tl.length; /* 246: the text length written first (a Transformer's context) */
+        o.seq_len = tl.length; /* the text length written first (a Transformer's context) */
         o.carry_state = pre && pre->data ? pre->carry : !items_used;
         o.val_fraction = 0.1f;
         o.clip_norm = has_rnn ? 5.0f : 0.0f;
@@ -986,6 +983,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
 
     /* build, explaining as we go */
+    if (!seed_set) seed = nmz_random_seed(); /* new weights each time unless --seed N */
     if (nmz_net_create(&net, rank, shape, seed) != NMZ_OK) {
         lib_fail("new");
         goto out;
@@ -1357,7 +1355,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 o.patience > 0 ? "stop when the validation loss has not improved for this many epochs; keep the best"
                                : "no early stopping");
     }
-    if (is_text) { /* 247: stored with the model; generate's options override them for one run */
+    if (is_text) { /* stored with the model; generate's options override them for one run */
         if (gen_length) snprintf(buf, sizeof buf, "%d", gen_length);
         else snprintf(buf, sizeof buf, "none");
         explain(env, "output length", buf, gen_length ? "[yours]" : "[default]",
@@ -1372,9 +1370,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                         : "generation stops after the length (`set end TEXT` stores an end text)");
     }
     snprintf(buf, sizeof buf, "%llu", (unsigned long long)seed);
-    explain(env, "seed", buf, seed_set ? "[yours]" : is_text ? "[random]" : "[default]",
-            !seed_set && is_text ? "new initial weights each time; --seed with this number makes the same model again"
-                                 : "same seed => same initial weights and same shuffling, every run");
+    explain(env, "seed", buf, seed_set ? "[yours]" : "[random]",
+            seed_set ? "same seed => same initial weights and same shuffling, every run"
+                     : "new initial weights each time; --seed with this number makes the same model again");
     if (env && env->after_settings) env->after_settings(env->user); /* e.g. the program's device line */
     if (has_tf && !ctx_len)
         say(env, "note: no position encoding (pos:learned:N or pos:sin:N): attention cannot tell where a %s is\n",

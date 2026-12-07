@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of `new`; without `--seed` a text model's weights are new each time;
   `nmz_net_text_line`. Removed: `embed` and `vocab` from the
   generic layer grammar.
+- **Every new model starts from random weights** unless `--seed N` is given
+  (numeric and image models had seed 42): `nmz_random_seed`, the seed
+  `--explain` shows as `[random]`; `reinit` without a seed uses one too.
 - **Time-series models are written the same way:** `64x4 32:proj 32 32:last
   1:linear` — `STEPSxFEATURES`, an optional `N:proj` first (the width, and
   the positions: `pos=learned` by default with blocks, `pos=sin`, `pos=none`),

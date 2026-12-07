@@ -707,6 +707,9 @@ nmz_status nmz_net_set_loss(nmz_net *net, nmz_loss loss);
 nmz_status nmz_net_build(nmz_net *net);
 /* Re-initialise all parameters (new random weights) with a new seed. */
 nmz_status nmz_net_reinit(nmz_net *net, uint64_t seed);
+/* A seed of its own (the clock, an address and a counter, mixed), below 10^12 so it can be typed back: what
+ * nmz_model_new uses without --seed, for new weights each time. */
+uint64_t nmz_random_seed(void);
 
 int nmz_net_layer_count(const nmz_net *net);
 nmz_layer *nmz_net_layer(nmz_net *net, int i);

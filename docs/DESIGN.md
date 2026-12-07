@@ -159,9 +159,10 @@ typedef struct nmz_tensor {
 - **PCG32** (the same everywhere, unlike `rand()`), Lemire's rejection for bounded integers,
   Box–Muller for normals. **One generator per net** drives init, shuffling and dropout and
   is saved, so seed + commands reproduce results; generation, importance, part order and
-  random validation picks use their own streams (or a copy). **Seed 42** by default for
-  numeric models (lessons repeat); text models without `--seed` get a random one,
-  `[random]`.
+  random validation picks use their own streams (or a copy). **Without `--seed` every new
+  model gets a seed of its own** (`nmz_random_seed`, below 10¹² so it can be typed back),
+  shown by `--explain` as `[random]`; a model is made again with `--seed` and that number.
+  `reinit` without a seed does the same.
 - **`nmz_matmul` is bit-identical to the naive loops**: same sum order (increasing k, one
   float add at a time), only reordered tiles (B blocks in cache, a 1 × 32 C tile in 8 SSE
   registers at -O3 without -ffast-math; ~7–10× faster). Transposed operands are copied once,
