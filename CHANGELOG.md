@@ -32,9 +32,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   kept with the space before them (the default, GPT-2's), one by one, in groups
   of up to N, or whole runs; stored in the model file, set by imports from
   tokenizer.json or the vocabulary.
-- **Imports from GGUF, PyTorch .bin and ONNX** (F32, F16, BF16; a quantised
-  GGUF tensor is refused by its type's name; a pickle is read by a reader
-  that runs no code; Keras refused: HDF5).
+- **Imports from GGUF, PyTorch .bin and ONNX** (F32, F16, BF16, and the
+  quantised GGUF types above; a pickle is read by a reader that runs no code;
+  Keras refused: HDF5).
 - **Decoder layers:** `nmz_layer_rmsnorm`, `nmz_layer_rope_attention`
   (rotary positions, shared key/value heads, KV cache) and
   `nmz_layer_glu_ffn` (SwiGLU, GeGLU).

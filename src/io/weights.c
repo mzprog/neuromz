@@ -6,9 +6,9 @@
  *   safetensors   the existing reader (safetensors.c)
  *   GGUF          llama.cpp's file: a header, typed metadata (the model's
  *                 settings and its tokenizer), tensor infos, aligned data.
- *                 F32, F16, BF16 (and F64) are read; a quantised type is
- *                 refused by its name (Q4_K, Q8_0 ...): its values are
- *                 blocks with scales, not numbers NeuroMZ can train.
+ *                 F32, F16, BF16 (and F64) are read; the block-quantised
+ *                 types dequant.c knows are turned into float32, the others
+ *                 are refused by their name.
  *   PyTorch .bin  torch.save's zip (pytorch_zip.c): a restricted pickle
  *                 reader that runs no code
  *   ONNX          the graph's initializers (onnx.c): weights only
