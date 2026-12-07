@@ -964,7 +964,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 - **Class ids as targets** (resident data, softmax + CE, `ce_ids_*`) replace one-hot rows
   `[B·T, V]` with the same bits (`NMZ_CE_IDS=0` keeps one-hot).
 - **Lazy windows cut on the device** (`window_rows`): resident series columns (float or
-  double), each window's scale (computed once by `nmz__wsrc_scale` on the host threads),
+  double), each window's scale (computed once by `nmz__wsrc_scale` on the host threads, or
+  ahead by `nmz_dataset_window_scales`, e.g. in another thread while a stage trains),
   modes and starts (16 bytes a window); one thread per value in double, each step rounded
   alone (`__dsub_rn`, `__dmul_rn`, `__dadd_rn`), then float: the floats `nmz__wsrc_fill`
   gives. Host cutting instead without the op, with `NMZ_LAZY_DEVICE=0`, for importance, id

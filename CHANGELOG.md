@@ -85,6 +85,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`nmz_net_predict_dataset` runs as CUDA graphs:** a block of 64 passes of
   256 rows is one graph, the same outputs bit for bit; 863,951 windows in
   0.31 µs a window instead of 0.48 µs.
+- **`nmz_dataset_window_scales`:** a lazy dataset's window scales computed
+  ahead and kept with it (16 bytes a window), so training or prediction on a
+  device starts without computing them; a server prepares the next stage's
+  data this way while a stage trains. The same numbers.
 - **Backend ABI 7:** `keep_begin`, `keep`, `keep_end` (results kept on the
   device), `step_check`, `step_reset`, `step_mark`, `step_wait` (a step's loss
   checked on the device) and `sgd_update` (SGD with momentum as one op). All

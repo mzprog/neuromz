@@ -1264,7 +1264,12 @@ typedef struct nmz_window_opts {
  * the same values for a lazy dataset as for one whose x holds them. */
 nmz_status nmz_dataset_inputs(const nmz_dataset *ds, const int *idx, int first, int n, float *out);
 int nmz_dataset_is_lazy(const nmz_dataset *ds);
-/* the memory a dataset holds: its inputs (or a lazy dataset's series) and targets, in bytes */
+/* A lazy dataset's window scales (an offset and a factor a window: 16 bytes each), computed now and kept with the
+ * dataset, so that training or prediction on a device, which needs them all before its first batch, starts without
+ * computing them: a thread can prepare the next dataset while another trains. The same numbers. Nothing to do for
+ * a dataset that is not lazy, or whose scales are kept already; not while another thread uses the dataset. */
+nmz_status nmz_dataset_window_scales(nmz_dataset *ds);
+/* the memory a dataset holds: its inputs (or a lazy dataset's series and kept scales) and targets, in bytes */
 size_t nmz_dataset_bytes(const nmz_dataset *ds);
 nmz_window_opts nmz_window_defaults(void);
 nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *sel, const nmz_window_opts *w, nmz_dataset **out);

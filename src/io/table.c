@@ -679,6 +679,7 @@ size_t nmz__wsrc_bytes(const nmz__wsrc *x) {
     int k;
     if (!x) return 0;
     for (k = 0; k < x->ncol; k++) b += (size_t)x->rows * (x->cd[k] ? sizeof(double) : sizeof(float));
+    if (x->scales) b += 2 * (size_t)x->n_win * sizeof(double);
     return b + (size_t)x->n_win * sizeof(int) + sizeof *x;
 }
 
@@ -694,6 +695,7 @@ void nmz__wsrc_free(nmz__wsrc *x) {
     free(x->ic);
     free(x->in_mode);
     free(x->starts);
+    free(x->scales);
     free(x);
 }
 

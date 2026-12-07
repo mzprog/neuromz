@@ -178,8 +178,29 @@ static void resident_free(resident *r) {
 
 #define ALIGN8(n) (((n) + 7) & ~(size_t)7)
 
+/* each window's scale into om (offsets, then factors), by the threads: every window's is its own, computed the
+ * same whichever thread does it (nmz__wsrc_scale: the same doubles as the host's cut) */
+static void window_scales(const nmz__wsrc *w, double *om) {
+    int k;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (w->n_win > 1 && (double)w->n_win * w->window * w->ns > 1e5)
+#endif
+    for (k = 0; k < w->n_win; k++) nmz__wsrc_scale(w, w->starts[k], &om[k], &om[(size_t)w->n_win + k]);
+}
+
+nmz_status nmz_dataset_window_scales(nmz_dataset *ds) {
+    nmz__wsrc *w;
+    if (!ds) return nmz__fail(NMZ_ERR_ARG, "no dataset");
+    w = ds->lazy;
+    if (!w || w->scales || w->perm || !w->owned) return NMZ_OK; /* not lazy, done, or a view's */
+    if (!(w->scales = malloc(2 * (size_t)w->n_win * sizeof *w->scales + 1)))
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the scales of %d windows", w->n_win);
+    window_scales(w, w->scales);
+    return NMZ_OK;
+}
+
 /* A lazy dataset's windows on the device: the series columns its inputs read and each window's
- * scale (computed once here, by nmz__wsrc_scale, so the same doubles as the host's cut) go into one block,
+ * scale (kept with the dataset by nmz_dataset_window_scales, or computed here) go into one block,
  * r->x, and window_rows cuts each batch from them, the same floats as nmz__wsrc_fill. 0 = cut them on the host
  * (no such op, NMZ_LAZY_DEVICE=0, a view of permutation importance, or it does not fit). */
 static int resident_windows(const nmz_dataset *ds, resident *r) {
@@ -197,8 +218,8 @@ static int resident_windows(const nmz_dataset *ds, resident *r) {
     pos = malloc((size_t)w->ncol * sizeof *pos + 1);
     mode = malloc((size_t)w->ni * sizeof *mode + 1);
     in = malloc((size_t)w->ni * sizeof *in + 1);
-    om = malloc(2 * (size_t)w->n_win * sizeof *om + 1);
-    if (!pos || !mode || !in || !om) goto done;
+    if (!w->scales) om = malloc(2 * (size_t)w->n_win * sizeof *om + 1);
+    if (!pos || !mode || !in || (!w->scales && !om)) goto done;
     for (k = 0; k < w->ncol; k++) pos[k] = -1;
     for (j = 0; j < w->ni; j++) { /* the columns the inputs read, each once: floats, then doubles */
         int c = w->ic[j];
@@ -206,11 +227,7 @@ static int resident_windows(const nmz_dataset *ds, resident *r) {
         in[j] = w->cd[c] ? -1 - (int64_t)pos[c] * (int64_t)rows : (int64_t)pos[c] * (int64_t)rows;
         mode[j] = w->in_mode[j];
     }
-    /* each window's scale, by the threads: every window's is its own, computed the same whichever thread does it */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (w->n_win > 1 && (double)w->n_win * w->window * w->ns > 1e5)
-#endif
-    for (k = 0; k < w->n_win; k++) nmz__wsrc_scale(w, w->starts[k], &om[k], &om[(size_t)w->n_win + k]);
+    if (om) window_scales(w, om); /* (else kept) */
     /* the block: doubles first, then int64, floats and ints, each part 8-byte aligned */
     at_d = 0;
     at_om = at_d + nd * rows * sizeof(double);
@@ -230,7 +247,7 @@ static int resident_windows(const nmz_dataset *ds, resident *r) {
                                   rows * sizeof(float)) != NMZ_OK)
             goto done;
     }
-    if (be->upload(be, (float *)(base + at_om), om, 2 * (size_t)w->n_win * sizeof(double)) != NMZ_OK ||
+    if (be->upload(be, (float *)(base + at_om), om ? om : w->scales, 2 * (size_t)w->n_win * sizeof(double)) != NMZ_OK ||
         be->upload(be, (float *)(base + at_in), in, (size_t)w->ni * sizeof(int64_t)) != NMZ_OK ||
         be->upload(be, (float *)(base + at_mode), mode, (size_t)w->ni * sizeof(int)) != NMZ_OK ||
         be->upload(be, (float *)(base + at_st), w->starts, (size_t)w->n_win * sizeof(int)) != NMZ_OK ||

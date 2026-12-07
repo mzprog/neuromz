@@ -560,6 +560,7 @@ typedef struct nmz__wsrc {
     int has_range;
     double range_lo, range_hi, add;
     int *starts, n_win;       /* window k starts at row starts[k] */
+    double *scales;           /* NULL, or kept (nmz_dataset_window_scales): window k's offset [k], factor [n_win + k] */
     int owned;                /* freed with its dataset (a view's copy is not) */
     const int *perm;          /* permutation importance's view: the columns of pmask come from row perm[k] */
     const unsigned char *pmask;

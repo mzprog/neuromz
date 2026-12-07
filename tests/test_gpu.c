@@ -2314,9 +2314,9 @@ static void test_lazy_windows_gpu(void) {
         nmz_select sel = nmz_select_defaults();
         nmz_window_opts w = nmz_window_defaults();
         nmz_dataset *a = NULL, *b = NULL;
-        float *wt[5] = {NULL, NULL, NULL, NULL, NULL};
-        size_t n[5] = {0, 0, 0, 0, 0};
-        nmz_train_result res[5];
+        float *wt[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        size_t n[6] = {0, 0, 0, 0, 0, 0};
+        nmz_train_result res[6];
         int run, same = 1;
         double cpu_rel = 1.0;
         sel.inputs = "price,f1,f2,atr";
@@ -2349,10 +2349,19 @@ static void test_lazy_windows_gpu(void) {
             continue;
         }
         /* 0: made at once; 1: lazy, cut on the GPU; 2: lazy, cut on the host; 3: lazy, cut on the GPU, no graphs;
-         * 4: lazy, on the CPU */
-        for (run = 0; run < 5; run++) {
+         * 4: lazy, on the CPU; 5: lazy, cut on the GPU, its scales kept beforehand (nmz_dataset_window_scales) */
+        for (run = 0; run < 6; run++) {
             nmz_net *net;
             int i, j;
+            if (run == 5) {
+                size_t bytes = nmz_dataset_bytes(b), bytes_a = nmz_dataset_bytes(a);
+                CHECK_OK(nmz_dataset_window_scales(b));
+                CHECK_OK(nmz_dataset_window_scales(b)); /* kept already: nothing */
+                CHECK_OK(nmz_dataset_window_scales(a)); /* not lazy: nothing */
+                CHECK_MSG(nmz_dataset_bytes(b) == bytes + 16 * (size_t)b->n_samples && nmz_dataset_bytes(a) == bytes_a,
+                          "the kept scales are counted: %zu -> %zu bytes for %d windows", bytes, nmz_dataset_bytes(b),
+                          b->n_samples);
+            }
             set_env("NMZ_LAZY_DEVICE", run == 2 ? "0" : "1");
             nmz_cuda_graphs_set(run != 3);
             nmz_backend_select(run == 4 ? "cpu" : "cuda");
@@ -2369,17 +2378,18 @@ static void test_lazy_windows_gpu(void) {
         }
         /* the weights of all four; the losses too where the set is resident (cut on the GPU): the host's cut
          * evaluates in chunks of 256 rows, not of the batch, so its losses are summed in another order */
-        for (run = 1; run < 4; run++)
-            if (!(n[run] == n[0] && n[0] > 0 && wt[run] && !memcmp(wt[0], wt[run], n[0] * sizeof(float)) &&
+        for (run = 1; run < 6; run++)
+            if (run != 4 && !(n[run] == n[0] && n[0] > 0 && wt[run] && !memcmp(wt[0], wt[run], n[0] * sizeof(float)) &&
                   (run == 2 || (res[run].loss == res[0].loss && res[run].val_loss == res[0].val_loss))))
                 same = 0;
-        CHECK_MSG(same, "configuration %d: the windows cut on the GPU train other weights (val loss %.9g / %.9g / %.9g / %.9g)",
-                  cfg, res[0].val_loss, res[1].val_loss, res[2].val_loss, res[3].val_loss);
+        CHECK_MSG(same,
+                  "configuration %d: the windows cut on the GPU train other weights (val loss %.9g / %.9g / %.9g / %.9g / %.9g)",
+                  cfg, res[0].val_loss, res[1].val_loss, res[2].val_loss, res[3].val_loss, res[5].val_loss);
         if (n[4] == n[1] && wt[4] && wt[1]) cpu_rel = rel(wt[4], wt[1], n[1]);
         CHECK_MSG(cpu_rel <= 1e-4, "configuration %d: the CPU's weights differ by %.3g of the largest", cfg, cpu_rel);
-        test_note("configuration %d: %zu weights identical (made at once, cut on the GPU, on the host, no graphs); "
-                  "the CPU's within %.2g", cfg, n[0], cpu_rel);
-        for (run = 0; run < 5; run++) free(wt[run]);
+        test_note("configuration %d: %zu weights identical (made at once, cut on the GPU, on the host, no graphs, scales "
+                  "kept); the CPU's within %.2g", cfg, n[0], cpu_rel);
+        for (run = 0; run < 6; run++) free(wt[run]);
         nmz_dataset_free(a);
         nmz_dataset_free(b);
     }

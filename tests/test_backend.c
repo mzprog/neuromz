@@ -696,8 +696,8 @@ static void test_lazy_windows_device(void) {
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts w = nmz_window_defaults();
     nmz_dataset *a = NULL, *b = NULL;
-    nmz_net *nets[3] = {NULL, NULL, NULL};
-    size_t held[3] = {0, 0, 0}, moves[3] = {0, 0, 0};
+    nmz_net *nets[4] = {NULL, NULL, NULL, NULL};
+    size_t held[4] = {0, 0, 0, 0}, moves[4] = {0, 0, 0, 0};
     int r, k;
     if (!f) return;
     fprintf(f, "a,b,y\n");
@@ -715,11 +715,18 @@ static void test_lazy_windows_device(void) {
     CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
     w.lazy = 1;
     CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
-    for (k = 0; k < 3 && a && b; k++) { /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host */
+    /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host, 3 lazy cut on the device with the scales
+     * kept beforehand (nmz_dataset_window_scales) */
+    for (k = 0; k < 4 && a && b; k++) {
         int shape[2] = {10, 2};
         nmz_train_opts *o;
         size_t before = g_fake_used, m0;
         nmz_backend_select("cpu");
+        if (k == 3) {
+            size_t bytes = nmz_dataset_bytes(b);
+            CHECK_OK(nmz_dataset_window_scales(b));
+            CHECK(nmz_dataset_bytes(b) == bytes + 16 * (size_t)b->n_samples);
+        }
         if (nmz_net_create(&nets[k], 2, shape, 4) != NMZ_OK) break;
         nmz_net_add(nets[k], nmz_layer_flatten());
         nmz_net_add_dense(nets[k], 5, NMZ_ACT_TANH, NMZ_INIT_AUTO);
@@ -740,9 +747,9 @@ static void test_lazy_windows_device(void) {
         nmz_net_release_device(nets[k]);
     }
     g_fake.window_rows = fake_window_rows;
-    if (nets[0] && nets[1] && nets[2]) {
+    if (nets[0] && nets[1] && nets[2] && nets[3]) {
         int i, j, n;
-        for (n = 1; n < 3; n++)
+        for (n = 1; n < 4; n++)
             for (i = 0; i < nmz_net_layer_count(nets[0]); i++)
                 for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nets[0], i)); j++) {
                     const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(nets[0], i), j),
@@ -759,6 +766,7 @@ static void test_lazy_windows_device(void) {
     nmz_net_free(nets[0]);
     nmz_net_free(nets[1]);
     nmz_net_free(nets[2]);
+    nmz_net_free(nets[3]);
     nmz_dataset_free(a);
     nmz_dataset_free(b);
     nmz_table_free(t);
