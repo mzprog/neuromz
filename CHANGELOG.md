@@ -14,8 +14,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `--vocab ascii` (the default) or `--vocab FILE`; `--data` is not an option
   of `new`; without `--seed` a text model's weights are new each time;
   `nmz_net_text_line`. Removed: `embed` and `vocab` from the
-  generic layer grammar (numeric sequences keep `pos`, `block`, `attn`,
-  `ffn`, `ln`).
+  generic layer grammar.
+- **Time-series models are written the same way:** `64x4 32:proj 32 32:last
+  1:linear` — `STEPSxFEATURES`, an optional `N:proj` first (the width, and
+  the positions: `pos=learned` by default with blocks, `pos=sin`, `pos=none`),
+  a block per number (one head unless `:heads=H`), `W:rnn|lstm|gru` (they
+  read the features directly), `N:last` or `N:mean` (the width it receives),
+  then the dense head. The old words (`proj:D`, `pos:`, `block`, `attn`,
+  `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the
+  new form; standalone attention, feed-forward and LayerNorm layers are no
+  longer written (a block holds them).
 - **`nmz_net_gradcheck` tells rounding from a wrong derivative:** a scalar that
   fails at ε is measured again at 10ε.
 - **A text model stores how it generates:** `nmz_net_set_gen_length`,

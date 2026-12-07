@@ -1,31 +1,20 @@
 /* spec.c — the layer grammar of `neuromz new`; model.c builds and
- * explains the net from what it parses.
+ * explains the net from what it parses. Every layer is written number first.
  *
- *   input:   N  |  CxHxW  |  HxW (= 1xHxW)
+ *   input:   N  |  CxHxW  |  HxW (= 1xHxW)  |  STEPSxFEATURES (a time series)
  *   dense:   N[:ACT][:INIT]            or dense:N[:ACT][:INIT]
  *   conv:    conv:FILTERS:K[:ACT][:INIT][:stride=S][:pad=P|same]   K = 3 or 3x5
- *   pool:    pool:K[:stride=S]          (also maxpool:K)
- *   other:   flatten | dropout:RATE
- *   text:    new text LEN embed:D[:pos=learned|sin][:INIT] LAYER... V:out[:untied|:nobias]
- *            (nmz__model_parse_text below): LAYER = W[:heads=H][:ff=F]
- *            [:head_dim=K][:gelu|gelu_tanh|relu][:dropout=R] (a block), W:rnn|lstm|gru[:INIT]
- *            [:forget_bias=F], dropout:R
- *   sequences of numbers (parse_seq_layer): rnn|lstm|gru:H[:INIT],
- *            pos:learned:CTX | pos:sin:CTX      position encoding, context CTX
- *            block[:heads=H][:head_dim=K][:ff=F][:gelu|gelu_tanh|relu][:dropout=R]
- *                                               pre-LN Transformer block
- *            attn[:heads=H][:head_dim=K]  ffn[:F][:gelu|gelu_tanh|relu]  ln
- *                                               the block's parts on their own
- *   time series and convolutions (parse_layer_ext):
- *            input STEPSxFEATURES (e.g. 500x4) = a numeric sequence [T, F]
- *            when the net has a sequence layer (rnn, lstm, gru, proj, pos,
- *            block, attn, ffn, ln, last, tmean) and no conv/pool layer
- *            pool:KxL | maxpool:KxL | avgpool:K[xL] | pool:K[xL]:avg|max,
- *            [:stride=S|SxT]          (pool:K[:stride=S] is maxpool2d, as before)
- *            bn | batchnorm[:momentum=M][:eps=E]
+ *   pool:    pool:K[:stride=S] (maxpool2d), pool:KxL | maxpool:KxL | avgpool:K[xL] |
+ *            pool:K[xL]:avg|max [:stride=S|SxT]
+ *   other:   flatten | dropout:RATE | bn | batchnorm[:momentum=M][:eps=E]
  *            res(SPEC,SPEC,...)       y = x + f(x), f = the specs in order
- *            proj:D[:ACT][:INIT]      a dense layer on the last dimension
- *            last | tmean             [T, H] -> [H]: the last step, the mean
+ *   text:    new text LEN embed:D[:pos=learned|sin][:INIT] LAYER... V:out[:untied|:nobias]
+ *            (nmz__model_parse_text): LAYER = W[:heads=H][:ff=F][:head_dim=K]
+ *            [:gelu|gelu_tanh|relu][:dropout=R] (a block), W:rnn|lstm|gru[:INIT]
+ *            [:forget_bias=F], dropout:R
+ *   series:  new STEPSxFEATURES [D:proj[:pos=learned|sin|none][:ACT][:INIT]] LAYER...
+ *            W:last|W:mean HEAD... (nmz__model_parse_series): LAYER as in text models, and
+ *            res(...) of them; HEAD = dense layers, dropout, bn, res(...)
  * A flatten is inserted automatically before a dense layer that follows
  * conv/pool layers. The last layer must be dense (the output). */
 #include "model_internal.h"
@@ -88,7 +77,6 @@ void nmz__model_free_spec_parts(lspec *sp) {
 
 /* 1 parsed, 0 error (message set), -1 not one of these layers */
 static int parse_layer_ext(char **tok, int nt, const char *s, lspec *sp, int *first) {
-    long n;
     if (!strcmp(tok[0], "pool") || !strcmp(tok[0], "maxpool") || !strcmp(tok[0], "avgpool")) {
         long a = 0, b = 0; /* set by parse_int when ok (MSVC C4701 cannot see that) */
         char buf[32], *x;
@@ -113,19 +101,6 @@ static int parse_layer_ext(char **tok, int nt, const char *s, lspec *sp, int *fi
     if (!strcmp(tok[0], "bn") || !strcmp(tok[0], "batchnorm")) {
         sp->kind = LS_BN;
         *first = 1;
-        return 1;
-    }
-    if (!strcmp(tok[0], "last") || !strcmp(tok[0], "tmean")) {
-        sp->kind = tok[0][0] == 'l' ? LS_LAST : LS_TMEAN;
-        *first = 1;
-        return 1;
-    }
-    if (!strcmp(tok[0], "proj")) {
-        if (nt < 2 || !parse_int(tok[1], 1, 1000000, &n))
-            return fail1("proj needs a size: proj:D (a dense layer on every step, e.g. proj:32), got '%s'", s), 0;
-        sp->kind = LS_PROJ;
-        sp->n = (int)n;
-        *first = 2;
         return 1;
     }
     return -1;
@@ -196,7 +171,7 @@ static int parse_modifier_ext(const char *tok, lspec *sp, const char *whole) {
         }
         return fail1("'%s': proj takes an activation (linear tanh relu ...) and an init (auto xavier he)", whole), 0;
     }
-    return fail1("'%s': last and tmean take no options", whole), 0;
+    return fail1("'%s': last and mean take no options", whole), 0;
 }
 
 static void free_parts(lspec *parts, int n) {
@@ -206,7 +181,9 @@ static void free_parts(lspec *parts, int n) {
 }
 
 /* res(SPEC,SPEC,...): the parts split at the commas outside parentheses */
-static int parse_res(const char *s, lspec *sp) {
+typedef int (*part_parser)(const char *s, lspec *sp);
+
+static int parse_res(const char *s, lspec *sp, part_parser parse_part) {
     size_t len = strlen(s), i, start = 4;
     int depth = 0, n = 0, cap = 0;
     lspec *parts = NULL;
@@ -249,7 +226,7 @@ static int parse_res(const char *s, lspec *sp) {
             }
             memcpy(part, s + start, m);
             part[m] = '\0';
-            if (!nmz__model_parse_layer(part, &parts[n])) {
+            if (!parse_part(part, &parts[n])) {
                 char msg[600];
                 nmz_status st = nmz__last_status();
                 snprintf(msg, sizeof msg, "%s", nmz_last_error());
@@ -295,12 +272,12 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
     }
     if (IS_TF(sp->kind)) {
         nmz_act a;
-        if (eq && (sp->kind == LS_BLOCK || sp->kind == LS_ATTN) && !strcmp(buf, "heads")) {
+        if (eq && sp->kind == LS_BLOCK && !strcmp(buf, "heads")) {
             if (!parse_int(eq, 1, 1024, &n)) return fail1("heads needs a positive integer in '%s'", whole), 0;
             sp->heads = (int)n;
             return 1;
         }
-        if (eq && (sp->kind == LS_BLOCK || sp->kind == LS_ATTN) && (!strcmp(buf, "head_dim") || !strcmp(buf, "hd"))) {
+        if (eq && sp->kind == LS_BLOCK && (!strcmp(buf, "head_dim") || !strcmp(buf, "hd"))) {
             if (!parse_int(eq, 1, 100000, &n)) return fail1("head_dim needs a positive integer in '%s'", whole), 0;
             sp->head_dim = (int)n;
             return 1;
@@ -315,14 +292,14 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
             sp->rate = (float)d;
             return 1;
         }
-        if (!eq && (sp->kind == LS_BLOCK || sp->kind == LS_FFN) && nmz_act_parse(buf, &a) == NMZ_OK &&
+        if (!eq && sp->kind == LS_BLOCK && nmz_act_parse(buf, &a) == NMZ_OK &&
             (a == NMZ_ACT_GELU || a == NMZ_ACT_GELU_TANH || a == NMZ_ACT_RELU)) {
             sp->act = a;
             sp->act_set = 1;
             return 1;
         }
-        return fail1("'%s': see `help new` (block:heads=H:head_dim=K:ff=F:gelu|gelu_tanh|relu:dropout=R, attn:heads=H, "
-                        "ffn:F:gelu|gelu_tanh|relu, pos:learned|sin:CTX, ln)", whole), 0;
+        return fail1("'%s': a Transformer block takes heads=H, ff=F, head_dim=K, dropout=R and gelu|gelu_tanh|relu "
+                     "(e.g. 32:heads=4:ff=128)", whole), 0;
     }
     if (sp->kind == LS_EMBED || IS_RECURRENT(sp->kind)) {
         nmz_init in;
@@ -392,51 +369,6 @@ static int parse_kernel(const char *s, int *kh, int *kw) {
 
 /* the layers of numeric sequences: rnn|lstm|gru:H[:init][:forget_bias=F], pos:KIND:CTX, block,
  * attn, ffn[:F], ln (text models have their own grammar: nmz__model_parse_text) */
-static int parse_seq_layer(char **tok, int nt, const char *s, lspec *sp, int *first) {
-    long n;
-    if (!strcmp(tok[0], "rnn") || !strcmp(tok[0], "lstm") || !strcmp(tok[0], "gru")) {
-        if (nt < 2 || !parse_int(tok[1], 1, 100000, &n))
-            return nmz__fail(NMZ_ERR_ARG, "%s needs a number of hidden units: %s:64, got '%s'", tok[0], tok[0], s), 0;
-        sp->kind = !strcmp(tok[0], "rnn") ? LS_RNN : !strcmp(tok[0], "lstm") ? LS_LSTM : LS_GRU;
-        sp->n = (int)n;
-        *first = 2;
-        return 1;
-    }
-    if (!strcmp(tok[0], "pos")) {
-        if (nt < 3 || !parse_int(tok[2], 1, 100000, &n) ||
-            (strcmp(tok[1], "learned") && strcmp(tok[1], "sin") && strcmp(tok[1], "sinusoidal")))
-            return fail1("pos needs a kind and a context length: pos:learned:128 or pos:sin:128, got '%s'", s), 0;
-        sp->kind = LS_POS;
-        sp->posk = strcmp(tok[1], "learned") ? NMZ_POS_SINUSOIDAL : NMZ_POS_LEARNED;
-        sp->n = (int)n;
-        *first = 3;
-        return 1;
-    }
-    if (!strcmp(tok[0], "block") || !strcmp(tok[0], "attn") || !strcmp(tok[0], "attention")) {
-        sp->kind = tok[0][0] == 'b' ? LS_BLOCK : LS_ATTN;
-        sp->heads = 4;
-        sp->act = NMZ_ACT_GELU;
-        *first = 1;
-        return 1;
-    }
-    if (!strcmp(tok[0], "ffn")) {
-        sp->kind = LS_FFN;
-        sp->act = NMZ_ACT_GELU;
-        *first = 1;
-        if (nt >= 2 && parse_int(tok[1], 1, 1000000, &n)) {
-            sp->ff = (int)n;
-            *first = 2;
-        }
-        return 1;
-    }
-    if (!strcmp(tok[0], "ln") || !strcmp(tok[0], "layernorm")) {
-        sp->kind = LS_LN;
-        *first = 1;
-        return 1;
-    }
-    return -1;
-}
-
 int nmz__model_parse_layer(const char *s, lspec *sp) {
     char *copy = nmz__strdup(s), *tok[16];
     int nt = 0, i, first = 1, ok = 0;
@@ -446,7 +378,7 @@ int nmz__model_parse_layer(const char *s, lspec *sp) {
     sp->stride = 0;
     if (!strncmp(s, "res(", 4)) { /* before the split at ':': the parts have their own */
         free(copy);
-        return parse_res(s, sp);
+        return parse_res(s, sp, nmz__model_parse_layer);
     }
     if (!copy) return fail1("out of memory%s", NULL), 0;
     tok[nt++] = copy;
@@ -457,7 +389,6 @@ int nmz__model_parse_layer(const char *s, lspec *sp) {
         }
     {
         int r = parse_layer_ext(tok, nt, s, sp, &first);
-        if (r < 0) r = parse_seq_layer(tok, nt, s, sp, &first);
         if (r == 0) goto out;
         if (r == 1) goto modifiers;
     }
@@ -493,8 +424,7 @@ int nmz__model_parse_layer(const char *s, lspec *sp) {
         first = 2;
     } else {
         nmz__fail(NMZ_ERR_ARG, "layer spec must be a positive integer size (e.g. 64:relu) or start with dense:, conv:, pool:, "
-                               "flatten, dropout:, rnn:, lstm:, gru:, pos:, block, attn, ffn or ln — got '%s'"
-                               " (also: avgpool:, bn, res(...), proj:, last, tmean)", s);
+                               "maxpool:, avgpool:, flatten, dropout:, bn or res( — got '%s'", s);
         goto out;
     }
 modifiers:
@@ -508,7 +438,7 @@ out:
     return ok;
 }
 
-/* ------------------------------------------------- text models (246) */
+/* ------------------------------------------------------------ text models */
 
 /* the old text grammar's words, refused with the new spelling */
 static int old_text_word(const char *t) {
@@ -594,6 +524,52 @@ static char *split_colons(const char *s, char **tok, int *nt) {
             tok[(*nt)++] = copy + i + 1;
         }
     return copy;
+}
+
+/* W:rnn|lstm|gru[:INIT][:forget_bias=F] (tok split at ':', n = W): 1 parsed, 0 error, -1 not a recurrent layer */
+static int parse_recurrent(char **tok, int nt, long n, const char *a, lspec *sp) {
+    int k;
+    if (nt < 2 || (strcmp(tok[1], "rnn") && strcmp(tok[1], "lstm") && strcmp(tok[1], "gru"))) return -1;
+    sp->kind = !strcmp(tok[1], "rnn") ? LS_RNN : !strcmp(tok[1], "lstm") ? LS_LSTM : LS_GRU;
+    sp->n = (int)n;
+    for (k = 2; k < nt; k++)
+        if (*tok[k] && !parse_modifier(tok[k], sp, a)) return 0;
+    return 1;
+}
+
+/* a pre-LN Transformer block W[:heads=H][:ff=F][:head_dim=K][:dropout=R][:gelu|gelu_tanh|relu], one head by
+ * default; it keeps the width it receives (cur, from `from`). 1 parsed, 0 error */
+static int parse_block(char **tok, int nt, long n, const char *a, int cur, const char *from, lspec *sp) {
+    int k;
+    sp->kind = LS_BLOCK;
+    sp->n = (int)n;
+    sp->heads = 1;
+    sp->act = NMZ_ACT_GELU;
+    for (k = 1; k < nt; k++) {
+        const char *o = tok[k];
+        if (!*o) continue;
+        if (strncmp(o, "heads=", 6) && strncmp(o, "ff=", 3) && strncmp(o, "head_dim=", 9) && strncmp(o, "dropout=", 8) &&
+            strcmp(o, "gelu") && strcmp(o, "gelu_tanh") && strcmp(o, "relu")) {
+            nmz__fail(NMZ_ERR_ARG, "'%s' in '%s' is not an option of a Transformer block (heads=H, ff=F, head_dim=K, "
+                                   "dropout=R, gelu|gelu_tanh|relu); a recurrent layer is WIDTH:rnn, WIDTH:lstm "
+                                   "or WIDTH:gru",
+                      o, a);
+            return 0;
+        }
+        if (!parse_modifier(o, sp, a)) return 0;
+    }
+    if (sp->n != cur) {
+        nmz__fail(NMZ_ERR_ARG, "block %d: a Transformer block keeps the width it receives (%d, from %s); write %d, or "
+                               "change %s",
+                  sp->n, cur, from, cur, from);
+        return 0;
+    }
+    if (!sp->head_dim && sp->n % sp->heads) {
+        nmz__fail(NMZ_ERR_ARG, "'%s': %d heads do not split the width %d evenly (heads must divide it)", a, sp->heads,
+                  sp->n);
+        return 0;
+    }
+    return 1;
 }
 
 int nmz__model_parse_text(char *const *args, const char *const *whys, int na, int from_preset, lspec *specs, int *n_specs,
@@ -695,51 +671,19 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
                       "N:out (see `help new`)",
                       a);
             goto out;
-        } else if (nt >= 2 && (!strcmp(tok[1], "rnn") || !strcmp(tok[1], "lstm") || !strcmp(tok[1], "gru"))) {
-            sp->kind = !strcmp(tok[1], "rnn") ? LS_RNN : !strcmp(tok[1], "lstm") ? LS_LSTM : LS_GRU;
-            sp->n = (int)n;
-            for (k = 2; k < nt; k++)
-                if (*tok[k] && !parse_modifier(tok[k], sp, a)) goto out;
-            sp->why = whys ? whys[i] : NULL;
-            cur = sp->n;
-            tl->recurrent++;
-            n_layers++;
-        } else { /* a Transformer block of this width */
-            sp->kind = LS_BLOCK;
-            sp->n = (int)n;
-            sp->heads = 1;
-            sp->act = NMZ_ACT_GELU;
-            for (k = 1; k < nt; k++) {
-                const char *o = tok[k];
-                if (!*o) continue;
-                if (strncmp(o, "heads=", 6) && strncmp(o, "ff=", 3) && strncmp(o, "head_dim=", 9) && strncmp(o, "dropout=", 8) &&
-                    strcmp(o, "gelu") && strcmp(o, "gelu_tanh") && strcmp(o, "relu")) {
-                    nmz__fail(NMZ_ERR_ARG, "'%s' in '%s' is not an option of a Transformer block (heads=H, ff=F, head_dim=K, "
-                                           "dropout=R, gelu|gelu_tanh|relu); a recurrent layer is WIDTH:rnn, WIDTH:lstm "
-                                           "or WIDTH:gru",
-                              o, a);
-                    goto out;
-                }
-                if (!parse_modifier(o, sp, a)) goto out;
-            }
-            if (sp->n != cur) {
-                char msg[400];
-                snprintf(msg, sizeof msg,
-                         "block %d: a Transformer block keeps the width it receives (%d, from %s); write %d, or change %s",
-                         sp->n, cur, cur == embed.n && !tl->recurrent ? "embed" : "the layer before it", cur,
-                         cur == embed.n && !tl->recurrent ? "embed" : "that layer");
-                nmz__fail(NMZ_ERR_ARG, "%s", msg);
+        } else {
+            int r = parse_recurrent(tok, nt, n, a, sp);
+            if (r == 0) goto out;
+            if (r < 0 && !parse_block(tok, nt, n, a, cur, cur == embed.n && !tl->recurrent ? "embed" : "the layer before it",
+                                      sp))
                 goto out;
-            }
-            if (!sp->head_dim && sp->n % sp->heads) {
-                char msg[300];
-                snprintf(msg, sizeof msg, "'%s': %d heads do not split the width %d evenly (heads must divide it)", a,
-                         sp->heads, sp->n);
-                nmz__fail(NMZ_ERR_ARG, "%s", msg);
-                goto out;
-            }
             sp->why = whys ? whys[i] : NULL;
-            tl->blocks++;
+            if (r > 0) {
+                cur = sp->n;
+                tl->recurrent++;
+            } else {
+                tl->blocks++;
+            }
             n_layers++;
         }
         free(copy);
@@ -776,6 +720,294 @@ int nmz__model_parse_text(char *const *args, const char *const *whys, int na, in
     ok = 1;
 out:
     free(copy);
+    free(layers);
+    return ok;
+}
+
+/* ------------------------------------------------------- time series */
+
+/* the words of the old time-series grammar (proj:32 pos:learned:64 block last), refused with the new form */
+static int old_series_word(const char *t) {
+    static const char *const w[] = {"rnn", "lstm", "gru", "pos", "block", "attn", "attention", "ffn",
+                                    "ln", "layernorm", "proj", "last", "tmean"};
+    size_t i, n = strcspn(t, ":");
+    for (i = 0; i < sizeof w / sizeof w[0]; i++)
+        if (strlen(w[i]) == n && !strncmp(t, w[i], n)) return 1;
+    return 0;
+}
+
+/* an argument holds an old word, at its start or as a part of res(...) */
+static int has_old_series_word(const char *a) {
+    const char *p = a;
+    if (old_series_word(a)) return 1;
+    if (strncmp(a, "res(", 4)) return 0;
+    for (p = a + 4; *p; p++)
+        if ((p[-1] == '(' || p[-1] == ',') && old_series_word(p)) return 1;
+    return 0;
+}
+
+/* one old argument in the new form (W: the width that reaches it); "" when it is now part of another layer */
+static void old_series_arg(const char *a, int *width, const char *pos_opt, int has_block, char *out, size_t n) {
+    const char *colon = strchr(a, ':'), *rest = colon ? strchr(colon + 1, ':') : NULL;
+    out[0] = '\0';
+    if (!strncmp(a, "proj:", 5)) {
+        *width = atoi(colon + 1);
+        snprintf(out, n, "%d:proj%s%s", *width, has_block ? pos_opt : "", rest ? rest : "");
+    } else if (!strncmp(a, "rnn:", 4) || !strncmp(a, "lstm:", 5) || !strncmp(a, "gru:", 4)) {
+        *width = atoi(colon + 1);
+        snprintf(out, n, "%d:%.*s%s", *width, (int)(colon - a), a, rest ? rest : "");
+    } else if (!strncmp(a, "block", 5) || !strncmp(a, "attn", 4)) {
+        const char *opts = colon ? colon : "";
+        snprintf(out, n, "%d%s%s", *width, strstr(opts, "heads=") ? "" : ":heads=4", opts);
+    } else if (!strcmp(a, "last") || !strcmp(a, "tmean")) {
+        snprintf(out, n, "%d:%s", *width, a[0] == 'l' ? "last" : "mean");
+    } else if (!strncmp(a, "res(", 4)) { /* the parts, one by one */
+        char part[200], conv[200];
+        size_t w = (size_t)snprintf(out, n, "res(");
+        const char *p = a + 4;
+        while (*p && *p != ')' && w < n) {
+            size_t m = strcspn(p, ",)");
+            snprintf(part, sizeof part, "%.*s", (int)m, p);
+            old_series_arg(part, width, pos_opt, has_block, conv, sizeof conv);
+            if (conv[0]) w += (size_t)snprintf(out + w, n - w, "%s%s", out[w - 1] == '(' ? "" : ",", conv);
+            p += m + (p[m] == ',');
+        }
+        if (w < n) snprintf(out + w, n - w, ")");
+    } else if (strncmp(a, "pos:", 4) && strcmp(a, "ln") && strcmp(a, "layernorm") && strncmp(a, "ffn", 3)) {
+        snprintf(out, n, "%s", a); /* dense layers, dropout: as they were */
+    } /* pos, ln, ffn: in proj and in the blocks now */
+}
+
+int nmz__model_old_series(const char *input, char *const *args, int na) {
+    char out[1200], part[300], pos_opt[32] = "";
+    int i, old = 0, has_block = 0, has_proj = 0, width = 0, steps = 0, feats = 0;
+    size_t w = 0;
+    for (i = 0; i < na; i++) {
+        old |= has_old_series_word(args[i]);
+        has_block |= !strncmp(args[i], "block", 5) || !strncmp(args[i], "attn", 4) || strstr(args[i], "(block") ||
+                     strstr(args[i], ",block");
+        has_proj |= !strncmp(args[i], "proj:", 5);
+        if (!strncmp(args[i], "pos:sin", 7)) snprintf(pos_opt, sizeof pos_opt, ":pos=sin");
+    }
+    if (!old) return 0;
+    if (!input || sscanf(input, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input, 'x') + 1, 'x')) {
+        for (i = 0; i < na; i++)
+            if (has_old_series_word(args[i])) {
+                nmz__fail(NMZ_ERR_ARG, "'%s' is the old form of a sequence layer: a time-series model takes "
+                                       "STEPSxFEATURES and writes every layer as a number, e.g. new 64x4 32:lstm 32:last "
+                                       "1 (see `help new`)",
+                          args[i]);
+                break;
+            }
+        return 1;
+    }
+    width = feats;
+    w += (size_t)snprintf(out + w, sizeof out - w, "new %s", input);
+    if (has_block && !has_proj) /* blocks need a projection first now */
+        w += (size_t)snprintf(out + w, sizeof out - w, " %d:proj%s", feats, pos_opt);
+    for (i = 0; i < na && w < sizeof out - 300; i++) {
+        old_series_arg(args[i], &width, pos_opt, has_block, part, sizeof part);
+        if (part[0]) w += (size_t)snprintf(out + w, sizeof out - w, " %s", part);
+    }
+    nmz__fail(NMZ_ERR_ARG,
+              "this is the old time-series syntax; a time-series model is now written with every layer as a number:\n"
+              "       %s\n"
+              "       (see `help new`)",
+              out);
+    return 1;
+}
+
+/* N:WORD with WORD one of the series layers: the layers make a time-series model */
+static int series_word(const char *a, const char *word) {
+    const char *c = strchr(a, ':');
+    size_t n = strlen(word);
+    if (!c || c == a || strspn(a, "0123456789") != (size_t)(c - a)) return 0;
+    return !strncmp(c + 1, word, n) && (c[1 + n] == '\0' || c[1 + n] == ':');
+}
+
+int nmz__model_is_series(char *const *args, int na) {
+    int i;
+    for (i = 0; i < na; i++)
+        if (series_word(args[i], "proj") || series_word(args[i], "lstm") || series_word(args[i], "gru") ||
+            series_word(args[i], "rnn") || series_word(args[i], "last") || series_word(args[i], "mean"))
+            return 1;
+    return 0;
+}
+
+/* a part of res(...) in a series model: W (a block), W:rnn|lstm|gru, dropout:R; widths are checked by the caller */
+static int parse_series_part(const char *s, lspec *sp) {
+    char *tok[16], *copy;
+    int nt, ok = 0;
+    long n;
+    memset(sp, 0, sizeof *sp);
+    if (!strncmp(s, "dropout:", 8)) return nmz__model_parse_layer(s, sp);
+    if (!(copy = split_colons(s, tok, &nt))) return fail1("out of memory%s", NULL), 0;
+    if (!parse_int(tok[0], 1, 100000, &n)) {
+        nmz__fail(NMZ_ERR_ARG, "'%s' is not a part of a time-series model's res(...): W (a Transformer block), "
+                               "W:rnn|lstm|gru or dropout:R",
+                  s);
+    } else {
+        int r = parse_recurrent(tok, nt, n, s, sp);
+        ok = r > 0 || (r < 0 && parse_block(tok, nt, n, s, (int)n, "res", sp));
+    }
+    free(copy);
+    return ok;
+}
+
+int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs) {
+    char *tok[16], *copy = NULL;
+    int i, k, nt, ns = 0, ok = 0, cur = features, pooled = 0, blocks = 0, n_layers = 0, pos_set = 0;
+    int pos_kind = -1; /* -1 none, else nmz_posenc */
+    long n;
+    lspec proj, *layers = calloc((size_t)na + 1, sizeof *layers);
+    const char *from = "the input's features", *proj_arg = NULL;
+    memset(&proj, 0, sizeof proj);
+    if (!layers) return fail1("out of memory%s", NULL), 0;
+    for (i = 0; i < na && !series_word(args[i], "last") && !series_word(args[i], "mean"); i++) {
+    }
+    if (i == na) {
+        fail1("a time-series model turns its steps into one vector before the dense head: N:last (the last step) or "
+              "N:mean (the mean over the steps), e.g. new 64x4 32:lstm 32:last 1%s",
+              "");
+        goto out;
+    }
+    for (i = 0; i < na; i++) {
+        const char *a = args[i];
+        lspec *sp = &layers[n_layers];
+        if (pooled) { /* the dense head */
+            if (nmz__model_is_series(args + i, 1)) {
+                fail1("'%s' after the pooling: the steps are one vector there, and the rest of the model is its dense "
+                      "head (e.g. 16:relu 1:linear)",
+                      a);
+                goto out;
+            }
+            if (!nmz__model_parse_layer(a, sp)) goto out;
+            if (sp->kind != LS_DENSE && sp->kind != LS_DROPOUT && sp->kind != LS_BN && sp->kind != LS_RES) {
+                n_layers++; /* freed below */
+                fail1("'%s' after the pooling: the head of a time-series model is dense layers (e.g. 16:relu "
+                      "1:linear), with dropout:R, bn or res(...) between them",
+                      a);
+                goto out;
+            }
+            n_layers++;
+            continue;
+        }
+        if (!strncmp(a, "dropout:", 8)) {
+            if (!nmz__model_parse_layer(a, sp)) goto out;
+            n_layers++;
+            continue;
+        }
+        if (!strncmp(a, "res(", 4)) {
+            int w = cur;
+            if (!parse_res(a, sp, parse_series_part)) goto out;
+            for (k = 0; k < sp->n_sub; k++) { /* blocks keep the width f has there */
+                if (sp->sub[k].kind == LS_BLOCK && sp->sub[k].n != w) {
+                    nmz__fail(NMZ_ERR_ARG, "%s: the block %d receives the width %d; write %d", a, sp->sub[k].n, w, w);
+                    n_layers++;
+                    goto out;
+                }
+                if (IS_RECURRENT(sp->sub[k].kind)) w = sp->sub[k].n;
+                blocks += sp->sub[k].kind == LS_BLOCK;
+            }
+            n_layers++;
+            continue;
+        }
+        if (!(copy = split_colons(a, tok, &nt))) {
+            fail1("out of memory%s", NULL);
+            goto out;
+        }
+        if (!parse_int(tok[0], 1, 100000, &n)) {
+            fail1("'%s' is not a layer of a time-series model: N:proj, N (a Transformer block), N:lstm|gru|rnn, "
+                  "dropout:R, res(...), then N:last or N:mean and the dense head (see `help new`)",
+                  a);
+            goto out;
+        }
+        if (nt >= 2 && !strcmp(tok[1], "proj")) {
+            if (i != 0) {
+                fail1("'%s': N:proj is the first layer of a time-series model (it maps each step's features to the "
+                      "model's width)",
+                      a);
+                goto out;
+            }
+            proj.kind = LS_PROJ;
+            proj.n = (int)n;
+            proj_arg = a;
+            for (k = 2; k < nt; k++) {
+                if (!strncmp(tok[k], "pos=", 4)) {
+                    const char *v = tok[k] + 4;
+                    if (!strcmp(v, "learned")) pos_kind = NMZ_POS_LEARNED;
+                    else if (!strcmp(v, "sin") || !strcmp(v, "sinusoidal")) pos_kind = NMZ_POS_SINUSOIDAL;
+                    else if (!strcmp(v, "none")) pos_kind = -1;
+                    else {
+                        fail1("'%s': pos=learned (a learned vector per step, the default with blocks), pos=sin (fixed "
+                              "waves) or pos=none",
+                              a);
+                        goto out;
+                    }
+                    pos_set = 1;
+                } else if (*tok[k] && !parse_modifier(tok[k], &proj, a)) {
+                    goto out;
+                }
+            }
+            cur = proj.n;
+            from = "proj";
+        } else if (nt >= 2 && (!strcmp(tok[1], "last") || !strcmp(tok[1], "mean"))) {
+            sp->kind = tok[1][0] == 'l' ? LS_LAST : LS_TMEAN;
+            for (k = 2; k < nt; k++)
+                if (*tok[k]) {
+                    fail1("'%s': last and mean take no options", a);
+                    goto out;
+                }
+            if (n != cur) {
+                nmz__fail(NMZ_ERR_ARG, "%ld:%s: the pooling keeps the width it receives (%d, from %s); write %d:%s", n,
+                          tok[1], cur, from, cur, tok[1]);
+                goto out;
+            }
+            sp->n = (int)n;
+            pooled = 1;
+            n_layers++;
+        } else {
+            int r = parse_recurrent(tok, nt, n, a, sp);
+            if (r == 0) goto out;
+            if (r < 0) {
+                if (proj.kind != LS_PROJ) {
+                    fail1("'%s': Transformer blocks need N:proj first, the model's width and its positions (e.g. new "
+                          "64x4 32:proj 32 32:last 1); recurrent layers read the features directly",
+                          a);
+                    goto out;
+                }
+                if (!parse_block(tok, nt, n, a, cur, from, sp)) goto out;
+                blocks++;
+            } else {
+                cur = sp->n;
+                from = "the layer before it";
+            }
+            n_layers++;
+        }
+        free(copy);
+        copy = NULL;
+    }
+    if (!pos_set && blocks) pos_kind = NMZ_POS_LEARNED;
+    if (pos_kind >= 0 && !blocks) {
+        fail1("'%s': positions are for Transformer blocks; recurrent layers read the steps in order (leave pos= out)",
+              proj_arg);
+        goto out;
+    }
+    if (proj.kind == LS_PROJ) specs[ns++] = proj;
+    if (pos_kind >= 0) {
+        lspec *p = &specs[ns++];
+        memset(p, 0, sizeof *p);
+        p->kind = LS_POS;
+        p->posk = (nmz_posenc)pos_kind;
+        p->n = steps;
+    }
+    for (k = 0; k < n_layers; k++) specs[ns++] = layers[k];
+    n_layers = 0; /* now the caller's */
+    *n_specs = ns;
+    ok = 1;
+out:
+    free(copy);
+    for (k = 0; k < n_layers; k++) nmz__model_free_spec_parts(&layers[k]);
     free(layers);
     return ok;
 }

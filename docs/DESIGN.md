@@ -195,7 +195,7 @@ typedef struct nmz_tensor {
   Gram–Schmidt in double, no linear-algebra library; WᵀW = I within 1e-7. `xavier` keeps
   Glorot; dense, conv and embedding reject `orthogonal`.
 - **LSTM forget bias 1** (Gers 2000, Jozefowicz 2015: σ(1) = 0.73 keeps state and gradient
-  from the first epoch); `lstm:H:forget_bias=F`, saved.
+  from the first epoch); `H:lstm:forget_bias=F`, saved.
 - **Learned positions N(0, 0.02²)**, small beside Glorot character vectors (≈ 0.1), as GPT-2.
   **Batchnorm** γ 1, β 0, running mean 0, variance 1 (`nmz_net_reinit` restores).
 
@@ -266,12 +266,18 @@ typedef struct nmz_tensor {
   64 parts on load.
 - **`last_step` and `time_mean` are layers** (usable after any sequence layer, rather than an
   option on each); they use the batch's T; text models reject them (they predict every step).
-- **Numbers in sequence**: with a sequence layer (rnn, lstm, gru, proj, pos, block, attn,
-  ffn, ln, last, tmean, also inside `res`) and no conv/pool, `STEPSxFEATURES` is `[T, F]`,
-  else `1×H×W`. Recurrent layers read it as embeddings (W_x is the projection); a
-  Transformer starts with `proj:D` (dense on the last dimension); the grammar checks the
-  context holds the steps. T is fixed, so these are ordinary fixed-size nets: a CSV row is
-  T·F numbers step by step then targets, and `--normalize` is per feature over all steps.
+- **Time series are written like text models**, every layer a number: `new 64x4 32:proj 32
+  32:heads=4 32:last 1:linear`. With a series layer (`N:proj`, `N:rnn|lstm|gru`, `N:last`,
+  `N:mean`), `STEPSxFEATURES` is `[T, F]`, else `1×H×W`. `N:proj` (first, optional) maps each
+  step's features to the width and adds the positions (`pos=learned`, the default with blocks,
+  `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (one head unless
+  `:heads=H`) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
+  the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
+  receives) turns the steps into one vector, and dense layers follow; `res(...)` takes blocks
+  and recurrent layers in the sequence part. The old words (`proj:D`, `pos:`, `block`, `attn`,
+  `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the new form. T is
+  fixed, so these are ordinary fixed-size nets: a CSV row is T·F numbers step by step then
+  targets, and `--normalize` is per feature over all steps.
 
 ### 6.4 Recurrent layers and embeddings
 
@@ -432,7 +438,7 @@ with one-line reasons, so every program gets the same.
   losses**: Adam 0.001, ≤ 1000 epochs, no target. **`res` parts**: dense/conv relu, the last
   linear (a correction must go negative).
 - **Presets** (`nmz_preset_count/name/summary`) are specs + options + reasons, compared at
-  equal parameter budgets (rnn:128 ≈ lstm:64 ≈ gru:75; names-gpt beside names-lstm,
+  equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; names-gpt beside names-lstm,
   char-gpt — two blocks of 32, 4 heads, tied — beside char-lstm), since equal units give an
   LSTM 4× the weights. Swept rates: names-lstm/char-lstm 0.01 (char-lstm 30 epochs),
   arabic-text (two LSTMs of 96) 0.005, RNN presets 0.003/0.004, names-gpt 0.01 batch 16
@@ -813,7 +819,7 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   host newer because callers may write); held pointers can go stale. The engine uses
   unsynchronised `nmz__param`; caller inputs are copied in.
 - **Device kernels where moving data costs** (the host path moves activations twice per pass,
-  up to 35× slower): pool2d, last and tmean repeat the host loops in order (bit for bit;
+  up to 35× slower): pool2d, last and mean repeat the host loops in order (bit for bit;
   pooling backward gathers in host order, no atomics); batchnorm sums each feature in one
   block in fixed order (within 5e-7); `res` adds with the backend's `add`, so its parts run
   where it runs. **Layers without `NMZ_LAYER_BACKEND`** get their data brought to the host

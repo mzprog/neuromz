@@ -187,11 +187,11 @@ int main(int argc, char **argv) {
         ARGS("1x28x28", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax", "--loss", "ce");
         n = 3200, in = 784, out = 10, batch = 32, classes = 1;
     } else if (!strcmp(model, "lstm")) {
-        ARGS("32x16", "lstm:64", "last", "1:linear", "--loss", "mse");
+        ARGS("32x16", "64:lstm", "64:last", "1:linear", "--loss", "mse");
         n = 3200, in = 512, out = 1, batch = 32;
     } else if (!strcmp(model, "transformer")) {
-        ARGS("32x16", "proj:64", "pos:learned:32", "block:heads=4:ff=256:gelu", "block:heads=4:ff=256:gelu", "ln", "last",
-             "1:linear", "--loss", "mse");
+        ARGS("32x16", "64:proj", "64:heads=4:ff=256:gelu", "64:heads=4:ff=256:gelu", "64:last", "1:linear", "--loss",
+             "mse");
         n = 3200, in = 512, out = 1, batch = 32;
     } else {
         fprintf(stderr, "usage: bench_cpu gemm|mlp|cnn|lstm|transformer [--kernels reference|fast] [--epochs N]\n");

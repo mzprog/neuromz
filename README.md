@@ -488,7 +488,7 @@ present), and in CI a consumer of the installed package:
   step within 1e-5, 1 thread = many threads bit for bit, the AVX2 and the
   portable element-wise kernels giving the same bits;
 * **later layers and data**: pool2d, batchnorm, `res(...)`, `last` and
-  `tmean` (by hand, gradient checks, files); the forecasting losses and
+  `mean` (by hand, gradient checks, files); the forecasting losses and
   their heads; tables from CSV and `.nmzd` (every byte flipped, every
   truncation), windows, several data sets per run, batch prediction and
   permutation importance; byte-level BPE and GPT-2's files; safetensors

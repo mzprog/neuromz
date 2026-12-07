@@ -1391,9 +1391,9 @@ static void test_concurrent_gpu(void) {
 /* ------ the time-series and convolution layers and the forecasting losses on the GPU */
 
 enum { TS_CNN, TS_SEQ_LAST, TS_SEQ_MEAN, TS_HEADS, TS_GAUSS, TS_POOL_ONLY, TS_STEPS_ONLY, TS_LAST_ONLY, TS_COUNT };
-static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+tmean/huber",
+static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+mean/huber",
                                            "dense/heads(mse,bce,ce,huber,gauss)", "dense/gauss",
-                                           "pool2d max 2x3 + avg 2x1 (alone)", "tmean (alone)", "last (alone)"};
+                                           "pool2d max 2x3 + avg 2x1 (alone)", "mean (alone)", "last (alone)"};
 static size_t g_ts_ny; /* the outputs' count of the last ts_pass: the first numbers of its result */
 
 static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
@@ -1444,7 +1444,7 @@ static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
             nmz_net_add(net, nmz_layer_time_mean());
             nmz_net_add_dense(net, 3, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
             nmz_net_set_loss(net, NMZ_LOSS_HUBER);
-        } else { /* alone: last, or tmean */
+        } else { /* alone: last, or mean */
             nmz_net_add(net, k == TS_LAST_ONLY ? nmz_layer_last_step() : nmz_layer_time_mean());
             nmz_net_set_loss(net, NMZ_LOSS_MSE);
         }

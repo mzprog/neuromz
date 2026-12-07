@@ -32,9 +32,21 @@ Numeric models:
 `pool:K[:stride=S]`, `pool:KxL | maxpool:KxL`, `avgpool:K[xL]`, `pool:K[xL]:avg|max`,
 `:stride=S|SxT` (default the window), `flatten`, `dropout:R`, `dense:N`, `bn |
 batchnorm[:momentum=M][:eps=E]`, `res(SPEC,…)` (any numeric spec, `res` included),
-`proj:D[:ACT][:INIT]`, `pos:learned:CTX | pos:sin:CTX`,
-`block[:heads=H][:head_dim=K][:ff=F][:gelu|relu][:dropout=R]`, `attn[:heads=H][:head_dim=K]`,
-`ffn[:F][:gelu|relu]`, `ln`, `last | tmean`; inputs `N`, `CxHxW` or `STEPSxFEATURES`.
+inputs `N` or `CxHxW` (`HxW` is `1xHxW`).
+
+Time-series models (input `STEPSxFEATURES`):
+
+```
+new 64x4 32:proj 32 32:heads=4 32:last 16:relu 1:linear
+  64x4      the steps and the features of each step
+  32:proj   optional, first: each step's features -> the width; [:pos=learned|sin|none] (learned
+            by default with blocks; refused without blocks) [:ACT] [:INIT]; needed by blocks
+  32        a pre-LN block of that width, as in text models; it keeps the width it receives
+  32:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]: they read the features directly
+  dropout:R and res(PART,...) (blocks and recurrent layers) between them
+  32:last   the last step (N:mean: the mean of the steps); N is the width it receives
+  1:linear  then the dense head: N[:ACT][:INIT], dropout:R, bn, res(...)
+```
 
 ## Trace events
 

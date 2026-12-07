@@ -61,7 +61,7 @@ static inline const char *opt_value(int argc, char *const *argv, int *i) {
 
 typedef enum {
     LS_DENSE, LS_CONV, LS_POOL, LS_FLATTEN, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
-    LS_POS, LS_BLOCK, LS_ATTN, LS_FFN, LS_LN,
+    LS_POS, LS_BLOCK, LS_LN,
     LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* time series and convolutions */
 } ls_kind;
 #define IS_RECURRENT(k) ((k) == LS_RNN || (k) == LS_LSTM || (k) == LS_GRU)
@@ -115,6 +115,10 @@ typedef struct preset {
 int nmz__model_parse_input(const char *s, int *rank, int *shape);
 int nmz__model_parse_layer(const char *s, lspec *sp);
 void nmz__model_free_spec_parts(lspec *sp);
+/* time series (STEPSxFEATURES): N:proj, blocks, N:rnn|lstm|gru, N:last|N:mean, then the dense head */
+int nmz__model_is_series(char *const *args, int na);
+int nmz__model_old_series(const char *input, char *const *args, int na); /* 1: the old form (the error set) */
+int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs);
 /* new text LEN embed:D[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
  * embed, pos (when there are blocks), the layers, a LayerNorm and the output (n = VOCAB_UNITS; out_n holds the
  * number written, 0 in a preset). whys (may be NULL): each argument's explanation (presets). Returns 1, or 0 with

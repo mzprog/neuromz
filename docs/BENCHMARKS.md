@@ -477,7 +477,7 @@ Tiny Transformers want about ten times Adam's usual 0.001. The LSTM was still im
 at 20 epochs on Alice. The Arabic names overfit after about 7–15 epochs (recurrent) and
 after nine (Transformer).
 
-At equal parameter budgets (rnn:128 ≈ lstm:64 ≈ gru:75; names-gpt 24 085 weights,
+At equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; names-gpt 24 085 weights,
 names-lstm 25 029; char-gpt 32 043, char-lstm 32 107):
 
 | data | RNN | LSTM | GRU | Transformer |

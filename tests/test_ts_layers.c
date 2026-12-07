@@ -758,8 +758,8 @@ static void test_grammar(void) {
         CHECK(nmz_layer_residual_count(nmz_layer_residual_part(r, 2)) == 1);
     }
     nmz_net_free(net);
-    /* numeric sequences */
-    net = model("500x4 lstm:64 last 1", &lines);
+    /* time series: STEPSxFEATURES, every layer a number */
+    net = model("500x4 64:lstm 64:last 1", &lines);
     CHECK(net && !nmz_net_is_sequence(net) && nmz_net_input_size(net) == 2000 && nmz_net_output_size(net) == 1);
     if (net) {
         nmz_layer *l0 = nmz_net_layer(net, 0);
@@ -768,13 +768,35 @@ static void test_grammar(void) {
         CHECK(nmz_net_train_config(net)->optimizer == NMZ_OPT_ADAM && nmz_net_train_config(net)->clip_norm == 5.0f);
     }
     nmz_net_free(net);
-    net = model("64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", &lines);
+    net = model("64x4 32:proj 32:heads=2 32:last 3:linear", &lines); /* positions learned by default */
     CHECK(net && nmz_net_layer_count(net) == 5 && !strcmp(type_at(net, 0), "dense") &&
           !strcmp(type_at(net, 1), "posenc") && !strcmp(type_at(net, 2), "block") &&
           !strcmp(type_at(net, 3), "last_step") && nmz_net_output_size(net) == 3);
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+        CHECK(strstr(d, "2 heads") != NULL);
+    }
     nmz_net_free(net);
-    net = model("30x2 gru:8 rnn:8 tmean 4 2:softmax", &lines);
+    net = model("64x4 32:proj:pos=none 32 32 32:mean 1", &lines); /* no positions; one head by default */
+    CHECK(net && nmz_net_layer_count(net) == 5 && !strcmp(type_at(net, 1), "block") &&
+          !strcmp(type_at(net, 3), "time_mean"));
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 1), d, sizeof d);
+        CHECK(strstr(d, "1 heads") != NULL || strstr(d, "1 head ") != NULL);
+    }
+    nmz_net_free(net);
+    net = model("64x4 32:proj:pos=sin:tanh 32 32:last 1", &lines);
+    CHECK(net && !strcmp(type_at(net, 1), "activation") && !strcmp(type_at(net, 2), "posenc"));
+    nmz_net_free(net);
+    net = model("30x2 8:gru 8:rnn 8:mean 4 2:softmax", &lines);
     CHECK(net && !strcmp(type_at(net, 2), "time_mean") && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY);
+    nmz_net_free(net);
+    net = model("16x3 8:lstm res(8:lstm) dropout:0.1 8:last 4:relu dropout:0.2 1", &lines);
+    CHECK(net && !strcmp(type_at(net, 1), "residual") && !strcmp(type_at(net, 2), "dropout") &&
+          !strcmp(type_at(net, 3), "last_step"));
+    nmz_net_free(net);
+    net = model("16x3 8:proj 8 res(8:heads=2) 8:last 1", &lines);
+    CHECK(net && !strcmp(type_at(net, 3), "residual"));
     nmz_net_free(net);
     /* HxW without a sequence layer is still a one-channel image */
     net = model("8x8 conv:2:3 4", &lines);
@@ -800,16 +822,32 @@ static void test_grammar_errors(void) {
         {"16 res() 3", "needs its layers between the parentheses"},
         {"16 res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
         {"16 res(embed:4) 3", "in res(embed:4): layer spec must be"},
-        {"16 res(lstm:16) 3", "a sequence layer inside res(...) needs a sequence input"},
-        {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "both carry state"},
-        {"64x4 last:x 1", "last and tmean take no options"},
-        {"16 last 1", "last and tmean need a sequence input"},
-        {"16 proj:4 1", "proj:D is a dense layer on every step"},
-        {"64x4 proj:8 pos:learned:32 block last 1", "the context window must hold the 64 steps"},
-        {"4 rnn:8 3", "need a sequence: numbers as STEPSxFEATURES"},
-        {"4 block 2", "need a sequence: numbers as STEPSxFEATURES"},
-        {"64x4 embed:4 lstm:4 1", "got 'embed:4'"},
-        {"64x4 lstm:4 vocab", "got 'vocab'"},
+        {"16 res(lstm:16) 3", "'res(lstm:16)' is the old form of a sequence layer"},
+        {"16 last 1", "'last' is the old form of a sequence layer: a time-series model takes STEPSxFEATURES"},
+        {"16 proj:4 1", "'proj:4' is the old form"},
+        {"4 rnn:8 3", "'rnn:8' is the old form"},
+        {"4 block 2", "'block' is the old form"},
+        {"64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", "\n       new 64x4 32:proj 32:heads=2 32:last 3:linear\n"},
+        {"64x4 proj:8 pos:sin:64 block ln ffn tmean 1", "new 64x4 8:proj:pos=sin 8:heads=4 8:mean 1\n"},
+        {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "new 64x4 8:lstm res(8:lstm,8:gru) 8:last 1\n"},
+        {"64x4 proj:8 lstm:8 last 1", "new 64x4 8:proj 8:lstm 8:last 1\n"},
+        {"64x4 8:lstm res(8:lstm,8:gru) 8:last 1", "both carry state"},
+        {"64x4 4:last:x 1", "last and mean take no options"},
+        {"64x4 embed:4 4:lstm 4:last 1", "'embed:4' is not a layer of a time-series model"},
+        {"64x4 4:lstm 4:last vocab", "got 'vocab'"},
+        {"64x4 32 32:last 1", "Transformer blocks need N:proj first"},
+        {"64x4 8:lstm 8:proj 8:last 1", "N:proj is the first layer"},
+        {"64x4 8:proj:pos=sin 8:lstm 8:last 1", "positions are for Transformer blocks"},
+        {"64x4 8:proj:pos=far 8 8:last 1", "pos=learned (a learned vector per step"},
+        {"64x4 8:lstm 1", "turns its steps into one vector before the dense head"},
+        {"64x4 8:lstm 16:last 1", "16:last: the pooling keeps the width it receives (8, from the layer before it); write 8:last"},
+        {"64x4 16:proj 8 8:last 1", "block 8: a Transformer block keeps the width it receives (16, from proj)"},
+        {"64x4 8:proj 8:heads=3 8:last 1", "3 heads do not split the width 8"},
+        {"64x4 8:proj 8:frob 8:last 1", "'frob' in '8:frob' is not an option of a Transformer block"},
+        {"64x4 8:lstm 8:last 8:lstm 1", "'8:lstm' after the pooling"},
+        {"64x4 8:lstm 8:last conv:2:3 1", "the head of a time-series model is dense layers"},
+        {"64x4 8:proj 8 res(4:lstm,8) 8:last 1", "the block 8 receives the width 4"},
+        {"1x64x4 8:lstm 8:last 1", "takes its input as STEPSxFEATURES"},
     };
     size_t i;
     int lines;

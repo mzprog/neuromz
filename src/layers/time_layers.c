@@ -48,7 +48,7 @@ static nmz_status t_setup(nmz_layer *l, int in_rank, const int *in_shape, int *o
         return nmz__fail(NMZ_ERR_SHAPE,
                          "%s needs [steps, features] per sample (after rnn, lstm, gru or a Transformer block), got "
                          "rank %d",
-                         t->mean ? "tmean" : "last", in_rank);
+                         t->mean ? "mean" : "last", in_rank);
     t->H = in_shape[1];
     *out_rank = 1;
     out_shape[0] = t->H;
@@ -67,7 +67,7 @@ static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, co
     const float *px;
     float *py;
     int b, s, h, done = 0;
-    if (T < 1) return nmz__fail(NMZ_ERR_SHAPE, "%s: the sequence has no steps", t->mean ? "tmean" : "last");
+    if (T < 1) return nmz__fail(NMZ_ERR_SHAPE, "%s: the sequence has no steps", t->mean ? "mean" : "last");
     if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dxp = nmz__r(be, x);

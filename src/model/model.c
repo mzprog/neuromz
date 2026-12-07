@@ -314,7 +314,7 @@ static void scan_specs(const lspec *sp, int n, spec_scan *f) {
         f->seq |= IS_SEQ_LAYER(sp[i].kind);
         f->rnn |= IS_RECURRENT(sp[i].kind);
         f->tf |= IS_TF(sp[i].kind);
-        f->attn |= sp[i].kind == LS_BLOCK || sp[i].kind == LS_ATTN;
+        f->attn |= sp[i].kind == LS_BLOCK;
         if (sp[i].kind == LS_RES) scan_specs(sp[i].sub, sp[i].n_sub, f);
     }
 }
@@ -334,37 +334,16 @@ static int numeric_sequence(const char *input, const lspec *specs, int n, int *r
     return 1;
 }
 
-/* Checks of the new layers and of the parts of res(...), and the parts'
- * default activations: a dense or conv part relu, the last part of f
- * linear (f(x) may need negative values). 0 = fine, 1 = error set. */
-static int check_specs_ext(lspec *sp, int n, int inside, int is_text, int is_seq, int steps) {
+/* the default activations of the parts of res(...): a dense or conv part relu, the last part of f linear (f(x) may
+ * need negative values) */
+static void res_part_defaults(lspec *sp, int n, int inside) {
     int i;
     for (i = 0; i < n; i++) {
         lspec *p = &sp[i];
-        if (inside && !is_text && !is_seq && IS_SEQ_LAYER(p->kind))
-            return fail1("a sequence layer inside res(...) needs a sequence input: the `text` input, or numbers as "
-                         "STEPSxFEATURES (e.g. new 64x4 lstm:32 res(lstm:32) last 1)%s",
-                         NULL);
-        if ((p->kind == LS_LAST || p->kind == LS_TMEAN) && !is_seq)
-            return fail1(is_text ? "last and tmean need a numeric sequence input like 64x4: a text model predicts "
-                                   "the next token at every step%s"
-                                 : "last and tmean need a sequence input given as STEPSxFEATURES (e.g. new 64x4 "
-                                   "lstm:32 last 1)%s",
-                         NULL);
-        if (p->kind == LS_PROJ && !is_seq && !is_text)
-            return fail1("proj:D is a dense layer on every step of a sequence: it needs an input given as "
-                         "STEPSxFEATURES (e.g. new 64x4 proj:32 pos:learned:64 block last 1)%s",
-                         NULL);
-        if (p->kind == LS_POS && is_seq && p->n < steps) {
-            nmz__fail(NMZ_ERR_ARG, "pos:...:%d: the context window must hold the %d steps of the input (pos:%s:%d)",
-                      p->n, steps, p->posk == NMZ_POS_LEARNED ? "learned" : "sin", steps);
-            return 1;
-        }
         if (inside && !p->act_set && (p->kind == LS_DENSE || p->kind == LS_CONV))
             p->act = i == n - 1 ? NMZ_ACT_LINEAR : NMZ_ACT_RELU;
-        if (p->kind == LS_RES && check_specs_ext(p->sub, p->n_sub, 1, is_text, is_seq, steps)) return 1;
+        if (p->kind == LS_RES) res_part_defaults(p->sub, p->n_sub, 1);
     }
-    return 0;
 }
 
 static int pool_is_2d(const lspec *sp) {
@@ -394,9 +373,6 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
     case LS_GRU: l = nmz_layer_gru(sp->n, sp->init); break;
     case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
     case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
-    case LS_ATTN: l = nmz_layer_attention(sp->heads, sp->head_dim); break;
-    case LS_FFN: l = nmz_layer_ffn(sp->ff, sp->act); break;
-    case LS_LN: l = nmz_layer_layernorm(); break;
     default: l = make_ext_layer(sp, V); break;
     }
     if (l && (sp->kind == LS_DENSE || sp->kind == LS_CONV || sp->kind == LS_PROJ) && sp->act != NMZ_ACT_LINEAR &&
@@ -472,7 +448,7 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
     case LS_PROJ:
         snprintf(what, wn, "proj %s->%s", in, outs);
         snprintf(val, vn, "%s", nmz_act_name(sp->act));
-        if (!*why) *why = "a dense layer applied to every step on its own: each step's numbers -> a vector of D";
+        if (!*why) *why = "a dense layer applied to every step on its own: each step's features -> a vector of the model's width";
         break;
     case LS_LAST:
         snprintf(what, wn, "last %s->%s", in, outs);
@@ -480,7 +456,7 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
         if (!*why) *why = "keeps the last step's vector: after a recurrent layer it has seen the whole sequence";
         break;
     case LS_TMEAN:
-        snprintf(what, wn, "tmean %s->%s", in, outs);
+        snprintf(what, wn, "mean %s->%s", in, outs);
         val[0] = '\0';
         if (!*why) *why = "the mean of the steps' vectors: every step counts the same";
         break;
@@ -704,6 +680,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         if (!nmz__model_parse_text(pos_args, pre ? pos_whys : NULL, n_pos, pre != NULL, specs, &n_specs, &tl)) goto out;
         if (pre)
             for (i = 0; i < n_specs; i++) specs[i].act_set = specs[i].init_set = 0;
+    } else if (nmz__model_old_series(input_text, pos_args, n_pos)) {
+        goto out;
+    } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
+        int steps = 0, feats = 0;
+        if (sscanf(input_text, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
+            fail1("a time-series model takes its input as STEPSxFEATURES (e.g. new 64x4 32:lstm 32:last 1), got '%s'",
+                  input_text);
+            goto out;
+        }
+        if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs)) goto out;
     } else {
         for (i = 0; i < n_pos; i++) {
             if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
@@ -831,16 +817,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     if (!is_text) is_seq = numeric_sequence(input_text, specs, n_specs, &rank, shape);
     for (i = 0; i < n_specs; i++) {
-        if ((IS_TF(specs[i].kind) || IS_RECURRENT(specs[i].kind)) && !is_text && !is_seq) {
-            fail1("pos, block, attn, ffn, ln, rnn, lstm and gru need a sequence: numbers as STEPSxFEATURES (e.g. new "
-                  "64x4 lstm:32 last 1, new 64x4 proj:32 pos:learned:64 block last 1), or a text model (new text 64 "
-                  "embed:32 64:lstm 96:out)%s",
-                  "");
-            goto out;
-        }
         if (IS_TF(specs[i].kind)) {
             has_tf = 1;
-            has_attn |= specs[i].kind == LS_BLOCK || specs[i].kind == LS_ATTN;
+            has_attn |= specs[i].kind == LS_BLOCK;
             n_blocks += specs[i].kind == LS_BLOCK;
             if (specs[i].kind == LS_POS && (ctx_len == 0 || specs[i].n < ctx_len)) ctx_len = specs[i].n;
         }
@@ -851,7 +830,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             specs[i].act = NMZ_ACT_SOFTMAX;
         }
     }
-    if (check_specs_ext(specs, n_specs, 0, is_text, is_seq, is_seq ? shape[0] : 0)) goto out;
+    res_part_defaults(specs, n_specs, 0);
     { /* what the parts of res(...) hold counts like the layers outside it */
         spec_scan f;
         memset(&f, 0, sizeof f);
@@ -1033,10 +1012,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
             shape_str(buf, sizeof buf, prev, 0);
             snprintf(what, sizeof what, "flatten %s->%d", buf, prev->out_shape[0]);
-            explain(env, what, "", "[auto]",
-                    is_seq ? "a dense layer after [steps, features] gets all steps in one row (last or tmean give one "
-                             "vector per sequence)"
-                           : "dense layers need a flat vector: the maps are laid out in one row");
+            explain(env, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
         }
         switch (sp->kind) {
         case LS_DENSE:
@@ -1046,8 +1022,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             break;
         case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
         case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
-        case LS_ATTN: l = nmz_layer_attention(sp->heads, sp->head_dim); break;
-        case LS_FFN: l = nmz_layer_ffn(sp->ff, sp->act); break;
         case LS_LN: l = nmz_layer_layernorm(); break;
         case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
         case LS_POOL: l = make_pool(sp); break;
@@ -1158,32 +1132,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                               ? "a learned vector per position 0..CTX-1 is added: attention alone cannot tell order"
                               : "fixed sin/cos waves of many frequencies are added: attention alone cannot tell order";
                 break;
-            case LS_BLOCK:
-            case LS_ATTN: {
+            case LS_BLOCK: {
                 int hd = 0, heads = 0;
-                nmz_layer *at = sp->kind == LS_BLOCK ? NULL : l;
-                if (!at) { /* the attention inside the block: read its resolved head size */
-                    char d[160];
-                    nmz_layer_describe(l, d, sizeof d);
-                    sscanf(d, "block %*d (%d heads x %d", &heads, &hd);
-                } else {
-                    char d[160];
-                    nmz_layer_describe(l, d, sizeof d);
-                    sscanf(d, "attention %*d->%*d (%d heads x %d", &heads, &hd);
-                }
-                snprintf(what, sizeof what, "%s %s->%s", sp->kind == LS_BLOCK ? "block" : "attention", in, outs);
+                char d[160];
+                nmz_layer_describe(l, d, sizeof d); /* the attention's resolved head size */
+                sscanf(d, "block %*d (%d heads x %d", &heads, &hd);
+                snprintf(what, sizeof what, "block %s->%s", in, outs);
                 snprintf(val, sizeof val, "%d heads x %d", heads, hd);
-                if (!why)
-                    why = sp->kind == LS_BLOCK ? "h = x + attn(LN(x)), y = h + ffn(LN(h)): pre-LayerNorm with residual "
-                                                 "connections"
-                                               : "softmax(q k^T / sqrt(d)) v over earlier positions only (causal mask)";
+                if (!why) why = "h = x + attn(LN(x)), y = h + ffn(LN(h)): pre-LayerNorm with residual connections";
                 break;
             }
-            case LS_FFN:
-                snprintf(what, sizeof what, "ffn %s->%s", in, outs);
-                snprintf(val, sizeof val, "%d %s", sp->ff ? sp->ff : 4 * l->in_shape[1], nmz_act_name(sp->act));
-                if (!why) why = "act(x W1 + b1) W2 + b2 at every position on its own";
-                break;
             case LS_LN:
                 snprintf(what, sizeof what, "layernorm %s", in);
                 val[0] = '\0';

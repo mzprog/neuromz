@@ -4,7 +4,7 @@
  * the same arithmetic:
  *
  *   wte [V, D]                        embedding W (and, tied, the output)
- *   wpe [P, D]                        pos:learned:P
+ *   wpe [P, D]                        learned positions, P of them
  *   h.i.ln_1 / ln_2 (weight, bias)    the block's ln1 / ln2 (g, b), ε = 1e-5
  *   h.i.attn.c_attn (weight [D, 3D])  attn.W_qkv: GPT-2's Conv1D stores
  *                                     [in, out] (y = x·W, the transpose of

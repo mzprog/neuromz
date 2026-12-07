@@ -178,13 +178,13 @@ static void test_fast_nets(void) {
     char *mlp[] = {"20", "32:relu", "16:tanh", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
     char *cnn[] = {"1x12x12", "conv:4:3:relu", "pool:2", "conv:6:3:relu:pad=same", "8:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
-    char *lstm[] = {"7x5", "lstm:12", "gru:8", "last", "2:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
-    char *gpt[] = {"8x6", "proj:16", "pos:learned:8", "block:heads=2:ff=32:gelu", "ln", "tmean", "3:linear", "--loss", "mse",
-                   "--normalize", "none", "--seed", "6"};
+    char *lstm[] = {"7x5", "12:lstm", "8:gru", "8:last", "2:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
+    char *gpt[] = {"8x6", "16:proj", "16:heads=2:ff=32:gelu", "16:mean", "3:linear", "--loss", "mse", "--normalize", "none",
+                   "--seed", "6"};
     compare_net("mlp", 10, mlp, 20, 1, 20, 1, 1);
     compare_net("cnn", 12, cnn, 144, 3, 1, 12, 12);
     compare_net("lstm+gru", 11, lstm, 35, 2, 7, 5, 1);
-    compare_net("transformer", 13, gpt, 48, 2, 8, 6, 1);
+    compare_net("transformer", 11, gpt, 48, 2, 8, 6, 1);
 }
 
 /* the selection: the process-wide and the thread's choice; tracing and gradcheck stay on the reference */
@@ -519,7 +519,7 @@ static void step_at(int threads, int argc, char **argv, int n_in, int rank, int 
 static void test_fast_batch_threads(void) {
     char *cnn[] = {"1x12x12", "conv:6:3:relu", "pool:2", "conv:8:3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
-    char *lstm[] = {"9x5", "lstm:16", "last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
+    char *lstm[] = {"9x5", "16:lstm", "16:last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
     int c;
     for (c = 0; c < 2; c++) {
         float *o1 = NULL, *o3 = NULL, *w1 = NULL, *w3 = NULL;
