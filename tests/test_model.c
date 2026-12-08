@@ -514,7 +514,8 @@ static void test_memory_checks(void) {
     lines l;
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
-    const char *path = "build/t_memory.nmz";
+    char path[512];
+    snprintf(path, sizeof path, "%s", test_path("t_memory.nmz"));
     CHECK(nmz_memory_available() > 0); /* MemAvailable, not MemFree */
     nmz_memory_limit((size_t)1 << 20);
     CHECK(build(6, big, &l, &net) == NMZ_ERR_NOMEM && !net &&
@@ -668,6 +669,12 @@ static void test_file_copy(void) {
     char **models[2] = {dense, rnn};
     int counts[2] = {8, 9}, m;
     float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
+    char full[512], saved[512], copied[512], bad[512], out[512];
+    snprintf(full, sizeof full, "%s", test_path("t_copy.nmz"));
+    snprintf(saved, sizeof saved, "%s", test_path("t_copy_saved.nmz"));
+    snprintf(copied, sizeof copied, "%s", test_path("t_copy_copied.nmz"));
+    snprintf(bad, sizeof bad, "%s", test_path("t_copy_bad.nmz"));
+    snprintf(out, sizeof out, "%s", test_path("t_copy_out.nmz"));
     for (m = 0; m < 2; m++) {
         lines l;
         nmz_net *net = NULL, *back = NULL, *st = NULL;
@@ -685,15 +692,15 @@ static void test_file_copy(void) {
             CHECK_OK(nmz_net_train(net, ds, &o, NULL));
             nmz_dataset_free(ds);
         }
-        CHECK_OK(nmz_net_save(net, "build/t_copy.nmz"));
-        CHECK_OK(nmz_net_load(&back, "build/t_copy.nmz"));
+        CHECK_OK(nmz_net_save(net, full));
+        CHECK_OK(nmz_net_load(&back, full));
         for (k = 0; k < 2 && back; k++) {
-            CHECK_OK(nmz_net_save_ex(back, "build/t_copy_saved.nmz", flags[k]));
-            CHECK_OK(nmz_file_copy("build/t_copy.nmz", "build/t_copy_copied.nmz", flags[k]));
-            CHECK(same_file("build/t_copy_saved.nmz", "build/t_copy_copied.nmz"));
+            CHECK_OK(nmz_net_save_ex(back, saved, flags[k]));
+            CHECK_OK(nmz_file_copy(full, copied, flags[k]));
+            CHECK(same_file(saved, copied));
         }
         /* the structure of the full file: shaped, nothing allocated, and described as the model */
-        CHECK_OK(nmz_net_load_structure(&st, "build/t_copy.nmz"));
+        CHECK_OK(nmz_net_load_structure(&st, full));
         CHECK(st && nmz_net_is_structure_only(st) && nmz_net_param_count(st) == nmz_net_param_count(net) &&
               nmz_layer_param_value(nmz_net_layer(st, 0), 0)->data == NULL &&
               nmz_net_layer_count(st) == nmz_net_layer_count(net));
@@ -704,32 +711,33 @@ static void test_file_copy(void) {
     }
     { /* a damaged file: refused by the copy and the structure read, as by a load */
         long n;
-        unsigned char *b = file_bytes("build/t_copy.nmz", &n);
+        unsigned char *b = file_bytes(full, &n);
         nmz_net *st = NULL;
         FILE *f;
         if (b && n > 100) {
             b[n / 2] ^= 0x40;
-            f = fopen("build/t_copy_bad.nmz", "wb");
+            f = fopen(bad, "wb");
             if (f) {
                 fwrite(b, 1, (size_t)n, f);
                 fclose(f);
             }
-            CHECK(nmz_file_copy("build/t_copy_bad.nmz", "build/t_copy_out.nmz", NMZ_SAVE_STRUCTURE) == NMZ_ERR_FORMAT);
-            CHECK(nmz_net_load_structure(&st, "build/t_copy_bad.nmz") != NMZ_OK && !st);
-            f = fopen("build/t_copy_bad.nmz", "wb"); /* cut short */
+            CHECK(nmz_file_copy(bad, out, NMZ_SAVE_STRUCTURE) == NMZ_ERR_FORMAT);
+            CHECK(nmz_net_load_structure(&st, bad) != NMZ_OK && !st);
+            f = fopen(bad, "wb"); /* cut short */
             if (f) {
                 fwrite(b, 1, (size_t)n - 9, f);
                 fclose(f);
             }
-            CHECK(nmz_file_copy("build/t_copy_bad.nmz", "build/t_copy_out.nmz", 0) == NMZ_ERR_FORMAT &&
+            CHECK(nmz_file_copy(bad, out, 0) == NMZ_ERR_FORMAT &&
                   strstr(nmz_last_error(), "end of file"));
         }
         free(b);
     }
-    remove("build/t_copy.nmz");
-    remove("build/t_copy_saved.nmz");
-    remove("build/t_copy_copied.nmz");
-    remove("build/t_copy_bad.nmz");
+    remove(full);
+    remove(saved);
+    remove(copied);
+    remove(bad);
+    remove(out);
 }
 
 const test_case model_tests[] = {{"model/file_copy", test_file_copy},
