@@ -292,9 +292,17 @@ static void plan_pass(nmz_net *net, nmz_memory_plan *p, int rows, int T, int tra
     }
 }
 
+/* the bytes n floats take as one allocation: on a device (be) as its allocator gives them (whole pages), on the
+ * host (be NULL) n floats */
+static size_t taken(const nmz_backend *be, size_t n) {
+    const size_t b = nmz__mul_sat(n, sizeof(float));
+    return be && be->allocated && n && b < SIZE_MAX ? be->allocated(be, b) : b;
+}
+
 /* the bytes the planned tensors and buffers take beyond what they hold now, on the host (device 0) or the device:
  * a device backend's buffers 0 … PLAN_BACKEND_SLOT are its slots */
 static size_t plan_more(const nmz_memory_plan *p, int device) {
+    const nmz_backend *dev = device ? p->be : NULL;
     size_t more = 0, slot[PLAN_BACKEND_SLOT + 1], held[PLAN_BLOCKS];
     int i, n_held = 0;
     memset(slot, 0, sizeof slot);
@@ -306,17 +314,17 @@ static size_t plan_more(const nmz_memory_plan *p, int device) {
             if (e->n > slot[e->slot]) slot[e->slot] = e->n;
             continue;
         }
-        if (e->n > have) more = nmz__add_sat(more, e->n - have);
+        if (e->n > have) more = nmz__add_sat(more, taken(dev, e->n) - taken(dev, have));
     }
     if (p->be && p->be->scratch && p->be->scratch_kept) n_held = p->be->scratch(p->be, NMZ_SCRATCH_HELD, NULL, held, PLAN_BLOCKS);
     if (n_held > PLAN_BLOCKS) n_held = PLAN_BLOCKS;
     for (i = 0; i < PLAN_BLOCKS; i++) {
         size_t need = i < p->n_blocks ? p->blocks[i] : 0, have = i < n_held ? held[i] : 0;
         if (device && i <= PLAN_BACKEND_SLOT && slot[i] > need) need = slot[i];
-        if (need > have) more = nmz__add_sat(more, need - have);
+        if (need > have) more = nmz__add_sat(more, taken(dev, need) - taken(dev, have));
     }
-    if (!device) more = nmz__add_sat(more, p->passing);
-    return nmz__mul_sat(more, sizeof(float));
+    if (!device) more = nmz__add_sat(more, taken(NULL, p->passing));
+    return more;
 }
 
 /* the bytes of a run's peak beyond what the net holds: training steps on batches of `batch` samples (T steps),
@@ -387,14 +395,14 @@ static size_t not_on_device(nmz_net *net, int training) {
         for (p = 0; p < nmz_layer_param_count(net->layers[i]); p++) {
             nmz_param pr = nmz__param(net->layers[i], p);
             if (pr.value && !(pr.value->dev && pr.value->dev->ptr))
-                need = nmz__add_sat(need, nmz__mul_sat(pr.value->size, sizeof(float)));
+                need = nmz__add_sat(need, taken(net->be, pr.value->size));
             if (training && pr.grad && !(pr.grad->dev && pr.grad->dev->ptr))
-                need = nmz__add_sat(need, nmz__mul_sat(pr.grad->size, sizeof(float)));
+                need = nmz__add_sat(need, taken(net->be, pr.grad->size));
         }
     for (i = 0; training && i < net->n_params; i++) {
         const nmz_tensor *m = net->opt_m ? &net->opt_m[i] : NULL, *v = net->opt_v ? &net->opt_v[i] : NULL;
-        if (m && m->size && !(m->dev && m->dev->ptr)) need = nmz__add_sat(need, nmz__mul_sat(m->size, sizeof(float)));
-        if (v && v->size && !(v->dev && v->dev->ptr)) need = nmz__add_sat(need, nmz__mul_sat(v->size, sizeof(float)));
+        if (m && m->size && !(m->dev && m->dev->ptr)) need = nmz__add_sat(need, taken(net->be, m->size));
+        if (v && v->size && !(v->dev && v->dev->ptr)) need = nmz__add_sat(need, taken(net->be, v->size));
     }
     return need;
 }

@@ -313,17 +313,34 @@ static size_t table_take(void *p) {
     return n;
 }
 
+/* what cudaMalloc takes for an allocation (measured with CUDA 13.5 on Windows): above 1 MiB whole pages of 2 MiB (an
+ * allocation of 1.1 MiB takes 2 MiB, of 2.1 MiB 4 MiB); up to 1 MiB pages shared with other small allocations,
+ * counted at their size. What the library holds, its cap and its plans count this: SmolLM-135M's training holds
+ * 31% more than its tensors' sizes, its tensors of 1.3 to 3.5 MiB taking 2 and 4 MiB, and the count is within 3% of
+ * what the device lost. */
+#define DEVICE_PAGE ((size_t)2 << 20)
+static size_t dev_bytes(size_t bytes) {
+    if (!bytes) bytes = 4;
+    return bytes > DEVICE_PAGE / 2 ? (bytes + DEVICE_PAGE - 1) / DEVICE_PAGE * DEVICE_PAGE : (bytes + 511) / 512 * 512;
+}
+
+static size_t cu_allocated(const nmz_backend *be, size_t bytes) {
+    (void)be;
+    return dev_bytes(bytes);
+}
+
 static void *cu_alloc(const nmz_backend *be, size_t bytes) {
     void *p = NULL;
     cudaError_t e;
     std::lock_guard<std::mutex> lock(g_mu);
     (void)be;
     if (!bytes) bytes = 4;
-    if (g.limit && g.used + bytes > g.limit) { /* beyond the cap the driver would page memory out (WDDM) */
+    const size_t took = dev_bytes(bytes); /* what the device gives: what is counted */
+    if (g.limit && g.used + took > g.limit) { /* beyond the cap the driver would page memory out (WDDM) */
         nmz_backend_error(NMZ_ERR_NOMEM,
                           "out of GPU memory: %.1f MiB more were needed and the library already holds %.1f MiB of the "
                           "%.0f MiB it may use (%s). Try a smaller batch size (or a smaller model)",
-                          bytes / 1048576.0, g.used / 1048576.0, g.limit / 1048576.0,
+                          took / 1048576.0, g.used / 1048576.0, g.limit / 1048576.0,
                           g.limit == g.limit_default ? "what was free on the device when it started; NMZ_CUDA_MEMORY "
                                                        "or nmz_backend_memory_limit change it"
                                                      : "the limit set with NMZ_CUDA_MEMORY or nmz_backend_memory_limit");
@@ -332,13 +349,13 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
     { /* and what the device has: the cap counts this library's memory only, while the
        * context, the driver and other programs use the card too; beyond its memory WDDM would page */
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < bytes + DEVICE_RESERVE) {
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < took + DEVICE_RESERVE) {
             nmz_backend_error(NMZ_ERR_NOMEM,
                               "out of GPU memory: %.1f MiB more were needed and the device has %.1f MiB free of %.0f MiB "
                               "(this library holds %.1f MiB; the CUDA context, the driver and other programs the rest), "
                               "and %.0f MiB stay free so that the driver does not page GPU memory out to the host. Try a "
                               "smaller batch size (or a smaller model)",
-                              bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
+                              took / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
                               DEVICE_RESERVE / 1048576.0);
             return NULL;
         }
@@ -352,15 +369,15 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
         nmz_backend_error(NMZ_ERR_NOMEM,
                           "out of GPU memory: %.1f MiB more were needed; the library holds %.1f MiB, %.1f MiB of %.0f "
                           "MiB are free. Try a smaller batch size (or a smaller model)",
-                          bytes / 1048576.0, g.used / 1048576.0, fr / 1048576.0, tot / 1048576.0);
+                          took / 1048576.0, g.used / 1048576.0, fr / 1048576.0, tot / 1048576.0);
         return NULL;
     }
-    if (!table_put(p, bytes)) {
+    if (!table_put(p, took)) {
         cudaFree(p);
         nmz_backend_error(NMZ_ERR_NOMEM, "out of host memory");
         return NULL;
     }
-    g.used += bytes;
+    g.used += took;
     if (g.used > g.peak) g.peak = g.used;
     return p;
 }
@@ -3545,11 +3562,12 @@ static nmz_status cu_memory_limit(const nmz_backend *be, size_t bytes) {
 }
 
 /* ------------------------------------------------ the work space of an op (scratch, ABI 10 and 11)
- * A thread's buffers by index, in floats, as the engine plans them: 0 … NMZ_WORKSPACE_SLOTS − 1 the workspace
- * slots (work[5 + k]), SB_ATTN the attention ops' (work[4]), SB_SEQ … SB_SEQ + 3 the fused sequences' (work[0 … 3]),
- * then the reductions' partial sums, the thread's own (cuBLAS's workspace and the scalars on their way to the
- * host, made by its first op) and cuDNN's workspace. Every op counts the thread's own and the reductions' least. */
-enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_THREAD, SB_DNN, SB_COUNT };
+ * A thread's buffers by index, in floats, as the engine plans them, one allocation each: 0 … NMZ_WORKSPACE_SLOTS − 1
+ * the workspace slots (work[5 + k]), SB_ATTN the attention ops' (work[4]), SB_SEQ … SB_SEQ + 3 the fused sequences'
+ * (work[0 … 3]), then the reductions' partial sums, the thread's own (cuBLAS's workspace, the scalars on their way
+ * to the host: made by its first op) and cuDNN's workspace. Every op counts the thread's own and the reductions'
+ * least. */
+enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_BLAS, SB_SCALARS, SB_DNN, SB_COUNT };
 
 static size_t floats_of(size_t bytes) { return (bytes + sizeof(float) - 1) / sizeof(float); }
 
@@ -3593,7 +3611,8 @@ static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *bloc
         b[SB_ATTN] = t->work[4] ? t->work_cap[4] : 0;
         for (i = 0; i < 4; i++) b[SB_SEQ + i] = t->work[i] ? t->work_cap[i] : 0;
         b[SB_REDUCE] = floats_of(t->scratch ? t->scratch_cap : 0);
-        b[SB_THREAD] = floats_of((t->blas_ws ? BLAS_WS_BYTES : 0) + (t->dscal ? MAX_PENDING * sizeof(double) : 0));
+        b[SB_BLAS] = floats_of(t->blas_ws ? BLAS_WS_BYTES : 0);
+        b[SB_SCALARS] = floats_of(t->dscal ? MAX_PENDING * sizeof(double) : 0);
         b[SB_DNN] = floats_of(t->dnn_ws ? t->dnn_ws_cap : 0);
     } else {
         switch (op) { /* the fused sequences' limits and buffers are those of cu_*_forward and cu_*_backward */
@@ -3638,7 +3657,8 @@ static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *bloc
             break;
         }
         b[SB_REDUCE] = floats_of(reduce);
-        b[SB_THREAD] = floats_of((g.set_workspace ? BLAS_WS_BYTES : 0) + MAX_PENDING * sizeof(double));
+        b[SB_BLAS] = floats_of(g.set_workspace ? BLAS_WS_BYTES : 0);
+        b[SB_SCALARS] = floats_of(MAX_PENDING * sizeof(double));
     }
     for (i = 0; i < SB_COUNT && i < max; i++) blocks[i] = b[i];
     return SB_COUNT;
@@ -3662,9 +3682,10 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
             if (!s->started) continue;
             out->thread_states++;
             if (s->busy) out->thread_states_busy++;
-            out->mem_thread_states += (s->blas_ws ? BLAS_WS_BYTES : 0) + (s->dscal ? MAX_PENDING * sizeof(double) : 0) +
-                                      (s->scratch ? s->scratch_cap : 0) + (s->dnn_ws ? s->dnn_ws_cap : 0);
-            for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
+            out->mem_thread_states += (s->blas_ws ? dev_bytes(BLAS_WS_BYTES) : 0) +
+                                      (s->dscal ? dev_bytes(MAX_PENDING * sizeof(double)) : 0) +
+                                      (s->scratch ? dev_bytes(s->scratch_cap) : 0) + (s->dnn_ws ? dev_bytes(s->dnn_ws_cap) : 0);
+            for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? dev_bytes(s->work_cap[j] * sizeof(float)) : 0;
         }
     }
     /* the GPU driver of the calling thread, and whether cuDNN is there */
@@ -4041,5 +4062,6 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->gru_backward = cu_gru_backward;
     b->scratch = cu_scratch; /* ABI 10: this thread's buffers, kept */
     b->scratch_kept = 1;
+    b->allocated = cu_allocated; /* ABI 11: cudaMalloc's pages */
     return b;
 }

@@ -451,14 +451,17 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
 }
 
 /* device memory per thread: what the tensors and the resident data allocated by this thread hold
- * now, and at most since nmz_backend_thread_peak_reset; a server's job reports its own peak while other jobs
- * run. The backends' own per-thread workspaces (a cuBLAS or cuDNN scratch) are not counted here. */
+ * now (as the device gives it: be->allocated), and at most since nmz_backend_thread_peak_reset; a server's job
+ * reports its own peak while other jobs run. The backends' own per-thread workspaces (a cuBLAS or cuDNN scratch)
+ * are not counted here. */
 static NMZ_THREAD_LOCAL size_t tl_dev_used, tl_dev_peak;
+
+static size_t dev_taken(const nmz_backend *be, size_t bytes) { return be->allocated ? be->allocated(be, bytes) : bytes; }
 
 void *nmz__dev_alloc(const nmz_backend *be, size_t bytes) {
     void *p = be->alloc(be, bytes);
     if (p) {
-        tl_dev_used += bytes;
+        tl_dev_used += dev_taken(be, bytes);
         if (tl_dev_used > tl_dev_peak) tl_dev_peak = tl_dev_used;
     }
     return p;
@@ -466,6 +469,7 @@ void *nmz__dev_alloc(const nmz_backend *be, size_t bytes) {
 
 void nmz__dev_release(const nmz_backend *be, void *p, size_t bytes) {
     be->release(be, p);
+    bytes = dev_taken(be, bytes);
     tl_dev_used = tl_dev_used > bytes ? tl_dev_used - bytes : 0; /* (memory another thread allocated: not below 0) */
 }
 

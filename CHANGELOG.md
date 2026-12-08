@@ -28,6 +28,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the loss's scratch, -1 for a declined op).
   Training that does not fit is refused before its first step, saying what
   it needs, what is available and that a smaller batch needs less.
+- **GPU memory counted as the device gives it:** `cudaMalloc` takes whole
+  2 MiB pages for an allocation above 1 MiB (a tensor of 1.3 MiB takes 2,
+  one of 3.5 MiB takes 4), and the library counted the bytes asked for.
+  SmolLM-135M's training at 4 × 128 took 4.5 GiB of the device while the
+  library counted 3.5 GiB, so 8 × 128 passed the check and ran out of GPU
+  memory in its first epoch; it is now refused before it starts (it needs
+  6.3 GiB of 5.0). What the CUDA backend holds, its cap, the per-thread
+  peak and every memory plan count each allocation's pages (backend ABI 11:
+  `allocated`), within 3 % of what the device lost.
 - **The library counts its memory:** `nmz_memory_used`, `nmz_memory_peak`
   and `nmz_memory_peak_reset` (tensors and work space); `nmz_memory_limit`
   now also refuses an allocation beyond it (`NMZ_ERR_NOMEM`).
