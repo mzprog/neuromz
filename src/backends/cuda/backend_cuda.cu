@@ -1351,6 +1351,90 @@ __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, fl
     }
 }
 /* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into the q columns) */
+/* a block's max and sum, the same for every thread, in a fixed order (red: TPB / 32 + 1 floats of shared memory) */
+__device__ float block_maxf(float v, float *red) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
+    v = warp_max(v);
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = red[0];
+        for (int k = 1; k < nw; k++) m = fmaxf(m, red[k]);
+        red[nw] = m;
+    }
+    __syncthreads();
+    v = red[nw];
+    __syncthreads();
+    return v;
+}
+__device__ float block_sumf(float v, float *red) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
+    v = warp_sum(v);
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int k = 0; k < nw; k++) t += red[k];
+        red[nw] = t;
+    }
+    __syncthreads();
+    v = red[nw];
+    __syncthreads();
+    return v;
+}
+
+/* one block per query row (b, h, t), for few rows over many keys (generation: one new position per head against
+ * the KV cache), where a warp per row would walk the keys one at a time: the block's threads share the row's keys,
+ * a key each for the scores, and groups of d threads split them for the context (d <= blockDim.x). Shared memory:
+ * the query (d floats), then each group's partial context (groups · d) */
+__global__ void k_attn_fwd_rows(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
+                                const float *kv, float *P, float *S, float *ctx, int kvs) {
+    extern __shared__ float sh[];
+    __shared__ float red[TPB / 32 + 1];
+    const int groups = (int)blockDim.x / d, g = (int)threadIdx.x / d, c = (int)threadIdx.x % d;
+    float *qs = sh, *part = sh + d;
+    for (size_t w = blockIdx.x; w < (size_t)B * H * T; w += gridDim.x) {
+        const int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
+        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
+        float *p = P + (((size_t)b * H + h) * T + t) * Tk;
+        float mx = -INFINITY, sum = 0.0f;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = q[i];
+        __syncthreads();
+        for (int j = threadIdx.x; j <= last; j += blockDim.x) {
+            const float *k = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
+            float sc = 0.0f;
+            for (int i = 0; i < d; i++) sc += qs[i] * k[i];
+            sc *= scale;
+            p[j] = sc;
+            if (S) S[(((size_t)b * H + h) * T + t) * Tk + j] = sc;
+            mx = fmaxf(mx, sc);
+        }
+        mx = block_maxf(mx, red);
+        for (int j = threadIdx.x; j <= last; j += blockDim.x) {
+            const float e = expf(p[j] - mx);
+            p[j] = e;
+            sum += e;
+        }
+        sum = block_sumf(sum, red);
+        for (int j = threadIdx.x; j <= last; j += blockDim.x) p[j] = p[j] / sum;
+        for (int j = last + 1 + threadIdx.x; j < Tk; j += blockDim.x) p[j] = 0.0f; /* masked: the future */
+        __syncthreads(); /* every weight written */
+        if (g < groups) {
+            const float *v = kv + (size_t)b * Tk * kvs + E + (size_t)h * d + c;
+            float acc = 0.0f;
+            for (int j = g; j <= last; j += groups) acc += p[j] * v[(size_t)j * kvs];
+            part[g * d + c] = acc;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float acc = 0.0f;
+            for (int k = 0; k < groups; k++) acc += part[k * d + i];
+            ctx[((size_t)b * T + t) * E + (size_t)h * d + i] = acc;
+        }
+        __syncthreads(); /* the next row reuses qs and part */
+    }
+}
+
 __global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
                              const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, int kvs) {
     for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
@@ -2361,9 +2445,11 @@ static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, cons
  * Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V),
  * one call per head or per row (gemm_bh); the masked half of
  * S is computed and thrown away, which cuBLAS does faster than a masked
- * kernel. Short blocks (generation: one new position against the KV cache):
- * one warp per query row, one launch. */
+ * kernel. Short blocks: one warp per query row, one launch; and when the rows
+ * are few (generation: one new position per head against the KV cache), a
+ * block per row, whose threads share its keys. */
 #define ATTN_GEMM_MIN_T 16
+#define ATTN_ROW_BLOCKS 512
 
 /* where (row b, head h) of an attention tensor starts: X + b·rows + h·heads */
 typedef struct bh_stride {
@@ -2403,6 +2489,12 @@ static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, in
     (void)be;
     if (!B || !T) return NMZ_OK;
     NEED(qkv && kv && P && ctx);
+    if (T < ATTN_GEMM_MIN_T && (size_t)B * H * T < ATTN_ROW_BLOCKS && d <= TPB) {
+        const size_t shared = (size_t)(d + (TPB / d) * d) * sizeof(float);
+        k_attn_fwd_rows<<<(unsigned)((size_t)B * H * T), TPB, shared, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv,
+                                                                                     kv, P, S, ctx, kvs);
+        return check("attention");
+    }
     if (T < ATTN_GEMM_MIN_T) {
         k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P, S,
                                                                            ctx, kvs);

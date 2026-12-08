@@ -20,6 +20,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whenever class ids apply, its mask travelling with the data as those ids.
   Unmasked sets give the same bits as before. Backend ABI 8 (what the
   class-id ops compute changed).
+- **Generation on the GPU no longer slows down as the text grows:** each new
+  position reallocated the KV cache and the tensors sized by it on the host
+  and the device (a `cudaFree`, which waits for the GPU, per tensor, layer
+  and token) and uploaded a stale copy of the cache; such tensors now grow
+  with room for half as much again. The attention of a few query rows over
+  many keys (one new position per head) runs a block per row instead of a
+  warp. SmolLM-135M on a GTX 1660 Ti: 512 tokens at about 112 tokens/s from
+  the first to the last (before: 72 tokens/s falling to 14, 24.4 s in all
+  instead of 6.3 s); the text is the CPU's.
 - **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
   `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
   the stored training configuration and the loss as words and text values

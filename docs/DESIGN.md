@@ -903,7 +903,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
    memory   cudaMalloc under a cap, every block in a hash table (used, peak)
    GEMM     cuBLAS SGEMM in FP32 (Cᵀ = Bᵀ·Aᵀ); attention: strided batched SGEMM
    other    grid-stride element-wise kernels; a warp per row (softmax, LayerNorm, losses, short
-            attention); two-pass double reductions; a block per row for whole sequences
+            attention); two-pass double reductions; a block per row for whole sequences and for
+            generation's attention
    scalars  queued into pinned memory, valid after sync
 ```
 
@@ -974,9 +975,14 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   ≤ 512, LSTM ≤ 256; larger layers compose step by step.
 - **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a causal
   softmax kernel, P·V; backward four batched GEMMs), one call per head for all rows (or per
-  row when heads outnumber rows), computing and discarding the masked half; generation uses
-  a warp per query row. k and v are read in place in qkv, gradients written into dqkv; dP
-  `[B, H, T, Tk]` is one shared buffer.
+  row when heads outnumber rows), computing and discarding the masked half; shorter blocks
+  use a warp per query row, and fewer than 512 rows (generation: one new position per head) a
+  block per row, whose threads share its keys. k and v are read in place in qkv, gradients
+  written into dqkv; dP `[B, H, T, Tk]` is one shared buffer.
+- **The KV cache grows with room**: generating, the cache and the tensors sized by it gain a
+  position a step; when outgrown they get half as much again, on the host and the device
+  (`nmz__tensor_reshape_growing`), so n steps allocate O(log n) times (a `cudaFree` waits for
+  the GPU).
 - **Backward-only buffers** (a block's d_a, d_h, d_x, d_o; ffn dz; attention dcv, dqkv, dkv)
   are per-thread `workspace` slots shared by all layers of a kind (`borrowed`); off while
   tracing.

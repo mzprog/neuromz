@@ -278,6 +278,13 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
 nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out);
 /* Product of dims with overflow/limit checks. */
 nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
+/* nmz_tensor_reshape for a tensor that grows a step at a time (growing != 0: a KV cache, and the tensors sized by
+ * it, one position more per generated token), about to be used on `be`. When such a tensor outgrows its memory,
+ * the host (and its copy on be, when be is a device) get half as much again as it needs, so n steps allocate
+ * O(log n) times instead of n times (each reallocation copied, and each device one waited for the GPU). Its first
+ * allocation is exact, as is every reshape with growing = 0. The contents are unspecified after a growth, as with
+ * nmz_tensor_reshape. */
+nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape, int growing, const nmz_backend *be);
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
 
 /* ----- byte I/O (io/nmz.c) */

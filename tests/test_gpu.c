@@ -24,6 +24,7 @@
 #define _POSIX_C_SOURCE 200112L /* setenv (set_env), not in ISO C */
 #endif
 #include "test.h"
+#include "internal.h" /* where a tensor's newest copy is (gen_session_on_device) */
 #include "neuromz_backend.h"
 #include "neuromz_layer.h"
 
@@ -2609,6 +2610,135 @@ out:
     nmz_table_free(t);
 }
 
+/* a generation session (a chat) on the GPU: its KV caches stay on the device between calls, a call takes from
+ * them what the CPU's session takes, and the text is the CPU's (greedy, so float rounding cannot change a token) */
+static void test_gen_session_gpu(void) {
+    nmz_dataset *ds;
+    char *text[2][2];
+    int cached[2][2], reused[2][2], dev, k, i;
+    if (!backends() || !(ds = names_running(600))) return;
+    memset(text, 0, sizeof text);
+    memset(cached, 0, sizeof cached);
+    memset(reused, 0, sizeof reused);
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_gen_session *ss = NULL;
+        nmz_gen_opts g = nmz_gen_defaults();
+        char prime[64] = "an";
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = text_net(ds, 2);
+        CHECK_OK(nmz_gen_session_new(net, &ss));
+        g.length = 4;
+        g.top_k = 1;
+        g.seed = 3;
+        for (k = 0; ss && k < 2; k++) {
+            size_t n = strlen(prime);
+            g.prime = prime;
+            CHECK_OK(nmz_gen_session_generate(ss, &g, &text[dev][k], NULL));
+            reused[dev][k] = nmz_gen_session_reused(ss);
+            cached[dev][k] = nmz_gen_session_cached(ss);
+            for (i = 0; dev && i < nmz_net_layer_count(net); i++) { /* between the calls, every cache is on the device */
+                nmz_layer *l = nmz_net_layer(net, i);
+                const nmz_tensor *st = nmz_layer_has_attention(l) && l->ops->state ? l->ops->state(l) : NULL;
+                if (nmz_layer_has_attention(l))
+                    CHECK_MSG(st && st->size && st->dev && st->dev->be == gpu && st->dev->ptr && st->dev->where != NMZ__HOST,
+                              "layer %d: the attention cache is not on the device after call %d", i, k + 1);
+            }
+            snprintf(prime + n, sizeof prime - n, "%s\nb", text[dev][k] ? text[dev][k] : ""); /* the next turn */
+        }
+        nmz_gen_session_free(ss);
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    for (k = 0; k < 2; k++) {
+        CHECK_MSG(text[0][k] && text[1][k] && !strcmp(text[0][k], text[1][k]), "call %d: the GPU's text differs", k + 1);
+        CHECK_MSG(reused[0][k] == reused[1][k] && cached[0][k] == cached[1][k],
+                  "call %d: reused %d / %d, cached %d / %d (CPU / GPU)", k + 1, reused[0][k], reused[1][k], cached[0][k],
+                  cached[1][k]);
+        free(text[0][k]);
+        free(text[1][k]);
+    }
+    CHECK_MSG(reused[1][1] == cached[1][0] && cached[1][0] > 0, "the second call took %d of the %d cached positions",
+              reused[1][1], cached[1][0]);
+    test_note("two calls: cached %d, then %d reused and %d cached, on both devices", cached[1][0], reused[1][1],
+              cached[1][1]);
+    nmz_dataset_free(ds);
+}
+
+/* a KV cache grown a position at a time for 160 steps (generation), in a Transformer block and in a decoder block
+ * (RoPE, shared key/value heads): every step's output on the GPU is the CPU's, and the GPU's one forward pass over
+ * the whole sequence. Through the cache's growth (room for half as much again whenever it is outgrown) and the
+ * attention of few rows over many keys (a block per query row) */
+static void test_long_cache_gpu(void) {
+    enum { STEPS = 160, ROWS = 2, V = 11 };
+    int variant;
+    if (!backends()) return;
+    for (variant = 0; variant < 2; variant++) {
+        float *out[2] = {NULL, NULL}, *full = NULL;
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        nmz_rng r;
+        int dev, t, b, shape[2];
+        size_t i;
+        nmz_rng_seed(&r, 9, 9);
+        shape[0] = ROWS;
+        shape[1] = STEPS;
+        nmz_tensor_init(&x, 2, shape);
+        for (i = 0; i < x.size; i++) x.data[i] = (float)nmz_rng_below(&r, V);
+        for (dev = 0; dev < 2; dev++) {
+            nmz_net *net = NULL;
+            const nmz_tensor *y = NULL;
+            int in_shape[1] = {NMZ_ANY_LENGTH};
+            nmz_backend_select(dev ? "cuda" : "cpu");
+            out[dev] = calloc((size_t)ROWS * STEPS * V, sizeof(float));
+            nmz_net_create(&net, 1, in_shape, 31);
+            nmz_net_add(net, nmz_layer_embedding(V, 8, NMZ_INIT_AUTO));
+            if (variant == 0) {
+                nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, STEPS));
+                nmz_net_add(net, nmz_layer_block(2, 0, 0, NMZ_ACT_GELU, 0.0f));
+                nmz_net_add(net, nmz_layer_layernorm());
+                nmz_net_add(net, nmz_layer_tied_output(V));
+            } else {
+                add_llama_block(net, 4, 2, 0, 0);
+                nmz_net_add(net, nmz_layer_dense(V, NMZ_INIT_AUTO));
+            }
+            nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+            if (dev) { /* the whole sequence at once */
+                CHECK_OK(nmz_net_forward_mode(net, &x, 0, &y));
+                full = y ? hcopy(y->data, y->size) : NULL;
+            }
+            nmz_net_set_carry(net, 1);
+            for (t = 0; out[dev] && t < STEPS; t++) {
+                nmz_tensor xt = NMZ_TENSOR_EMPTY;
+                shape[1] = 1;
+                nmz_tensor_init(&xt, 2, shape);
+                for (b = 0; b < ROWS; b++) xt.data[b] = x.data[b * STEPS + t];
+                y = NULL;
+                CHECK_OK(nmz_net_forward_mode(net, &xt, 0, &y));
+                for (b = 0; y && b < ROWS; b++)
+                    memcpy(out[dev] + ((size_t)b * STEPS + t) * V, y->data + (size_t)b * V, V * sizeof(float));
+                nmz_tensor_free(&xt);
+            }
+            shape[1] = STEPS;
+            nmz_net_free(net);
+        }
+        nmz_backend_select("cpu");
+        if (out[0] && out[1] && full) {
+            const size_t n = (size_t)ROWS * STEPS * V;
+            const double d_dev = rel(out[0], out[1], n), d_full = rel(full, out[1], n);
+            CHECK_MSG(d_dev < 1e-4 && d_full < 1e-4, "%s: the GPU's cache against the CPU's %.3g, against one pass %.3g",
+                      variant ? "decoder" : "Transformer", d_dev, d_full);
+            test_note("%-11s %d steps of the cache: GPU vs CPU %.1e, vs one pass %.1e", variant ? "decoder" : "Transformer",
+                      STEPS, d_dev, d_full);
+        } else {
+            CHECK_MSG(0, "out of memory");
+        }
+        free(out[0]);
+        free(out[1]);
+        free(full);
+        nmz_tensor_free(&x);
+    }
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -2639,6 +2769,8 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
                                {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},
                                {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
+                               {"gpu/gen_session_on_device", test_gen_session_gpu},
+                               {"gpu/long_kv_cache", test_long_cache_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

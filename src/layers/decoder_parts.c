@@ -399,21 +399,21 @@ static nmz_status rope_forward_dev(rope_layer *a, const nmz_backend *be, const n
     shape[2] = KD;
     if ((s = nmz_tensor_reshape(&a->kn, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->vn, 3, shape)) != NMZ_OK)
         return s;
-    shape[1] = Tk;
+    shape[1] = Tk; /* carrying, these grow by a position each step */
     shape[2] = 2 * KD;
-    if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_reshape_growing(&a->kv, 3, shape, ctx->carry, be)) != NMZ_OK) return s;
     shape[2] = 2 * HD;
-    if (K < H && (s = nmz_tensor_reshape(&a->kvf, 3, shape)) != NMZ_OK) return s;
+    if (K < H && (s = nmz__tensor_reshape_growing(&a->kvf, 3, shape, ctx->carry, be)) != NMZ_OK) return s;
     shape[1] = H;
     shape[2] = T;
     shape[3] = Tk;
-    if ((s = nmz_tensor_reshape(&a->P, 4, shape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_reshape_growing(&a->P, 4, shape, ctx->carry, be)) != NMZ_OK) return s;
     if (!(pcs = rope_table_dev(a, be))) return nmz__op_failed();
     px = nmz__r(be, x);
     pq = nmz__w(be, &a->q);
     pk = nmz__w(be, &a->kn);
     pv = nmz__w(be, &a->vn);
-    pkv = Tp ? nmz__u(be, &a->kv) : nmz__w(be, &a->kv);
+    pkv = nmz__w(be, &a->kv); /* written whole: the cached positions, then the new ones */
     pq3 = nmz__w(be, &a->q3);
     pP = nmz__w(be, &a->P);
     pcv = nmz__w(be, &a->cv);
@@ -459,7 +459,7 @@ static nmz_status rope_forward_dev(rope_layer *a, const nmz_backend *be, const n
         shape[0] = B;
         shape[1] = Tk;
         shape[2] = 2 * KD;
-        if ((s = nmz_tensor_reshape(&a->state, 3, shape)) != NMZ_OK) return s;
+        if ((s = nmz__tensor_reshape_growing(&a->state, 3, shape, 1, be)) != NMZ_OK) return s;
         if (!(st = nmz__w(be, &a->state))) return nmz__op_failed();
         if ((s = be->copy(be, (size_t)B * Tk, (size_t)2 * KD, pkv, (size_t)2 * KD, st, (size_t)2 * KD)) != NMZ_OK) return s;
     }
@@ -591,13 +591,13 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if ((s = nmz_tensor_reshape(&a->q, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->cv, 3, shape)) != NMZ_OK) return s;
     shape[2] = KD;
     if ((s = nmz_tensor_reshape(&a->kn, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->vn, 3, shape)) != NMZ_OK) return s;
-    shape[1] = Tk;
+    shape[1] = Tk; /* carrying, these grow by a position each step */
     shape[2] = 2 * KD;
-    if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_reshape_growing(&a->kv, 3, shape, ctx->carry, NULL)) != NMZ_OK) return s;
     shape[1] = H;
     shape[2] = T;
     shape[3] = Tk;
-    if ((s = nmz_tensor_reshape(&a->P, 4, shape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_reshape_growing(&a->P, 4, shape, ctx->carry, NULL)) != NMZ_OK) return s;
     pq = nmz__hw(&a->q);
     pk = nmz__hw(&a->kn);
     pv = nmz__hw(&a->vn);
@@ -663,7 +663,9 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
         }
     }
     if ((s = mm(ctx, 0, B * T, D, HD, pcv, HD, nmz__hr(&a->Wo), D, nmz__hw(y), D)) != NMZ_OK) return s;
-    if (ctx->carry && (s = nmz_tensor_copy(&a->state, &a->kv)) != NMZ_OK) return s;
+    if (ctx->carry && ((s = nmz__tensor_reshape_growing(&a->state, 3, a->kv.shape, 1, NULL)) != NMZ_OK ||
+                       (s = nmz_tensor_copy(&a->state, &a->kv)) != NMZ_OK))
+        return s;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_scalar sc[3] = {{"heads", H}, {"kv_heads", K}, {"past", Tp}};
         nmz_trace_item it[5] = {{"x", x}, {"q", &a->q}, {"weights", &a->P}, {"context", &a->cv}, {"y", y}};

@@ -37,6 +37,36 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     return NMZ_OK;
 }
 
+nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape, int growing, const nmz_backend *be) {
+    struct nmz_tensor_dev *d;
+    size_t n, room;
+    nmz_status s;
+    if (!growing || !t || (t->dev && t->dev->borrowed)) return nmz_tensor_reshape(t, rank, shape);
+    if ((s = nmz__shape_size(rank, shape, &n)) != NMZ_OK) return s;
+    d = be && !be->host_memory && t->dev && t->dev->be == be && t->dev->ptr ? t->dev : NULL; /* its copy on be */
+    room = n + n / 2;
+    if (n > t->capacity && t->capacity) { /* outgrown: room to grow, and no copy (the contents are unspecified) */
+        float *p = malloc(room * sizeof *p);
+        if (!p) return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", room);
+        free(t->data);
+        t->data = p;
+        t->capacity = room;
+        if (d) d->where = NMZ__DEVICE; /* be's copy is the one in use: nothing to upload */
+    }
+    if (d && n > d->cap) { /* the same room on the device */
+        float *p;
+        nmz__dev_release(d->be, d->ptr, d->cap * sizeof(float));
+        d->ptr = NULL;
+        d->cap = 0;
+        d->where = NMZ__HOST;
+        if (!(p = nmz__dev_alloc(d->be, room * sizeof(float)))) return nmz__op_failed();
+        d->ptr = p;
+        d->cap = room;
+        d->where = NMZ__DEVICE;
+    }
+    return nmz_tensor_reshape(t, rank, shape); /* within both capacities now: only the shape changes */
+}
+
 nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int *shape) {
     nmz_status s;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");

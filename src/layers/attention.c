@@ -270,14 +270,15 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (a->inplace) {
         nmz_tensor_free(&a->kv);
         nmz_tensor_free(&a->dkv);
-    } else if ((s = nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) {
+    } else if ((s = nmz__tensor_reshape_growing(&a->kv, 3, shape, ctx->carry, be)) != NMZ_OK) { /* carrying: a
+                                                                                                * position more a step */
         return s;
     }
     shape[0] = B;
     shape[1] = H;
     shape[2] = T;
     shape[3] = Tk;
-    if ((s = nmz_tensor_reshape(&a->P, 4, shape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_reshape_growing(&a->P, 4, shape, ctx->carry, be)) != NMZ_OK) return s;
     if (tracing) {
         if ((s = nmz_tensor_reshape(&a->S, 4, shape)) != NMZ_OK || (s = nmz__zero_on(be, &a->S)) != NMZ_OK) return s;
         if (!(pS = nmz__u(be, &a->S))) return nmz__op_failed();
@@ -318,7 +319,9 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if ((s = be->gemm(be, 0, B * T, D, E, pcv, E, pWo, D, py, D)) != NMZ_OK ||
         (s = be->add_bias(be, (size_t)B * T, D, py, pbo)) != NMZ_OK)
         return s;
-    if (ctx->carry && (s = nmz_tensor_copy(&a->state, &a->kv)) != NMZ_OK) return s;
+    if (ctx->carry && ((s = nmz__tensor_reshape_growing(&a->state, 3, a->kv.shape, 1, be)) != NMZ_OK ||
+                       (s = nmz_tensor_copy(&a->state, &a->kv)) != NMZ_OK))
+        return s;
     if (tracing) {
         nmz_tensor *tp = a->tmp;
         if ((s = cols3(&a->qkv, 0, E, &tp[0])) != NMZ_OK || (s = cols3(&a->kv, 0, E, &tp[1])) != NMZ_OK ||
