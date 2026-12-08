@@ -3,6 +3,7 @@
  * explained, errors are messages (never output), and the training-option
  * parser and description. The program's own test compares its `new`
  * output with what it printed before the move, byte for byte. */
+#include "internal.h"
 #include "test.h"
 
 #include <math.h>
@@ -548,8 +549,9 @@ static void test_memory_checks(void) {
 }
 
 
-/* the memory available, not the free memory: with a large page cache (Linux), a model larger than MemFree and
- * smaller than MemAvailable is built, not refused */
+/* the memory available, not the free memory: the checks count MemAvailable (Linux), so with a large page cache a
+ * need past MemFree and within MemAvailable passes. Decided by the check alone, with nothing allocated, so the
+ * test does not depend on how much memory the machine has free. */
 static void test_memory_available(void) {
 #if defined(__linux__)
     unsigned long long free_kb = 0, avail_kb = 0;
@@ -564,19 +566,11 @@ static void test_memory_available(void) {
     fclose(f);
     /* within 10% of MemAvailable as read here (it changes between the two reads) */
     CHECK(got > 0 && (double)got > 0.9 * (double)avail_kb * 1024 && (double)got < 1.1 * (double)avail_kb * 1024);
-    if (avail_kb > free_kb + 1024 * 1024) { /* more than 1 GiB of cache the kernel gives back */
-        double need = (double)free_kb * 1024 + 256.0 * 1048576; /* past the free memory, well within the available */
-        char width[24], *args[] = {"2", width, width, "1", "--seed", "1"};
-        lines l;
-        nmz_net *net = NULL;
-        snprintf(width, sizeof width, "%d", (int)sqrt(need / 8) + 1); /* a width x width matrix and its gradients */
-        CHECK_OK(build(6, args, &l, &net));
-        CHECK(net && (double)nmz_net_param_count(net) * 8 > (double)free_kb * 1024);
-        nmz_net_free(net);
-    } else {
-        printf("      (the page cache is small here: %llu MiB free, %llu MiB available; the build is not tried)\n",
-               free_kb / 1024, avail_kb / 1024);
-    }
+    CHECK_OK(nmz__memory_check(got / 2, "half the memory available"));
+    CHECK_STATUS(nmz__memory_check(got * 2, "twice the memory available"), NMZ_ERR_NOMEM);
+    CHECK(strstr(nmz_last_error(), "twice the memory available needs") && strstr(nmz_last_error(), "is available"));
+    if (avail_kb > free_kb + 1024 * 1024) /* more than 1 GiB of cache the kernel gives back */
+        CHECK_OK(nmz__memory_check((size_t)free_kb * 1024 + ((size_t)256 << 20), "past the free memory"));
 #endif
 }
 
