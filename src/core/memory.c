@@ -226,6 +226,13 @@ int nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg) {
     return 1;
 }
 
+void nmz__plan_attention(nmz_memory_plan *p, int B, int H, int G, int T, int d, int training) {
+    long a[6];
+    a[0] = B, a[1] = H, a[2] = G, a[3] = T, a[4] = T, a[5] = d;
+    nmz__plan_scratch(p, NMZ_SCRATCH_ATTENTION_FORWARD, a);
+    if (training) nmz__plan_scratch(p, NMZ_SCRATCH_ATTENTION_BACKWARD, a);
+}
+
 void nmz_plan_gemm(nmz_memory_plan *p, unsigned flags, int M, int N, int K, int lda, int ldb, int ldc) {
     long a[7];
     a[0] = (long)flags;

@@ -194,7 +194,9 @@ static std::mutex g_mu; /* the allocation table, used/peak/limit */
  * CUDA objects did not give the memory back (a server's thread per request
  * left ~8 MiB on the device each, until Windows paged the card to the host
  * and every kernel crawled). */
-#define N_WORK (5 + NMZ_WORKSPACE_SLOTS)
+/* a thread's grow-only buffers: the fused sequences' (0 … 3), the attention ops' (WORK_ATTN: the backward's dP, the
+ * forward's few-rows chunks; WORK_HEADS: a long block's stacked heads), the workspace slots (WORK_SLOT + k) */
+enum { WORK_ATTN = 4, WORK_HEADS, WORK_SLOT, N_WORK = WORK_SLOT + NMZ_WORKSPACE_SLOTS };
 struct cu_thread {
     int started = 0;                  /* the CUDA objects below exist             */
     int busy = 0;                     /* a thread holds it (g_tmu)                */
@@ -211,8 +213,7 @@ struct cu_thread {
     int *kcount = NULL;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
-    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: the attention ops' (the backward's dP, the forward's
-                                 chunks); [5..]: the workspace slots */
+    float *work[N_WORK] = {}; /* by WORK_* */
     unsigned *attn_count = NULL; /* the attention few-rows kernel's counters (ATTN_ROW_BLOCKS)                    */
     size_t work_cap[N_WORK] = {};
     /* cuDNN: this thread's handle, its workspace (counted), one entry per convolution shape */
@@ -624,11 +625,11 @@ static float *work(int i, size_t floats) {
     return TS->work[i];
 }
 
-/* the layers' shared backward buffers: slot k is work[5 + k] */
+/* the layers' shared backward buffers: slot k is work[WORK_SLOT + k] */
 static float *cu_workspace(const nmz_backend *be, int slot, size_t floats) {
     (void)be;
     if (slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) return NULL;
-    return work(5 + slot, floats ? floats : 1);
+    return work(WORK_SLOT + slot, floats ? floats : 1);
 }
 
 static nmz_status cu_upload(const nmz_backend *be, void *dev, const void *host, size_t bytes) {
@@ -2500,12 +2501,15 @@ static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, cons
     return NMZ_OK;
 }
 
-/* Attention on the GPU (nmz_attn_dims: each query head reads its key | value head where it is, never a copy). Long
- * query blocks (training, a prompt): the products of all (row, head) pairs as strided batched cuBLAS GEMMs (S =
- * Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V), one call per head or per row and head of a
- * group (gemm_bh); the masked half of S is computed and thrown away, which cuBLAS does faster than a masked
- * kernel. Short blocks: one warp per query row, one launch; and when the rows are few (generation: one new position
- * per head against the KV cache), blocks of a position's keys for the query heads of a key | value head. */
+/* Attention on the GPU (nmz_attn_dims). Long query blocks (training, a prompt): the products of all (row, head)
+ * pairs as strided batched cuBLAS GEMMs (S = Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V);
+ * the masked half of S is computed and thrown away, which cuBLAS does faster than a masked kernel. When G query
+ * heads share a key | value head, their rows are stacked, [B, H, T, d] with the keys and values [B, H/G, Tk, d], so
+ * that each product is one call over the B·H/G key | value heads, G·T rows deep, and reads each key | value head
+ * once (stacked_heads); with a head of each, each query head reads its key | value head where it is, one call per
+ * head or per row (gemm_bh). Short blocks: one warp per query row, one launch; and when the rows are few
+ * (generation: one new position per head against the KV cache), blocks of a position's keys for the query heads of
+ * a key | value head, in place. */
 #define ATTN_GEMM_MIN_T 16
 #define ATTN_ROW_BLOCKS 512 /* query rows below which the few-rows kernel runs (and its counters) */
 
@@ -2546,6 +2550,39 @@ static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int M, int N, 
     return NMZ_OK;
 }
 
+/* a tensor's heads stacked: x [B, rows, ld] with head h at h·d (a query head, or a key | value head) ↔ y [B, heads,
+ * rows, d]; the query heads kh·G … kh·G + G − 1 of key | value head kh are then G·rows consecutive rows */
+__global__ void k_heads_stack(size_t n, int rows, int heads, int d, const float *x, size_t ld, float *y) {
+    GRID_STRIDE(i, n) {
+        const size_t c = i % d, r = i / d % rows, bh = i / ((size_t)d * rows);
+        y[i] = x[(bh / heads * rows + r) * ld + bh % heads * d + c];
+    }
+}
+__global__ void k_heads_unstack(size_t n, int rows, int heads, int d, const float *y, float *x, size_t ld, int add) {
+    GRID_STRIDE(i, n) {
+        const size_t c = i % d, r = i / d % rows, bh = i / ((size_t)d * rows);
+        float *o = x + (bh / heads * rows + r) * ld + bh % heads * d + c;
+        *o = add ? *o + y[i] : y[i];
+    }
+}
+static nmz_status heads_stack(int B, int rows, int heads, int d, const float *x, size_t ld, float *y) {
+    const size_t n = (size_t)B * heads * rows * d;
+    k_heads_stack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, x, ld, y);
+    return check("attention heads");
+}
+static nmz_status heads_unstack(int B, int rows, int heads, int d, const float *y, float *x, size_t ld, int add) {
+    const size_t n = (size_t)B * heads * rows * d;
+    k_heads_unstack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, y, x, ld, add);
+    return check("attention heads");
+}
+
+/* a long block stacks its heads (G > 1); its buffer (floats): the queries (the forward's context after them) and the
+ * keys and values, and in the backward the context's gradient (∂L/∂q after it) */
+static int stacked_heads(int G, int T) { return G > 1 && T >= ATTN_GEMM_MIN_T; }
+static size_t stacked_floats(size_t B, size_t H, size_t G, size_t T, size_t Tk, size_t d, int backward) {
+    return (backward ? 2 : 1) * B * H * T * d + 2 * B * (H / G) * Tk * d;
+}
+
 /* the few-rows kernel's chunk counters: ATTN_ROW_BLOCKS, 0 when made, and left 0 by every call */
 static unsigned *attn_counters(void) {
     if (!TS->attn_count) {
@@ -2558,6 +2595,57 @@ static unsigned *attn_counters(void) {
         }
     }
     return TS->attn_count;
+}
+
+/* a long block with stacked heads: per key | value head e = b·K + kh (K = H/G) the query rows Qe [G·T, d], the keys
+ * Ke and values Ve [Tk, d], the scores and weights Pe [G·T, Tk] (where P has them: [B, H, T, Tk] keeps a group's rows
+ * together); one strided batched call per product over the B·K heads */
+static nmz_status stacked_forward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, float *P,
+                                  float *S, float *ctx) {
+    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
+    float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 0)), *Kh, *V;
+    nmz_status s;
+    if (!Q) return nmz__op_failed();
+    Kh = Q + (size_t)B * H * T * d;
+    V = Kh + (size_t)B * K * Tk * d;
+    if ((s = heads_stack(B, T, H, d, q, a->qs, Q)) != NMZ_OK || (s = heads_stack(B, Tk, K, d, kv, a->kvs, Kh)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
+        return s;
+    if ((s = gemm_sb(0, 1, M, Tk, d, scale, Q, d, sq, Kh, d, skv, 0.0f, S ? S : P, Tk, sp, B * K)) != NMZ_OK) return s;
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
+    if ((s = check("attention softmax")) != NMZ_OK) return s;
+    if ((s = gemm_sb(0, 0, M, d, Tk, 1.0f, P, Tk, sp, V, d, skv, 0.0f, Q, d, sq, B * K)) != NMZ_OK) return s;
+    return heads_unstack(B, T, H, d, Q, ctx, a->cs, 0);
+}
+
+/* the stacked backward: dP = dC·Vᵀ through the softmax, then ∂L/∂v = Pᵀ·dC, ∂L/∂q = dS·K/√d, ∂L/∂k = dSᵀ·Q/√d, each
+ * into the stacked buffer whose input it no longer needs, and added to the gradients where they are */
+static nmz_status stacked_backward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, const float *P,
+                                   const float *dctx, float *dP, float *dq, float *dkv) {
+    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
+    float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 1)), *DC, *Kh, *V;
+    nmz_status s;
+    if (!Q) return nmz__op_failed();
+    DC = Q + (size_t)B * H * T * d;
+    Kh = DC + (size_t)B * H * T * d;
+    V = Kh + (size_t)B * K * Tk * d;
+    if ((s = heads_stack(B, T, H, d, q, a->qs, Q)) != NMZ_OK || (s = heads_stack(B, T, H, d, dctx, a->cs, DC)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv, a->kvs, Kh)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
+        return s;
+    if ((s = gemm_sb(0, 1, M, Tk, d, 1.0f, DC, d, sq, V, d, skv, 0.0f, dP, Tk, sp, B * K)) != NMZ_OK) return s;
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
+    if ((s = check("attention softmax backward")) != NMZ_OK) return s;
+    if ((s = gemm_sb(1, 0, Tk, d, M, 1.0f, P, Tk, sp, DC, d, sq, 0.0f, V, d, skv, B * K)) != NMZ_OK ||
+        (s = gemm_sb(0, 0, M, d, Tk, scale, dP, Tk, sp, Kh, d, skv, 0.0f, DC, d, sq, B * K)) != NMZ_OK ||
+        (s = gemm_sb(1, 0, Tk, d, M, scale, dP, Tk, sp, Q, d, sq, 0.0f, Kh, d, skv, B * K)) != NMZ_OK)
+        return s;
+    if ((s = heads_unstack(B, T, H, d, DC, dq, a->qs, 1)) != NMZ_OK ||
+        (s = heads_unstack(B, Tk, K, d, Kh, dkv, a->kvs, 1)) != NMZ_OK)
+        return s;
+    return heads_unstack(B, Tk, K, d, V, dkv + a->vo, a->kvs, 1);
 }
 
 /* dP NULL (backward): the thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for
@@ -2576,7 +2664,7 @@ static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a,
         const int ng = a->G < ATTN_GROUP ? a->G : ATTN_GROUP, chunks = (Tk + TPB - 1) / TPB;
         const size_t blocks = (size_t)B * (H / a->G) * ((a->G + ATTN_GROUP - 1) / ATTN_GROUP) * T * chunks;
         const size_t shared = (size_t)ng * (d + TPB + (TPB / d) * d) * sizeof(float);
-        float *part = work(4, blocks * ng * (d + 2));
+        float *part = work(WORK_ATTN, blocks * ng * (d + 2));
         unsigned *count = attn_counters();
         if (!part || !count) return nmz__op_failed();
         k_attn_fwd_rows<<<(unsigned)blocks, TPB, shared, TS->stream>>>(*a, scale, chunks, q, kv, P, S, ctx, part, count);
@@ -2586,6 +2674,7 @@ static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a,
         k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, q, kv, P, S, ctx);
         return check("attention");
     }
+    if (stacked_heads(a->G, T)) return stacked_forward(a, scale, q, kv, P, S, ctx);
     /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
     if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int)a->qs, sq, kv, (int)a->kvs, skv, 0.0f, S ? S : P, Tk, sp)) !=
         NMZ_OK)
@@ -2606,13 +2695,14 @@ static nmz_status cu_attn_backward(const nmz_backend *be, const nmz_attn_dims *a
     nmz_status s;
     (void)be;
     if (!B || !T) return NMZ_OK;
-    if (!dP && !(dP = work(4, (size_t)B * H * T * Tk))) return nmz__op_failed();
+    if (!dP && !(dP = work(WORK_ATTN, (size_t)B * H * T * Tk))) return nmz__op_failed();
     NEED(q && kv && P && dctx && dq && dkv && a->G >= 1 && H % a->G == 0);
     if (T < ATTN_GEMM_MIN_T) {
         k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, kv, P, dctx, dP, dq);
         k_attn_bwd_kv<<<warps_blocks((size_t)B * (H / a->G) * Tk), TPB, 0, TS->stream>>>(*a, scale, q, P, dctx, dP, dkv);
         return check("attention backward");
     }
+    if (stacked_heads(a->G, T)) return stacked_backward(a, scale, q, kv, P, dctx, dP, dq, dkv);
     /* ∂L/∂weights = ∂L/∂context · Vᵀ, then through the softmax: ∂L/∂S */
     if ((s = gemm_bh(a, 0, 1, T, Tk, d, 1.0f, dctx, cs, sc, kv + a->vo, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
     k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
@@ -3563,11 +3653,11 @@ static nmz_status cu_memory_limit(const nmz_backend *be, size_t bytes) {
 
 /* ------------------------------------------------ the work space of an op (scratch, ABI 10 and 11)
  * A thread's buffers by index, in floats, as the engine plans them, one allocation each: 0 … NMZ_WORKSPACE_SLOTS − 1
- * the workspace slots (work[5 + k]), SB_ATTN the attention ops' (work[4]), SB_SEQ … SB_SEQ + 3 the fused sequences'
- * (work[0 … 3]), then the reductions' partial sums, the thread's own (cuBLAS's workspace, the scalars on their way
- * to the host: made by its first op) and cuDNN's workspace. Every op counts the thread's own and the reductions'
- * least. */
-enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_BLAS, SB_SCALARS, SB_DNN, SB_COUNT };
+ * the workspace slots (work[WORK_SLOT + k]), SB_ATTN the attention ops' (work[WORK_ATTN]), SB_HEADS their stacked
+ * heads (work[WORK_HEADS]), SB_SEQ … SB_SEQ + 3 the fused sequences' (work[0 … 3]), then the reductions' partial
+ * sums, the thread's own (cuBLAS's workspace, the scalars on their way to the host: made by its first op) and
+ * cuDNN's workspace. Every op counts the thread's own and the reductions' least. */
+enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_HEADS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_BLAS, SB_SCALARS, SB_DNN, SB_COUNT };
 
 static size_t floats_of(size_t bytes) { return (bytes + sizeof(float) - 1) / sizeof(float); }
 
@@ -3607,8 +3697,9 @@ static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *bloc
     if (op == NMZ_SCRATCH_HELD) { /* the calling thread's state, without taking one */
         const cu_thread *t = t_claim.t;
         if (!t || !t->started) return 0;
-        for (i = 0; i < NMZ_WORKSPACE_SLOTS; i++) b[i] = t->work[5 + i] ? t->work_cap[5 + i] : 0;
-        b[SB_ATTN] = t->work[4] ? t->work_cap[4] : 0;
+        for (i = 0; i < NMZ_WORKSPACE_SLOTS; i++) b[i] = t->work[WORK_SLOT + i] ? t->work_cap[WORK_SLOT + i] : 0;
+        b[SB_ATTN] = t->work[WORK_ATTN] ? t->work_cap[WORK_ATTN] : 0;
+        b[SB_HEADS] = t->work[WORK_HEADS] ? t->work_cap[WORK_HEADS] : 0;
         for (i = 0; i < 4; i++) b[SB_SEQ + i] = t->work[i] ? t->work_cap[i] : 0;
         b[SB_REDUCE] = floats_of(t->scratch ? t->scratch_cap : 0);
         b[SB_BLAS] = floats_of(t->blas_ws ? BLAS_WS_BYTES : 0);
@@ -3653,6 +3744,11 @@ static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *bloc
             if (mse > reduce) reduce = mse;
             break;
         }
+        case NMZ_SCRATCH_ATTENTION_FORWARD:
+        case NMZ_SCRATCH_ATTENTION_BACKWARD: /* B, H, G, T, Tk, d: a long block's stacked heads */
+            if (stacked_heads((int)a[2], (int)a[3]))
+                b[SB_HEADS] = stacked_floats(a[0], a[1], a[2], a[3], a[4], a[5], op == NMZ_SCRATCH_ATTENTION_BACKWARD);
+            break;
         default: /* a product (cuBLAS's workspace) or an op of the engine's own */
             break;
         }

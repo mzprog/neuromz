@@ -304,6 +304,9 @@ nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const 
  * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
 void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);
 int nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg); /* 0: the backend declines the op */
+/* the attention ops' own work space: B rows, H query heads in groups of G per key | value head, T queries against T
+ * keys (an untraced pass), heads of d; the backward's too when training */
+void nmz__plan_attention(nmz_memory_plan *p, int B, int H, int G, int T, int d, int training);
 void nmz__plan_device_buffer(nmz_memory_plan *p, size_t floats); /* a device backend's own buffer, shared by all */
 const nmz_backend *nmz__plan_backend(const nmz_memory_plan *p);
 int nmz__plan_carry(const nmz_memory_plan *p); /* the passes carry the recurrent layers' state */

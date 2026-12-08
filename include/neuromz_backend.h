@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 11 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's, what an allocation takes) */
+#define NMZ_BACKEND_ABI 11 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -456,7 +456,9 @@ enum {
     NMZ_SCRATCH_GRU_BACKWARD,   /* B, T, D, H, then 1 when dx is computed */
     NMZ_SCRATCH_RNN_FORWARD,    /* B, T, D, H */
     NMZ_SCRATCH_RNN_BACKWARD,   /* B, T, D, H, then 1 when dx is computed */
-    NMZ_SCRATCH_LOSS            /* rows, cols: the loss and its gradient on the backend */
+    NMZ_SCRATCH_LOSS,           /* rows, cols: the loss and its gradient on the backend */
+    NMZ_SCRATCH_ATTENTION_FORWARD, /* B, H, G, T, Tk, d (nmz_attn_dims) */
+    NMZ_SCRATCH_ATTENTION_BACKWARD /* the same */
 };
 #define NMZ_STEP_RING 64
 

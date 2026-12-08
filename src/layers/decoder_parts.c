@@ -857,6 +857,7 @@ static void rope_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
     nmz_plan_tensor(p, &a->kv, 3, s3);
     if (training) nmz_plan_tensor(p, &a->dkv, 3, s3);
     nmz_plan_tensor(p, &a->P, 4, s4);
+    nmz__plan_attention(p, B, H, H / K, T, a->d, training);
     if (dev && training) { /* the scores' gradients: the backend's own buffer, else the layer's */
         if (dev->workspace) nmz__plan_device_buffer(p, (size_t)B * H * T * T);
         else nmz_plan_tensor(p, &a->dP, 4, s4);

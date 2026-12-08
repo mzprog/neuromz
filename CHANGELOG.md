@@ -116,6 +116,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
   `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
   `kv_heads` is gone.
+- **On the GPU, long query blocks stack the query heads of a shared
+  key/value head** (training, a prompt): their rows become one block G·T
+  rows deep, so that each product is one cuBLAS call over all key/value
+  heads and reads each key and value once, where each query head was its
+  own product. Attention's forward and backward for one layer of
+  SmolLM-135M's heads (9 over 3, of 64) on a GTX 1660 Ti, the copies
+  included: 2.63–2.71 ms instead of 3.71–3.75 at 4 × 512 positions, 1.51–1.60
+  instead of 1.88 at 8 × 256, 4.87 instead of 5.28 at 2 × 1024, the same at
+  1 × 2048; SmolLM-135M's training epochs are 3 % shorter at 4 × 128 and
+  2 × 256 (the products of its weights take most of a step). Heads that do
+  not share a key/value head stay where they are (stacking them costs 14 to
+  20 %). Backend ABI 11: `NMZ_SCRATCH_ATTENTION_FORWARD` and `_BACKWARD`,
+  the stacked heads' buffer in training's memory.
 - **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
   `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
   `nmz_net_survival`): the views the program printed of a trace or a step

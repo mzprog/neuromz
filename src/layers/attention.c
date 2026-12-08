@@ -499,6 +499,7 @@ static void attn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
     if (!inplace) nmz_plan_tensor(p, &a->kv, 3, kv);
     nmz_plan_tensor(p, &a->P, 4, P);
     nmz_plan_tensor(p, &a->cv, 3, cv);
+    nmz__plan_attention(p, B, H, 1, T, E / H, training);
     if (fast) {
         long d[3];
         d[0] = BT, d[1] = D, d[2] = 3 * E;

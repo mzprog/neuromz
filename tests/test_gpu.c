@@ -467,7 +467,8 @@ static void test_ops_lookups(void) {
 
 static void test_ops_layernorm_attention(void) {
     static const int lns[][2] = {{1, 5}, {7, 64}, {300, 129}, {64, 1}, {9, 512}};
-    /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]) */
+    /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]); the
+     * gradients start from values of their own, which the backward adds to */
     static const int attns[][7] = {/* B H T Tp d G in-place */
                                    {2, 3, 5, 0, 4, 1, 0},    {2, 3, 5, 3, 4, 1, 0},   {1, 2, 1, 7, 16, 1, 0},
                                    {1, 2, 70, 0, 16, 1, 0},  {3, 4, 33, 0, 8, 1, 0},  {2, 1, 40, 25, 64, 1, 0},
@@ -475,7 +476,8 @@ static void test_ops_layernorm_attention(void) {
                                    {1, 9, 1, 300, 64, 3, 0}, {2, 6, 1, 600, 16, 3, 0}, {1, 4, 3, 5, 8, 4, 0},
                                    {1, 16, 1, 40, 8, 16, 0}, {1, 20, 2, 290, 8, 10, 0}, {8, 8, 10, 4, 8, 2, 0},
                                    {3, 4, 33, 0, 8, 2, 0},   {1, 6, 17, 3, 8, 3, 0},  {2, 4, 20, 0, 8, 2, 1},
-                                   {2, 6, 5, 0, 4, 3, 1}};
+                                   {2, 6, 5, 0, 4, 3, 1},   {2, 9, 40, 0, 64, 3, 0}, {2, 9, 24, 8, 64, 3, 0},
+                                   {1, 9, 33, 0, 64, 3, 1}};
     nmz_rng r;
     size_t i;
     if (!backends()) return;
@@ -516,7 +518,7 @@ static void test_ops_layernorm_attention(void) {
                nc = (size_t)B * T * E;
         float *q = hrand(nq, &r, -1, 1), *kv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL, *P = malloc(nP * 4),
               *S = calloc(nP, 4), *cv = malloc(nc * 4), *dc = hrand(nc, &r, -1, 1), *dP = malloc(nP * 4),
-              *dq = calloc(nq, 4), *dkv0 = nkv ? calloc(nkv, 4) : NULL;
+              *dq = hrand(nq, &r, -1, 1), *dkv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL;
         float *gq = dup_to_gpu(q, nq), *gkv0 = nkv ? dup_to_gpu(kv0, nkv) : NULL, *gP = dup_to_gpu(NULL, nP),
               *gS = dup_to_gpu(S, nP), *gcv = dup_to_gpu(NULL, nc), *gdc = dup_to_gpu(dc, nc),
               *gdP = dup_to_gpu(NULL, nP), *gdq = dup_to_gpu(dq, nq), *gdkv0 = nkv ? dup_to_gpu(dkv0, nkv) : NULL;
