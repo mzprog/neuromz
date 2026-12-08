@@ -6,8 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Every layer is written `NUMBER:type:option=value`** (`nmz_model_new`):
+  `8:conv:k=3:stride=2:pad=same:relu`, `8:pool:k=2[:avg]`,
+  `64:bn[:momentum=M][:eps=E]`, `64:dropout:rate=0.1`, `16:res(16:relu,16)`,
+  `64:embed[:pos=learned|sin]`. The number is what the layer outputs or the
+  width (channels) it keeps; a kept width that differs from the one reaching
+  the layer is refused, naming the layer that set it. `flatten` and `dense:N`
+  are removed (a flatten is inserted before a dense layer that follows maps;
+  `N` is a dense layer). The older forms are refused with the whole command
+  in the current form; the aliases `batchnorm`, `maxpool`, `avgpool`,
+  `epsilon=`, `hd=`, `forget-bias=` and `pos=sinusoidal` are gone.
 - **Text models are written layer by layer** (`nmz_model_new`): `text 320
-  embed:64 64 64 96:out` — the length, embed (width and positions), a block
+  64:embed 64 64 96:out` — the length, embed (width and positions), a block
   per number (one head unless `:heads=H`), `W:rnn|lstm|gru`, and the output
   (the final LayerNorm and embed's table; its number must be the vocabulary's
   size). The old words are refused with the command in the new form;

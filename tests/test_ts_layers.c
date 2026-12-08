@@ -718,14 +718,14 @@ static void test_grammar(void) {
     int lines;
     nmz_net *net;
     char d[160];
-    /* pool:K is still maxpool2d; the other forms are pool2d */
-    net = model("1x8x8 pool:2 3", &lines);
+    /* a square max pool with a square stride is maxpool2d; the other forms are pool2d */
+    net = model("1x8x8 1:pool:k=2 3", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && nmz_net_param_count(net) == 51);
     nmz_net_free(net);
-    net = model("1x8x8 pool:3:stride=2 pool:1:max 3", &lines);
+    net = model("1x8x8 1:pool:k=3:stride=2 1:pool:k=1:max 3", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "maxpool2d") && !strcmp(type_at(net, 1), "maxpool2d"));
     nmz_net_free(net);
-    net = model("1x12x12 pool:2x3 avgpool:2 maxpool:1x2:stride=1 pool:1:stride=1x1:avg 3", &lines);
+    net = model("1x12x12 1:pool:k=2x3 1:pool:k=2:avg 1:pool:k=1x2:stride=1 1:pool:k=1:stride=1x1:avg 3", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "pool2d") && !strcmp(type_at(net, 1), "pool2d") &&
           !strcmp(type_at(net, 2), "pool2d") && !strcmp(type_at(net, 3), "pool2d"));
     if (net) {
@@ -735,12 +735,12 @@ static void test_grammar(void) {
         CHECK(!strcmp(d, "pool2d max 1x3x2->1x3x1 (1x2, stride 1x1)"));
     }
     nmz_net_free(net);
-    net = model("1x6x6 pool:2:stride=1x2 3", &lines);
+    net = model("1x6x6 1:pool:k=2:stride=1x2 3", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "pool2d") && nmz_net_layer(net, 0)->out_shape[1] == 5 &&
           nmz_net_layer(net, 0)->out_shape[2] == 3);
     nmz_net_free(net);
     /* batchnorm */
-    net = model("4 bn batchnorm:momentum=0.25:eps=0.001 3", &lines);
+    net = model("4 4:bn 4:bn:momentum=0.25:eps=0.001 3", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "batchnorm") && !strcmp(type_at(net, 1), "batchnorm"));
     if (net) {
         nmz_layer_describe(nmz_net_layer(net, 1), d, sizeof d);
@@ -748,7 +748,7 @@ static void test_grammar(void) {
     }
     nmz_net_free(net);
     /* res: a dense part relu by default, the last part linear */
-    net = model("16 res(16:tanh,16) res(16,res(16),16) 3:softmax", &lines);
+    net = model("16 16:res(16:tanh,16) 16:res(16,16:res(16),16) 3:softmax", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "residual") && nmz_layer_residual_count(nmz_net_layer(net, 0)) == 3 &&
           nmz_layer_residual_count(nmz_net_layer(net, 1)) == 4);
     if (net) {
@@ -791,18 +791,18 @@ static void test_grammar(void) {
     net = model("30x2 8:gru 8:rnn 8:mean 4 2:softmax", &lines);
     CHECK(net && !strcmp(type_at(net, 2), "time_mean") && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY);
     nmz_net_free(net);
-    net = model("16x3 8:lstm res(8:lstm) dropout:0.1 8:last 4:relu dropout:0.2 1", &lines);
+    net = model("16x3 8:lstm 8:res(8:lstm) 8:dropout:rate=0.1 8:last 4:relu 4:dropout:rate=0.2 1", &lines);
     CHECK(net && !strcmp(type_at(net, 1), "residual") && !strcmp(type_at(net, 2), "dropout") &&
           !strcmp(type_at(net, 3), "last_step"));
     nmz_net_free(net);
-    net = model("16x3 8:proj 8 res(8:heads=2) 8:last 1", &lines);
+    net = model("16x3 8:proj 8 8:res(8:heads=2) 8:last 1", &lines);
     CHECK(net && !strcmp(type_at(net, 3), "residual"));
     nmz_net_free(net);
     /* HxW without a sequence layer is still a one-channel image */
-    net = model("8x8 conv:2:3 4", &lines);
+    net = model("8x8 2:conv:k=3 4", &lines);
     CHECK(net && nmz_net_layer(net, 0)->in_rank == 3 && nmz_net_layer(net, 0)->in_shape[0] == 1);
     nmz_net_free(net);
-    net = model("8x8 bn 4", &lines);
+    net = model("8x8 1:bn 4", &lines);
     CHECK(net && nmz_net_layer(net, 0)->in_rank == 3);
     nmz_net_free(net);
 }
@@ -811,42 +811,61 @@ static void test_grammar_errors(void) {
     static const struct {
         const char *args, *msg;
     } cases[] = {
-        {"1x4x4 pool 2", "pool needs a window size"},
-        {"1x8x8 pool:3:foo 3", "pool takes stride=S or stride=SxT, and max or avg"},
-        {"1x8x8 pool:2:stride=0x1 3", "stride must be a positive integer, or SxT"},
-        {"4 bn:momentum=2 3", "batchnorm momentum must be in (0, 1]"},
-        {"4 bn:foo 3", "batchnorm takes momentum=M and eps=E"},
-        {"16 res(16:relu,8) 3", "res: f turns the input 16 into 8"},
-        {"16 res(16:relu,,8) 3", "an empty part"},
-        {"16 res(16 3", "unbalanced parentheses"},
-        {"16 res() 3", "needs its layers between the parentheses"},
-        {"16 res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
-        {"16 res(embed:4) 3", "in res(embed:4): layer spec must be"},
-        {"16 res(lstm:16) 3", "'res(lstm:16)' is the old form of a sequence layer"},
-        {"16 last 1", "'last' is the old form of a sequence layer: a time-series model takes STEPSxFEATURES"},
-        {"16 proj:4 1", "'proj:4' is the old form"},
-        {"4 rnn:8 3", "'rnn:8' is the old form"},
-        {"4 block 2", "'block' is the old form"},
+        {"1x4x4 1:pool 2", "pool needs its window size, e.g. 8:pool:k=2"},
+        {"1x8x8 1:pool:k=3:foo 3", "pool takes k=K|KxL, stride=S|SxT, and max or avg"},
+        {"1x8x8 1:pool:k=2:stride=0x1 3", "stride must be a positive integer, or SxT"},
+        {"1x8x8 4:pool:k=2 3", "4:pool: the layer keeps the channels it receives, 1 (from the input 1x8x8); write 1:pool"},
+        {"1x8x8 4:conv:k=3 4:pool:k=2 2:bn 3", "2:bn: the layer keeps the channels it receives, 4 (from 4:conv); write 4:bn"},
+        {"1x8x8 4:conv 3", "conv needs its kernel size, e.g. 8:conv:k=3"},
+        {"1x8x8 4:conv:k=0 3", "k needs the kernel size"},
+        {"1x8x8 4:conv:k=3:frob 3", "conv takes k=K|KxL, stride=S, pad=P|same"},
+        {"4 4:bn:momentum=2 3", "batchnorm momentum must be in (0, 1]"},
+        {"4 4:bn:foo 3", "bn takes momentum=M and eps=E"},
+        {"4 4:dropout 3", "dropout needs its rate, e.g. 64:dropout:rate=0.25"},
+        {"4 4:dropout:rate=1 3", "dropout's rate must be in [0, 1)"},
+        {"4 8:dropout:rate=0.1 3", "8:dropout: the layer keeps the width it receives, 4 (from the input 4); write 4:dropout"},
+        {"4 4:frob 3", "'frob' in '4:frob' is not an activation or init of a dense layer"},
+        {"4 relu 3", "'relu' is not a layer: every layer is written NUMBER:type:option=value"},
+        {"16 16:res(16:relu,8) 3", "16:res(...): f ends with a width of 8 (from the dense layer 8), but y = x + f(x) needs the 16"},
+        {"16 8:res(8:relu,8) 3", "8:res(...): the layer keeps the width it receives, 16 (from the input 16); write 16:res(...)"},
+        {"16 16:res(16:relu,,8) 3", "an empty part"},
+        {"16 16:res(16 3", "unbalanced parentheses"},
+        {"16 16:res() 3", "needs its layers between the parentheses"},
+        {"16 16:res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
+        {"16 16:res(4:embed) 3", "in res(4:embed): 'embed' in '4:embed' is not an activation or init"},
+        /* older forms: the whole command in the current form */
+        {"1x28x28 conv:8:3:relu pool:2 flatten dropout:0.25 dense:10:softmax",
+         "\n       new 1x28x28 8:conv:k=3:relu 8:pool:k=2 8:dropout:rate=0.25 10:softmax\n"},
+        {"3x32x32 conv:8:3x5:stride=2 avgpool:2x1:stride=1 maxpool:2 bn batchnorm:epsilon=1e-4 10",
+         "new 3x32x32 8:conv:k=3x5:stride=2 8:pool:k=2x1:avg:stride=1 8:pool:k=2 8:bn 8:bn:eps=1e-4 10\n"},
+        {"16 res(16:relu,res(16),16) 3", "new 16 16:res(16:relu,16:res(16),16) 3\n"},
+        {"16 res(lstm:16) 3", "'res(lstm:16)' is an older form of a sequence layer"},
+        {"16 last 1", "'last' is an older form of a sequence layer: a time-series model takes STEPSxFEATURES"},
+        {"16 proj:4 1", "'proj:4' is an older form"},
+        {"4 rnn:8 3", "'rnn:8' is an older form"},
+        {"4 block 2", "'block' is an older form"},
         {"64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", "\n       new 64x4 32:proj 32:heads=2 32:last 3:linear\n"},
         {"64x4 proj:8 pos:sin:64 block ln ffn tmean 1", "new 64x4 8:proj:pos=sin 8:heads=4 8:mean 1\n"},
-        {"64x4 lstm:8 res(lstm:8,gru:8) last 1", "new 64x4 8:lstm res(8:lstm,8:gru) 8:last 1\n"},
+        {"64x4 lstm:8 res(lstm:8,gru:8) dropout:0.1 last 1", "new 64x4 8:lstm 8:res(8:lstm,8:gru) 8:dropout:rate=0.1 8:last 1\n"},
         {"64x4 proj:8 lstm:8 last 1", "new 64x4 8:proj 8:lstm 8:last 1\n"},
-        {"64x4 8:lstm res(8:lstm,8:gru) 8:last 1", "both carry state"},
+        {"64x4 8:lstm 8:res(8:lstm,8:gru) 8:last 1", "both carry state"},
         {"64x4 4:last:x 1", "last and mean take no options"},
-        {"64x4 embed:4 4:lstm 4:last 1", "'embed:4' is not a layer of a time-series model"},
-        {"64x4 4:lstm 4:last vocab", "got 'vocab'"},
+        {"64x4 4:embed 4:lstm 4:last 1", "'4:embed' is not a layer of a time-series model"},
+        {"64x4 4:lstm 4:last frob", "'frob' is not a layer"},
         {"64x4 32 32:last 1", "Transformer blocks need N:proj first"},
         {"64x4 8:lstm 8:proj 8:last 1", "N:proj is the first layer"},
         {"64x4 8:proj:pos=sin 8:lstm 8:last 1", "positions are for Transformer blocks"},
         {"64x4 8:proj:pos=far 8 8:last 1", "pos=learned (a learned vector per step"},
+        {"64x4 8:proj:pos=sinusoidal 8 8:last 1", "pos=learned (a learned vector per step"},
         {"64x4 8:lstm 1", "turns its steps into one vector before the dense head"},
-        {"64x4 8:lstm 16:last 1", "16:last: the pooling keeps the width it receives (8, from the layer before it); write 8:last"},
-        {"64x4 16:proj 8 8:last 1", "block 8: a Transformer block keeps the width it receives (16, from proj)"},
+        {"64x4 8:lstm 16:last 1", "16:last: the layer keeps the width it receives, 8 (from 8:lstm); write 8:last"},
+        {"64x4 16:proj 8 8:last 1", "8 (a Transformer block): the layer keeps the width it receives, 16 (from 16:proj); write 16"},
         {"64x4 8:proj 8:heads=3 8:last 1", "3 heads do not split the width 8"},
         {"64x4 8:proj 8:frob 8:last 1", "'frob' in '8:frob' is not an option of a Transformer block"},
         {"64x4 8:lstm 8:last 8:lstm 1", "'8:lstm' after the pooling"},
-        {"64x4 8:lstm 8:last conv:2:3 1", "the head of a time-series model is dense layers"},
-        {"64x4 8:proj 8 res(4:lstm,8) 8:last 1", "the block 8 receives the width 4"},
+        {"64x4 8:lstm 8:last 2:conv:k=3 1", "the head of a time-series model is dense layers"},
+        {"64x4 8:lstm 8:last 4 8:dropout:rate=0.1 1", "8:dropout: the layer keeps the width it receives, 4 (from the dense layer 4)"},
+        {"64x4 8:proj 8 8:res(4:lstm,8) 8:last 1", "8 (a Transformer block): the layer keeps the width it receives, 4 (from 4:lstm)"},
         {"1x64x4 8:lstm 8:last 1", "takes its input as STEPSxFEATURES"},
     };
     size_t i;

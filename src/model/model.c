@@ -366,9 +366,9 @@ static int pool_is_2d(const lspec *sp) {
     return sp->pool_avg || sp->kh != sp->kw || (sp->sh && sp->sh != sp->sw);
 }
 
-/* pool:K (square max, square stride) is the older maxpool2d layer */
+/* a square max pool with a square stride is the maxpool2d layer */
 static nmz_layer *make_pool(const lspec *sp) {
-    if (!pool_is_2d(sp)) return nmz_layer_maxpool2d(sp->n, sp->stride);
+    if (!pool_is_2d(sp)) return nmz_layer_maxpool2d(sp->kh, sp->stride);
     return nmz_layer_pool2d(sp->pool_avg ? NMZ_POOL_AVG : NMZ_POOL_MAX, sp->kh, sp->kw, sp->sh, sp->sw);
 }
 
@@ -382,7 +382,6 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
     case LS_DENSE: l = nmz_layer_dense(sp->n, sp->init); break;
     case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
     case LS_POOL: l = make_pool(sp); break;
-    case LS_FLATTEN: l = nmz_layer_flatten(); break;
     case LS_DROPOUT: l = nmz_layer_dropout(sp->rate); break;
     case LS_RNN: l = nmz_layer_rnn(sp->n, sp->init); break;
     case LS_LSTM: l = nmz_layer_lstm(sp->n, sp->init, sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS); break;
@@ -680,23 +679,36 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         nmz__fail(NMZ_ERR_STATE, "%s", "");
         goto out;
     }
-    if (input_text && !strcmp(input_text, "text")) { /* new text LEN embed:D LAYER... V:out */
-        if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
-    } else if (nmz__model_old_series(input_text, pos_args, n_pos)) {
-        goto out;
-    } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
-        int steps = 0, feats = 0;
-        if (sscanf(input_text, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
-            fail1("a time-series model takes its input as STEPSxFEATURES (e.g. new 64x4 32:lstm 32:last 1), got '%s'",
-                  input_text);
-            goto out;
+    if (nmz__model_old_form(input_text, pos_args, n_pos)) goto out; /* said in the current form */
+    {
+        int w = 0, map = 0, check = 1; /* the width reaching the first layer (a text model's: embed's) */
+        char from[64] = "embed";
+        if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
+            if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
+        } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
+            int steps = 0, feats = 0;
+            if (sscanf(input_text, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
+                fail1("a time-series model takes its input as STEPSxFEATURES (e.g. new 64x4 32:lstm 32:last 1), got '%s'",
+                      input_text);
+                goto out;
+            }
+            if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs)) goto out;
+            w = feats;
+            snprintf(from, sizeof from, "the input's features");
+        } else {
+            int r = 0, sh[NMZ_MAX_RANK];
+            for (i = 0; i < n_pos; i++) {
+                if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
+                n_specs++;
+            }
+            check = input_text && nmz__model_parse_input(input_text, &r, sh); /* else said below */
+            if (check) {
+                w = sh[0]; /* N, or the channels of an image */
+                map = r == 3;
+                snprintf(from, sizeof from, "the input %s", input_text);
+            }
         }
-        if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs)) goto out;
-    } else {
-        for (i = 0; i < n_pos; i++) {
-            if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
-            n_specs++;
-        }
+        if (check && !nmz__model_check_widths(specs, n_specs, &w, &map, from, sizeof from)) goto out;
     }
     if (data_flag) {
         fail1("--data is not needed by new: a text model's vocabulary is printable ASCII and newline by default "
@@ -706,7 +718,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         goto out;
     }
     if (!input_text || n_specs == 0) {
-        fail1("usage: new INPUT LAYER... [options]   e.g. `new 2 4 1`, `new 1x28x28 conv:8:3 pool:2 10:softmax`, "
+        fail1("usage: new INPUT LAYER... [options]   e.g. `new 2 4 1`, `new 1x28x28 8:conv:k=3 8:pool:k=2 10:softmax`, "
                  "or `new --preset mnist-cnn` (see `help new`)%s", NULL);
         goto out;
     }
@@ -1007,7 +1019,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         case LS_LN: l = nmz_layer_layernorm(); break;
         case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
         case LS_POOL: l = make_pool(sp); break;
-        case LS_FLATTEN: l = nmz_layer_flatten(); break;
         case LS_DROPOUT: l = nmz_layer_dropout(sp->rate); break;
         case LS_EMBED: l = nmz_layer_embedding(V, sp->n, sp->init); break;
         case LS_RNN: l = nmz_layer_rnn(sp->n, sp->init); break;
@@ -1022,7 +1033,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
         if (nmz_net_add(net, l) != NMZ_OK) goto libfail;
         l = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
-        if (sp->kind != LS_FLATTEN && sp->kind != LS_DROPOUT && sp->kind != LS_POOL && sp->kind != LS_EMBED &&
+        if (sp->kind != LS_DROPOUT && sp->kind != LS_POOL && sp->kind != LS_EMBED &&
             !IS_RECURRENT(sp->kind) && !IS_TF(sp->kind) && sp->act != NMZ_ACT_LINEAR &&
             nmz_net_add(net, nmz_layer_activation(sp->act, sp->alpha)) != NMZ_OK)
             goto libfail;
@@ -1070,13 +1081,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     break;
                 }
                 snprintf(what, sizeof what, "maxpool %s->%s", in, outs);
-                snprintf(val, sizeof val, "%dx%d", sp->n, sp->n);
+                snprintf(val, sizeof val, "%dx%d", sp->kh, sp->kw);
                 if (!why) why = "keeps the largest value of each window; halves the map for a 2x2 window";
-                break;
-            case LS_FLATTEN:
-                snprintf(what, sizeof what, "flatten %s->%s", in, outs);
-                val[0] = '\0';
-                if (!why) why = "lay the maps out as one vector";
                 break;
             case LS_DROPOUT:
                 snprintf(what, sizeof what, "dropout");

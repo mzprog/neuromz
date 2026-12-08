@@ -59,7 +59,7 @@ static inline const char *opt_value(int argc, char *const *argv, int *i) {
 }
 
 typedef enum {
-    LS_DENSE, LS_CONV, LS_POOL, LS_FLATTEN, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
+    LS_DENSE, LS_CONV, LS_POOL, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
     LS_POS, LS_BLOCK, LS_LN,
     LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* time series and convolutions */
 } ls_kind;
@@ -69,7 +69,7 @@ typedef enum {
 
 typedef struct lspec {
     ls_kind kind;
-    int n; /* units, filters or pool size */
+    int n; /* the number written: units, filters, or the width (channels) the layer receives */
     int kh, kw, stride, pad;
     float rate, alpha, forget_bias;
     int fb_set;
@@ -87,15 +87,20 @@ typedef struct lspec {
 } lspec;
 
 
-/* spec.c: the layer grammar */
+/* spec.c: the layer grammar, every layer NUMBER:type:option=value */
 int nmz__model_parse_input(const char *s, int *rank, int *shape);
 int nmz__model_parse_layer(const char *s, lspec *sp);
 void nmz__model_free_spec_parts(lspec *sp);
+/* the number of every layer that keeps its width (blocks, pool, bn, dropout, res, last, mean) against the width that
+ * reaches it; *w and *map (1: a channel count) start with the input's and *from names what set it. 1, or 0 with the
+ * error set */
+int nmz__model_check_widths(const lspec *sp, int n, int *w, int *map, char *from, size_t fn);
+/* spec_old.c: an older way of writing layers is refused with the command in the current form: 1 (the error set) */
+int nmz__model_old_form(const char *input, char *const *args, int na);
 /* time series (STEPSxFEATURES): N:proj, blocks, N:rnn|lstm|gru, N:last|N:mean, then the dense head */
 int nmz__model_is_series(char *const *args, int na);
-int nmz__model_old_series(const char *input, char *const *args, int na); /* 1: the old form (the error set) */
 int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs);
-/* new text LEN embed:D[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
+/* new text LEN D:embed[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
  * embed, pos (when there are blocks), the layers, a LayerNorm and the output (n = VOCAB_UNITS; out_n holds the
  * number written). Returns 1, or 0 with
  * the error set. */

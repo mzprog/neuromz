@@ -36,8 +36,8 @@ static nmz_status build(int argc, char **argv, lines *l, nmz_net **net) {
 
 static void test_presets_and_specs(void) {
     char *xor_args[] = {"2", "4", "1"};
-    char *cnn[] = {"1x28x28", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax", "--lr", "0.002"};
-    char *text[] = {"text", "16", "embed:8", "16:lstm", "53:out", "--vocab", "examples/names_en.txt"};
+    char *cnn[] = {"1x28x28", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax", "--lr", "0.002"};
+    char *text[] = {"text", "16", "8:embed", "16:lstm", "53:out", "--vocab", "examples/names_en.txt"};
     lines l;
     nmz_net *net = NULL;
     CHECK_OK(build(3, xor_args, &l, &net));
@@ -55,7 +55,7 @@ static void test_presets_and_specs(void) {
     nmz_net_free(net);
     { /* a text model with a byte-level BPE tokenizer learned from --vocab FILE: the output's
        * number is the tokenizer's size (300: 256 bytes, 43 merges of these names, <|endoftext|>) */
-        char *bp[11] = {"text", "32", "embed:16", "16:heads=2", "300:out", "--vocab",
+        char *bp[11] = {"text", "32", "16:embed", "16:heads=2", "300:out", "--vocab",
                         "examples/names_en.txt", "--bpe", "300", "--seed", "4"};
         CHECK_OK(build(11, bp, &l, &net));
         CHECK(net && nmz_net_tokenizer(net) && !nmz_net_vocab(net) && nmz_bpe_size(nmz_net_tokenizer(net)) == 300 &&
@@ -72,7 +72,7 @@ static void test_presets_and_specs(void) {
         net = NULL;
     }
     { /* the mnist-cnn layers on CIFAR-10's 3x32x32 */
-        char *c1[7] = {"3x32x32", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax"};
+        char *c1[7] = {"3x32x32", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax"};
         CHECK_OK(build(7, c1, &l, &net));
         CHECK(net && nmz_net_param_count(net) == 38970 && nmz_net_input_size(net) == 3072);
         nmz_net_free(net);
@@ -87,13 +87,13 @@ static void test_errors_are_messages(void) {
     lines l;
     nmz_net *net = NULL;
     CHECK_STATUS(build(3, bad1, &l, &net), NMZ_ERR_ARG);
-    CHECK(net == NULL && strstr(nmz_last_error(), "layer spec") != NULL);
+    CHECK(net == NULL && strstr(nmz_last_error(), "'x' is not a layer") != NULL);
     CHECK_STATUS(build(2, bad2, &l, &net), NMZ_ERR_ARG);
     CHECK(strstr(nmz_last_error(), "unknown option '--preset'") != NULL && l.n == 0); /* presets are the program's */
-    CHECK(build(5, bad3, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "new text 64 embed") == NULL &&
-          strstr(nmz_last_error(), "old text syntax") != NULL);
+    CHECK(build(5, bad3, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "older way of writing layers") != NULL &&
+          strstr(nmz_last_error(), "new text 64 4:lstm SIZE:out") != NULL);
     {
-        char *bad4[] = {"text", "8", "embed:4", "4:rnn", "96:out", "--data", "x.txt"};
+        char *bad4[] = {"text", "8", "4:embed", "4:rnn", "96:out", "--data", "x.txt"};
         CHECK(build(7, bad4, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "--data is not needed") != NULL);
     }
     CHECK(net == NULL);
@@ -108,7 +108,7 @@ static int no_data(const char *name, char *path, size_t n, char *err, size_t err
 }
 
 static void test_data_path_callback(void) {
-    char *text[] = {"text", "16", "embed:16", "64:lstm", "53:out", "--vocab", "names-en"};
+    char *text[] = {"text", "16", "16:embed", "64:lstm", "53:out", "--vocab", "names-en"};
     nmz_model_env env;
     nmz_net *net = NULL;
     memset(&env, 0, sizeof env);
@@ -161,7 +161,7 @@ static void test_csv_rows_vocab(void) {
         fclose(f);
         args[0] = "text";
         args[1] = "8";
-        args[2] = "embed:4";
+        args[2] = "4:embed";
         args[3] = "4:rnn";
         args[4] = "4:out";
         args[5] = "--vocab";
@@ -178,8 +178,8 @@ static void test_csv_rows_vocab(void) {
 
 /* --vocab ascii, a fixed vocabulary of printable ASCII and newline (the default of `new text`) */
 static void test_vocab_ascii(void) {
-    char *args[] = {"text", "8", "embed:4", "4:rnn", "96:out", "--vocab", "ascii"};
-    char *bad[] = {"text", "8", "embed:4", "4:rnn", "96:out", "--vocab", "latin1"};
+    char *args[] = {"text", "8", "4:embed", "4:rnn", "96:out", "--vocab", "ascii"};
+    char *bad[] = {"text", "8", "4:embed", "4:rnn", "96:out", "--vocab", "latin1"};
     lines l;
     nmz_net *net = NULL;
     CHECK_OK(build(7, args, &l, &net));
@@ -193,9 +193,9 @@ static void test_vocab_ascii(void) {
     CHECK(build(7, bad, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "latin1"));
 }
 
-/* new text LEN embed:D LAYER... V:out, the one line, and what is refused (with the new spelling) */
+/* new text LEN D:embed LAYER... V:out, the one line, and what is refused (with the new spelling) */
 static void test_text_syntax(void) {
-    char *ex[] = {"text", "320", "embed:64", "64", "64", "96:out", "--seed", "1"};
+    char *ex[] = {"text", "320", "64:embed", "64", "64", "96:out", "--seed", "1"};
     lines l;
     nmz_net *net = NULL;
     char line[256];
@@ -208,7 +208,7 @@ static void test_text_syntax(void) {
     nmz_net_free(net);
     net = NULL;
     { /* recurrent: no positions, the length is the training sequence, an output of its own at another width */
-        char *r[] = {"text", "64", "embed:32", "128:lstm", "dropout:0.1", "96:out", "--seed", "1"};
+        char *r[] = {"text", "64", "32:embed", "128:lstm", "128:dropout:rate=0.1", "96:out", "--seed", "1"};
         CHECK_OK(build(8, r, &l, &net));
         CHECK(net && nmz_net_context_length(net) == 0 && nmz_net_train_config(net)->seq_len == 64);
         CHECK(net && nmz_net_text_line(net, line, sizeof line) > 0 && !strcmp(line, "text 64 -> embed 32 -> lstm 128 -> out 96"));
@@ -217,7 +217,7 @@ static void test_text_syntax(void) {
         net = NULL;
     }
     { /* heads, ff, pos=sin, untied */
-        char *h[] = {"text", "16", "embed:8:pos=sin", "8:heads=2:ff=16", "96:out:untied", "--seed", "1"};
+        char *h[] = {"text", "16", "8:embed:pos=sin", "8:heads=2:ff=16", "96:out:untied", "--seed", "1"};
         CHECK_OK(build(7, h, &l, &net));
         CHECK(net && !strcmp(nmz_layer_type(nmz_net_layer(net, nmz_net_layer_count(net) - 2)), "dense"));
         nmz_net_free(net);
@@ -229,22 +229,26 @@ static void test_text_syntax(void) {
             const char *args[8];
             const char *msg;
         } bad[] = {
-            {4, {"text", "320", "64", "96:out"}, "a text model needs embed:N after its length, e.g. new text 320 embed:64 64 64 96:out"},
-            {4, {"text", "embed:64", "64", "96:out"}, "needs its maximum text length first"},
-            {5, {"text", "320", "embed:64", "32", "96:out"}, "block 32: a Transformer block keeps the width it receives (64"},
-            {5, {"text", "320", "embed:64", "64", "90:out"}, "90:out: the vocabulary has 96 characters"},
-            {4, {"text", "320", "embed:64", "64"}, "ends with its output layer"},
-            {5, {"text", "320", "embed:64", "96:out", "64"}, "after the output"},
-            {5, {"text", "320", "embed:64", "block:heads=4", "96:out"}, "new text 320 embed:64 64:heads=4 96:out\n"},
-            {5, {"text", "320", "embed:64", "lstm:64", "96:out"}, "new text 320 embed:64 64:lstm 96:out\n"},
-            {6, {"text", "320", "embed:64", "64", "ln", "vocab:tied"}, "new text 320 embed:64 64 SIZE:out\n"},
+            {4, {"text", "320", "64", "96:out"}, "a text model needs D:embed after its length, D the model's width, e.g. new text 320 64:embed 64"},
+            {4, {"text", "64:embed", "64", "96:out"}, "needs its maximum text length first"},
+            {5, {"text", "320", "64:embed", "32", "96:out"}, "32 (a Transformer block): the layer keeps the width it receives, 64 (from 64:embed); write 64"},
+            {5, {"text", "320", "64:embed", "64", "90:out"}, "90:out: the vocabulary has 96 characters"},
+            {4, {"text", "320", "64:embed", "64"}, "ends with its output layer"},
+            {5, {"text", "320", "64:embed", "96:out", "64"}, "after the output"},
+            {6, {"text", "320", "64:embed", "64:lstm", "32:dropout:rate=0.1", "96:out"}, "32:dropout: the layer keeps the width it receives, 64 (from 64:lstm)"},
+            {5, {"text", "320", "64:embed", "8:conv:k=3", "96:out"}, "'8:conv:k=3' is not a layer of a text model"},
+            {5, {"text", "320", "embed:64", "64", "96:out"}, "new text 320 64:embed 64 96:out\n"},
+            {5, {"text", "320", "embed:64", "block:heads=4", "96:out"}, "new text 320 64:embed 64:heads=4 96:out\n"},
+            {5, {"text", "320", "64:embed", "lstm:64", "96:out"}, "new text 320 64:embed 64:lstm 96:out\n"},
+            {6, {"text", "320", "64:embed", "64", "ln", "vocab:tied"}, "new text 320 64:embed 64 SIZE:out\n"},
             {6, {"text", "embed:64", "pos:learned:1024", "block:heads=4", "ln", "vocab:tied"},
-             "this is the old text syntax; a text model is now written with every layer as a number:\n"
-             "       new text 1024 embed:64 64:heads=4 SIZE:out\n"},
-            {6, {"text", "embed:32", "lstm:64", "dropout:0.2", "gru:48", "vocab"}, "new text 64 embed:32 64:lstm dropout:0.2 48:gru SIZE:out\n"},
-            {5, {"text", "64", "embed:32:pos=sin", "64:lstm", "96:out"}, "positions are for Transformer blocks"},
-            {5, {"text", "64", "embed:64", "64:heads=3", "96:out"}, "do not split the width 64"},
-            {5, {"text", "64", "embed:64", "64:frob", "96:out"}, "not an option of a Transformer block"},
+             "this is an older way of writing layers; every layer is now NUMBER:type:option=value:\n"
+             "       new text 1024 64:embed 64:heads=4 SIZE:out\n"},
+            {6, {"text", "embed:32", "lstm:64", "dropout:0.2", "gru:48", "vocab"},
+             "new text 64 32:embed 64:lstm 64:dropout:rate=0.2 48:gru SIZE:out\n"},
+            {5, {"text", "64", "32:embed:pos=sin", "64:lstm", "96:out"}, "positions are for Transformer blocks"},
+            {5, {"text", "64", "64:embed", "64:heads=3", "96:out"}, "do not split the width 64"},
+            {5, {"text", "64", "64:embed", "64:frob", "96:out"}, "not an option of a Transformer block"},
             {5, {"2", "4", "1", "--length", "5"}, "generation settings"},
         };
         size_t k;
@@ -260,7 +264,7 @@ static void test_text_syntax(void) {
 
 /* without --seed a new text model has new weights each time; with it, the same */
 static void test_text_seed(void) {
-    char *a[] = {"text", "8", "embed:4", "4", "96:out", "--seed", "7"};
+    char *a[] = {"text", "8", "4:embed", "4", "96:out", "--seed", "7"};
     lines l;
     nmz_net *n1 = NULL, *n2 = NULL, *n3 = NULL;
     CHECK_OK(build(5, a, &l, &n1));
@@ -285,7 +289,7 @@ static void test_text_seed(void) {
 
 /* length, temperature and end stored with the model, saved and loaded; none -> 0, 0.7, NULL */
 static void test_gen_settings(void) {
-    char *a[] = {"text", "8", "embed:4", "4", "96:out", "--seed", "1", "--length", "120", "--temperature", "0.5", "--end",
+    char *a[] = {"text", "8", "4:embed", "4", "96:out", "--seed", "1", "--length", "120", "--temperature", "0.5", "--end",
                  "_agent_done_"};
     const char *path = test_path("t_gen_settings.nmz");
     lines l;
@@ -318,7 +322,7 @@ static void test_gen_settings(void) {
 
 /* chat's turn format: --chat-user/--chat-agent at new, saved in its own section, removed with "" */
 static void test_chat_format(void) {
-    char *a[] = {"text", "8", "embed:4", "4", "96:out", "--seed", "1", "--chat-user", "User said:\n", "--chat-agent",
+    char *a[] = {"text", "8", "4:embed", "4", "96:out", "--seed", "1", "--chat-user", "User said:\n", "--chat-agent",
                  "Agent said:\n"};
     char *num[] = {"2", "4", "1", "--chat-user", "U:"};
     const char *path = test_path("t_chat_format.nmz");

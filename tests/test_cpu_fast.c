@@ -176,7 +176,7 @@ static void compare_net(const char *what, int argc, char **argv, int n_in, int r
 
 static void test_fast_nets(void) {
     char *mlp[] = {"20", "32:relu", "16:tanh", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
-    char *cnn[] = {"1x12x12", "conv:4:3:relu", "pool:2", "conv:6:3:relu:pad=same", "8:relu", "3:softmax", "--loss", "ce",
+    char *cnn[] = {"1x12x12", "4:conv:k=3:relu", "4:pool:k=2", "6:conv:k=3:relu:pad=same", "8:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
     char *lstm[] = {"7x5", "12:lstm", "8:gru", "8:last", "2:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
     char *gpt[] = {"8x6", "16:proj", "16:heads=2:ff=32:gelu", "16:mean", "3:linear", "--loss", "mse", "--normalize", "none",
@@ -517,7 +517,7 @@ static void step_at(int threads, int argc, char **argv, int n_in, int rank, int 
 }
 
 static void test_fast_batch_threads(void) {
-    char *cnn[] = {"1x12x12", "conv:6:3:relu", "pool:2", "conv:8:3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
+    char *cnn[] = {"1x12x12", "6:conv:k=3:relu", "6:pool:k=2", "8:conv:k=3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
     char *lstm[] = {"9x5", "16:lstm", "16:last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
     int c;

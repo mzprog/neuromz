@@ -1,0 +1,234 @@
+/* spec_old.c — the older ways of writing layers (conv:8:3, pool:2, dropout:0.1, bn, res(...), flatten, dense:N,
+ * embed:64, proj:32, lstm:64, block, last, vocab, ...). They are refused with the whole command written in the
+ * current form, every layer NUMBER:type:option=value. Nothing here builds a layer: the parsers in spec.c know only
+ * the current form. */
+#include "model_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *const k_old_words[] = {"dense", "conv",  "pool",     "maxpool", "avgpool",   "flatten", "dropout",
+                                          "bn",    "batchnorm", "res",  "embed",   "embedding", "pos",     "block",
+                                          "attn",  "attention", "ffn",  "ln",      "layernorm", "vocab",   "rnn",
+                                          "lstm",  "gru",   "proj",     "last",    "tmean"};
+
+/* the length of the word an argument starts with (up to ':' or '(') when it is one of the older layer words, else 0 */
+static size_t old_word(const char *a) {
+    size_t i, n = strcspn(a, ":(,)");
+    for (i = 0; i < sizeof k_old_words / sizeof k_old_words[0]; i++)
+        if (strlen(k_old_words[i]) == n && !strncmp(a, k_old_words[i], n)) return n;
+    return 0;
+}
+
+static int word_is(const char *a, const char *w) {
+    size_t n = strlen(w);
+    return !strncmp(a, w, n) && (a[n] == '\0' || a[n] == ':' || a[n] == '(');
+}
+
+/* an argument in an older form: by its first word, or a part of its res(...) */
+static int is_old(const char *a) {
+    const char *p = strchr(a, '(');
+    if (old_word(a)) return 1;
+    if (!p) return 0;
+    for (p++; *p; p++)
+        if ((p[-1] == '(' || p[-1] == ',') && old_word(p)) return 1;
+    return 0;
+}
+
+/* what follows the k-th ':' of a (its options), or "" */
+static const char *after_fields(const char *a, int k) {
+    while (k-- > 0) {
+        a = strchr(a, ':');
+        if (!a) return "";
+        a++;
+    }
+    return a[-1] == ':' ? a - 1 : "";
+}
+
+/* the field after the first ':' up to the next one, as a number; `none` when it is not written (`gru` for the
+ * width that reaches it) */
+static int field_int(const char *a, int none) {
+    const char *c = strchr(a, ':');
+    return c && atoi(c + 1) > 0 ? atoi(c + 1) : none;
+}
+
+typedef struct tr_state {
+    int w;               /* the width that reaches the argument */
+    int embed_w;         /* a text model's embedding width */
+    int blocks;          /* the model has Transformer blocks (a series proj gets the positions) */
+    const char *pos_opt; /* ":pos=sin" when the older form asked for fixed positions, else "" */
+} tr_state;
+
+static void new_form(const char *a, tr_state *t, char *out, size_t n);
+
+/* res(PART,...) or N:res(PART,...): the parts one by one, from the width that reaches res */
+static void res_new_form(const char *a, tr_state *t, char *out, size_t n) {
+    char part[200], conv[300];
+    int keep = t->w;
+    const char *p = strchr(a, '(') + 1;
+    size_t w = (size_t)snprintf(out, n, "%d:res(", keep);
+    int first = 1;
+    while (*p && w < n) {
+        int depth = 0;
+        size_t m = 0;
+        while (p[m] && !(depth == 0 && (p[m] == ',' || p[m] == ')'))) { /* a part, with its own parentheses */
+            if (p[m] == '(') depth++;
+            if (p[m] == ')') depth--;
+            m++;
+        }
+        snprintf(part, sizeof part, "%.*s", (int)m, p);
+        new_form(part, t, conv, sizeof conv);
+        if (conv[0]) {
+            w += (size_t)snprintf(out + w, w < n ? n - w : 0, "%s%s", first ? "" : ",", conv);
+            first = 0;
+        }
+        if (p[m] != ',') break;
+        p += m + 1;
+    }
+    if (w < n) snprintf(out + w, n - w, ")");
+    t->w = keep; /* y = x + f(x) keeps the width */
+}
+
+/* one argument in the current form (out: "" when it is now part of another layer or automatic) */
+static void new_form(const char *a, tr_state *t, char *out, size_t n) {
+    char opts[160];
+    out[0] = '\0';
+    if (strspn(a, "0123456789") && (a[strspn(a, "0123456789")] == ':' || !a[strspn(a, "0123456789")])) {
+        const char *type = a + strspn(a, "0123456789");
+        if (!strncmp(type, ":res(", 5)) {
+            t->w = atoi(a);
+            res_new_form(a, t, out, n);
+            return;
+        }
+        if (strncmp(type, ":out", 4)) t->w = atoi(a); /* every other layer sets the width or keeps it */
+        snprintf(out, n, "%s", a);
+        return;
+    }
+    if (word_is(a, "dense")) {
+        t->w = field_int(a, t->w);
+        snprintf(out, n, "%d%s", t->w, after_fields(a, 2));
+    } else if (word_is(a, "conv")) {
+        const char *k = strchr(a, ':') ? strchr(strchr(a, ':') + 1, ':') : NULL;
+        t->w = field_int(a, t->w);
+        snprintf(opts, sizeof opts, "%s", after_fields(a, 3));
+        snprintf(out, n, "%d:conv:k=%.*s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K", opts);
+    } else if (word_is(a, "pool") || word_is(a, "maxpool") || word_is(a, "avgpool")) {
+        const char *k = strchr(a, ':');
+        snprintf(out, n, "%d:pool:k=%.*s%s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K",
+                 a[0] == 'a' ? ":avg" : "", after_fields(a, 2));
+    } else if (word_is(a, "flatten")) {
+        /* inserted automatically before a dense layer */
+    } else if (word_is(a, "dropout")) {
+        const char *r = strchr(a, ':') ? strchr(a, ':') + 1 : "R";
+        snprintf(out, n, "%d:dropout:rate=%.*s", t->w, (int)strcspn(r, ":"), r);
+    } else if (word_is(a, "bn") || word_is(a, "batchnorm")) {
+        const char *o = after_fields(a, 1), *e = strstr(o, "epsilon=");
+        if (e)
+            snprintf(out, n, "%d:bn%.*seps=%s", t->w, (int)(e - o), o, e + 8);
+        else
+            snprintf(out, n, "%d:bn%s", t->w, o);
+    } else if (word_is(a, "res")) {
+        res_new_form(a, t, out, n);
+    } else if (word_is(a, "embed") || word_is(a, "embedding")) {
+        t->w = t->embed_w = field_int(a, t->w);
+        snprintf(out, n, "%d:embed%s%s", t->w, t->pos_opt, after_fields(a, 2));
+    } else if (word_is(a, "rnn") || word_is(a, "lstm") || word_is(a, "gru")) {
+        t->w = field_int(a, t->w);
+        snprintf(out, n, "%d:%.*s%s", t->w, (int)strcspn(a, ":"), a, after_fields(a, 2));
+    } else if (word_is(a, "block") || word_is(a, "attn") || word_is(a, "attention")) {
+        const char *o = after_fields(a, 1);
+        snprintf(out, n, "%d%s%s", t->w, strstr(o, "heads=") ? "" : ":heads=4", o);
+    } else if (word_is(a, "proj")) {
+        t->w = field_int(a, t->w);
+        snprintf(out, n, "%d:proj%s%s", t->w, t->blocks ? t->pos_opt : "", after_fields(a, 2));
+    } else if (word_is(a, "last") || word_is(a, "tmean")) {
+        snprintf(out, n, "%d:%s", t->w, a[0] == 'l' ? "last" : "mean");
+    } else if (word_is(a, "vocab")) {
+        snprintf(out, n, "SIZE:out%s", strstr(a, "nobias")                         ? ":nobias"
+                                        : strstr(a, "tied") || t->w != t->embed_w ? ""
+                                                                                   : ":untied");
+    } else if (!word_is(a, "pos") && !word_is(a, "ln") && !word_is(a, "layernorm") && strncmp(a, "ffn", 3)) {
+        snprintf(out, n, "%s", a); /* not a layer word: as written (its own error comes later) */
+    } /* pos, ln, ffn: inside embed or proj, the blocks and the output now */
+}
+
+/* a word of an older sequence layer at a */
+static int seq_word(const char *a) {
+    static const char *const w[] = {"proj", "rnn", "lstm", "gru", "last", "tmean", "block", "attn", "attention", "pos"};
+    size_t i;
+    for (i = 0; i < sizeof w / sizeof w[0]; i++)
+        if (word_is(a, w[i])) return 1;
+    return 0;
+}
+
+/* an argument names an older sequence layer, itself or in its res(...) */
+static int seq_arg(const char *a) {
+    const char *p = strchr(a, '(');
+    if (seq_word(a)) return 1;
+    if (!p) return 0;
+    for (p++; *p; p++)
+        if ((p[-1] == '(' || p[-1] == ',') && seq_word(p)) return 1;
+    return 0;
+}
+
+int nmz__model_old_form(const char *input, char *const *args, int na) {
+    char out[1600], part[400];
+    int i, old = 0, text = input && !strcmp(input, "text"), series = 0, has_proj = 0, steps = 0, feats = 0, first = 0;
+    size_t w = 0;
+    tr_state t;
+    memset(&t, 0, sizeof t);
+    t.pos_opt = "";
+    for (i = 0; i < na; i++) {
+        old |= is_old(args[i]);
+        series |= seq_arg(args[i]) || nmz__model_is_series(args + i, 1);
+        t.blocks |= word_is(args[i], "block") || word_is(args[i], "attn") || word_is(args[i], "attention") ||
+                    strstr(args[i], "(block") || strstr(args[i], ",block");
+        has_proj |= word_is(args[i], "proj");
+        if (!strncmp(args[i], "pos:sin", 7)) t.pos_opt = ":pos=sin";
+    }
+    if (!old) return 0;
+    if (text) {
+        int len = 0;
+        for (i = 0; i < na; i++) { /* the context from pos:KIND:LEN, or the length written first */
+            const char *c = !strncmp(args[i], "pos:", 4) ? strchr(args[i] + 4, ':') : NULL;
+            if (c) len = atoi(c + 1);
+        }
+        if (na > 0 && strspn(args[0], "0123456789") == strlen(args[0]) && *args[0]) {
+            if (!len) len = atoi(args[0]);
+            first = 1; /* already written */
+        }
+        w += (size_t)snprintf(out + w, sizeof out - w, "new text %d", len ? len : 64);
+    } else if (series) {
+        if (!input || sscanf(input, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input, 'x') + 1, 'x')) {
+            for (i = 0; i < na && !is_old(args[i]); i++) {
+            }
+            nmz__fail(NMZ_ERR_ARG, "'%s' is an older form of a sequence layer: a time-series model takes "
+                                   "STEPSxFEATURES and writes every layer as a number, e.g. new 64x4 32:lstm 32:last "
+                                   "1 (see `help new`)",
+                      i < na ? args[i] : args[0]);
+            return 1;
+        }
+        t.w = feats;
+        w += (size_t)snprintf(out + w, sizeof out - w, "new %s", input);
+        if (t.blocks && !has_proj) /* blocks need a projection first */
+            w += (size_t)snprintf(out + w, sizeof out - w, " %d:proj%s", feats, t.pos_opt);
+    } else {
+        int rank = 0, shape[NMZ_MAX_RANK];
+        if (input && nmz__model_parse_input(input, &rank, shape)) t.w = shape[0]; /* N, or the channels */
+        w += (size_t)snprintf(out + w, sizeof out - w, "new %s", input ? input : "INPUT");
+    }
+    for (i = first; i < na && w < sizeof out - 400; i++) {
+        new_form(args[i], &t, part, sizeof part);
+        if (part[0]) w += (size_t)snprintf(out + w, sizeof out - w, " %s", part);
+    }
+    nmz__fail(NMZ_ERR_ARG,
+              "this is an older way of writing layers; every layer is now NUMBER:type:option=value:\n"
+              "       %s\n"
+              "       (%ssee `help new`)",
+              out,
+              strstr(out, "SIZE:out") ? "SIZE: the vocabulary's size, 96 for --vocab ascii, the default; "
+                                        "--data FILE is now --vocab FILE; "
+                                      : "");
+    return 1;
+}

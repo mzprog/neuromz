@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
         ARGS("784", "256:relu", "128:relu", "10:softmax", "--loss", "ce");
         n = 12800, in = 784, out = 10, batch = 64, classes = 1;
     } else if (!strcmp(model, "cnn")) {
-        ARGS("1x28x28", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax", "--loss", "ce");
+        ARGS("1x28x28", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax", "--loss", "ce");
         n = 3200, in = 784, out = 10, batch = 32, classes = 1;
     } else if (!strcmp(model, "lstm")) {
         ARGS("32x16", "64:lstm", "64:last", "1:linear", "--loss", "mse");

@@ -1668,8 +1668,8 @@ typedef struct nmz_model_env {
 
 /* Build a net from the arguments of `neuromz new` without the command name:
  *   an input (784 | 1x28x28 | 28x28 | text) and layer specs
- *   (64:relu conv:8:3:relu pool:2 ...; a text model as `new text` writes it:
- *   text 320 embed:64 64 64:lstm 96:out; a time series as 64x4 32:proj 32 32:last 1); options
+ *   written NUMBER:type:option=value (64:relu 8:conv:k=3:relu 8:pool:k=2 ...; a text model as `new text`
+ *   writes it: text 320 64:embed 64 64:lstm 96:out; a time series as 64x4 32:proj 32 32:last 1); options
  *   --vocab ascii|FILE (text), --length --temperature --end --chat-user --chat-agent (a text model's generation
  *   settings),
  *   --loss, --normalize, --seed, --items/--no-items, --vocab ascii, --strip-diacritics,

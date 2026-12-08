@@ -87,7 +87,7 @@ src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, c
 src/io/         nmz.c, table.c, csv.c, nmzd.c, table_internal.h, dataset.c (CSV, IDX, CIFAR-10),
                 safetensors.c, weights.c/.h, pytorch_zip.c, onnx.c, dequant.c, import.c, gpt2.c, llama.c
 src/text/       text.c (UTF-8, vocabularies, text datasets), bpe.c (+ unicode_tables.h), generate.c
-src/model/      model.c (`new`), spec.c (layer grammar), train_opts.c, defaults.c
+src/model/      model.c (`new`), spec.c (layer grammar), spec_old.c (older forms), train_opts.c, defaults.c
 src/platform/   platform.c
 tests/          test_*.c, data/ (fixtures), package/ (a find_package consumer)
 examples/       xor.csv, xor_and.csv, iris*.csv, names_en.txt, names_ar.txt, DATASETS.md, api_xor.c,
@@ -274,7 +274,7 @@ typedef struct nmz_tensor {
   `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (one head unless
   `:heads=H`) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
   the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
-  receives) turns the steps into one vector, and dense layers follow; `res(...)` takes blocks
+  receives) turns the steps into one vector, and dense layers follow; `W:res(...)` takes blocks
   and recurrent layers in the sequence part. The old words (`proj:D`, `pos:`, `block`, `attn`,
   `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the new form. T is
   fixed, so these are ordinary fixed-size nets: a CSV row is T·F numbers step by step then
@@ -551,12 +551,19 @@ with one-line reasons, so every program gets the same.
 
 ### 11.3 The grammars of `nmz_model_new`
 
-Each layer is a number with options, as in `new 2 4:relu 1:sigmoid`; only options default.
+Every layer is `NUMBER:type:option=value`, as in `new 2 4:relu 1:sigmoid` or `8:conv:k=3:relu`;
+only options default. The number is what the layer outputs (units, filters, a recurrent width,
+embed's width) or the width it keeps (a block, pool, bn, dropout, res, last, mean), so a model reads
+as its widths from left to right; `nmz__model_check_widths` compares each kept width with the one
+that reaches the layer before anything is built, and the message names the layer that set it.
+`flatten` is not written (a dense layer after maps gets one) and `dense:N` is `N`.
 
 The full grammar, text and numeric, is in [FORMATS.md, The layer grammar](FORMATS.md#the-layer-grammar).
-Old text words (`pos:`, `block:`, `ln`, `vocab:tied`) are refused with the new spelling, so one
-way of writing remains; `--data` at `new` is refused; the grammar is the builder's, not the
-file format's. `nmz_net_text_line` prints a model in that grammar's one line.
+Older forms (`conv:8:3`, `pool:2`, `dropout:0.1`, `bn`, `res(...)`, `embed:64`, `pos:`, `block`,
+`ln`, `vocab:tied`, ...) are refused by one translator (spec_old.c) with the whole command in the
+current form, so one way of writing remains and the parsers know only it; `--data` at `new` is
+refused; the grammar is the builder's, not the file format's. `nmz_net_text_line` prints a model
+in that grammar's one line.
 
 ### 11.4 Generation, the KV cache and sessions
 

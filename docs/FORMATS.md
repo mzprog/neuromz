@@ -12,27 +12,41 @@ trace events, and the byte layouts of the `.nmz` and `.nmzd` files. DESIGN.md sa
 
 ## The layer grammar
 
+Every layer is written `NUMBER:type:option=value`; only options have defaults. The number is the
+layer's units, filters or width; for a layer that keeps the width it receives (a block, pool, bn,
+dropout, res, last, mean) it must equal that width, and a mismatch is refused naming the width and
+the layer that set it (`16:pool: the layer keeps the channels it receives, 8 (from 8:conv); write
+8:pool`). Older forms (`conv:8:3`, `pool:2`, `dropout:0.1`, `bn`, `res(...)`, `flatten`,
+`dense:N`, `embed:64`, `proj:32`, `lstm:64`, `block`, `last`, `vocab`, ...) are refused with the
+whole command in the current form.
+
+Numeric and image models (inputs `N`, `CxHxW`, or `HxW` = `1xHxW`):
+
+```
+N[:ACT][:INIT]                                      dense: N units (leaky_relu=ALPHA)
+F:conv:k=K|KxL[:stride=S][:pad=P|same][:ACT][:INIT]  F filters, the channels it outputs
+C:pool:k=K|KxL[:stride=S|SxT][:avg|:max]             C = the channels it receives; stride: the window
+W:bn[:momentum=M][:eps=E]                           W = the width (channels) it receives
+W:dropout:rate=R
+W:res(LAYER,...)                                    y = x + f(x); f must give W back
+```
+
+A flatten is inserted before a dense layer that follows conv or pool layers.
+
 Text models (`new text`):
 
 ```
-new text 320 embed:64 64 64 96:out --length 120 --end "<end>"
+new text 320 64:embed 64 64 96:out --length 120 --end "<end>"
   320       the maximum length: a Transformer's context, a recurrent model's training sequence
-  embed:64  width and positions: [:pos=learned (default) | :pos=sin] [:INIT]; pos= refused for recurrent
+  64:embed  width and positions: [:pos=learned (default) | :pos=sin] [:INIT]; pos= refused for recurrent
   64        a pre-LN block of that width: one head unless :heads=H; :ff=F (default 4 × width),
             gelu; :relu :gelu_tanh :head_dim=K :dropout=R; it must keep the width it receives
-  64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; dropout:R between
+  64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; W:dropout:rate=R between
   96:out    final LayerNorm, then one score per vocabulary entry; must equal the vocabulary size
             (else refused naming it); embed's table unless :untied or the width differs; :nobias
 ```
 
 `nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96`.
-
-Numeric models:
-`SIZE[:ACT[:INIT]]` (`leaky_relu=ALPHA`), `conv:F:K[:ACT][:INIT][:stride=S][:pad=P|same]`,
-`pool:K[:stride=S]`, `pool:KxL | maxpool:KxL`, `avgpool:K[xL]`, `pool:K[xL]:avg|max`,
-`:stride=S|SxT` (default the window), `flatten`, `dropout:R`, `dense:N`, `bn |
-batchnorm[:momentum=M][:eps=E]`, `res(SPEC,…)` (any numeric spec, `res` included),
-inputs `N` or `CxHxW` (`HxW` is `1xHxW`).
 
 Time-series models (input `STEPSxFEATURES`):
 
@@ -43,9 +57,9 @@ new 64x4 32:proj 32 32:heads=4 32:last 16:relu 1:linear
             by default with blocks; refused without blocks) [:ACT] [:INIT]; needed by blocks
   32        a pre-LN block of that width, as in text models; it keeps the width it receives
   32:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]: they read the features directly
-  dropout:R and res(PART,...) (blocks and recurrent layers) between them
+  W:dropout:rate=R and W:res(PART,...) (blocks and recurrent layers) between them
   32:last   the last step (N:mean: the mean of the steps); N is the width it receives
-  1:linear  then the dense head: N[:ACT][:INIT], dropout:R, bn, res(...)
+  1:linear  then the dense head: N[:ACT][:INIT], W:dropout:rate=R, W:bn, W:res(...)
 ```
 
 ## Trace events
