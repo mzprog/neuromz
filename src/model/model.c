@@ -1177,7 +1177,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             need = nmz__measure_end();
             nmz_net_free(net);
             net = NULL;
-            if (nmz__memory_check(need, "the model (its weights, their gradients and the optimizer's state)") != NMZ_OK) {
+            if (nmz__host_memory_check(need, "the model (its weights, their gradients and the optimizer's state)") != NMZ_OK) {
                 lib_fail("new");
                 goto out;
             }

@@ -1018,7 +1018,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                      src->ncol, n_win);
         else
             snprintf(what, sizeof what, "%d windows of %d x %d values", n_win, w.window, ni);
-        if ((s = nmz__memory_check((size_t)bytes, what)) != NMZ_OK) goto done;
+        if ((s = nmz__host_memory_check((size_t)bytes, what)) != NMZ_OK) goto done;
     }
     if (w.scale == NMZ_WSCALE_LAST) /* every window's reference, checked now (the first bad one, in order) */
         for (k = 0; k < n_win; k++) {

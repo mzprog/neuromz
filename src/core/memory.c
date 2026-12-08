@@ -89,31 +89,39 @@ static int on_device(nmz_device_info *d) { return nmz_backend_info(d) == NMZ_OK 
 
 void nmz_memory_limit(size_t bytes) { g_limit = bytes; }
 
+/* the host's room: the system's available memory, within the library's own limit less what it holds */
+static size_t host_room(void) {
+    size_t live = nmz_memory_used(), left = g_limit > live ? g_limit - live : 0, room = nmz_memory_available();
+    return g_limit && (room == 0 || left < room) ? left : room;
+}
+
 size_t nmz__memory_room(int *device) {
     nmz_device_info d;
     size_t room;
     memset(&d, 0, sizeof d);
     *device = on_device(&d);
-    if (!*device) { /* the system's available memory, within the library's own limit less what it holds */
-        size_t live = nmz_memory_used(), left = g_limit > live ? g_limit - live : 0;
-        room = nmz_memory_available();
-        return g_limit && (room == 0 || left < room) ? left : room;
-    }
+    if (!*device) return host_room();
     room = d.mem_free; /* the device's free memory, from its driver */
     if (d.mem_limit && d.mem_limit > d.mem_used && d.mem_limit - d.mem_used < room) room = d.mem_limit - d.mem_used;
     if (d.mem_limit && d.mem_limit <= d.mem_used) room = 0;
     return room;
 }
 
-nmz_status nmz__memory_check(size_t need, const char *what) {
-    int device = 0;
-    size_t room = nmz__memory_room(&device);
+static nmz_status room_check(size_t need, size_t room, int device, const char *what) {
     char a[48], b[48];
     if (need <= room || (!device && !g_limit && room == 0 && need != SIZE_MAX))
         return NMZ_OK; /* (0 on the CPU without a limit: not known) */
     return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of %s; %s is available", what, size_text(need, a, sizeof a),
                      device ? "the GPU's memory" : "memory", size_text(room, b, sizeof b));
 }
+
+nmz_status nmz__memory_check(size_t need, const char *what) {
+    int device = 0;
+    size_t room = nmz__memory_room(&device);
+    return room_check(need, room, device, what);
+}
+
+nmz_status nmz__host_memory_check(size_t need, const char *what) { return room_check(need, host_room(), 0, what); }
 
 /* ------------------------------------------------------------ a pass's plan
  * Every tensor a pass shapes, at the largest size the passes of a run give it (keyed by the tensor: the
@@ -379,7 +387,8 @@ size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs) {
     char what[160];
     snprintf(what, sizeof what, "the dataset (%zu samples of %zu inputs and %zu outputs)", samples, inputs, outputs);
-    return nmz__memory_check(nmz__mul_sat(nmz__mul_sat(samples, nmz__add_sat(inputs, outputs)), sizeof(float)), what);
+    return nmz__host_memory_check(nmz__mul_sat(nmz__mul_sat(samples, nmz__add_sat(inputs, outputs)), sizeof(float)),
+                                  what);
 }
 
 nmz_status nmz__file_memory_check(const char *path) {
@@ -391,7 +400,7 @@ nmz_status nmz__file_memory_check(const char *path) {
     fclose(f);
     if (n <= 0) return NMZ_OK;
     snprintf(what, sizeof what, "reading '%.500s'", path);
-    return nmz__memory_check((size_t)n, what);
+    return nmz__host_memory_check((size_t)n, what);
 }
 
 /* the weights a device does not hold yet (bytes); with training, their gradients and the optimizer's state too */

@@ -289,7 +289,11 @@ size_t nmz__measure_end(void);
 int nmz__measuring(void);
 void nmz__measure_add(size_t bytes);
 size_t nmz__memory_room(int *device);
+/* need bytes against the computation's memory: the device's on a device, else the host's (a pass, training) */
 nmz_status nmz__memory_check(size_t need, const char *what);
+/* need bytes against the host's memory, whichever backend computes: what the library allocates on the host (a
+ * model's values, gradients and moments, a dataset, a file read whole) */
+nmz_status nmz__host_memory_check(size_t need, const char *what);
 /* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
  * sets of at most max_rows samples like ds (carry: carrying the state, as nmz_train_opts; ds: its targets, class ids
  * on the device as nmz__class_ids says, one per step; NULL: a row of the output's); checked before the first step,

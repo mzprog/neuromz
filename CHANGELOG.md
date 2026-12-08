@@ -169,6 +169,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   physical memory on Windows, the GPU's free memory. Sizes saturate, so an
   absurd description is refused, never wrapped. `nmz_window_opts`'
   `max_bytes` is removed: windows are measured the same way.
+- **Fixed: what the host holds is checked against the host's memory.** A
+  model built, read or imported, a dataset and a file read whole were
+  checked against the GPU's free memory whenever the GPU was the selected
+  device, although they live in host memory: with the GPU selected, a
+  1.6 GB model (6.0 GiB with its gradients and Adam's moments) could not be
+  read on a 6 GB GPU, so a server refused to generate with it, while the
+  program, which reads its model before it selects the device, generated on
+  the GPU holding 1.5 GiB there. They are now checked against the host's
+  memory; a pass or training on the GPU is checked against the GPU's, as
+  before.
 - **What a character model does over a text** (`nmz_vocab_encode`,
   `nmz_net_gate_stats`, `nmz_net_attention_stats`, `nmz_attn_stats_add`
   for a recorded trace's events): a text's ids under the

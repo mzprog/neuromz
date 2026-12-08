@@ -1278,12 +1278,13 @@ static void test_kv_cache_gpu(void) {
 
 static void test_info_and_oom(void) {
     nmz_device_info di;
-    nmz_net *net = NULL;
+    nmz_net *net = NULL, *back = NULL;
     nmz_dataset *ds = NULL;
     nmz_train_opts o = nmz_train_defaults();
     nmz_train_result r;
     int shape[1] = {1024}, i;
-    float *x, *y;
+    float *x, *y, y1[10];
+    double sum = 0;
     void *big;
     nmz_status s;
     if (!backends()) return;
@@ -1325,11 +1326,23 @@ static void test_info_and_oom(void) {
      * than it holds now is less than a batch of 4096 needs */
     test_note("memory limit %.0f MiB (free when CUDA started)", di.mem_limit / 1048576.0);
     CHECK(di.mem_limit > 0 && di.mem_limit <= di.mem_total);
+    CHECK_OK(nmz_net_save(net, test_path("gpu_cap.nmz")));
     CHECK_OK(nmz_backend_memory_limit(di.mem_used + ((size_t)48 << 20)));
     s = nmz_net_train(net, ds, &o, &r);
     CHECK_STATUS(s, NMZ_ERR_NOMEM);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("training with a batch of 4096: %s", nmz_last_error());
+    /* what the host holds is checked against the host's memory, not the GPU's: under the same cap the model's file
+     * loads (its weights, their gradients and Adam's moments, 68 MB, are host memory) and predicts on the GPU, where
+     * only its weights go (17 MB) */
+    s = nmz_net_load(&back, test_path("gpu_cap.nmz"));
+    CHECK_MSG(s == NMZ_OK, "loading a 17 MB model under a 48 MiB GPU cap: %s", nmz_last_error());
+    if (back) {
+        CHECK_OK(nmz_net_predict(back, x, y1));
+        for (i = 0; i < 10; i++) sum += y1[i];
+        CHECK_MSG(fabs(sum - 1.0) < 1e-4, "the softmax's outputs sum to %g", sum);
+    }
+    nmz_net_free(back);
     CHECK_OK(nmz_backend_memory_limit(0));
     CHECK_OK(nmz_net_train(net, ds, &o, &r)); /* room again: the same net trains */
     nmz_net_free(net);

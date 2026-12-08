@@ -1039,7 +1039,7 @@ nmz_status nmz_net_load(nmz_net **out, const char *path) {
     nmz__measure_begin();
     s = load_body(&x.r, out, LOAD_MEASURE);
     need = nmz__measure_end();
-    if (s == NMZ_OK) s = nmz__memory_check(need, "the model (its weights, their gradients and the optimizer's state)");
+    if (s == NMZ_OK) s = nmz__host_memory_check(need, "the model (its weights, their gradients and the optimizer's state)");
     if (s == NMZ_OK) {
         FILE *f = x.r.f;
         memset(&x, 0, sizeof x);

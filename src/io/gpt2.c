@@ -189,7 +189,7 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
             need = nmz__measure_end();
             nmz_net_free(net);
             net = NULL;
-            if ((s = nmz__memory_check(need, "the model (its weights, their gradients and the optimizer's state)")) != NMZ_OK) goto done;
+            if ((s = nmz__host_memory_check(need, "the model (its weights, their gradients and the optimizer's state)")) != NMZ_OK) goto done;
         }
     }
     if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
