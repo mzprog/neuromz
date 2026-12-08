@@ -332,9 +332,10 @@ typedef struct nmz_tensor {
   float32 as the reference computes them, from a table grown on demand. The cache holds
   rotated keys, so carried passes and session cuts work; its context is the net's.
 - **On a device they compute there** (backend ABI 6): the projections are device matrix
-  products, `rope_rotate` turns q and k, `kv_heads` gives each query head its key/value head
-  (and sums their gradients back), the attention core is the backend's fused one (the cache
-  kept as `[B, T, 2·K·d]`), and `rmsnorm_*`, `glu_*` are fused kernels. A backend without these
+  products, `rope_rotate` turns q and k, the attention core is the backend's fused one, each
+  query head reading its key/value head in the cache `[B, T, 2·K·d]` itself (ABI 9: no copy
+  per head or per step; the key/value gradients sum their query heads'), and `rmsnorm_*`,
+  `glu_*` are fused kernels. A backend without these
   ops, or a traced pass, runs the host code, which is the CPU's arithmetic. `res` composes
   them into pre-norm blocks, and `nmz_layer_has_attention` / `nmz_net_context_length` look
   inside `res`.
@@ -826,10 +827,12 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   whole recurrent sequence is one kernel (as cuDNN), so each backend picks its schedule.
 - **Optional ops by ABI**: `trim` (2); `pool2d_*`, `batchnorm_*`, `steps_*` (3); `graph_*`,
   `workspace`, `ce_ids_*` (4); `window_rows` + `nmz_window_src` (5); `rmsnorm_*`, `rope_rotate`,
-  `glu_*`, `kv_heads` (6: the decoder layers on the device); `keep_*`, `step_*`,
+  `glu_*` (6: the decoder layers on the device); `keep_*`, `step_*`,
   `sgd_update` (7: results kept on the device, a step's loss checked there); 8 changes no op's
   signature: the class-id cross-entropy ops skip a row without a class (a masked position) and
-  average over the rows that have one; `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
+  average over the rows that have one; 9: the attention ops take `nmz_attn_dims` (query heads
+  over shared key/value heads, the row strides of queries, keys | values and contexts), so a
+  core reads keys and values wherever they are, and `kv_heads` (6) is gone; `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
 - **Tensors keep host data plus a device copy and a note of which is newer** (Caffe's synced
@@ -916,8 +919,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
    memory   cudaMalloc under a cap, every block in a hash table (used, peak)
    GEMM     cuBLAS SGEMM in FP32 (Cᵀ = Bᵀ·Aᵀ); attention: strided batched SGEMM
    other    grid-stride element-wise kernels; a warp per row (softmax, LayerNorm, losses, short
-            attention); two-pass double reductions; a block per row for whole sequences and for
-            generation's attention
+            attention); two-pass double reductions; a block per row for whole sequences; blocks
+            of keys per position and key/value head for generation's attention
    scalars  queued into pinned memory, valid after sync
 ```
 
@@ -988,10 +991,16 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   ≤ 512, LSTM ≤ 256; larger layers compose step by step.
 - **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a causal
   softmax kernel, P·V; backward four batched GEMMs), one call per head for all rows (or per
-  row when heads outnumber rows), computing and discarding the masked half; shorter blocks
-  use a warp per query row, and fewer than 512 rows (generation: one new position per head) a
-  block per row, whose threads share its keys. k and v are read in place in qkv, gradients
-  written into dqkv; dP `[B, H, T, Tk]` is one shared buffer.
+  row and place in a group when heads outnumber rows), computing and discarding the masked
+  half; shorter blocks use a warp per query row. Fewer than 512 query rows (generation: one
+  new position per head against the cache) take a block per 256 keys of a position and up to
+  8 query heads of one key/value head, which reads each key and value once for its heads:
+  scores, each head's chunk maximum and sum of exponentials, the chunk's weighed values; the
+  last of a position's blocks to finish (an atomic counter) combines the chunks in their
+  order and turns the scores into weights, in the one launch. Shared key/value heads are
+  read where they are (`nmz_attn_dims`): k and v in place in qkv or in the cache, gradients
+  into dqkv or dkv, a key/value head's summing its query heads' in head order (no atomics,
+  the same bits every run); dP `[B, H, T, Tk]` is one shared buffer.
 - **The KV cache grows with room**: generating, the cache and the tensors sized by it gain a
   position a step; when outgrown they get half as much again, on the host and the device
   (`nmz__tensor_reshape_growing`), so n steps allocate O(log n) times (a `cudaFree` waits for

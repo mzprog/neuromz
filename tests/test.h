@@ -94,6 +94,17 @@ int test_run_threads(int n, test_thread_fn fn, void **args);
 int test_mkdir(const char *path);
 /* Scratch file path inside the build directory. */
 const char *test_path(const char *name);
+/* A long generation, timed (test_long_gen.c): a decoder of 4 blocks (6 query heads of 32 over 2 key | value heads,
+ * SwiGLU) with weights at random over the characters of a short text (NULL: it could not be made), its options
+ * (greedy, TEST_LONG_LEN characters after "the cat ", its cache growing to TEST_LONG_LEN + 8 positions), and up to
+ * TEST_LONG_RUNS timed generations (the same text each time, *text the first; *runs: how many ran) until one's
+ * shortest step among its last TEST_LONG_WIN tokens takes at most `limit` times the shortest among its first (after
+ * the first token, which includes the prime): the least such ratio, *start and *end its two steps. */
+enum { TEST_LONG_LEN = 200, TEST_LONG_WIN = 32, TEST_LONG_RUNS = 3 };
+nmz_net *test_long_decoder(void);
+nmz_gen_opts test_long_opts(void);
+double test_long_timing(nmz_net *net, double limit, char **text, double *start, double *end, int *runs);
+
 /* Print an informational line (shown in the test log). */
 void test_note(const char *fmt, ...)
 #if defined(__GNUC__)

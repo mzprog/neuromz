@@ -243,7 +243,7 @@ if(NMZ_BUILD_TESTS)
       tests/test_main.c tests/test_core.c tests/test_math.c tests/test_train.c tests/test_io.c
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
-      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c)
+      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_include_directories(test_neuromz PRIVATE src)
   target_link_libraries(test_neuromz PRIVATE neuromz nmz_warnings)
@@ -291,7 +291,7 @@ if(NMZ_BUILD_TESTS)
     add_dependencies(test_neuromz neuromz_cuda) # the module next to the tests (the loader looks there first)
     # the GPU tests (label gpu): every op against the CPU, gradient checks on
     # the GPU, training parity; exit 77 (skipped) without a usable GPU
-    add_executable(test_gpu tests/test_gpu.c tests/test_gpu_main.c tests/test_threads_util.c)
+    add_executable(test_gpu tests/test_gpu.c tests/test_gpu_main.c tests/test_threads_util.c tests/test_long_gen.c)
     set_target_properties(test_gpu PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_include_directories(test_gpu PRIVATE src)
     target_link_libraries(test_gpu PRIVATE neuromz nmz_warnings)

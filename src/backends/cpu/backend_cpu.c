@@ -621,32 +621,6 @@ static nmz_status cpu_glu_backward(const nmz_backend *be, nmz_act act, size_t n,
     return NMZ_OK;
 }
 
-static nmz_status cpu_kv_heads(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
-                               float *dst) {
-    const int G = H / K;
-    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
-    size_t r;
-    int part, h, e;
-    (void)be;
-    for (r = 0; r < rows; r++)
-        for (part = 0; part < 2; part++)
-            if (expand) {
-                for (h = 0; h < H; h++)
-                    memcpy(dst + r * 2 * HD + part * HD + (size_t)h * d, src + r * 2 * KD + part * KD + (size_t)(h / G) * d,
-                           (size_t)d * sizeof(float));
-            } else {
-                for (h = 0; h < K; h++)
-                    for (e = 0; e < d; e++) {
-                        const float *s = src + r * 2 * HD + part * HD + (size_t)h * G * d + e;
-                        float sum = 0.0f;
-                        int k;
-                        for (k = 0; k < G; k++) sum += s[(size_t)k * d];
-                        dst[r * 2 * KD + part * KD + (size_t)h * d + e] = sum;
-                    }
-            }
-    return NMZ_OK;
-}
-
 #define CPU_OPS                                                                                                      \
     .abi = NMZ_BACKEND_ABI, .host_memory = 1, .impl = NULL, .init = cpu_init, .info = cpu_info, .alloc = NULL,         \
     .release = NULL, .upload = NULL, .download = NULL, .sync = cpu_sync, .fill = cpu_fill, .copy = cpu_copy,           \
@@ -668,7 +642,7 @@ static nmz_status cpu_kv_heads(const nmz_backend *be, int expand, size_t rows, i
     .adam_preview = cpu_adam_preview, .sumsq = cpu_sumsq, .scale = cpu_scale, .norm_apply = OP_NORM_APPLY,           \
     .gather_rows = cpu_gather_rows, .onehot = cpu_onehot, .count_correct = cpu_count_correct,                    \
     .rmsnorm_forward = cpu_rms_forward, .rmsnorm_backward = cpu_rms_backward, .rope_rotate = cpu_rope_rotate,    \
-    .glu_forward = cpu_glu_forward, .glu_backward = cpu_glu_backward, .kv_heads = cpu_kv_heads
+    .glu_forward = cpu_glu_forward, .glu_backward = cpu_glu_backward
 
 const nmz_backend nmz__cpu_backend = {
     CPU_OPS,
@@ -809,30 +783,30 @@ void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, f
     for (task = 0; task < g->B * K; task++) op->attend(g, q, kv, P, ctx, task / K, task % K);
 }
 
-nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
-                                    const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv) {
+void nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
+                           float *dP, float *dq, float *dkv) {
     const nmz_fast_ops *op = nmz__fast_ops();
-    int bh;
+    const int K = g->H / g->G;
+    int task;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads())     if (g->B * K > 1 && (double)g->B * g->H * g->T * g->Tk * g->d > 1e6)
 #endif
-    for (bh = 0; bh < B * H; bh++) op->attend_back(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, dctx, dP, dqkv, dkv, bh / H, bh % H);
+    for (task = 0; task < g->B * K; task++) op->attend_back(g, q, kv, P, dctx, dP, dq, dkv, task / K, task % K);
+}
+
+static nmz_status fast_attention_forward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                         float *P, float *S, float *ctx) {
+    if (S) return nmz__cpu_attention_forward(be, g, q, kv, P, S, ctx);
+    nmz__fast_attend(g, q, kv, P, ctx);
     return NMZ_OK;
 }
 
-static nmz_status fast_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                         const float *qkv, const float *kv, float *P, float *S, float *ctx) {
-    const nmz_attn_dims g = {B, H, 1, T, Tk, Tp, d, (size_t)3 * E, (size_t)2 * E, (size_t)E, (size_t)E};
-    if (S) return nmz__cpu_attention_forward(be, B, H, T, Tk, Tp, d, E, qkv, kv, P, S, ctx);
-    nmz__fast_attend(&g, qkv, kv, P, ctx);
-    return NMZ_OK;
-}
-
-static nmz_status fast_attention_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                          const float *qkv, const float *kv, const float *P, const float *dctx,
-                                          float *dP, float *dqkv, float *dkv) {
+static nmz_status fast_attention_backward(const nmz_backend *be, const nmz_attn_dims *g, const float *q,
+                                          const float *kv, const float *P, const float *dctx, float *dP, float *dq,
+                                          float *dkv) {
     (void)be;
-    return nmz__fast_attention_back(B, H, T, Tk, Tp, d, E, 2 * E, qkv, kv, P, dctx, dP, dqkv, dkv);
+    nmz__fast_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
+    return NMZ_OK;
 }
 
 static nmz_status fast_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,

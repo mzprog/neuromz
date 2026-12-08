@@ -466,9 +466,15 @@ static void test_ops_lookups(void) {
 
 static void test_ops_layernorm_attention(void) {
     static const int lns[][2] = {{1, 5}, {7, 64}, {300, 129}, {64, 1}, {9, 512}};
-    static const int attns[][5] = {/* B H T Tp d */ {2, 3, 5, 0, 4}, {2, 3, 5, 3, 4}, {1, 2, 1, 7, 16},
-                                   {1, 2, 70, 0, 16}, {3, 4, 33, 0, 8}, {2, 1, 40, 25, 64},
-                                   {5, 2, 20, 4, 8}};
+    /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]) */
+    static const int attns[][7] = {/* B H T Tp d G in-place */
+                                   {2, 3, 5, 0, 4, 1, 0},    {2, 3, 5, 3, 4, 1, 0},   {1, 2, 1, 7, 16, 1, 0},
+                                   {1, 2, 70, 0, 16, 1, 0},  {3, 4, 33, 0, 8, 1, 0},  {2, 1, 40, 25, 64, 1, 0},
+                                   {5, 2, 20, 4, 8, 1, 0},   {2, 3, 5, 0, 4, 1, 1},   {3, 4, 20, 0, 8, 1, 1},
+                                   {1, 9, 1, 300, 64, 3, 0}, {2, 6, 1, 600, 16, 3, 0}, {1, 4, 3, 5, 8, 4, 0},
+                                   {1, 16, 1, 40, 8, 16, 0}, {1, 20, 2, 290, 8, 10, 0}, {8, 8, 10, 4, 8, 2, 0},
+                                   {3, 4, 33, 0, 8, 2, 0},   {1, 6, 17, 3, 8, 3, 0},  {2, 4, 20, 0, 8, 2, 1},
+                                   {2, 6, 5, 0, 4, 3, 1}};
     nmz_rng r;
     size_t i;
     if (!backends()) return;
@@ -501,33 +507,38 @@ static void test_ops_layernorm_attention(void) {
         gpu->release(gpu, dDX), gpu->release(gpu, dDG), gpu->release(gpu, dDB), gpu->release(gpu, dDXH);
     }
     for (i = 0; i < sizeof attns / sizeof attns[0]; i++) {
-        const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], E = H * d,
-                  Tk = Tp + T;
-        size_t nq = (size_t)B * T * 3 * E, nkv = (size_t)B * Tk * 2 * E, nP = (size_t)B * H * T * Tk,
+        const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], G = attns[i][5],
+                  in_place = attns[i][6], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
+        const nmz_attn_dims g = {B, H, G, T, Tk, Tp, d, (size_t)qs, (size_t)(in_place ? qs : 2 * KD), (size_t)KD,
+                                 (size_t)E};
+        size_t nq = (size_t)B * T * qs, nkv = in_place ? 0 : (size_t)B * Tk * 2 * KD, nP = (size_t)B * H * T * Tk,
                nc = (size_t)B * T * E;
-        float *qkv = hrand(nq, &r, -1, 1), *kv = hrand(nkv, &r, -1, 1), *P = malloc(nP * 4), *S = calloc(nP, 4),
-              *cv = malloc(nc * 4), *dc = hrand(nc, &r, -1, 1), *dP = malloc(nP * 4), *dq = calloc(nq, 4),
-              *dkv = calloc(nkv, 4);
-        float *gq = dup_to_gpu(qkv, nq), *gkv = dup_to_gpu(kv, nkv), *gP = dup_to_gpu(NULL, nP), *gS = dup_to_gpu(S, nP),
-              *gcv = dup_to_gpu(NULL, nc), *gdc = dup_to_gpu(dc, nc), *gdP = dup_to_gpu(NULL, nP),
-              *gdq = dup_to_gpu(dq, nq), *gdkv = dup_to_gpu(dkv, nkv);
-        char name[64];
-        snprintf(name, sizeof name, "attention B%d H%d T%d Tp%d d%d", B, H, T, Tp, d);
-        CHECK_OK(cpu->attention_forward(cpu, B, H, T, Tk, Tp, d, E, qkv, kv, P, S, cv));
-        CHECK_OK(gpu->attention_forward(gpu, B, H, T, Tk, Tp, d, E, gq, gkv, gP, gS, gcv));
+        float *q = hrand(nq, &r, -1, 1), *kv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL, *P = malloc(nP * 4),
+              *S = calloc(nP, 4), *cv = malloc(nc * 4), *dc = hrand(nc, &r, -1, 1), *dP = malloc(nP * 4),
+              *dq = calloc(nq, 4), *dkv0 = nkv ? calloc(nkv, 4) : NULL;
+        float *gq = dup_to_gpu(q, nq), *gkv0 = nkv ? dup_to_gpu(kv0, nkv) : NULL, *gP = dup_to_gpu(NULL, nP),
+              *gS = dup_to_gpu(S, nP), *gcv = dup_to_gpu(NULL, nc), *gdc = dup_to_gpu(dc, nc),
+              *gdP = dup_to_gpu(NULL, nP), *gdq = dup_to_gpu(dq, nq), *gdkv0 = nkv ? dup_to_gpu(dkv0, nkv) : NULL;
+        const float *kv = in_place ? q + E : kv0, *gkv = in_place ? gq + E : gkv0;
+        float *dkv = in_place ? dq + E : dkv0, *gdkv = in_place ? gdq + E : gdkv0;
+        char name[96];
+        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d, in_place ? " in place" : "");
+        CHECK_OK(cpu->attention_forward(cpu, &g, q, kv, P, S, cv));
+        CHECK_OK(gpu->attention_forward(gpu, &g, gq, gkv, gP, gS, gcv));
         SAME(name, P, gP, nP, 1e-5, 4);
         SAME(name, S, gS, nP, 1e-5, 4);
         SAME(name, cv, gcv, nc, 1e-5, 4);
-        CHECK_OK(cpu->attention_backward(cpu, B, H, T, Tk, Tp, d, E, qkv, kv, P, dc, dP, dq, dkv));
-        CHECK_OK(gpu->attention_backward(gpu, B, H, T, Tk, Tp, d, E, gq, gkv, gP, gdc, gdP, gdq, gdkv));
-        snprintf(name, sizeof name, "attention backward T%d Tp%d d%d", T, Tp, d);
+        CHECK_OK(cpu->attention_backward(cpu, &g, q, kv, P, dc, dP, dq, dkv));
+        CHECK_OK(gpu->attention_backward(gpu, &g, gq, gkv, gP, gdc, gdP, gdq, gdkv));
+        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d,
+                 in_place ? " in place" : "");
         SAME(name, dP, gdP, nP, 1e-5, 4);
-        SAME(name, dq, gdq, nq, 1e-5, 4);
-        SAME(name, dkv, gdkv, nkv, 1e-5, 4);
-        free(qkv), free(kv), free(P), free(S), free(cv), free(dc), free(dP), free(dq), free(dkv);
-        gpu->release(gpu, gq), gpu->release(gpu, gkv), gpu->release(gpu, gP), gpu->release(gpu, gS);
-        gpu->release(gpu, gcv), gpu->release(gpu, gdc), gpu->release(gpu, gdP), gpu->release(gpu, gdq);
-        gpu->release(gpu, gdkv);
+        SAME(name, dq, gdq, nq, 1e-5, 4); /* in place: the keys' and values' gradients too */
+        if (nkv) SAME(name, dkv0, gdkv0, nkv, 1e-5, 4);
+        free(q), free(kv0), free(P), free(S), free(cv), free(dc), free(dP), free(dq), free(dkv0);
+        gpu->release(gpu, gq), gpu->release(gpu, gP), gpu->release(gpu, gS), gpu->release(gpu, gcv);
+        gpu->release(gpu, gdc), gpu->release(gpu, gdP), gpu->release(gpu, gdq);
+        if (nkv) gpu->release(gpu, gkv0), gpu->release(gpu, gdkv0);
     }
     report_worst();
 }
@@ -2665,12 +2676,12 @@ static void test_gen_session_gpu(void) {
     nmz_dataset_free(ds);
 }
 
-/* a KV cache grown a position at a time for 160 steps (generation), in a Transformer block and in a decoder block
+/* a KV cache grown a position at a time for 300 steps (generation), in a Transformer block and in a decoder block
  * (RoPE, shared key/value heads): every step's output on the GPU is the CPU's, and the GPU's one forward pass over
  * the whole sequence. Through the cache's growth (room for half as much again whenever it is outgrown) and the
- * attention of few rows over many keys (a block per query row) */
+ * attention of few rows over many keys (blocks of 256 keys, from the second chunk on combined by the last) */
 static void test_long_cache_gpu(void) {
-    enum { STEPS = 160, ROWS = 2, V = 11 };
+    enum { STEPS = 300, ROWS = 2, V = 11 };
     int variant;
     if (!backends()) return;
     for (variant = 0; variant < 2; variant++) {
@@ -2739,6 +2750,43 @@ static void test_long_cache_gpu(void) {
     }
 }
 
+/* the decoder of decoder/long_generation (test_long_decoder: 6 query heads over 2 key | value heads) generates 200
+ * characters on the GPU, its cache growing to 208 positions: the text is the CPU's, and the shortest step of the
+ * last 32 tokens may take 1.6 times the shortest of the first 32, the least slowed of up to three runs counting, as
+ * on the CPU. The query heads read their key | value head in the cache itself, so what grows with the text is that
+ * read alone (a small part of a step at 208 positions: the test catches a step that copies or reallocates) */
+static void test_long_generation_gpu(void) {
+    const double limit = 1.6;
+    char *text[2] = {NULL, NULL};
+    double start = 0.0, end = 0.0, ratio = HUGE_VAL;
+    int dev, runs = 0;
+    if (!backends()) return;
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = test_long_decoder();
+        CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+        if (!net) continue;
+        if (dev) {
+            ratio = test_long_timing(net, limit, &text[1], &start, &end, &runs);
+        } else {
+            nmz_gen_opts g = test_long_opts();
+            CHECK_OK(nmz_net_generate(net, &g, &text[0], NULL));
+        }
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    CHECK_MSG(text[0] && text[1] && !strcmp(text[0], text[1]), "the GPU's text is the CPU's");
+    if (ratio < HUGE_VAL) {
+        CHECK_MSG(ratio <= limit, "a token at the end takes %.3f ms, at the start %.3f ms (%d runs)", end * 1e3,
+                  start * 1e3, runs);
+        test_note("%d positions: %.3f ms a token at the start, %.3f ms at the end (%.2fx, %d run%s)", TEST_LONG_LEN + 8,
+                  start * 1e3, end * 1e3, ratio, runs, runs > 1 ? "s" : "");
+    }
+    free(text[0]);
+    free(text[1]);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -2771,6 +2819,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
                                {"gpu/gen_session_on_device", test_gen_session_gpu},
                                {"gpu/long_kv_cache", test_long_cache_gpu},
+                               {"gpu/long_generation", test_long_generation_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

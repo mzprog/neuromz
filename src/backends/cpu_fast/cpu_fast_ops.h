@@ -637,34 +637,38 @@ static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV
     }
 }
 
-static void FAST(attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                              const float *P, const float *dcv, float *dP, float *dqkv, float *dkv, int b, int h) {
+/* backward of the core for row b's key | value head kh and its G query heads, one head after another (the key |
+ * value gradients sum theirs in head order) */
+static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const float *KV, const float *P, const float *DC,
+                              float *DP, float *DQ, float *DKV, int b, int kh) {
+    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
     const float scale = 1.0f / sqrtf((float)d);
-    int t, j;
-    for (t = 0; t < T; t++) {
-        const int last = Tp + t;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d, *p = P + (((size_t)b * H + h) * T + t) * Tk;
-        const float *dc = dcv + ((size_t)b * T + t) * E + (size_t)h * d;
-        float *dp = dP + (((size_t)b * H + h) * T + t) * Tk, *dq = dqkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float dot = 0.0f;
-        for (j = 0; j <= last; j++) {
-            const float *v = kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            float *dv = dkv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            const float pj = p[j], g = dotf(dc, v, d);
-            dot += pj * g;
-            dp[j] = g;
-            axpy(pj, dc, dv, d);
+    const size_t at_kv = (size_t)b * Tk * g->kvs + (size_t)kh * d;
+    const float *keys = KV + at_kv, *vals = keys + g->vo;
+    float *dkeys = DKV + at_kv, *dvals = dkeys + g->vo;
+    int h, t, j;
+    for (h = kh * G; h < (kh + 1) * G; h++)
+        for (t = 0; t < T; t++) {
+            const int last = g->Tp + t;
+            const size_t at = (((size_t)b * H + h) * T + t) * Tk;
+            const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
+            const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
+            float *dp = DP + at, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
+            float dot = 0.0f;
+            for (j = 0; j <= last; j++) {
+                const float pj = p[j], gj = dotf(dc, vals + (size_t)j * g->kvs, d);
+                dot += pj * gj;
+                dp[j] = gj;
+                axpy(pj, dc, dvals + (size_t)j * g->kvs, d);
+            }
+            for (j = 0; j <= last; j++) {
+                const float ds = p[j] * (dp[j] - dot), gs = ds * scale;
+                dp[j] = ds;
+                axpy(gs, keys + (size_t)j * g->kvs, dq, d);
+                axpy(gs, q, dkeys + (size_t)j * g->kvs, d);
+            }
+            for (j = last + 1; j < Tk; j++) dp[j] = 0.0f;
         }
-        for (j = 0; j <= last; j++) {
-            const float *kj = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
-            float *dk = dkv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
-            const float ds = p[j] * (dp[j] - dot), g = ds * scale;
-            dp[j] = ds;
-            axpy(g, kj, dq, d);
-            axpy(g, q, dk, d);
-        }
-        for (j = last + 1; j < Tk; j++) dp[j] = 0.0f;
-    }
 }
 
 /* -------------------------------------------------- the optimizers, the rest */

@@ -211,7 +211,9 @@ struct cu_thread {
     int *kcount = NULL;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
-    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots */
+    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: the attention ops' (the backward's dP, the forward's
+                                 chunks); [5..]: the workspace slots */
+    unsigned *attn_count = NULL; /* the attention few-rows kernel's counters (ATTN_ROW_BLOCKS)                    */
     size_t work_cap[N_WORK] = {};
     /* cuDNN: this thread's handle, its workspace (counted), one entry per convolution shape */
     struct nmz_cudnn_context *dnn = NULL;
@@ -421,6 +423,8 @@ static void teardown(cu_thread *t) {
     t->kcount = NULL;
     if (t->scount) cu_release(&g_be, t->scount); /* the step ring */
     t->scount = NULL;
+    if (t->attn_count) cu_release(&g_be, t->attn_count);
+    t->attn_count = NULL;
     if (t->sring) cudaFreeHost(t->sring);
     t->sring = t->sring_d = NULL;
     for (i = 0; i < NMZ_STEP_RING; i++) {
@@ -1288,48 +1292,40 @@ __global__ void k_glu_bwd(size_t n, int gelu, const float *g, const float *u, co
         dg[i] = d * u[i] * glu_dact(gelu, z);
     }
 }
-/* expand: dst [rows, 2·H·d] from src [rows, 2·K·d], head h reading key/value head h / (H/K) */
-__global__ void k_kv_expand(size_t n, int K, int H, int d, const float *src, float *dst) {
-    const int G = H / K;
-    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
-    GRID_STRIDE(i, n) {
-        size_t row = i / (2 * HD), c = i % (2 * HD), part = c / HD, rest = c % HD;
-        int h = (int)(rest / d), e = (int)(rest % d);
-        dst[i] = src[row * 2 * KD + part * KD + (size_t)(h / G) * d + e];
-    }
+/* ------------------------------------------------------------ attention
+ * One call's dimensions are an nmz_attn_dims (neuromz_backend.h): query head h reads key | value head h / G where
+ * they are, in the projection's rows or in a cache. Query row (b, t) of head h at q_at, key j of key | value head kh
+ * at kv_at (its value vo further), the context at c_at, the weights of (b, h, t) at p_at. */
+__device__ __forceinline__ size_t q_at(const nmz_attn_dims &a, int b, int t, int h) {
+    return ((size_t)b * a.T + t) * a.qs + (size_t)h * a.d;
 }
-/* reduce: dst [rows, 2·K·d] = the sums over the H/K heads that share each key/value head, in head order */
-__global__ void k_kv_reduce(size_t n, int K, int H, int d, const float *src, float *dst) {
-    const int G = H / K;
-    const size_t HD = (size_t)H * d, KD = (size_t)K * d;
-    GRID_STRIDE(i, n) {
-        size_t row = i / (2 * KD), c = i % (2 * KD), part = c / KD, rest = c % KD;
-        int j = (int)(rest / d), e = (int)(rest % d);
-        const float *s = src + row * 2 * HD + part * HD + (size_t)j * G * d + e;
-        float sum = 0.0f;
-        for (int k = 0; k < G; k++) sum += s[(size_t)k * d];
-        dst[i] = sum;
-    }
+__device__ __forceinline__ size_t kv_at(const nmz_attn_dims &a, int b, int j, int kh) {
+    return ((size_t)b * a.Tk + j) * a.kvs + (size_t)kh * a.d;
 }
-
-/* ------------------------------------------------------------ attention */
+__device__ __forceinline__ size_t c_at(const nmz_attn_dims &a, int b, int t, int h) {
+    return ((size_t)b * a.T + t) * a.cs + (size_t)h * a.d;
+}
+__device__ __forceinline__ size_t p_at(const nmz_attn_dims &a, int b, int h, int t) {
+    return (((size_t)b * a.H + h) * a.T + t) * a.Tk;
+}
 
 /* one warp per query row (b, h, t): scores, softmax over keys 0 … Tp+t, context */
-__global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                           const float *kv, float *P, float *S, float *ctx, int kvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
+__global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const float *KV, float *P, float *S,
+                           float *C) {
+    const int T = a.T, H = a.H, d = a.d;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
         int lane = threadIdx.x & 31;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = P + (((size_t)b * H + h) * T + t) * Tk;
+        const float *q = Q + q_at(a, b, t, h), *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        float *p = P + p_at(a, b, h, t);
         float mx = -INFINITY, sum = 0.0f;
         for (int j = lane; j <= last; j += 32) {
-            const float *k = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
+            const float *k = keys + (size_t)j * a.kvs;
             float s = 0.0f;
             for (int c = 0; c < d; c++) s += q[c] * k[c];
             s *= scale;
             p[j] = s;
-            if (S) S[(((size_t)b * H + h) * T + t) * Tk + j] = s;
+            if (S) S[p_at(a, b, h, t) + j] = s;
             mx = fmaxf(mx, s);
         }
         mx = warp_max(mx);
@@ -1340,17 +1336,16 @@ __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, fl
         }
         sum = warp_sum(sum);
         for (int j = lane; j <= last; j += 32) p[j] = p[j] / sum;
-        for (int j = last + 1 + lane; j < Tk; j += 32) p[j] = 0.0f; /* masked: the future */
+        for (int j = last + 1 + lane; j < a.Tk; j += 32) p[j] = 0.0f; /* masked: the future */
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
-            const float *v = kv + (size_t)b * Tk * kvs + E + (size_t)h * d + c;
+            const float *v = vals + c;
             float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * kvs];
-            ctx[((size_t)b * T + t) * E + (size_t)h * d + c] = acc;
+            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * a.kvs];
+            C[c_at(a, b, t, h) + c] = acc;
         }
     }
 }
-/* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into the q columns) */
 /* a block's max and sum, the same for every thread, in a fixed order (red: TPB / 32 + 1 floats of shared memory) */
 __device__ float block_maxf(float v, float *red) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
@@ -1383,105 +1378,164 @@ __device__ float block_sumf(float v, float *red) {
     return v;
 }
 
-/* one block per query row (b, h, t), for few rows over many keys (generation: one new position per head against
- * the KV cache), where a warp per row would walk the keys one at a time: the block's threads share the row's keys,
- * a key each for the scores, and groups of d threads split them for the context (d <= blockDim.x). Shared memory:
- * the query (d floats), then each group's partial context (groups · d) */
-__global__ void k_attn_fwd_rows(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                                const float *kv, float *P, float *S, float *ctx, int kvs) {
+/* The attention of few query rows over many keys (generation: one new position against the KV cache), where a warp
+ * per row would walk the keys one at a time. A block takes a chunk of blockDim keys of one new position (b, t) for
+ * n <= ATTN_GROUP query heads h0 … h0+n−1 that share key | value head kh, so it reads each key and value once for
+ * them: the scores (a key per thread), each head's largest score m and sum of exponentials s over the chunk, and the
+ * chunk's values weighed by those exponentials, o (groups of d threads split the keys, d <= blockDim.x). The last of
+ * a position's blocks to finish (count, one per position and heads, 0 between calls) combines the chunks in their
+ * order: M = max m, S = Σ s·e^(m − M), the context Σ o·e^(m − M) / S, and the scores become the weights e^(s − M) / S.
+ * Shared memory: the queries (ng·d floats, ng = min(G, ATTN_GROUP)), the chunk's exponentials (ng·blockDim), the
+ * groups' partial contexts (groups·ng·d). part: ng·(d + 2) floats per block (m, s, o). */
+#define ATTN_GROUP 8
+__global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const float *Q, const float *KV, float *P,
+                                float *S, float *C, float *part, unsigned *count) {
     extern __shared__ float sh[];
-    __shared__ float red[TPB / 32 + 1];
-    const int groups = (int)blockDim.x / d, g = (int)threadIdx.x / d, c = (int)threadIdx.x % d;
-    float *qs = sh, *part = sh + d;
-    for (size_t w = blockIdx.x; w < (size_t)B * H * T; w += gridDim.x) {
-        const int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = P + (((size_t)b * H + h) * T + t) * Tk;
-        float mx = -INFINITY, sum = 0.0f;
-        for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = q[i];
+    __shared__ float red[TPB / 32 + 1], stat[2 * ATTN_GROUP];
+    __shared__ int last_block;
+    const int d = a.d, T = a.T, G = a.G, nkv = a.H / G, splits = (G + ATTN_GROUP - 1) / ATTN_GROUP;
+    const int ng = G < ATTN_GROUP ? G : ATTN_GROUP, CH = (int)blockDim.x, tid = (int)threadIdx.x;
+    const int groups = CH / d, grp = tid / d, c = tid % d;
+    const size_t w = blockIdx.x, ps = (size_t)T * a.Tk, pn = (size_t)ng * (d + 2);
+    const int ch = (int)(w % chunks), t = (int)((w / chunks) % T), sp = (int)((w / ((size_t)chunks * T)) % splits),
+              kh = (int)((w / ((size_t)chunks * T * splits)) % nkv), b = (int)(w / ((size_t)chunks * T * splits * nkv));
+    const int last = a.Tp + t, h0 = kh * G + sp * ATTN_GROUP, n = min(ATTN_GROUP, (kh + 1) * G - h0);
+    const int j0 = ch * CH, j1 = min(j0 + CH, last + 1), j = j0 + tid; /* the chunk's visible keys j0 … j1 − 1 */
+    const float *keys = KV + kv_at(a, b, 0, kh), *vals = keys + a.vo;
+    float *qs = sh, *ex = sh + ng * d, *pc = ex + ng * CH, *p0 = P + p_at(a, b, h0, t), *mine = part + w * pn;
+    float sc[ATTN_GROUP];
+    for (int i = tid; i < n * d; i += CH) qs[i] = Q[q_at(a, b, t, h0) + i];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ATTN_GROUP; i++) sc[i] = -INFINITY;
+    if (j < j1) { /* key j's scores */
+        const float *k = keys + (size_t)j * a.kvs;
+        float acc[ATTN_GROUP] = {};
+        for (int e = 0; e < d; e++) {
+            const float ke = k[e];
+#pragma unroll
+            for (int i = 0; i < ATTN_GROUP; i++)
+                if (i < n) acc[i] += qs[i * d + e] * ke;
+        }
+#pragma unroll
+        for (int i = 0; i < ATTN_GROUP; i++)
+            if (i < n) {
+                sc[i] = acc[i] * scale;
+                p0[i * ps + j] = sc[i];
+                if (S) S[p_at(a, b, h0 + i, t) + j] = sc[i];
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < ATTN_GROUP; i++) /* each head's m and s over the chunk */
+        if (i < n) {
+            const float m = block_maxf(sc[i], red), e = j < j1 ? expf(sc[i] - m) : 0.0f, s = block_sumf(e, red);
+            ex[i * CH + tid] = e;
+            if (tid == 0) mine[i] = m, mine[ng + i] = s;
+        }
+    __syncthreads();
+    if (grp < groups) { /* the weighed values, the keys split among the groups */
+        float acc[ATTN_GROUP] = {};
+        for (int jj = j0 + grp; jj < j1; jj += groups) {
+            const float v = vals[(size_t)jj * a.kvs + c];
+#pragma unroll
+            for (int i = 0; i < ATTN_GROUP; i++)
+                if (i < n) acc[i] += ex[i * CH + (jj - j0)] * v;
+        }
+#pragma unroll
+        for (int i = 0; i < ATTN_GROUP; i++)
+            if (i < n) pc[(i * groups + grp) * d + c] = acc[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n * d; i += CH) {
+        float acc = 0.0f;
+        for (int k = 0; k < groups; k++) acc += pc[((i / d) * groups + k) * d + i % d];
+        mine[2 * ng + i] = acc;
+    }
+    __threadfence(); /* this block's results reach every block before its count does */
+    __syncthreads();
+    if (tid == 0) {
+        unsigned *cnt = count + w / chunks;
+        last_block = atomicAdd(cnt, 1u) == (unsigned)chunks - 1;
+        if (last_block) *cnt = 0; /* every block of the position has counted: ready for the next call */
+    }
+    __syncthreads();
+    if (!last_block) return;
+    {
+        const float *all = part + (w - ch) * pn; /* the position's chunks, in order, read past the L1 */
+        if (tid < n) {
+            float M = -INFINITY, s = 0.0f;
+            for (int k = 0; k < chunks; k++) M = fmaxf(M, __ldcg(all + k * pn + tid));
+            for (int k = 0; k < chunks; k++) s += __ldcg(all + k * pn + ng + tid) * expf(__ldcg(all + k * pn + tid) - M);
+            stat[tid] = M;
+            stat[ATTN_GROUP + tid] = s;
+        }
         __syncthreads();
-        for (int j = threadIdx.x; j <= last; j += blockDim.x) {
-            const float *k = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
-            float sc = 0.0f;
-            for (int i = 0; i < d; i++) sc += qs[i] * k[i];
-            sc *= scale;
-            p[j] = sc;
-            if (S) S[(((size_t)b * H + h) * T + t) * Tk + j] = sc;
-            mx = fmaxf(mx, sc);
-        }
-        mx = block_maxf(mx, red);
-        for (int j = threadIdx.x; j <= last; j += blockDim.x) {
-            const float e = expf(p[j] - mx);
-            p[j] = e;
-            sum += e;
-        }
-        sum = block_sumf(sum, red);
-        for (int j = threadIdx.x; j <= last; j += blockDim.x) p[j] = p[j] / sum;
-        for (int j = last + 1 + threadIdx.x; j < Tk; j += blockDim.x) p[j] = 0.0f; /* masked: the future */
-        __syncthreads(); /* every weight written */
-        if (g < groups) {
-            const float *v = kv + (size_t)b * Tk * kvs + E + (size_t)h * d + c;
+        for (int i = tid; i < n * d; i += CH) {
+            const int hi = i / d;
             float acc = 0.0f;
-            for (int j = g; j <= last; j += groups) acc += p[j] * v[(size_t)j * kvs];
-            part[g * d + c] = acc;
+            for (int k = 0; k < chunks; k++)
+                acc += __ldcg(all + k * pn + 2 * ng + i) * expf(__ldcg(all + k * pn + hi) - stat[hi]);
+            C[c_at(a, b, t, h0 + hi) + i % d] = acc / stat[ATTN_GROUP + hi];
         }
-        __syncthreads();
-        for (int i = threadIdx.x; i < d; i += blockDim.x) {
-            float acc = 0.0f;
-            for (int k = 0; k < groups; k++) acc += part[k * d + i];
-            ctx[((size_t)b * T + t) * E + (size_t)h * d + i] = acc;
+        for (int i = 0; i < n; i++) { /* the weights; the future masked */
+            float *p = p0 + i * ps;
+            const float M = stat[i], s = stat[ATTN_GROUP + i];
+            for (int jj = tid; jj < a.Tk; jj += CH) p[jj] = jj <= last ? expf(__ldcg(p + jj) - M) / s : 0.0f;
         }
-        __syncthreads(); /* the next row reuses qs and part */
     }
 }
 
-__global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                             const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, int kvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
+/* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into dq) */
+__global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, const float *P, const float *DC, float *dP,
+                             float *DQ) {
+    const int T = a.T, H = a.H, d = a.d;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
         int lane = threadIdx.x & 31;
-        const float *dc = dctx + ((size_t)b * T + t) * E + (size_t)h * d;
-        const float *p = P + (((size_t)b * H + h) * T + t) * Tk;
-        float *dp = dP + (((size_t)b * H + h) * T + t) * Tk;
+        const float *dc = DC + c_at(a, b, t, h), *p = P + p_at(a, b, h, t);
+        const float *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        float *dp = dP + p_at(a, b, h, t);
         float dot = 0.0f;
         for (int j = lane; j <= last; j += 32) {
-            const float *v = kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            float g = 0.0f;
-            for (int c = 0; c < d; c++) g += dc[c] * v[c];
-            dp[j] = g;
-            dot += p[j] * g;
+            const float *v = vals + (size_t)j * a.kvs;
+            float gj = 0.0f;
+            for (int c = 0; c < d; c++) gj += dc[c] * v[c];
+            dp[j] = gj;
+            dot += p[j] * gj;
         }
         dot = warp_sum(dot);
         for (int j = lane; j <= last; j += 32) dp[j] = p[j] * (dp[j] - dot);
-        for (int j = last + 1 + lane; j < Tk; j += 32) dp[j] = 0.0f;
+        for (int j = last + 1 + lane; j < a.Tk; j += 32) dp[j] = 0.0f;
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
-            const float *k = kv + (size_t)b * Tk * kvs + (size_t)h * d + c;
+            const float *k = keys + c;
             float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * kvs];
-            dqkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c] += acc * scale;
+            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * a.kvs];
+            DQ[q_at(a, b, t, h) + c] += acc * scale;
         }
     }
 }
-/* per key row (b, h, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it */
-__global__ void k_attn_bwd_kv(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                              const float *P, const float *dctx, const float *dP, float *dkv, int dkvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * Tk; w += WARP_STRIDE()) {
-        int j = (int)(w % Tk), h = (int)((w / Tk) % H), b = (int)(w / ((size_t)Tk * H));
-        int lane = threadIdx.x & 31, t0 = j - Tp > 0 ? j - Tp : 0;
-        for (int c = lane; c < d; c += 32) {
-            float dk = 0.0f, dv = 0.0f;
-            for (int t = t0; t < T; t++) {
-                size_t pi = (((size_t)b * H + h) * T + t) * Tk + j;
-                dv += P[pi] * dctx[((size_t)b * T + t) * E + (size_t)h * d + c];
-                dk += dP[pi] * qkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c];
-            }
-            dkv[((size_t)b * Tk + j) * dkvs + (size_t)h * d + c] += dk * scale;
-            dkv[((size_t)b * Tk + j) * dkvs + E + (size_t)h * d + c] += dv;
+/* per key row (b, kh, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it, the G heads one after another */
+__global__ void k_attn_bwd_kv(nmz_attn_dims a, float scale, const float *Q, const float *P, const float *DC,
+                              const float *dP, float *DKV) {
+    const int Tk = a.Tk, nkv = a.H / a.G;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * nkv * Tk; w += WARP_STRIDE()) {
+        int j = (int)(w % Tk), kh = (int)((w / Tk) % nkv), b = (int)(w / ((size_t)Tk * nkv));
+        int lane = threadIdx.x & 31, t0 = j - a.Tp > 0 ? j - a.Tp : 0;
+        float *dk = DKV + kv_at(a, b, j, kh), *dv = dk + a.vo;
+        for (int c = lane; c < a.d; c += 32) {
+            float sk = 0.0f, sv = 0.0f;
+            for (int h = kh * a.G; h < (kh + 1) * a.G; h++)
+                for (int t = t0; t < a.T; t++) {
+                    size_t pi = p_at(a, b, h, t) + j;
+                    sv += P[pi] * DC[c_at(a, b, t, h) + c];
+                    sk += dP[pi] * Q[q_at(a, b, t, h) + c];
+                }
+            dk[c] += sk * scale;
+            dv[c] += sv;
         }
     }
 }
-
 
 /* the attention softmax over the visible keys of each score row (b, h, t):
  * from S (raw scores, masked entries set to 0 for the trace) into P */
@@ -2419,17 +2473,6 @@ static nmz_status cu_glu_backward(const nmz_backend *be, nmz_act act, size_t n, 
     return check("gated feed-forward backward");
 }
 
-static nmz_status cu_kv_heads(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
-                              float *dst) {
-    const size_t n = rows * 2 * (size_t)(expand ? H : K) * d;
-    (void)be;
-    if (!n) return NMZ_OK;
-    NEED(src && dst && K >= 1 && H % K == 0);
-    if (expand) k_kv_expand<<<blocks_for(n), TPB, 0, TS->stream>>>(n, K, H, d, src, dst);
-    else k_kv_reduce<<<blocks_for(n), TPB, 0, TS->stream>>>(n, K, H, d, src, dst);
-    return check(expand ? "key/value heads" : "key/value heads backward");
-}
-
 /* row-major, strided batched: C_i = α·op(A_i)·op(B_i) + β·C_i, i = 0 … batch−1 */
 static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda, long long sa,
                           const float *B, int ldb, long long sb, float beta, float *C, int ldc, long long sc, int batch) {
@@ -2440,104 +2483,128 @@ static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, cons
     return NMZ_OK;
 }
 
-/* Attention on the GPU. Long query blocks (training, a prompt): the
- * products of all (row, head) pairs as strided batched cuBLAS GEMMs (S =
- * Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V),
- * one call per head or per row (gemm_bh); the masked half of
- * S is computed and thrown away, which cuBLAS does faster than a masked
- * kernel. Short blocks: one warp per query row, one launch; and when the rows
- * are few (generation: one new position per head against the KV cache), a
- * block per row, whose threads share its keys. */
+/* Attention on the GPU (nmz_attn_dims: each query head reads its key | value head where it is, never a copy). Long
+ * query blocks (training, a prompt): the products of all (row, head) pairs as strided batched cuBLAS GEMMs (S =
+ * Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V), one call per head or per row and head of a
+ * group (gemm_bh); the masked half of S is computed and thrown away, which cuBLAS does faster than a masked
+ * kernel. Short blocks: one warp per query row, one launch; and when the rows are few (generation: one new position
+ * per head against the KV cache), blocks of a position's keys for the query heads of a key | value head. */
 #define ATTN_GEMM_MIN_T 16
-#define ATTN_ROW_BLOCKS 512
+#define ATTN_ROW_BLOCKS 512 /* query rows below which the few-rows kernel runs (and its counters) */
 
-/* where (row b, head h) of an attention tensor starts: X + b·rows + h·heads */
+/* where (row b, query head h) of an attention tensor starts: X + b·rows + h·heads, or for the keys | values (kv)
+ * X + b·rows + (h / G)·heads */
 typedef struct bh_stride {
     size_t rows, heads;
+    int kv;
 } bh_stride;
 
-/* the product for every (row, head) pair: one strided batched call per head
- * (batched over the rows) or per row (batched over the heads), whichever
- * makes fewer calls — each call costs a launch, 10–20 µs under WDDM */
-static nmz_status gemm_bh(int B, int H, int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda,
-                          bh_stride sa, const float *Bm, int ldb, bh_stride sb, float beta, float *C, int ldc,
+/* the product for every (row, query head) pair: one strided batched call per query head (batched over the rows), or
+ * per row and place in a group (batched over the key | value heads), whichever makes fewer calls — each call costs
+ * a launch, 10–20 µs under WDDM. Both add a key | value head's G products into its gradient (β = 1) in head order. */
+static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int M, int N, int K, float alpha, const float *A,
+                          int lda, bh_stride sa, const float *Bm, int ldb, bh_stride sb, float beta, float *C, int ldc,
                           bh_stride sc) {
-    const int by_head = B >= H, outer = by_head ? H : B, count = by_head ? B : H;
-    int o;
+    const int G = a->G, nkv = a->H / G;
     nmz_status s;
-    for (o = 0; o < outer; o++) {
-        size_t oa = (size_t)o * (by_head ? sa.heads : sa.rows), ob = (size_t)o * (by_head ? sb.heads : sb.rows),
-               oc = (size_t)o * (by_head ? sc.heads : sc.rows);
-        if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)(by_head ? sa.rows : sa.heads), Bm + ob, ldb,
-                         (long long)(by_head ? sb.rows : sb.heads), beta, C + oc, ldc,
-                         (long long)(by_head ? sc.rows : sc.heads), count)) != NMZ_OK)
-            return s;
+    if (a->H <= a->B * G) {
+        for (int h = 0; h < a->H; h++) {
+            const size_t oa = sa.heads * (sa.kv ? h / G : h), ob = sb.heads * (sb.kv ? h / G : h),
+                         oc = sc.heads * (sc.kv ? h / G : h);
+            if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)sa.rows, Bm + ob, ldb, (long long)sb.rows,
+                             beta, C + oc, ldc, (long long)sc.rows, a->B)) != NMZ_OK)
+                return s;
+        }
+        return NMZ_OK;
     }
+    for (int b = 0; b < a->B; b++)
+        for (int i = 0; i < G; i++) { /* query head kh·G + i of every key | value head kh */
+            const size_t oa = b * sa.rows + (sa.kv ? 0 : i * sa.heads), ob = b * sb.rows + (sb.kv ? 0 : i * sb.heads),
+                         oc = b * sc.rows + (sc.kv ? 0 : i * sc.heads);
+            if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)(sa.kv ? sa.heads : G * sa.heads), Bm + ob,
+                             ldb, (long long)(sb.kv ? sb.heads : G * sb.heads), beta, C + oc, ldc,
+                             (long long)(sc.kv ? sc.heads : G * sc.heads), nkv)) != NMZ_OK)
+                return s;
+        }
     return NMZ_OK;
 }
 
-/* Keys and values are rows of 2E (kv, a copy), or read in place in the projection (kv == qkv + E: rows of 3E,
- * no copy; dkv == dqkv + E likewise), as the CPU's fast kernels read them. dP NULL: the
- * thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for every layer) */
-static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                  const float *qkv, const float *kv, float *P, float *S, float *ctx) {
+/* the few-rows kernel's chunk counters: ATTN_ROW_BLOCKS, 0 when made, and left 0 by every call */
+static unsigned *attn_counters(void) {
+    if (!TS->attn_count) {
+        if (!(TS->attn_count = (unsigned *)cu_alloc(&g_be, ATTN_ROW_BLOCKS * sizeof(unsigned)))) return NULL;
+        if (cudaMemsetAsync(TS->attn_count, 0, ATTN_ROW_BLOCKS * sizeof(unsigned), TS->stream) != cudaSuccess) {
+            cu_release(&g_be, TS->attn_count);
+            TS->attn_count = NULL;
+            cuda_fail(cudaGetLastError(), "attention");
+            return NULL;
+        }
+    }
+    return TS->attn_count;
+}
+
+/* dP NULL (backward): the thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for
+ * every layer); the forward's few-rows kernel keeps its chunks' partial results in that buffer too */
+static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
+                                  float *P, float *S, float *ctx) {
+    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
     const float scale = (float)(1.0 / sqrt((double)d));
-    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E;
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
-                    sp = {(size_t)H * T * Tk, (size_t)T * Tk}, sc = {(size_t)T * E, (size_t)d};
+    const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
+                    sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
     nmz_status s;
     (void)be;
     if (!B || !T) return NMZ_OK;
-    NEED(qkv && kv && P && ctx);
+    NEED(q && kv && P && ctx && a->G >= 1 && H % a->G == 0);
     if (T < ATTN_GEMM_MIN_T && (size_t)B * H * T < ATTN_ROW_BLOCKS && d <= TPB) {
-        const size_t shared = (size_t)(d + (TPB / d) * d) * sizeof(float);
-        k_attn_fwd_rows<<<(unsigned)((size_t)B * H * T), TPB, shared, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv,
-                                                                                     kv, P, S, ctx, kvs);
+        const int ng = a->G < ATTN_GROUP ? a->G : ATTN_GROUP, chunks = (Tk + TPB - 1) / TPB;
+        const size_t blocks = (size_t)B * (H / a->G) * ((a->G + ATTN_GROUP - 1) / ATTN_GROUP) * T * chunks;
+        const size_t shared = (size_t)ng * (d + TPB + (TPB / d) * d) * sizeof(float);
+        float *part = work(4, blocks * ng * (d + 2));
+        unsigned *count = attn_counters();
+        if (!part || !count) return nmz__op_failed();
+        k_attn_fwd_rows<<<(unsigned)blocks, TPB, shared, TS->stream>>>(*a, scale, chunks, q, kv, P, S, ctx, part, count);
         return check("attention");
     }
     if (T < ATTN_GEMM_MIN_T) {
-        k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P, S,
-                                                                           ctx, kvs);
+        k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, q, kv, P, S, ctx);
         return check("attention");
     }
     /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, scale, qkv, 3 * E, sq, kv, kvs, skv, 0.0f, S ? S : P, Tk, sp)) != NMZ_OK)
+    if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int)a->qs, sq, kv, (int)a->kvs, skv, 0.0f, S ? S : P, Tk, sp)) !=
+        NMZ_OK)
         return s;
-    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, S ? S : P, P);
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
     if ((s = check("attention softmax")) != NMZ_OK) return s;
     /* context = weights · values, the heads side by side */
-    return gemm_bh(B, H, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + E, kvs, skv, 0.0f, ctx, E, sc);
+    return gemm_bh(a, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + a->vo, (int)a->kvs, skv, 0.0f, ctx, (int)a->cs, sc);
 }
 
-static nmz_status cu_attn_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                   const float *qkv, const float *kv, const float *P, const float *dctx, float *dP,
-                                   float *dqkv, float *dkv) {
+static nmz_status cu_attn_backward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
+                                   const float *P, const float *dctx, float *dP, float *dq, float *dkv) {
+    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
     const float scale = (float)(1.0 / sqrt((double)d));
-    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E, dkvs = dkv == dqkv + E && Tk == T ? 3 * E : 2 * E;
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
-                    sdkv = {(size_t)Tk * dkvs, (size_t)d}, sp = {(size_t)H * T * Tk, (size_t)T * Tk},
-                    sc = {(size_t)T * E, (size_t)d};
+    const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
+                    sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
+    const int qs = (int)a->qs, kvs = (int)a->kvs, cs = (int)a->cs;
     nmz_status s;
     (void)be;
     if (!B || !T) return NMZ_OK;
     if (!dP && !(dP = work(4, (size_t)B * H * T * Tk))) return nmz__op_failed();
-    NEED(qkv && kv && P && dctx && dqkv && dkv);
+    NEED(q && kv && P && dctx && dq && dkv && a->G >= 1 && H % a->G == 0);
     if (T < ATTN_GEMM_MIN_T) {
-        k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P,
-                                                                             dctx, dP, dqkv, kvs);
-        k_attn_bwd_kv<<<warps_blocks((size_t)B * H * Tk), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, P,
-                                                                               dctx, dP, dkv, dkvs);
+        k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, kv, P, dctx, dP, dq);
+        k_attn_bwd_kv<<<warps_blocks((size_t)B * (H / a->G) * Tk), TPB, 0, TS->stream>>>(*a, scale, q, P, dctx, dP, dkv);
         return check("attention backward");
     }
     /* ∂L/∂weights = ∂L/∂context · Vᵀ, then through the softmax: ∂L/∂S */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, 1.0f, dctx, E, sc, kv + E, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
-    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, P, dP);
+    if ((s = gemm_bh(a, 0, 1, T, Tk, d, 1.0f, dctx, cs, sc, kv + a->vo, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
     if ((s = check("attention softmax backward")) != NMZ_OK) return s;
     /* ∂L/∂q += ∂L/∂S · K/√d   ∂L/∂k += ∂L/∂Sᵀ · Q/√d   ∂L/∂v += Pᵀ · ∂L/∂context */
-    if ((s = gemm_bh(B, H, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dqkv, 3 * E, sq)) != NMZ_OK ||
-        (s = gemm_bh(B, H, 1, 0, Tk, d, T, scale, dP, Tk, sp, qkv, 3 * E, sq, 1.0f, dkv, dkvs, sdkv)) != NMZ_OK)
+    if ((s = gemm_bh(a, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dq, qs, sq)) != NMZ_OK ||
+        (s = gemm_bh(a, 1, 0, Tk, d, T, scale, dP, Tk, sp, q, qs, sq, 1.0f, dkv, kvs, skv)) != NMZ_OK)
         return s;
-    return gemm_bh(B, H, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, E, sc, 1.0f, dkv + E, dkvs, sdkv);
+    return gemm_bh(a, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, cs, sc, 1.0f, dkv + a->vo, kvs, skv);
 }
 
 static nmz_seq_record rec_of(const nmz_seq_record *r) {
@@ -3858,7 +3925,6 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->rope_rotate = cu_rope_rotate;
     b->glu_forward = cu_glu_forward;
     b->glu_backward = cu_glu_backward;
-    b->kv_heads = cu_kv_heads;
     b->keep_begin = cu_keep_begin; /* ABI 7: graphs that do not wait */
     b->keep = cu_keep;
     b->keep_end = cu_keep_end;

@@ -45,6 +45,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (before: 26.7 falling to 17.9; 19.8 s in all instead of 26.7 s), and a
   three-turn chat at 28.1, 28.2 and 27.5 tokens/s (before: 25.9, 22.9 and
   16.3). The greedy text is the GPU's, byte for byte.
+- **On the GPU, query heads read their shared key/value head in the
+  cache** (models with fewer key/value heads than query heads: SmolLM, the
+  Llama family): every step copied each shared head out over the whole
+  cache once per query head (and training summed the copies' gradients
+  back). The attention core now takes its dimensions (`nmz_attn_dims`: G
+  query heads per key/value head and the rows' strides) and reads keys and
+  values where they are, as the CPU's does; the Transformer's attention
+  without a cache reads them in the projection's rows on every backend.
+  For the few query rows of generation, a block takes 256 keys of a
+  position for up to 8 query heads of one key/value head, reading each key
+  and value once for them, and the position's last block to finish
+  combines the blocks in their order: one launch, the same bits every run,
+  and a long cache spread over many blocks. SmolLM-135M on a GTX 1660 Ti,
+  2,040 tokens: 135 to 136 tokens/s over a run, 114 to 141 at its start,
+  middle and end (before: 83 to 87; 103 to 119 at the start falling to 63
+  to 64 at the end), 16.7 to 16.9 s instead of 25.4 to 26.4 s, with 931 MiB
+  of GPU memory instead of 1,292 to 1,299 MiB; 512 tokens in 5.5 s instead
+  of 6.2 to 6.8 s, a three-turn chat in 4.6 to 4.7 s instead of 5.0 to
+  5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
+  `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
+  `kv_heads` is gone.
 - **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
   `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
   the stored training configuration and the loss as words and text values

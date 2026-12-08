@@ -421,9 +421,15 @@ static void test_fast_ops_avx2_equals_c(void) {
             SAME(P1, P2, Hh * T * T);
             SAME(c1, c2, T * E);
             for (hh = 0; hh < Hh; hh++) {
-                c->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh);
-                a->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh);
+                c->attend_back(&g, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh);
+                a->attend_back(&g, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh);
             }
+            SAME(dP1, dP2, Hh * T * T);
+            SAME(dq1, dq2, T * 3 * E);
+            memset(dq1, 0, sizeof dq1);
+            memset(dq2, 0, sizeof dq2);
+            c->attend_back(&gq, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, 0); /* grouped: both heads' into head 0's */
+            a->attend_back(&gq, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, 0);
             SAME(dP1, dP2, Hh * T * T);
             SAME(dq1, dq2, T * 3 * E);
         }

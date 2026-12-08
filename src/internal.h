@@ -51,17 +51,11 @@ void nmz__row_nt_avx2(int K, const float *a, const float *b, size_t ldb, int n, 
 void nmz__row_t_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
 nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
                           float *C, int ldc);
-/* One call of the attention core on the CPU (the Transformer's attention and the decoder's): B rows of T new
- * positions after Tp cached ones (Tk = Tp + T visible keys), H query heads of d values over H / G key | value
- * heads (query head h reads key | value head h / G). The queries are rows of stride qs, the keys | values of every
- * visible position rows of stride kvs (the values vo after the keys), the contexts rows of stride cs; the weights
- * P are [B, H, T, Tk] (0 where masked). A task is a row's key | value head with its G query heads: each key and
- * value is read once for them, and the tasks share the threads once there is enough work. Every query's sums run
- * in the same order whatever T and the threads, so a cached pass equals the whole pass bit for bit. */
-typedef struct nmz_attn_dims {
-    int B, H, G, T, Tk, Tp, d;
-    size_t qs, kvs, vo, cs;
-} nmz_attn_dims;
+/* The attention core on the CPU (the Transformer's attention and the decoder's; nmz_attn_dims, neuromz_backend.h):
+ * a task is a row's key | value head with its G query heads, so each key and value is read once for them (and,
+ * backward, its gradient is summed by one thread, its heads in order), and the tasks share the threads once there
+ * is enough work. Every query's sums run in the same order whatever T and the threads, so a cached pass equals the
+ * whole pass bit for bit. */
 /* the core's threads: no more than its tasks, and only as many as its work keeps busy (2^15 multiply-adds of scores
  * each), as the fast products size their teams: a short core on a whole team would wake threads that the products
  * around it (a generation step's few rows) leave asleep, which costs more than the core */
@@ -77,10 +71,11 @@ static inline int nmz__attn_team(const nmz_attn_dims *g) {
  * and the fast one (float, vectorised) */
 void nmz__ref_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *S, float *ctx);
 void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx);
-/* the attention core's backward on the fast kernels with keys | values at row stride kvs (attention.c reads them in
- * place) */
-nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
-                                    const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv);
+/* the core's backward: the reference (attention.c) and the fast one */
+void nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
+                          float *dP, float *dq, float *dkv);
+void nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
+                           float *dP, float *dq, float *dkv);
 nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
                            nmz_act act, float alpha, float *out);
 /* a dense layer and the activation layer after it in one pass on the fast kernels (dense.c); 1 = done */
@@ -98,8 +93,8 @@ typedef struct nmz_fast_ops {
     void (*layernorm_backward)(size_t rows, int D, const float *dy, const float *xhat, const float *rstd,
                                const float *gain, float *dx, float *ag, float *ab);
     void (*attend)(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx, int b, int kh);
-    void (*attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                        const float *P, const float *dctx, float *dP, float *dqkv, float *dkv, int b, int h);
+    void (*attend_back)(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
+                        float *dP, float *dq, float *dkv, int b, int kh);
     void (*adam)(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float decay, float *w,
                  const float *g, float *m, float *v);
     void (*norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,
@@ -217,11 +212,10 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
                                  const float *h0, const float *gates, const float *Wx, const float *Wh,
                                  const float *dy, float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                  const nmz_seq_record *rec);
-nmz_status nmz__cpu_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                      const float *qkv, const float *kv, float *P, float *S, float *ctx);
-nmz_status nmz__cpu_attention_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                       const float *qkv, const float *kv, const float *P, const float *dctx,
-                                       float *dP, float *dqkv, float *dkv);
+nmz_status nmz__cpu_attention_forward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                      float *P, float *S, float *ctx);
+nmz_status nmz__cpu_attention_backward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                       const float *P, const float *dctx, float *dP, float *dq, float *dkv);
 nmz_status nmz__cpu_layernorm_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x,
                                       const float *g, const float *b, float *y, float *xhat, float *mean,
                                       float *rstd);

@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 8 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class) */
+#define NMZ_BACKEND_ABI 9 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -75,6 +75,17 @@ typedef struct nmz_rows {
     float *p;
     int ld;
 } nmz_rows;
+
+/* One call of the attention core (attention_forward/backward, ABI 9): B rows of T new positions after Tp cached
+ * ones (Tk = Tp + T visible keys), H query heads of d values over H / G key | value heads (query head h reads
+ * key | value head h / G). The queries are rows of stride qs (head h at column h·d), the keys | values of every
+ * visible position rows of stride kvs (key head j at column j·d, its values vo further), the contexts rows of
+ * stride cs; the gradients are laid out as what they are the gradients of. The keys | values may sit in the
+ * queries' rows (a projection's [q | k | v]: kv = q + E, kvs = qs) or in a cache of their own. */
+typedef struct nmz_attn_dims {
+    int B, H, G, T, Tk, Tp, d;
+    size_t qs, kvs, vo, cs;
+} nmz_attn_dims;
 
 /* Trace-only per-step values of a recurrent backward pass, each [B, T, H]
  * (da: [B, T, G], G = gates·H). NULL members are not wanted. */
@@ -192,16 +203,15 @@ struct nmz_backend {
     nmz_status (*layernorm_backward)(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
                                      const float *rstd, const float *g, float *dx, float *dg, float *db,
                                      float *dxhat);
-    /* the core of causal multi-head attention for every (row, head):
-     * qkv [B, T, 3E] (q at columns h·d), kv [B, Tk, 2E] (k | v), Tp cached
-     * positions (query t sees keys 0 … Tp+t); P [B, H, T, Tk] (0 where
-     * masked), S (optional, trace) raw scores, ctx [B, T, E] */
-    nmz_status (*attention_forward)(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                    const float *qkv, const float *kv, float *P, float *S, float *ctx);
-    /* dP = ∂L/∂scores (out); dqkv (q columns) and dkv += (zero them first) */
-    nmz_status (*attention_backward)(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                     const float *qkv, const float *kv, const float *P, const float *dctx, float *dP,
-                                     float *dqkv, float *dkv);
+    /* the core of causal multi-head attention for every (row, query head) of g (nmz_attn_dims): query t sees
+     * keys 0 … Tp+t; P [B, H, T, Tk] the weights (0 where masked), S (optional, trace) the raw scores, ctx the
+     * contexts */
+    nmz_status (*attention_forward)(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                    float *P, float *S, float *ctx);
+    /* dP = ∂L/∂scores (out); dq and dkv += (zero them first: a key | value head's gradient sums its G query
+     * heads'); they may share rows as q and kv do */
+    nmz_status (*attention_backward)(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                     const float *P, const float *dctx, float *dP, float *dq, float *dkv);
 
     /* ---- recurrent gate math: one time step of B rows (nmz_rows slices).
      * The layers do the matrix products around them with gemm. */
@@ -349,9 +359,8 @@ struct nmz_backend {
      * (0 <= slot < NMZ_WORKSPACE_SLOTS): every layer of one kind puts a buffer it needs only
      * during its backward there, so a stack of blocks holds one set instead of one per block. Valid until
      * the next call for that slot asks for more. NULL (the op or the result): each layer keeps its own.
-     * A device backend that has this op also takes two conventions of attention_forward/backward:
-     * kv == qkv + E means the keys and values are qkv's columns E…3E (rows of 3E; dkv
-     * likewise in dqkv), and dP == NULL means a buffer of its own for the score gradients. */
+     * A device backend that has this op also takes dP == NULL in attention_backward: a buffer of its own for
+     * the score gradients. */
     float *(*workspace)(const nmz_backend *be, int slot, size_t floats);
     /* Cross-entropy against class ids: ids[r], an integer held in a float, is row r's class;
      * one outside [0, cols) marks a row without one (a padded position: the mask travels with the ids). The
@@ -392,11 +401,6 @@ struct nmz_backend {
     nmz_status (*glu_forward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u, float *a);
     nmz_status (*glu_backward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u,
                                const float *da, float *dg, float *du);
-    /* shared key/value heads: rows of [K keys | K values] (src, 2·K·d floats each) to rows of [H keys | H values]
-     * (dst, 2·H·d), key/value head j serving heads j·H/K … (j+1)·H/K − 1 (expand = 1); or (expand = 0) the H
-     * heads' rows summed back into the K heads they share (dst = the sums) */
-    nmz_status (*kv_heads)(const nmz_backend *be, int expand, size_t rows, int K, int H, int d, const float *src,
-                           float *dst);
 
     /* ---- ABI 7: graphs run without waiting for the host. NULL (any of them): the caller waits as before.
      * keep_begin (queued): the list of kept scalars emptied, with room for n; keep: the scalar queued last for dst
