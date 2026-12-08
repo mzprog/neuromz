@@ -611,6 +611,11 @@ in that grammar's one line.
   dequantised types): formats are detected from the first bytes (safetensors: u64 header
   length, then `{`), so messages say what a file is; `weights.c` is one interface (tensor by
   name, shape outermost first, float32 values).
+- **What an import reads is a list** (`nmz_import_files`): the same path resolution as the import,
+  then the weights, an ONNX file's external data and the files beside them the import opens when
+  they are there, each with a path below one folder. A program sends those to a server, which
+  imports them at the same paths: the same model, byte for byte, without sending a checkpoint
+  folder's other files (a Hugging Face folder may hold the weights in four formats).
 - **No name decides what is built**: structures are recognised by their tensors (GPT-2's
   fused `c_attn`; or `q_proj`, `gate_proj` and a gain-only norm), settings come from
   config.json or GGUF metadata under the file's prefix, differences are stored in the

@@ -44,6 +44,7 @@ typedef struct nmz__weights {
     nmz__meta *meta;     /* GGUF's metadata */
     int n_meta, cap_meta;
     FILE *files[W_MAX_FILES];
+    char file_names[W_MAX_FILES][512]; /* files[1..]: their names beside the weights (ONNX external data) */
     unsigned char *blob; /* the whole file, when a reader keeps it in memory */
     size_t blob_n;
     char dequantised[96]; /* GGUF: the quantised types its tensors are read from ("Q4_K, Q6_K"), "" if none */

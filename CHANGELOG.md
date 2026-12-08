@@ -66,6 +66,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
   `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
   `kv_heads` is gone.
+- **`nmz_import_files`:** the files an import of a path reads (the weights,
+  an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
+  `tokenizer.json`), each with a path below one folder and the path to
+  import there: what a program sends a server so that it imports the same
+  model.
 - **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
   `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
   the stored training configuration and the loss as words and text values

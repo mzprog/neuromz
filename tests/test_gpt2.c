@@ -217,6 +217,59 @@ static void test_import_gpt2(void) {
         }
         nmz_net_free(a);
         nmz_net_free(b2);
+        { /* the files an import reads, copied to another folder at their relative paths: the same model there,
+           * byte for byte (what a program sends a server) */
+            nmz_import_file *fl = NULL;
+            int nf = 0, j, same = 0;
+            char rel[400], cp[600], s1[1200], s2[1200], gp[1600];
+            CHECK_OK(nmz_import_files(d, &fl, &nf, rel, sizeof rel));
+            CHECK(nf == 4 && !strcmp(rel, ".") && !strcmp(fl[0].rel, "model.safetensors") &&
+                  !strcmp(fl[1].rel, "config.json") && !strcmp(fl[2].rel, "vocab.json") && !strcmp(fl[3].rel, "merges.txt"));
+            snprintf(cp, sizeof cp, "%.590s", test_path("gpt2-copy"));
+            if (test_mkdir(cp)) {
+                for (j = 0; j < nf; j++) {
+                    FILE *in = fopen(fl[j].path, "rb"), *o;
+                    char buf[4096];
+                    size_t m;
+                    snprintf(gp, sizeof gp, "%s/%s", cp, fl[j].rel);
+                    o = fopen(gp, "wb");
+                    while (in && o && (m = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, m, o);
+                    if (in) fclose(in);
+                    if (o) fclose(o);
+                }
+                a = b2 = NULL;
+                snprintf(gp, sizeof gp, "%s/%s", cp, rel);
+                CHECK_OK(nmz_import(&a, d, NULL, NULL));
+                CHECK_OK(nmz_import(&b2, gp, NULL, NULL));
+                snprintf(s1, sizeof s1, "%s", test_path("imp1.nmz"));
+                snprintf(s2, sizeof s2, "%s", test_path("imp2.nmz"));
+                if (a && b2 && nmz_net_save(a, s1) == NMZ_OK && nmz_net_save(b2, s2) == NMZ_OK) {
+                    FILE *x = fopen(s1, "rb"), *y = fopen(s2, "rb");
+                    int c1 = 0, c2 = 0;
+                    same = x && y;
+                    while (same && (c1 = fgetc(x)) != EOF && (c2 = fgetc(y)) != EOF) same = c1 == c2;
+                    if (same) same = c1 == EOF && (c2 = fgetc(y)) == EOF;
+                    if (x) fclose(x);
+                    if (y) fclose(y);
+                }
+                CHECK_MSG(same, "the import of the copied files differs from the original's");
+                nmz_net_free(a);
+                nmz_net_free(b2);
+                remove(s1);
+                remove(s2);
+                for (j = 0; j < nf; j++) {
+                    snprintf(gp, sizeof gp, "%s/%s", cp, fl[j].rel);
+                    remove(gp);
+                }
+            }
+            free(fl);
+            snprintf(wf, sizeof wf, "%s/model.safetensors", d); /* a weights file: its own name to import */
+            CHECK_OK(nmz_import_files(wf, &fl, &nf, rel, sizeof rel));
+            CHECK(nf == 4 && !strcmp(rel, "model.safetensors"));
+            free(fl);
+            CHECK_STATUS(nmz_import_files("no-such-checkpoint-dir", &fl, &nf, rel, sizeof rel), NMZ_ERR_IO);
+            CHECK(fl == NULL && nf == 0);
+        }
         { /* a cut-off GGUF file; a format recognised and refused by name; the registry's rows */
             const char *known[8];
             snprintf(g, sizeof g, "%s/x.gguf", d);

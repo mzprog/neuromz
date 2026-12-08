@@ -177,17 +177,17 @@ static const char *dtype_name(int t, int *w, int64_t *es) {
 
 /* the index of the external file name in files[] (opened beside the model); -1: a name outside the model's folder,
  * -2: more data files than there is room for, -3: it cannot be opened (*path: where it was looked for) */
-static int ext_file(nmz__weights *w, const char *dir, const char *loc, char names[W_MAX_FILES][512], char *path,
+static int ext_file(nmz__weights *w, const char *dir, const char *loc, char *path,
                     size_t pn) {
     int i;
     snprintf(path, pn, "%.600s/%.500s", dir, loc);
     if (strstr(loc, "..") || loc[0] == '/' || loc[0] == '\\' || strchr(loc, ':')) return -1; /* beside the model only */
     for (i = 1; i < W_MAX_FILES; i++)
-        if (w->files[i] && !strcmp(names[i], loc)) return i;
+        if (w->files[i] && !strcmp(w->file_names[i], loc)) return i;
     for (i = 1; i < W_MAX_FILES; i++)
         if (!w->files[i]) {
             if (!(w->files[i] = nmz__fopen(path, "rb"))) return -3;
-            snprintf(names[i], sizeof names[i], "%s", loc);
+            snprintf(w->file_names[i], sizeof w->file_names[i], "%s", loc);
             return i;
         }
     return -2;
@@ -224,7 +224,7 @@ static int node(preader *p, int64_t end, mmnode *m) {
 }
 
 nmz_status nmz__onnx_open(nmz__weights *w, const char *path) {
-    char abs[1200], dir[1100], names[W_MAX_FILES][512];
+    char abs[1200], dir[1100];
     mmnode *mm = NULL;
     int n_mm = 0, cap_mm = 0;
     preader p;
@@ -234,7 +234,7 @@ nmz_status nmz__onnx_open(nmz__weights *w, const char *path) {
     nmz__abspath(path, abs, sizeof abs);
     if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open %s", abs);
     w->files[0] = f;
-    memset(names, 0, sizeof names);
+    memset(w->file_names, 0, sizeof w->file_names);
     slash = strrchr(path, '/');
     if (strrchr(path, '\\') && (!slash || strrchr(path, '\\') > slash)) slash = strrchr(path, '\\');
     if (slash) snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
@@ -297,7 +297,7 @@ nmz_status nmz__onnx_open(nmz__weights *w, const char *path) {
             if (t.packed_floats && t.dtype != 1) wt2->dtype = W_OTHER; /* float_data holds FLOAT only */
             if (t.external) { /* its values in a data file beside the model (an export of 2 GB or more) */
                 char ep[1200], eabs[1200];
-                int fi = t.location[0] ? ext_file(w, dir, t.location, names, ep, sizeof ep) : -1;
+                int fi = t.location[0] ? ext_file(w, dir, t.location, ep, sizeof ep) : -1;
                 if (fi < 0) {
                     free(mm);
                     if (!t.location[0])

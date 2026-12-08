@@ -254,6 +254,116 @@ nmz_status nmz_import(nmz_net **out, const char *path, nmz_line_fn print, void *
     return nmz_import_ex(out, path, print, user, NULL);
 }
 
+/* the weights file and its folder for PATH (a folder: the first of the formats' file names there; a file: itself),
+ * and its format; a Keras file is refused, saying why */
+static nmz_status resolve(const char *path, char *dir, size_t dn, char *weights, size_t wn, const import_format **out) {
+    char abs[1200];
+    const import_format *fmt = NULL;
+    size_t i;
+    *out = NULL;
+    if (nmz__is_dir(path)) {
+        snprintf(dir, dn, "%.1000s", path);
+        for (i = 0; i < N_FORMATS && !fmt; i++) {
+            snprintf(weights, wn, "%.1000s/%s", dir, k_formats[i].file);
+            if (nmz__is_file(weights)) fmt = detect_file(weights);
+        }
+        if (!fmt)
+            return nmz__fail(NMZ_ERR_FORMAT, "%s: no weights file NeuroMZ knows there (model.safetensors, model.gguf, "
+                                             "pytorch_model.bin, model.onnx)",
+                             nmz__abspath(path, abs, sizeof abs));
+    } else if (nmz__is_file(path)) {
+        const char *slash = strrchr(path, '/'), *bs = strrchr(path, '\\');
+        if (bs && (!slash || bs > slash)) slash = bs;
+        snprintf(weights, wn, "%.1000s", path);
+        if (slash) snprintf(dir, dn, "%.*s", (int)(slash - path), path);
+        else snprintf(dir, dn, ".");
+        if (!(fmt = detect_file(path)))
+            return nmz__fail(NMZ_ERR_FORMAT, "%s: not a model file NeuroMZ knows (safetensors, GGUF, PyTorch .bin, ONNX)",
+                             nmz__abspath(path, abs, sizeof abs));
+    } else {
+        return nmz__open_fail(path, ENOENT);
+    }
+    if (!fmt->supported) /* Keras: HDF5 */
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: a Keras file; reading it needs the HDF5 library, which NeuroMZ does not "
+                                              "depend on: save the model's weights as safetensors (or ONNX) and import those",
+                         nmz__abspath(weights, abs, sizeof abs));
+    *out = fmt;
+    return NMZ_OK;
+}
+
+static const char *base_name(const char *p) {
+    const char *slash = strrchr(p, '/'), *bs = strrchr(p, '\\');
+    if (bs && (!slash || bs > slash)) slash = bs;
+    return slash ? slash + 1 : p;
+}
+
+/* 0 added; 1 out of memory; 2 a path too long for nmz_import_file */
+static int add_file(nmz_import_file **files, int *n, int *cap, const char *path, const char *prefix, const char *name) {
+    nmz_import_file *f;
+    if (strlen(path) >= sizeof f->path || strlen(prefix) + strlen(name) >= sizeof f->rel) return 2;
+    if (*n == *cap) {
+        nmz_import_file *g = realloc(*files, (size_t)(*cap = *cap ? 2 * *cap : 8) * sizeof *g);
+        if (!g) return 1;
+        *files = g;
+    }
+    f = &(*files)[(*n)++];
+    snprintf(f->path, sizeof f->path, "%.1199s", path);
+    snprintf(f->rel, sizeof f->rel, "%.199s%.199s", prefix, name);
+    return 0;
+}
+
+nmz_status nmz_import_files(const char *path, nmz_import_file **files, int *n, char *import_rel, size_t irn) {
+    static const char *const beside[] = {"config.json", "vocab.json", "merges.txt", "tokenizer.json"};
+    char dir[1100], weights[1100], root[1200], p[1300], prefix[300] = "", abs[1200];
+    const import_format *fmt;
+    nmz__weights *w = NULL;
+    nmz_status s;
+    int cap = 0, i, parent = 0, r = 0;
+    if (!path || !files || !n || !import_rel) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *files = NULL;
+    *n = 0;
+    if ((s = resolve(path, dir, sizeof dir, weights, sizeof weights, &fmt)) != NMZ_OK) return s;
+    snprintf(root, sizeof root, "%s", dir);
+    if (strcmp(fmt->name, "GGUF")) { /* config.json beside the weights, or in the folder above (an ONNX export) */
+        snprintf(p, sizeof p, "%.1100s/config.json", dir);
+        if (!nmz__is_file(p)) {
+            snprintf(p, sizeof p, "%.1100s/../config.json", dir);
+            if (!nmz__is_file(p)) {
+                snprintf(p, sizeof p, "%.1100s/config.json", dir);
+                return nmz__fail(NMZ_ERR_IO, "no file %s (the settings of the weights are read from it)",
+                                 nmz__abspath(p, abs, sizeof abs));
+            }
+            parent = 1;
+            snprintf(root, sizeof root, "%.1100s/..", dir);
+            snprintf(prefix, sizeof prefix, "%.290s/", base_name(dir));
+        }
+    }
+    if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) return s;
+    if ((r = add_file(files, n, &cap, weights, prefix, base_name(weights))) != 0) goto done;
+    for (i = 1; i < W_MAX_FILES; i++) /* an ONNX file's external data, beside it */
+        if (w->files[i] && w->file_names[i][0]) {
+            snprintf(p, sizeof p, "%.600s/%.500s", dir, w->file_names[i]);
+            if ((r = add_file(files, n, &cap, p, prefix, w->file_names[i])) != 0) goto done;
+        }
+    if (strcmp(fmt->name, "GGUF")) /* the settings and the tokenizer's files, where the import reads them */
+        for (i = 0; i < (int)(sizeof beside / sizeof beside[0]); i++) {
+            snprintf(p, sizeof p, "%.1100s/%s", root, beside[i]);
+            if (nmz__is_file(p) && (r = add_file(files, n, &cap, p, "", beside[i])) != 0) goto done;
+        }
+    if (!nmz__is_dir(path)) snprintf(import_rel, irn, "%s%s", prefix, base_name(weights));
+    else snprintf(import_rel, irn, "%s", parent ? base_name(dir) : ".");
+done:
+    nmz__weights_close(w);
+    if (r) {
+        free(*files);
+        *files = NULL;
+        *n = 0;
+        return r == 1 ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
+                      : nmz__fail(NMZ_ERR_ARG, "%s: a path too long to send", nmz__abspath(path, abs, sizeof abs));
+    }
+    return NMZ_OK;
+}
+
 nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, void *user, nmz_import_report *report) {
     char dir[1100], weights[1100], abs[1200], cfg_dir[1200], *cfg = NULL;
     const import_format *fmt = NULL;
@@ -265,33 +375,7 @@ nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, voi
     if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
     if (report) memset(report, 0, sizeof *report);
-    /* the weights and their directory */
-    if (nmz__is_dir(path)) {
-        snprintf(dir, sizeof dir, "%.1000s", path);
-        for (i = 0; i < N_FORMATS && !fmt; i++) {
-            snprintf(weights, sizeof weights, "%.1000s/%s", dir, k_formats[i].file);
-            if (nmz__is_file(weights)) fmt = detect_file(weights);
-        }
-        if (!fmt)
-            return nmz__fail(NMZ_ERR_FORMAT, "%s: no weights file NeuroMZ knows there (model.safetensors, model.gguf, "
-                                             "pytorch_model.bin, model.onnx)",
-                             nmz__abspath(path, abs, sizeof abs));
-    } else if (nmz__is_file(path)) {
-        const char *slash = strrchr(path, '/'), *bs = strrchr(path, '\\');
-        if (bs && (!slash || bs > slash)) slash = bs;
-        snprintf(weights, sizeof weights, "%.1000s", path);
-        if (slash) snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
-        else snprintf(dir, sizeof dir, ".");
-        if (!(fmt = detect_file(path)))
-            return nmz__fail(NMZ_ERR_FORMAT, "%s: not a model file NeuroMZ knows (safetensors, GGUF, PyTorch .bin, ONNX)",
-                             nmz__abspath(path, abs, sizeof abs));
-    } else {
-        return nmz__open_fail(path, ENOENT);
-    }
-    if (!fmt->supported) /* Keras: HDF5 */
-        return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: a Keras file; reading it needs the HDF5 library, which NeuroMZ does not "
-                                              "depend on: save the model's weights as safetensors (or ONNX) and import those",
-                         nmz__abspath(weights, abs, sizeof abs));
+    if ((s = resolve(path, dir, sizeof dir, weights, sizeof weights, &fmt)) != NMZ_OK) return s;
     if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) return s;
     memset(&src, 0, sizeof src);
     src.weights = weights;

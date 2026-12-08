@@ -1703,6 +1703,16 @@ typedef struct nmz_import_report {
     char dequantised[96];
 } nmz_import_report;
 nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, void *user, nmz_import_report *report);
+/* The files an import of PATH reads (since 2.1.0): its weights file, an ONNX file's external data, and beside
+ * them (or in the folder above, for an ONNX export's onnx/ folder) config.json, vocab.json, merges.txt and
+ * tokenizer.json when they are there. Each has its path here and a path below one folder (rel, '/' between
+ * names); a folder holding the files at those paths, imported at import_rel below it ("." for the folder itself),
+ * gives the same model as importing PATH: what a program sends a server. *files is malloc'd (free it). */
+typedef struct nmz_import_file {
+    char path[1200];
+    char rel[400];
+} nmz_import_file;
+nmz_status nmz_import_files(const char *path, nmz_import_file **files, int *n, char *import_rel, size_t irn);
 int nmz_import_formats(const char **names, int max);
 int nmz_import_architectures(const char **names, int max);
 #define NMZ_HAVE_IMPORT 1
