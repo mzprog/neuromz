@@ -488,6 +488,43 @@ static void test_net_health(void) {
     CHECK_MSG(h.outputs == 1 && h.const_outputs == 1, "constant outputs %d of %d", h.const_outputs, h.outputs);
     CHECK_MSG(fabs(h.max_preact - 3.0) < 1e-6 && h.preact_layer == 0, "max pre-activation %g (layer %d)", h.max_preact,
               h.preact_layer);
+    nmz_net_free(net);
+    net = NULL;
+    { /* relu then leaky_relu, every unit's input <= 0 for every row: the 2 relu units are dead, the 3 leaky_relu
+       * units are not counted (they still pass alpha * z) */
+        int k;
+        CHECK_OK(nmz_net_create(&net, 1, &n_in, 1));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_XAVIER)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_RELU, 0)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(3, NMZ_INIT_XAVIER)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_LEAKY_RELU, 0.05f)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_XAVIER)));
+        CHECK_OK(nmz_net_set_loss_spec(net, "mse"));
+        CHECK_OK(nmz_net_build(net));
+        for (k = 0; k < 4; k++) nmz_layer_param_value(nmz_net_layer(net, 0), 0)->data[k] = 0;
+        for (k = 0; k < 2; k++) nmz_layer_param_value(nmz_net_layer(net, 0), 1)->data[k] = -1; /* z = -1 */
+        for (k = 0; k < 6; k++) nmz_layer_param_value(nmz_net_layer(net, 2), 0)->data[k] = 0;
+        for (k = 0; k < 3; k++) nmz_layer_param_value(nmz_net_layer(net, 2), 1)->data[k] = -1; /* z = -1 */
+        CHECK_OK(nmz_net_health(net, ds, 256, &h));
+        CHECK_MSG(h.relu_units == 2 && h.dead_units == 2 && h.dead_layer == 1, "dead %d of %d (layer %d)", h.dead_units,
+                  h.relu_units, h.dead_layer);
+        nmz_net_free(net);
+        net = NULL;
+    }
+    { /* leaky_relu only: no relu unit to count */
+        CHECK_OK(nmz_net_create(&net, 1, &n_in, 1));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_XAVIER)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_LEAKY_RELU, 0.05f)));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_XAVIER)));
+        CHECK_OK(nmz_net_set_loss_spec(net, "mse"));
+        CHECK_OK(nmz_net_build(net));
+        nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 0), 0));
+        nmz_layer_param_value(nmz_net_layer(net, 0), 1)->data[0] = -1;
+        nmz_layer_param_value(nmz_net_layer(net, 0), 1)->data[1] = -1;
+        CHECK_OK(nmz_net_health(net, ds, 256, &h));
+        CHECK_MSG(h.relu_units == 0 && h.dead_units == 0 && h.dead_layer == -1, "dead %d of %d (layer %d)", h.dead_units,
+                  h.relu_units, h.dead_layer);
+    }
     nmz_dataset_free(ds);
     nmz_net_free(net);
 }

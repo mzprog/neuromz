@@ -1399,8 +1399,8 @@ int nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int max
 /* signs that training has collapsed, from one forward
  * pass over the first `rows` samples of ds (at most 256). */
 typedef struct nmz_health {
-    int dead_units;   /* units after a relu / leaky_relu that are 0 (relu: <= 0) for every row */
-    int relu_units;   /* the units after such activations */
+    int dead_units;   /* units after a relu that are 0 (z <= 0) for every row */
+    int relu_units;   /* the units after relu activations (leaky_relu units are never dead: not counted) */
     int dead_layer;   /* the first layer (0-based) with a dead unit, -1 = none */
     int const_outputs; /* outputs of the net that are the same for every row (rows >= 2) */
     int outputs;

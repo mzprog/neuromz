@@ -694,7 +694,7 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
                 h->max_preact = fabs(pz[k]);
                 h->preact_layer = i - 1 >= 0 ? i - 1 : i;
             }
-        if (act != NMZ_ACT_RELU && act != NMZ_ACT_LEAKY_RELU) continue;
+        if (act != NMZ_ACT_RELU) continue; /* a leaky_relu unit still passes alpha * z: never dead */
         for (k = 0; k < per; k++) {
             int alive = 0;
             for (r = 0; r < total / per && !alive; r++) alive = pz[r * per + k] > 0.0f;

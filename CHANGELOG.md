@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **The dead-unit count of `nmz_net_health` counts relu units only:** a
+  leaky_relu unit passes alpha·z below zero and never dies, but it was
+  counted, so a net like `16:relu:he 8:leaky_relu=0.05` warned "N of 24
+  relu units dead" (the program's warning and a server job's `dead_units`).
 - **Every layer is written `NUMBER:type:option=value`** (`nmz_model_new`):
   `8:conv:k=3:stride=2:pad=same:relu`, `8:pool:k=2[:avg]`,
   `64:bn[:momentum=M][:eps=E]`, `64:dropout:rate=0.1`, `16:res(16:relu,16)`,
