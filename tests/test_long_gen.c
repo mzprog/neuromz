@@ -22,7 +22,7 @@ nmz_net *test_long_decoder(void) {
     ok = ok && nmz_net_add(net, nmz_layer_embedding(v->size, 192, NMZ_INIT_AUTO)) == NMZ_OK;
     for (blk = 0; ok && blk < 4; blk++) {
         a[0] = nmz_layer_rmsnorm(1e-5);
-        a[1] = nmz_layer_rope_attention(6, 2, 32, 10000.0, 256, 0);
+        a[1] = nmz_layer_rope_attention(6, 2, 32, 10000.0, 1024, 0);
         f[0] = nmz_layer_rmsnorm(1e-5);
         f[1] = nmz_layer_glu_ffn(512, 0);
         ok = nmz_net_add(net, nmz_layer_residual(2, a)) == NMZ_OK && nmz_net_add(net, nmz_layer_residual(2, f)) == NMZ_OK;
@@ -49,10 +49,10 @@ nmz_net *test_long_decoder(void) {
     return net;
 }
 
-nmz_gen_opts test_long_opts(void) {
+nmz_gen_opts test_long_opts(int length) {
     nmz_gen_opts g = nmz_gen_defaults();
     g.prime = "the cat ";
-    g.length = TEST_LONG_LEN;
+    g.length = length;
     g.top_k = 1;
     g.stop_at_end = 0;
     return g;
@@ -60,8 +60,8 @@ nmz_gen_opts test_long_opts(void) {
 
 /* the time of each streamed token (a character of this vocabulary: one piece each) */
 typedef struct tok_clock {
-    double t[TEST_LONG_LEN];
-    int n;
+    double *t;
+    int n, cap;
 } tok_clock;
 
 static double now_s(void) {
@@ -73,7 +73,7 @@ static double now_s(void) {
 static int tick(void *user, const char *text, size_t n) {
     tok_clock *c = user;
     (void)text, (void)n;
-    if (c->n < TEST_LONG_LEN) c->t[c->n++] = now_s();
+    if (c->n < c->cap) c->t[c->n++] = now_s();
     return 0;
 }
 
@@ -89,25 +89,30 @@ static double least_step(const tok_clock *c, int from, int n) {
     return least;
 }
 
-double test_long_timing(nmz_net *net, double limit, char **text, double *start, double *end, int *runs) {
-    nmz_gen_opts g = test_long_opts();
+double test_long_timing(nmz_net *net, int length, double limit, char **text, double *start, double *end, int *runs) {
+    nmz_gen_opts g = test_long_opts(length);
     tok_clock clk;
     double ratio = HUGE_VAL;
     int run;
     *text = NULL;
+    *runs = 0;
+    clk.t = malloc((size_t)length * sizeof *clk.t);
+    CHECK(clk.t != NULL);
+    if (!clk.t) return ratio;
+    clk.cap = length;
     g.on_text = tick;
     g.user = &clk;
     for (run = 0; run < TEST_LONG_RUNS && ratio > limit; run++) {
         char *again = NULL;
-        memset(&clk, 0, sizeof clk);
+        clk.n = 0;
         CHECK_OK(nmz_net_generate(net, &g, *text ? &again : text, NULL));
-        CHECK_MSG(clk.n == TEST_LONG_LEN, "run %d: %d tokens streamed", run + 1, clk.n);
+        CHECK_MSG(clk.n == length, "run %d: %d tokens streamed", run + 1, clk.n);
         if (again) CHECK_MSG(!strcmp(again, *text), "run %d: the text differs", run + 1);
         free(again);
-        if (clk.n != TEST_LONG_LEN) break;
+        if (clk.n != length) break;
         { /* the start after the first token, which includes the prime */
             const double s = least_step(&clk, 1, TEST_LONG_WIN),
-                         e = least_step(&clk, TEST_LONG_LEN - 1 - TEST_LONG_WIN, TEST_LONG_WIN);
+                         e = least_step(&clk, length - 1 - TEST_LONG_WIN, TEST_LONG_WIN);
             if (e / s < ratio) {
                 *start = s;
                 *end = e;
@@ -116,5 +121,6 @@ double test_long_timing(nmz_net *net, double limit, char **text, double *start, 
         }
     }
     *runs = run;
+    free(clk.t);
     return ratio;
 }

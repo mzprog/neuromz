@@ -785,7 +785,7 @@ static void test_long_generation(void) {
     nmz_net *net = test_long_decoder();
     CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
     if (net) {
-        nmz_gen_opts g = test_long_opts();
+        nmz_gen_opts g = test_long_opts(TEST_LONG_LEN);
         char *cached = NULL, *whole = NULL, *rows[2] = {NULL, NULL}, *fast = NULL;
         double start = 0.0, end = 0.0, ratio;
         int runs = 0;
@@ -799,7 +799,7 @@ static void test_long_generation(void) {
                   "%d positions: the cache's text is the whole pass's", TEST_LONG_LEN + 8);
         /* the fast kernels, timed: one row, then a batch of two (rows that move apart) gives it again */
         nmz_cpu_kernels_set_thread(NMZ_CPU_FAST);
-        ratio = test_long_timing(net, limit, &fast, &start, &end, &runs);
+        ratio = test_long_timing(net, TEST_LONG_LEN, limit, &fast, &start, &end, &runs);
         CHECK_OK(nmz_net_generate_batch(net, &g, 2, rows, NULL));
         nmz_cpu_kernels_set_thread(-1);
         CHECK_MSG(fast && rows[0] && rows[1] && !strcmp(fast, rows[0]) && !strcmp(fast, rows[1]),

@@ -2751,15 +2751,22 @@ static void test_long_cache_gpu(void) {
     }
 }
 
-/* the decoder of decoder/long_generation (test_long_decoder: 6 query heads over 2 key | value heads) generates 200
- * characters on the GPU, its cache growing to 208 positions: the text is the CPU's, and the shortest step of the
+/* the decoder of decoder/long_generation (test_long_decoder: 6 query heads over 2 key | value heads) generates 992
+ * characters on the GPU, its cache growing to 1000 positions: the text is the CPU's, and the shortest step of the
  * last 32 tokens may take 1.6 times the shortest of the first 32, the least slowed of up to three runs counting, as
  * on the CPU. The query heads read their key | value head in the cache itself, so what grows with the text is that
- * read alone (a small part of a step at 208 positions: the test catches a step that copies or reallocates) */
+ * read alone (a small part of a step at 1000 positions: the time catches a step that reallocates). The device
+ * memory the generations hold beyond the model (its weights put there by a short generation first) is the cache
+ * with its spare as they grow and the steps' small buffers: at most 3 times the cache at the end (2.06 on the
+ * development machine). A step that copies each shared head out for its query heads holds that copy too, three
+ * times the cache more (6 query heads over 2): 6.10 times with 216f03e, whose steps are too small here for the
+ * copy to show in their time */
 static void test_long_generation_gpu(void) {
-    const double limit = 1.6;
+    const double limit = 1.6, mem_limit = 3.0;
+    const size_t cache = (size_t)4 * (TEST_LONG_GPU_LEN + 8) * 2 * 2 * 32 * sizeof(float); /* blocks, positions, K|V */
     char *text[2] = {NULL, NULL};
     double start = 0.0, end = 0.0, ratio = HUGE_VAL;
+    size_t held = 0, grown = 0;
     int dev, runs = 0;
     if (!backends()) return;
     for (dev = 0; dev < 2; dev++) {
@@ -2769,9 +2776,16 @@ static void test_long_generation_gpu(void) {
         CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
         if (!net) continue;
         if (dev) {
-            ratio = test_long_timing(net, limit, &text[1], &start, &end, &runs);
+            nmz_gen_opts w = test_long_opts(8);
+            char *warm = NULL;
+            CHECK_OK(nmz_net_generate(net, &w, &warm, NULL)); /* the weights on the device */
+            free(warm);
+            nmz_backend_thread_peak_reset();
+            held = nmz_backend_thread_peak();
+            ratio = test_long_timing(net, TEST_LONG_GPU_LEN, limit, &text[1], &start, &end, &runs);
+            grown = nmz_backend_thread_peak() - held;
         } else {
-            nmz_gen_opts g = test_long_opts();
+            nmz_gen_opts g = test_long_opts(TEST_LONG_GPU_LEN);
             CHECK_OK(nmz_net_generate(net, &g, &text[0], NULL));
         }
         nmz_net_free(net);
@@ -2781,9 +2795,14 @@ static void test_long_generation_gpu(void) {
     if (ratio < HUGE_VAL) {
         CHECK_MSG(ratio <= limit, "a token at the end takes %.3f ms, at the start %.3f ms (%d runs)", end * 1e3,
                   start * 1e3, runs);
-        test_note("%d positions: %.3f ms a token at the start, %.3f ms at the end (%.2fx, %d run%s)", TEST_LONG_LEN + 8,
+        test_note("%d positions: %.3f ms a token at the start, %.3f ms at the end (%.2fx, %d run%s)", TEST_LONG_GPU_LEN + 8,
                   start * 1e3, end * 1e3, ratio, runs, runs > 1 ? "s" : "");
     }
+    CHECK_MSG(grown > 0 && (double)grown <= mem_limit * (double)cache,
+              "the generations held %zu bytes on the device beyond the model, %.2f times the cache's %zu", grown,
+              (double)grown / (double)cache, cache);
+    test_note("%zu bytes on the device beyond the model: %.2f times the cache at the end", grown,
+              (double)grown / (double)cache);
     free(text[0]);
     free(text[1]);
 }
