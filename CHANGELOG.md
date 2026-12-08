@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Training's memory is known before it runs, exactly**
+  (`nmz_net_train_memory`): each layer reports what a pass shapes and runs
+  (the new optional `memory` op of `nmz_layer_ops`, with `nmz_plan_tensor`
+  and `nmz_plan_gemm`), the engine adds the activations, their gradients,
+  the batch and the evaluation's chunks, and the backend what its products
+  and fused ops take for themselves (backend ABI 10: `scratch`,
+  `scratch_kept`). Against the library's own count of its memory, 14 models
+  (dense, convolutional, LSTM, GRU, attention, a Llama-family decoder and a
+  series model, small and large) come out within 1.6 % with the reference
+  kernels and exact with the fast ones, on one thread or several; the
+  estimate it replaces (three times each layer's output) was 40–90 % off.
+  Training that does not fit is refused before its first step, saying what
+  it needs, what is available and that a smaller batch needs less.
+- **The library counts its memory:** `nmz_memory_used`, `nmz_memory_peak`
+  and `nmz_memory_peak_reset` (tensors and work space); `nmz_memory_limit`
+  now also refuses an allocation beyond it (`NMZ_ERR_NOMEM`).
+- **A step that runs out of memory is no step:** the weights, the step count
+  and the optimizer's state stay as they were (the update brings every
+  tensor it touches to where it computes before it changes a weight), and
+  the same step runs once there is room.
+- **Model files read and copied without their values**
+  (`nmz_net_load_structure`, `nmz_file_copy` with `NMZ_SAVE_NO_OPTIMIZER` or
+  `NMZ_SAVE_STRUCTURE`): every byte checked (lengths, CRC), in memory
+  independent of the model's size; a copy is the file saving the loaded
+  model would write. A model's measured size now counts the optimizer's
+  moments, made with the model.
+- **The fast kernels' packing buffers fit the product** (they were 1 MiB
+  and more whatever its size), and an op takes all its work space at once;
+  a training run gives the pool back at its end.
+
 - **Masked text sets train on the GPU with class ids again** (fixes a
   2.1.0-dev regression): a running text's padded last piece, CSV rows of
   different lengths and one item per line mark their padding as masked, and

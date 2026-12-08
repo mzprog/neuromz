@@ -26,9 +26,15 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     }
     if (n > t->capacity) {
         float *p;
+        size_t more = (n - t->capacity) * sizeof *p;
+        if (nmz__mem_take(more))
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats (the library's memory limit)", n);
         if (t->dev && t->dev->where == NMZ__DEVICE) t->dev->where = NMZ__HOST; /* growing: contents unspecified */
         p = realloc(t->data, n * sizeof *p);
-        if (!p) return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", n);
+        if (!p) {
+            nmz__mem_give(more);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", n);
+        }
         t->data = p;
         t->capacity = n;
     }
@@ -53,8 +59,13 @@ nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape
     d = be && !be->host_memory && t->dev && t->dev->be == be && t->dev->ptr ? t->dev : NULL; /* its copy on be */
     room = n + n / 2;
     if (n > t->capacity && t->capacity) { /* outgrown: room to grow, and no copy (the contents are unspecified) */
-        float *p = malloc(room * sizeof *p);
-        if (!p) return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", room);
+        float *p;
+        if (nmz__mem_take((room - t->capacity) * sizeof *p))
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats (the library's memory limit)", room);
+        if (!(p = malloc(room * sizeof *p))) {
+            nmz__mem_give((room - t->capacity) * sizeof *p);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", room);
+        }
         free(t->data);
         t->data = p;
         t->capacity = room;
@@ -150,6 +161,7 @@ void nmz_tensor_free(nmz_tensor *t) {
         free(t->dev);
     }
     free(t->data);
+    nmz__mem_give(t->capacity * sizeof(float));
     memset(t, 0, sizeof *t);
 }
 

@@ -114,7 +114,16 @@ typedef struct nmz_fast_ops {
 extern const nmz_fast_ops nmz__fast_ops_table_c, nmz__fast_ops_table_avx2;
 const nmz_fast_ops *nmz__fast_ops(void);
 void *nmz__fast_scratch_take(size_t n, float **p); /* a pooled buffer of n floats */
+/* nmz__fast_gemm with the caller's packing buffer (nmz__fast_gemm_scratch floats; any when that is 0): an op that
+ * runs products inside takes all its work space from the pool at once */
+nmz_status nmz__fast_gemm_in(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
+                             float *C, int ldc, float *work);
 void nmz__fast_scratch_give(void *h);
+/* the floats the fast GEMM's packing takes for a product (0: none); the pool's buffers back to the system */
+size_t nmz__fast_gemm_scratch(unsigned flags, int M, int N, int K);
+void nmz__fast_pool_release(void);
+/* the floats nmz_matmul takes for its copies of Bᵀ and Aᵀ while it runs, into blocks[0..2); returns how many */
+int nmz__matmul_scratch(unsigned flags, int M, int N, int K, size_t *blocks);
 /* the CUDA backend, from its module (src/backends/cuda_loader.c): loaded on the first use of
  * "cuda" with the registry's lock held, or NULL and why */
 const nmz_backend *nmz__cuda_module_load(char *why, size_t n);
@@ -269,6 +278,10 @@ int nmz__attention_heads(const nmz_layer *l); /* an attention layer's (or block'
 /* memory.c: sizes that saturate at SIZE_MAX; measuring (tensors shaped, nothing allocated, the bytes added
  * up); the room where the computation runs and the check against it (NMZ_ERR_NOMEM saying both) */
 size_t nmz__add_sat(size_t a, size_t b);
+/* the library's host allocations (tensors, workspaces) counted: take before allocating (-1: past
+ * nmz_memory_limit, nothing taken), give after freeing */
+int nmz__mem_take(size_t bytes);
+void nmz__mem_give(size_t bytes);
 size_t nmz__mul_sat(size_t a, size_t b);
 void nmz__measure_begin(void);
 size_t nmz__measure_end(void);
@@ -276,7 +289,22 @@ int nmz__measuring(void);
 void nmz__measure_add(size_t bytes);
 size_t nmz__memory_room(int *device);
 nmz_status nmz__memory_check(size_t need, const char *what);
-nmz_status nmz__train_memory_check(nmz_net *net, int batch, int seq_len); /* before the first step */
+/* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
+ * sets of at most max_rows samples (carry: carrying the state, as nmz_train_opts); checked before the first step,
+ * with the best epoch's weights when they are kept */
+size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, int max_rows, int device);
+size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best, int device);
+nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best);
+/* the layers' memory plans (memory.c): a buffer a backward borrows from a device's shared slot (as
+ * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
+void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);
+void nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg);
+void nmz__plan_device_buffer(nmz_memory_plan *p, size_t floats); /* a device backend's own buffer, shared by all */
+const nmz_backend *nmz__plan_backend(const nmz_memory_plan *p);
+int nmz__plan_carry(const nmz_memory_plan *p); /* the passes carry the recurrent layers' state */
+int nmz__plan_rows(const nmz_layer *l, int rows, int T); /* its input's rows: all but the last dimension */
+/* t shaped [rows, shape] (a sequence's any-length dimension as T): like a layer's input or output */
+void nmz__plan_batch(nmz_memory_plan *p, const nmz_tensor *t, int rows, int rank, const int *shape, int T);
 nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x); /* a net's first pass on a device */
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs); /* before its arrays */
 nmz_status nmz__file_memory_check(const char *path);                                 /* a file read whole */

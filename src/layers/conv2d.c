@@ -508,10 +508,41 @@ static int conv_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the fused ops' work space, or the generic ops' columns and products */
+static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    conv_layer *c = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    nmz_conv_shape sh = conv_shape(c, rows);
+    int K = c->C * c->kh * c->kw, N = rows * c->OH * c->OW, cs[2], zs[2], pass;
+    long a[13];
+    (void)T;
+    a[0] = sh.B, a[1] = sh.C, a[2] = sh.H, a[3] = sh.W, a[4] = sh.F, a[5] = sh.kh, a[6] = sh.kw, a[7] = sh.stride;
+    a[8] = sh.pad, a[9] = sh.OH, a[10] = sh.OW, a[11] = c->algo == NMZ_CONV_NAIVE, a[12] = 1;
+    cs[0] = K;
+    cs[1] = N;
+    zs[0] = c->filters;
+    zs[1] = N;
+    for (pass = 0; pass < (training ? 2 : 1); pass++) { /* the forward, then the backward */
+        if (pass ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) {
+            nmz__plan_scratch(p, pass ? NMZ_SCRATCH_CONV_BACKWARD : NMZ_SCRATCH_CONV_FORWARD, a);
+            continue;
+        }
+        nmz_plan_tensor(p, &c->gcol, 2, cs);
+        nmz_plan_tensor(p, &c->gz, 2, zs);
+        if (!pass) {
+            nmz_plan_gemm(p, 0, c->filters, N, K, K, N, N);
+        } else {
+            nmz_plan_tensor(p, &c->gdcol, 2, cs);
+            nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, c->filters, K, N, N, N, K);
+            nmz_plan_gemm(p, NMZ_MM_TRANS_A, K, N, c->filters, K, N, N);
+        }
+    }
+}
+
 const nmz_layer_ops nmz__conv2d_ops = {"conv2d",        conv_setup,   conv_init,     conv_forward,
                                        conv_backward,   conv_param_count, conv_param, conv_save,
                                        conv_load,       conv_describe, conv_destroy, NULL, NMZ_LAYER_BACKEND, NULL,
-                                       conv_buffers};
+                                       conv_buffers,    conv_memory};
 
 nmz_status nmz_layer_conv2d_set_algo(nmz_layer *l, nmz_conv_algo algo) {
     if (!l || l->ops != &nmz__conv2d_ops) return nmz__fail(NMZ_ERR_ARG, "not a conv2d layer");

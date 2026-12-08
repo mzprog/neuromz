@@ -238,9 +238,30 @@ static void dense_destroy(nmz_layer *l) {
     free(d);
 }
 
+/* its products: the forward's (fused or a GEMM), the backward's two */
+static void dense_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    dense_layer *d = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    int n = d->n_in, u = d->units, r = nmz__plan_rows(l, rows, T);
+    if (NMZ_FUSED(be, dense_forward)) {
+        long a[3];
+        a[0] = r;
+        a[1] = n;
+        a[2] = u;
+        nmz__plan_scratch(p, NMZ_SCRATCH_DENSE_FORWARD, a);
+    } else {
+        nmz_plan_gemm(p, 0, r, u, n, n, u, u);
+    }
+    if (training && !NMZ_FUSED(be, dense_backward)) {
+        nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, n, u, r, n, u, u);
+        nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, n, u, u, u, n);
+    }
+}
+
 const nmz_layer_ops nmz__dense_ops = {
     "dense", dense_setup, dense_init, dense_forward, dense_backward, dense_param_count,
-    dense_param, dense_save, dense_load, dense_describe, dense_destroy, NULL, NMZ_LAYER_BACKEND, NULL, NULL};
+    dense_param, dense_save, dense_load, dense_describe, dense_destroy, NULL, NMZ_LAYER_BACKEND, NULL, NULL,
+    dense_memory};
 
 int nmz_layer_dense_init(const nmz_layer *l) {
     if (!l || l->ops != &nmz__dense_ops) return -1;

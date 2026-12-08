@@ -128,7 +128,7 @@ typedef struct nmz_tensor {
   from the per-sample input shape, `init_params` seeing the next layer, `forward`,
   `backward` adding into parameter gradients, `param_count`/`param` returning
   `nmz_param {name, value, grad}` pairs, `save_config`/`load_config`, `describe`,
-  `destroy`, then the optional `state`, `flags`, `bind`, `buffers`). The engine talks to
+  `destroy`, then the optional `state`, `flags`, `bind`, `buffers`, `memory`). The engine talks to
   layers only through it: a new layer is one `.c` file and one registry line (type name →
   `load_config`). `nmz_ctx` carries the backend, `carry`, the training flag, the PRNG and
   the trace callback.
@@ -142,7 +142,8 @@ typedef struct nmz_tensor {
 - **Optional fields, appended (older tables leave them NULL/0), instead of parallel
   interfaces**: `state` + `flags` (the engine never asks which layers are recurrent), `bind`
   (weight tying, called at build and after load, since `setup` sees only shapes),
-  `buffers` (non-parameter tensors, to free device memory). Flags: `DISCRETE_INPUT` (ids:
+  `buffers` (non-parameter tensors, to free device memory), `memory` (what a pass of a given
+  batch shapes and runs, so training's memory is known before it starts). Flags: `DISCRETE_INPUT` (ids:
   no input gradient, not perturbed by gradcheck), `NO_DECAY`, `BACKEND` (computes through
   the context's backend).
 - **Ownership**: `nmz_net_add` takes the layer even on failure; out-parameter objects belong
@@ -417,6 +418,20 @@ typedef struct nmz_tensor {
 - **Early stopping** restores the best weights and batchnorm statistics, not the moments;
   `early_stopped` is 1 only when patience ended the run early.
 - **Clipping by global L2 norm** between backward and update, traced as `clip`.
+- **Training's memory is worked out before the first step, exactly** (`nmz_net_train_memory`):
+  every layer's `memory` op names each tensor of its own a pass shapes, with the shape the pass
+  gives it (`nmz_plan_tensor`, transient ones by device slot), and every product it runs
+  (`nmz_plan_gemm`, the backend call's arguments); the engine adds the activations and their
+  gradients, the batch, and the evaluations' chunks (keyed by tensor: the largest size over the
+  passes); the backend's `scratch` op says what each product or fused op takes for itself and
+  whether it keeps it (the fast pool) or frees it (the reference's copies, counted per pass with
+  the evaluation's batch). Against the library's allocator (`nmz_memory_peak`), the 14 models of
+  `tests/memory_cases.c` (7 families, small and large) come out exact with both CPU kernel sets and any thread count; the GPU
+  test compares the device's peak. Before: three times each layer's output, 40–90 % off.
+- **A step that runs out of memory is no step**: the forward and backward allocate before they
+  change anything, a failed backward leaves the step count as it was, and the update brings
+  every tensor it touches to where it computes before it changes a weight; the error says what
+  was needed. Training is refused before its first step when the plan does not fit.
 - **Carried state**: row r of batch k+1 continues row r of batch k (no shuffle; reset per
   epoch), and such a model is evaluated with state carried; attention refuses carry in
   training (`new` refuses `--carry` for Transformers).
@@ -786,6 +801,11 @@ struct, so padding, `sizeof(long)` and endianness do not matter.
 - **No device is recorded**: saving brings tensors to the host, loading makes host tensors
   that move on first use.
 - **Saving is atomic** (`FILE.tmp`, then rename), so a failed save never destroys the old file.
+- **Read and copied without the values** (`nmz_net_load_structure`, `nmz_file_copy`): the
+  structure read from a whole file (its values skipped, every length and the CRC checked), and
+  a file copied without its optimizer state or values section by section, in memory
+  independent of the model's size, giving the bytes saving the loaded model would. A server
+  describes, checks and slims stored files this way (GPT-2: 1.9 GB loaded before, 5–8 MB now).
 - **Structure only** (`NMZ_SAVE_STRUCTURE`): everything but parameter values and optimizer
   state (`opt_state` says what the full file keeps, `nmz_net_optimizer_state`), so a view of
   a large remote model needs no weights; loaded, the net (`nmz_net_is_structure_only`) has
@@ -837,7 +857,9 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   signature: the class-id cross-entropy ops skip a row without a class (a masked position) and
   average over the rows that have one; 9: the attention ops take `nmz_attn_dims` (query heads
   over shared key/value heads, the row strides of queries, keys | values and contexts), so a
-  core reads keys and values wherever they are, and `kv_heads` (6) is gone; `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
+  core reads keys and values wherever they are, and `kv_heads` (6) is gone; `scratch`,
+  `scratch_kept` (10: the work space an op takes for itself, for the memory plan);
+  `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
 - **Tensors keep host data plus a device copy and a note of which is newer** (Caffe's synced
@@ -886,7 +908,11 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 - **GEMM** (Goto & van de Geijn): packed panels, KC 256, MC 72, NC 1024, a 6 × 16 FMA tile in
   an AVX2 micro-kernel (`cpu_fast_avx2.c`, the only `-mavx2 -mfma` file, after a run-time
   check; portable otherwise); products ≤ 2²¹ multiply-adds with untransposed B skip packing;
-  one OpenMP region per product, a thread per 2²² multiply-adds; pooled packing buffers.
+  one OpenMP region per product, a thread per 2²² multiply-adds; pooled packing buffers sized
+  to the product (`mpad·kc + kc·npad`, not a fixed 1 MiB). **An op takes all its work space at
+  once** (a convolution its threads' columns and their products' packing, `nmz__fast_gemm_in`):
+  the pool, best fit, then settles at the largest op's block per thread, which a memory plan
+  can count whatever the order of the ops; a training run gives it back at its end.
 - **Under 6 rows** (`gemm_skinny`): each row of C from B in place (transposed B: dot products,
   4 rows per load of A; else 64 values of C in 8 registers while K streams), columns to
   threads in fixed chunks of 64, threads from 2¹⁸ multiply-adds; these products are

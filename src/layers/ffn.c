@@ -183,10 +183,29 @@ static int ffn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void ffn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    ffn_layer *f = l->self;
+    const int r = rows * T, D = f->D, F = f->F;
+    int shape[3];
+    shape[0] = rows;
+    shape[1] = T;
+    shape[2] = F;
+    nmz_plan_tensor(p, &f->z, 3, shape);
+    nmz_plan_tensor(p, &f->a, 3, shape);
+    nmz_plan_gemm(p, 0, r, F, D, D, F, F);
+    nmz_plan_gemm(p, 0, r, D, F, F, D, D);
+    if (!training) return;
+    nmz__plan_transient(p, &f->dz, 3, shape, NMZ__WS_FFN_DZ);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, F, D, r, F, D, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, F, D, D, D, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, r, D, F, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, D, F, F, F, D);
+}
+
 const nmz_layer_ops nmz__ffn_ops = {"ffn",           ffn_setup, ffn_init, ffn_forward, ffn_backward,
                                     ffn_param_count, ffn_param, ffn_save, ffn_load,    ffn_describe,
                                     ffn_destroy,     NULL,      NMZ_LAYER_BACKEND, NULL,
-                                    ffn_buffers};
+                                    ffn_buffers,     ffn_memory};
 
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act) {
     ffn_layer *f;

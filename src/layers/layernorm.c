@@ -226,10 +226,18 @@ static int ln_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void ln_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* x̂, each row's mean, 1/σ */
+    ln_layer *n = l->self;
+    (void)training;
+    nmz__plan_batch(p, &n->xhat, rows, l->in_rank, l->in_shape, T);
+    nmz__plan_batch(p, &n->mean, rows, l->in_rank - 1, l->in_shape, T);
+    nmz__plan_batch(p, &n->rstd, rows, l->in_rank - 1, l->in_shape, T);
+}
+
 const nmz_layer_ops nmz__layernorm_ops = {"layernorm",    ln_setup, ln_init, ln_forward, ln_backward,
                                           ln_param_count, ln_param, ln_save, ln_load,    ln_describe,
                                           ln_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL,
-                                          ln_buffers};
+                                          ln_buffers,     ln_memory};
 
 nmz_layer *nmz_layer_layernorm(void) {
     ln_layer *n = calloc(1, sizeof *n);

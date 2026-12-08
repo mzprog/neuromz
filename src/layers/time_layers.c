@@ -170,10 +170,10 @@ static void t_destroy(nmz_layer *l) { free(l->self); }
 
 const nmz_layer_ops nmz__last_step_ops = {"last_step", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  last_load, t_describe, t_destroy,  NULL,
-                                          NMZ_LAYER_BACKEND, NULL, NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL, NULL};
 const nmz_layer_ops nmz__time_mean_ops = {"time_mean", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  mean_load, t_describe, t_destroy,  NULL,
-                                          NMZ_LAYER_BACKEND, NULL, NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL, NULL};
 
 static nmz_layer *make(int mean) {
     time_layer *t = calloc(1, sizeof *t);

@@ -480,9 +480,47 @@ static int gru_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the initial state and the gates (with the backward's gradient of the next state), and the generic steps'
+ * buffers and products when no fused kernel computes them */
+static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    gru_layer *g = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    const int B = rows, H = g->units, D = g->D, G = 3 * H, BT = B * T;
+    int s2[2], s3[3];
+    s2[0] = s3[0] = B;
+    s2[1] = H;
+    s3[1] = T;
+    s3[2] = G;
+    nmz_plan_tensor(p, &g->h0, 2, s2);
+    nmz_plan_tensor(p, &g->gates, 3, s3);
+    if (nmz__plan_carry(p)) nmz_plan_tensor(p, &g->state, 2, s2);
+    if (!NMZ_FUSED(be, gru_forward)) {
+        nmz_plan_tensor(p, &g->gdrh, 2, s2);
+        nmz_plan_gemm(p, 0, BT, G, D, D, G, G);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, H, G, T * G); /* each step's (the first reads h0) */
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, T * H, G, T * G);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, G, T * G);
+    }
+    if (!training) return;
+    nmz_plan_tensor(p, &g->dh_next, 2, s2);
+    if (NMZ_FUSED(be, gru_backward)) return;
+    nmz_plan_tensor(p, &g->gda, 3, s3);
+    s3[2] = H;
+    nmz_plan_tensor(p, &g->grh, 3, s3);
+    nmz_plan_tensor(p, &g->gprev, 3, s3);
+    nmz_plan_tensor(p, &g->gdir, 2, s2);
+    nmz_plan_tensor(p, &g->gdrh, 2, s2);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, H, T * G, G, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, B, H, 2 * H, T * G, G, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, BT, D, G, G);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, 2 * H, BT, H, G, G);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, H, BT, H, G, G);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, G, G, G, D);
+}
+
 const nmz_layer_ops nmz__gru_ops = {"gru",          gru_setup, gru_init, gru_forward, gru_backward, gru_param_count,
                                     gru_param,      gru_save,  gru_load, gru_describe, gru_destroy, gru_state,
-                                    NMZ_LAYER_BACKEND, NULL, gru_buffers};
+                                    NMZ_LAYER_BACKEND, NULL, gru_buffers, gru_memory};
 
 nmz_layer *nmz_layer_gru(int units, nmz_init init) {
     gru_layer *g;

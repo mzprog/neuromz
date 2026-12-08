@@ -69,6 +69,16 @@ static const nmz_backend *dec_device(const nmz_ctx *ctx) {
     return be;
 }
 
+/* the same choices for a memory plan: the device the parts compute on (an untraced pass), else NULL; the backend
+ * mm runs its products on */
+static const nmz_backend *plan_device(nmz_memory_plan *p) {
+    const nmz_backend *be = nmz__plan_backend(p);
+    if (!be || be->host_memory || !be->rmsnorm_forward || !be->rmsnorm_backward || !be->rope_rotate ||
+        !be->glu_forward || !be->glu_backward || !be->attention_forward || !be->attention_backward)
+        return NULL;
+    return be;
+}
+
 /* C [M×N] (+)= op(A)·op(B) in the device's memory */
 static nmz_status dmm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
                       const float *B, int ldb, float *C, int ldc) {
@@ -245,9 +255,17 @@ static int rms_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, 2, all);
 }
 
+static void rms_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* 1/rms per row; x·r */
+    rms_layer *k = l->self;
+    int n = nmz__plan_rows(l, rows, T);
+    (void)training;
+    nmz_plan_tensor(p, &k->r, 1, &n);
+    if (plan_device(p)) nmz__plan_batch(p, &k->xn, rows, l->in_rank, l->in_shape, T);
+}
+
 const nmz_layer_ops nmz__rmsnorm_ops = {"rmsnorm",       rms_setup, rms_init, rms_forward, rms_backward,
                                         rms_param_count, rms_param, rms_save, rms_load,    rms_describe,
-                                        rms_destroy,     NULL,      0,        NULL,        rms_buffers};
+                                        rms_destroy,     NULL,      0,        NULL,        rms_buffers, rms_memory};
 
 nmz_layer *nmz_layer_rmsnorm(double eps) {
     rms_layer *k;
@@ -815,9 +833,50 @@ static int rope_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* as the host path (rope_forward, rope_backward) or the device's (rope_forward_dev, rope_backward_dev) shape them;
+ * training carries no state */
+static void rope_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    rope_layer *a = l->self;
+    const nmz_backend *dev = plan_device(p);
+    const int B = rows, BT = B * T, D = a->D, H = a->H, K = a->K, HD = H * a->d, KD = K * a->d;
+    int s3[3], s4[4];
+    s3[0] = s4[0] = B;
+    s3[1] = s4[2] = s4[3] = T;
+    s4[1] = H;
+    s3[2] = HD;
+    nmz_plan_tensor(p, &a->q, 3, s3);
+    nmz_plan_tensor(p, &a->cv, 3, s3);
+    if (training) {
+        nmz_plan_tensor(p, &a->dq, 3, s3);
+        nmz_plan_tensor(p, &a->dcv, 3, s3);
+    }
+    s3[2] = KD;
+    nmz_plan_tensor(p, &a->kn, 3, s3);
+    nmz_plan_tensor(p, &a->vn, 3, s3);
+    s3[2] = 2 * KD;
+    nmz_plan_tensor(p, &a->kv, 3, s3);
+    if (training) nmz_plan_tensor(p, &a->dkv, 3, s3);
+    nmz_plan_tensor(p, &a->P, 4, s4);
+    if (dev && training) { /* the scores' gradients: the backend's own buffer, else the layer's */
+        if (dev->workspace) nmz__plan_device_buffer(p, (size_t)B * H * T * T);
+        else nmz_plan_tensor(p, &a->dP, 4, s4);
+    }
+    nmz_plan_gemm(p, 0, BT, HD, D, D, HD, HD);
+    nmz_plan_gemm(p, 0, BT, KD, D, D, KD, KD);
+    nmz_plan_gemm(p, 0, BT, D, HD, HD, D, D);
+    if (!training) return;
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, HD, D, BT, HD, D, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, HD, D, D, D, HD);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, HD, BT, D, HD, HD);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, KD, BT, D, KD, KD);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, HD, HD, HD, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, BT, D, KD, KD, KD, D);
+}
+
 const nmz_layer_ops nmz__rope_attention_ops = {"rope_attention", rope_setup, rope_init, rope_forward, rope_backward,
                                                rope_param_count, rope_param, rope_save, rope_load,    rope_describe,
-                                               rope_destroy,     rope_state, 0,         NULL,         rope_buffers};
+                                               rope_destroy,     rope_state, 0,         NULL,         rope_buffers,
+                                               rope_memory};
 
 nmz_layer *nmz_layer_rope_attention(int heads, int kv_heads, int head_dim, double theta, int max_len, int bias) {
     rope_layer *a;
@@ -1061,9 +1120,31 @@ static int glu_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void glu_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    glu_layer *k = l->self;
+    const int BT = rows * T, D = k->D, F = k->F;
+    int shape[3];
+    shape[0] = rows;
+    shape[1] = T;
+    shape[2] = F;
+    nmz_plan_tensor(p, &k->g, 3, shape);
+    nmz_plan_tensor(p, &k->u, 3, shape);
+    nmz_plan_tensor(p, &k->a, 3, shape);
+    nmz_plan_gemm(p, 0, BT, F, D, D, F, F);
+    nmz_plan_gemm(p, 0, BT, D, F, F, D, D);
+    if (!training) return;
+    nmz_plan_tensor(p, &k->dg, 3, shape);
+    nmz_plan_tensor(p, &k->du, 3, shape);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, F, D, BT, F, D, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, F, D, D, D, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, BT, D, F, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, F, F, F, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, BT, D, F, F, F, D);
+}
+
 const nmz_layer_ops nmz__glu_ffn_ops = {"glu_ffn",       glu_setup, glu_init, glu_forward, glu_backward,
                                         glu_param_count, glu_param, glu_save, glu_load,    glu_describe,
-                                        glu_destroy,     NULL,      0,        NULL,        glu_buffers};
+                                        glu_destroy,     NULL,      0,        NULL,        glu_buffers, glu_memory};
 
 nmz_layer *nmz_layer_glu_ffn(int hidden, int gelu) {
     glu_layer *k;

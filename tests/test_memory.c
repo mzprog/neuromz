@@ -1,0 +1,117 @@
+/* test_memory.c — what training needs in memory, worked out before it runs
+ * (nmz_net_train_memory: every layer's buffers and products, the engine's
+ * activations, the backend's work space), against the most the library's
+ * allocator held while it ran: within 5% for every family, small and large,
+ * with the reference and the fast CPU kernels. NMZ_MEMORY_TABLE=1 prints
+ * the table. */
+#include "test.h"
+
+#include "memory_cases.h"
+#include "neuromz_layer.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static void test_estimate(void) {
+    const int kernels[2] = {NMZ_CPU_REFERENCE, NMZ_CPU_FAST};
+    const int table = getenv("NMZ_MEMORY_TABLE") != NULL;
+    int k, i;
+    for (k = 0; k < 2; k++) {
+        CHECK_OK(nmz_cpu_kernels_set_thread(kernels[k]));
+        for (i = 0; i < mem_case_count(); i++) {
+            mem_case c;
+            size_t est = 0, real = 0;
+            double off;
+            if (mem_case_make(i, &c)) {
+                CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+                mem_case_free(&c);
+                continue;
+            }
+            CHECK_OK(mem_case_train(&c, 0, &est, &real));
+            off = real ? 100.0 * ((double)est - (double)real) / (double)real : 0.0;
+            if (table)
+                printf("  %-9s %-16s real %10.3f MiB  estimate %10.3f MiB  %+6.2f%%\n",
+                       nmz_cpu_kernels_name((nmz_cpu_kernels)kernels[k]), c.label, (double)real / 1048576.0,
+                       (double)est / 1048576.0, off);
+            CHECK_MSG(real > 0 && off <= 5.0 && off >= -5.0, "%s (%s kernels): real %zu bytes, estimate %zu (%+.2f%%)",
+                      c.label, nmz_cpu_kernels_name((nmz_cpu_kernels)kernels[k]), real, est, off);
+            mem_case_free(&c);
+        }
+    }
+    CHECK_OK(nmz_cpu_kernels_set_thread(-1));
+}
+
+/* the weights of every parameter, in order, into w (n at most); returns how many */
+static size_t weights(nmz_net *net, float *w, size_t n) {
+    size_t k = 0, j;
+    int i, p;
+    for (i = 0; i < nmz_net_layer_count(net); i++) {
+        nmz_layer *l = nmz_net_layer(net, i);
+        for (p = 0; p < nmz_layer_param_count(l); p++) {
+            const nmz_tensor *v = nmz_layer_param_value(l, p);
+            for (j = 0; j < v->size && k < n; j++) w[k++] = v->data[j];
+        }
+    }
+    return k;
+}
+
+/* a step that runs out of memory, in its forward or in its backward, is no step: a clear out-of-memory error,
+ * the weights, the step count and the optimizer's state as they were; with the memory back, the same step runs */
+static void test_out_of_memory_step(void) {
+    enum { B = 64, SMALL = 8, IN = 32, OUT = 4, MAXW = 4096 };
+    static float before[MAXW], after[MAXW];
+    int xs[2] = {B, IN}, ts[2] = {B, OUT}, k, where;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, x1 = NMZ_TENSOR_EMPTY, t1 = NMZ_TENSOR_EMPTY;
+    nmz_train_opts o;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    for (k = 0; k < B * IN; k++) x.data[k] = (float)((k * 37) % 17) / 17.0f;
+    for (k = 0; k < B; k++) t.data[k * OUT + k % OUT] = 1.0f;
+    xs[0] = ts[0] = SMALL;
+    CHECK_OK(nmz_tensor_init(&x1, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t1, 2, ts));
+    if (!x.data || !t.data || !x1.data || !t1.data) return;
+    memcpy(x1.data, x.data, x1.size * sizeof(float));
+    memcpy(t1.data, t.data, t1.size * sizeof(float));
+    for (where = 0; where < 2; where++) { /* 0: the forward's activations do not fit, 1: the backward's gradients */
+        nmz_net *net = NULL;
+        nmz_trace_pass pass;
+        long t0, opt_t0, opt_t;
+        size_t n;
+        int shape[1] = {IN};
+        CHECK_OK(nmz_net_create(&net, 1, shape, 3));
+        if (!net) break;
+        CHECK_OK(nmz_net_add_dense(net, 48, NMZ_ACT_RELU, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_add_dense(net, OUT, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY));
+        CHECK_OK(nmz_net_build(net));
+        o = *nmz_net_train_config(net);
+        o.optimizer = NMZ_OPT_ADAM;
+        CHECK_OK(nmz_net_trace_pass(net, &x1, &t1, &o, 1, 0, -1, &pass)); /* a step of a small batch first */
+        nmz_trace_pass_free(&pass);
+        if (where == 1) CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL)); /* the large batch's forward is made */
+        n = weights(net, before, MAXW);
+        t0 = nmz_net_step(net);
+        nmz_net_optimizer_state(net, &opt_t0);
+        nmz_memory_limit(nmz_memory_used() + 64); /* nothing more fits */
+        CHECK_STATUS(nmz_net_trace_pass(net, &x, &t, &o, 1, 0, -1, &pass), NMZ_ERR_NOMEM);
+        CHECK_MSG(strstr(nmz_last_error(), "out of memory") != NULL, "%s", nmz_last_error());
+        nmz_memory_limit(0);
+        nmz_net_optimizer_state(net, &opt_t);
+        CHECK(nmz_net_step(net) == t0 && opt_t == opt_t0 && weights(net, after, MAXW) == n &&
+              !memcmp(before, after, n * sizeof *before));
+        CHECK_OK(nmz_net_trace_pass(net, &x, &t, &o, 1, 0, -1, &pass)); /* room again: the same step runs */
+        nmz_trace_pass_free(&pass);
+        nmz_net_optimizer_state(net, &opt_t);
+        CHECK(nmz_net_step(net) == t0 + 1 && opt_t == opt_t0 + 1 && weights(net, after, MAXW) == n &&
+              memcmp(before, after, n * sizeof *before) != 0);
+        nmz_net_free(net);
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_tensor_free(&x1);
+    nmz_tensor_free(&t1);
+}
+
+const test_case memory_tests[] = {{"memory/estimate", test_estimate}, {"memory/out_of_memory_step", test_out_of_memory_step},
+                                  {NULL, NULL}};

@@ -210,10 +210,19 @@ static int pos_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void pos_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* carried: the offsets */
+    int shape[2];
+    (void)T;
+    (void)training;
+    shape[0] = rows;
+    shape[1] = 1;
+    if (nmz__plan_carry(p)) nmz_plan_tensor(p, &((pos_layer *)l->self)->state, 2, shape);
+}
+
 const nmz_layer_ops nmz__posenc_ops = {"posenc",        pos_setup, pos_init,     pos_forward, pos_backward,
                                        pos_param_count, pos_param, pos_save,     pos_load,    pos_describe,
                                        pos_destroy,     pos_state, NMZ_LAYER_NO_DECAY | NMZ_LAYER_BACKEND, NULL,
-                                       pos_buffers};
+                                       pos_buffers,     pos_memory};
 
 nmz_layer *nmz_layer_posenc(nmz_posenc kind, int max_len) {
     pos_layer *p;

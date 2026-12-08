@@ -227,9 +227,15 @@ static int p2_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void p2_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    (void)training;
+    if (((pool2d_layer *)l->self)->kind == NMZ_POOL_MAX)
+        nmz__plan_batch(p, &((pool2d_layer *)l->self)->argmax, rows, l->out_rank, l->out_shape, T);
+}
+
 const nmz_layer_ops nmz__pool2d_ops = {"pool2d",   p2_setup, no_init,     p2_forward, p2_backward, no_params,
                                        no_param,   p2_save,  p2_load,     p2_describe, p2_destroy, NULL,
-                                       NMZ_LAYER_BACKEND, NULL,  p2_buffers};
+                                       NMZ_LAYER_BACKEND, NULL,  p2_buffers, p2_memory};
 
 const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l) {
     const pool2d_layer *p = l && l->ops == &nmz__pool2d_ops ? l->self : NULL;

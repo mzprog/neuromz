@@ -324,9 +324,21 @@ static int res_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return n;
 }
 
+/* the parts' outputs (and their gradients), then what the parts need themselves */
+static void res_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    res_layer *r = l->self;
+    int i;
+    for (i = 0; i < r->n; i++) {
+        nmz_layer *sub = r->sub[i];
+        nmz__plan_batch(p, &r->buf[i], rows, sub->out_rank, sub->out_shape, T);
+        if (training) nmz__plan_batch(p, &r->dbuf[i], rows, sub->in_rank, sub->in_shape, T);
+        if (sub->ops->memory) sub->ops->memory(sub, rows, T, training, p);
+    }
+}
+
 const nmz_layer_ops nmz__residual_ops = {"residual",      res_setup, res_init, res_forward,  res_backward,
                                          res_param_count, res_param, res_save, res_load,     res_describe,
-                                         res_destroy,     res_state, NMZ_LAYER_BACKEND, NULL,  res_buffers};
+                                         res_destroy,     res_state, NMZ_LAYER_BACKEND, NULL,  res_buffers, res_memory};
 
 nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers) {
     res_layer *r = NULL;

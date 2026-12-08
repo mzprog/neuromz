@@ -310,10 +310,27 @@ static int block_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return n;
 }
 
+/* its residual buffers (with dropout the copies and masks; the backward's on a device in the shared slots), then
+ * what its four parts need */
+static void block_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    block_layer *k = l->self;
+    const int drop = training && k->rate > 0.0f;
+    const nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
+    nmz_tensor *dbufs[] = {&k->d_a, &k->d_h, &k->d_x, &k->d_o};
+    int shape[NMZ_MAX_RANK + 1], i;
+    shape[0] = rows;
+    for (i = 0; i < l->in_rank; i++) shape[i + 1] = l->in_shape[i] == NMZ_ANY_LENGTH ? T : l->in_shape[i];
+    for (i = 0; i < (drop ? 9 : 5); i++) nmz_plan_tensor(p, bufs[i], l->in_rank + 1, shape);
+    for (i = 0; training && i < (drop ? 4 : 3); i++)
+        nmz__plan_transient(p, dbufs[i], l->in_rank + 1, shape, NMZ__WS_BLOCK_DA + i);
+    for (i = 0; i < N_SUB; i++)
+        if (k->sub[i]->ops->memory) k->sub[i]->ops->memory(k->sub[i], rows, T, training, p);
+}
+
 const nmz_layer_ops nmz__block_ops = {"block",           block_setup, block_init, block_forward, block_backward,
                                       block_param_count, block_param, block_save, block_load,    block_describe,
                                       block_destroy,     block_state, NMZ_LAYER_BACKEND, NULL,
-                                      block_buffers};
+                                      block_buffers,     block_memory};
 
 nmz_layer *nmz_layer_block(int heads, int head_dim, int ff_hidden, nmz_act act, float dropout) {
     block_layer *k;
@@ -491,9 +508,19 @@ static void tied_destroy(nmz_layer *l) {
     free(t);
 }
 
+static void tied_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* its products */
+    tied_layer *t = l->self;
+    const int r = rows * T;
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, t->V, t->D, t->D, t->D, t->V);
+    if (!training) return;
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, t->V, t->D, r, t->V, t->D, t->D);
+    nmz_plan_gemm(p, 0, r, t->D, t->V, t->V, t->D, t->D);
+}
+
 const nmz_layer_ops nmz__tied_output_ops = {"tied_output",    tied_setup, tied_init, tied_forward, tied_backward,
                                             tied_param_count, tied_param, tied_save, tied_load,    tied_describe,
-                                            tied_destroy,     NULL,       NMZ_LAYER_BACKEND, tied_bind, NULL};
+                                            tied_destroy,     NULL,       NMZ_LAYER_BACKEND, tied_bind, NULL,
+                                            tied_memory};
 
 nmz_layer *nmz_layer_tied_output(int vocab) {
     tied_layer *t;

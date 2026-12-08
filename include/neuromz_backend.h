@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 9 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone) */
+#define NMZ_BACKEND_ABI 10 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -423,8 +423,25 @@ struct nmz_backend {
     nmz_status (*step_wait)(const nmz_backend *be, long k, double *value);
     nmz_status (*sgd_update)(const nmz_backend *be, size_t n, float lr, float mu, int fresh, const float *g, float *v,
                              float *w);
+
+    /* ---- ABI 10: the memory an op takes for itself while it runs (packing buffers, columns), so that a step's
+     * memory is known before it runs: op is one of NMZ_SCRATCH_* with its arguments in arg; the buffers it holds
+     * at once go to blocks (floats each, at most max of them); returns how many it holds. NULL: none.
+     * scratch_kept: 1 when the buffers stay with the backend for the next ops (a pool that settles at the
+     * largest buffer of each rank, one by one), 0 when they are freed as the op returns. */
+    int (*scratch)(const nmz_backend *be, int op, const long *arg, size_t *blocks, int max);
+    int scratch_kept;
 };
 #define NMZ_WORKSPACE_SLOTS 8
+/* scratch's ops and their arguments */
+enum {
+    NMZ_SCRATCH_GEMM,           /* flags, M, N, K, lda, ldb, ldc */
+    NMZ_SCRATCH_DENSE_FORWARD,  /* rows, n_in, units */
+    NMZ_SCRATCH_CONV_FORWARD,   /* nmz_conv_shape's B, C, H, W, F, kh, kw, stride, pad, OH, OW, then naive */
+    NMZ_SCRATCH_CONV_BACKWARD,  /* the same, then 1 when dx is computed */
+    NMZ_SCRATCH_LSTM_FORWARD,   /* B, T, D, H */
+    NMZ_SCRATCH_LSTM_BACKWARD   /* B, T, D, H, then 1 when dx is computed */
+};
 #define NMZ_STEP_RING 64
 
 /* Add a backend to the registry (selectable by name with

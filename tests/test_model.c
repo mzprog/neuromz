@@ -507,7 +507,7 @@ static void test_inspect(void) {
 /* memory: a model is measured before anything is allocated, a file before it is read, training before its
  * first step; each refused with what it needs and what is available. Absurd sizes are refused, not wrapped. */
 static void test_memory_checks(void) {
-    char *big[] = {"2", "600", "600", "1", "--seed", "1"}; /* 361 k weights: 2.8 MiB with their gradients */
+    char *big[] = {"2", "600", "600", "1", "--seed", "1"}; /* 361 k weights: 5.5 MiB with their gradients and moments */
     char *absurd[] = {"2", "100000000", "100000000", "1"};
     float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
     lines l;
@@ -517,7 +517,8 @@ static void test_memory_checks(void) {
     CHECK(nmz_memory_available() > 0); /* MemAvailable, not MemFree */
     nmz_memory_limit((size_t)1 << 20);
     CHECK(build(6, big, &l, &net) == NMZ_ERR_NOMEM && !net &&
-          strstr(nmz_last_error(), "the model's weights and their gradients needs 2.8 MiB of memory; 1.0 MiB is available"));
+          strstr(nmz_last_error(), "the model (its weights, their gradients and the optimizer's state) needs 5.5 MiB of memory; "
+                 "1.0 MiB is available"));
     nmz_memory_limit(0);
     CHECK(build(4, absurd, &l, &net) != NMZ_OK && !net); /* too large to count: refused before any allocation */
     CHECK_OK(build(6, big, &l, &net));
@@ -534,8 +535,7 @@ static void test_memory_checks(void) {
         nmz_train_opts o = *nmz_net_train_config(net);
         o.max_epochs = 1;
         o.val_fraction = 0;
-        o.optimizer = NMZ_OPT_ADAM; /* its two moments: 2.8 MiB, made at the first step */
-        nmz_memory_limit((size_t)2 << 20);
+        nmz_memory_limit(nmz_memory_used() + 1024); /* the net fits, a pass's activations do not */
         CHECK(nmz_net_train(net, ds, &o, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "training (") &&
               nmz_net_step(net) == 0); /* refused before anything changed */
         nmz_memory_limit(0);
@@ -641,7 +641,105 @@ static void test_explain(void) {
     }
 }
 
-const test_case model_tests[] = {{"model/explain", test_explain},
+
+/* a file's bytes into a buffer (malloc'd; NULL when unreadable) */
+static unsigned char *file_bytes(const char *path, long *n) {
+    FILE *f = fopen(path, "rb");
+    unsigned char *b = NULL;
+    *n = -1;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) == 0 && (*n = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0 &&
+        (b = malloc((size_t)*n + 1)) != NULL && fread(b, 1, (size_t)*n, f) != (size_t)*n) {
+        free(b);
+        b = NULL;
+    }
+    fclose(f);
+    return b;
+}
+
+static int same_file(const char *a, const char *b) {
+    long na, nb;
+    unsigned char *x = file_bytes(a, &na), *y = file_bytes(b, &nb);
+    int same = x && y && na == nb && !memcmp(x, y, (size_t)na);
+    free(x);
+    free(y);
+    return same;
+}
+
+/* a model file copied piece by piece without its optimizer state or its values: the file nmz_net_save_ex writes
+ * of the loaded model; read as a structure with nothing allocated; a damaged file refused */
+static void test_file_copy(void) {
+    char *dense[] = {"2", "8:relu", "8:bn", "1", "--seed", "1", "--optimizer", "adam"};
+    char *rnn[] = {"text", "16", "8:embed", "12:lstm", "53:out", "--vocab", "examples/names_en.txt", "--seed", "3"};
+    char **models[2] = {dense, rnn};
+    int counts[2] = {8, 9}, m;
+    float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
+    for (m = 0; m < 2; m++) {
+        lines l;
+        nmz_net *net = NULL, *back = NULL, *st = NULL;
+        unsigned flags[2] = {NMZ_SAVE_NO_OPTIMIZER, NMZ_SAVE_STRUCTURE};
+        int k;
+        CHECK_OK(build(counts[m], models[m], &l, &net));
+        if (!net) continue;
+        if (m == 0) { /* trained a little: its Adam state and running statistics in the file */
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o = *nmz_net_train_config(net);
+            o.max_epochs = 3;
+            o.batch_size = 2;
+            o.val_fraction = 0;
+            CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, x, y));
+            CHECK_OK(nmz_net_train(net, ds, &o, NULL));
+            nmz_dataset_free(ds);
+        }
+        CHECK_OK(nmz_net_save(net, "build/t_copy.nmz"));
+        CHECK_OK(nmz_net_load(&back, "build/t_copy.nmz"));
+        for (k = 0; k < 2 && back; k++) {
+            CHECK_OK(nmz_net_save_ex(back, "build/t_copy_saved.nmz", flags[k]));
+            CHECK_OK(nmz_file_copy("build/t_copy.nmz", "build/t_copy_copied.nmz", flags[k]));
+            CHECK(same_file("build/t_copy_saved.nmz", "build/t_copy_copied.nmz"));
+        }
+        /* the structure of the full file: shaped, nothing allocated, and described as the model */
+        CHECK_OK(nmz_net_load_structure(&st, "build/t_copy.nmz"));
+        CHECK(st && nmz_net_is_structure_only(st) && nmz_net_param_count(st) == nmz_net_param_count(net) &&
+              nmz_layer_param_value(nmz_net_layer(st, 0), 0)->data == NULL &&
+              nmz_net_layer_count(st) == nmz_net_layer_count(net));
+        if (m == 1) CHECK(st && nmz_net_vocab(st) && nmz_net_vocab(st)->size == 53);
+        nmz_net_free(st);
+        nmz_net_free(back);
+        nmz_net_free(net);
+    }
+    { /* a damaged file: refused by the copy and the structure read, as by a load */
+        long n;
+        unsigned char *b = file_bytes("build/t_copy.nmz", &n);
+        nmz_net *st = NULL;
+        FILE *f;
+        if (b && n > 100) {
+            b[n / 2] ^= 0x40;
+            f = fopen("build/t_copy_bad.nmz", "wb");
+            if (f) {
+                fwrite(b, 1, (size_t)n, f);
+                fclose(f);
+            }
+            CHECK(nmz_file_copy("build/t_copy_bad.nmz", "build/t_copy_out.nmz", NMZ_SAVE_STRUCTURE) == NMZ_ERR_FORMAT);
+            CHECK(nmz_net_load_structure(&st, "build/t_copy_bad.nmz") != NMZ_OK && !st);
+            f = fopen("build/t_copy_bad.nmz", "wb"); /* cut short */
+            if (f) {
+                fwrite(b, 1, (size_t)n - 9, f);
+                fclose(f);
+            }
+            CHECK(nmz_file_copy("build/t_copy_bad.nmz", "build/t_copy_out.nmz", 0) == NMZ_ERR_FORMAT &&
+                  strstr(nmz_last_error(), "end of file"));
+        }
+        free(b);
+    }
+    remove("build/t_copy.nmz");
+    remove("build/t_copy_saved.nmz");
+    remove("build/t_copy_copied.nmz");
+    remove("build/t_copy_bad.nmz");
+}
+
+const test_case model_tests[] = {{"model/file_copy", test_file_copy},
+                                 {"model/explain", test_explain},
                                  {"model/memory_available", test_memory_available},
                                  {"model/memory_checks", test_memory_checks},
                                  {"model/inspect", test_inspect},

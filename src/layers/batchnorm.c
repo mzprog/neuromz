@@ -341,9 +341,14 @@ static int bn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void bn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* x̂ */
+    (void)training;
+    nmz__plan_batch(p, &((bn_layer *)l->self)->xhat, rows, l->in_rank, l->in_shape, T);
+}
+
 const nmz_layer_ops nmz__batchnorm_ops = {"batchnorm",    bn_setup, bn_init, bn_forward, bn_backward,
                                           bn_param_count, bn_param, bn_save, bn_load,    bn_describe,
-                                          bn_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL, bn_buffers};
+                                          bn_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL, bn_buffers, bn_memory};
 
 nmz_layer *nmz_layer_batchnorm(float momentum, float eps) {
     bn_layer *n;

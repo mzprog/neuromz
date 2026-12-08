@@ -1283,7 +1283,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     nmz_train_result res;
     nmz_tensor xb = NMZ_TENSOR_EMPTY, tb = NMZ_TENSOR_EMPTY, best = NMZ_TENSOR_EMPTY;
     part *pt = NULL;
-    int *perm = NULL, *order = NULL, *counts = NULL, epoch, i, k, max_n = 0, n_val_total = 0, n_total = 0;
+    int *perm = NULL, *order = NULL, *counts = NULL, epoch, i, k, max_n = 0, n_val_total = 0, n_total = 0, most = 0;
     double *val_auc = NULL; /* each epoch's AUC per output */
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     double bl = 0.0, best_val = HUGE_VAL;
@@ -1312,7 +1312,11 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     for (k = 0; k < n_parts; k++)
         if ((s = nmz__net_check_dataset(net, parts[k])) != NMZ_OK) return part_fail(s, k, n_parts);
     nmz__net_backend(net);
-    if ((s = nmz__train_memory_check(net, o.batch_size, o.seq_len)) != NMZ_OK) return s; /* before anything is made */
+    for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
+        if (parts[k]->n_samples > most) most = parts[k]->n_samples;
+    if (val && val->n_samples > most) most = val->n_samples;
+    if ((s = nmz__train_memory_check(net, &o, most, o.patience > 0 && (val || o.val_fraction > 0.0f))) != NMZ_OK)
+        return s; /* before anything is made */
     if (val) { /* a separate validation set: all of every part trains, val_fraction is ignored */
         if ((s = nmz__net_check_dataset(net, val)) != NMZ_OK) return s;
         if (val->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "the validation data set is empty");
@@ -1604,6 +1608,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     s = NMZ_OK;
 done:
     if (sq.next > sq.done) (void)net->be->sync(net->be); /* (an error) nothing queued runs after the return */
+    nmz__fast_pool_release(); /* the run's work space goes back (another run's in use stays) */
     if (sq.used) (void)net->be->step_reset(net->be);   /* the backend's stop off */
     net->training = 0;
     net->carry = 0;

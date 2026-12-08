@@ -77,6 +77,7 @@ extern const test_case transformer_tests[];
 extern const test_case backend_tests[];
 extern const test_case thread_tests[];
 extern const test_case model_tests[];
+extern const test_case memory_tests[];
 extern const test_case bpe_tests[];
 extern const test_case gpt2_tests[];
 extern const test_case table_tests[];

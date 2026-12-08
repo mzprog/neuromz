@@ -833,7 +833,7 @@ static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
 }
 
 /* ids: t holds one class id per output row on the device (the training loop's) */
-static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
+static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
     int i, start, fused;
     double L = 0.0;
     nmz_status s;
@@ -934,6 +934,14 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
     if (loss) *loss = L;
     if (!isfinite(L)) return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", L);
     return NMZ_OK;
+}
+
+/* a backward pass that fails (out of memory, a loss that is not finite) is no step: the step counter as before */
+static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
+    long step = net ? net->step : 0;
+    nmz_status s = backward_pass(net, t, loss, ids);
+    if (s != NMZ_OK && net && !net->recording) net->step = step;
+    return s;
 }
 
 nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) { return net_backward(net, t, loss, 0); }
@@ -1099,6 +1107,15 @@ static nmz_status optimize(nmz_net *net, const nmz_train_opts *o, float lr, int 
         fresh = 0; /* the state is now genuinely zero */
     }
     t = (fresh ? 0 : net->opt_t) + 1;
+    for (k = 0; apply && k < net->n_params; k++) { /* every tensor the update touches where it computes, before any
+                                                    * changes: running out of memory there leaves all the weights as
+                                                    * they were, not some of them updated */
+        nmz_param pr = layer_param(net->layers[net->param_refs[k].layer], net->param_refs[k].index);
+        if (pr.value && pr.grad &&
+            (!nmz__u(net->be, pr.value) || !nmz__r(net->be, pr.grad) || !nmz__u(net->be, &net->opt_m[k]) ||
+             (o->optimizer != NMZ_OPT_SGD && !nmz__u(net->be, &net->opt_v[k]))))
+            return nmz__op_failed();
+    }
     for (k = 0; k < net->n_params; k++) {
         if (o->optimizer == NMZ_OPT_SGD) {
             s = sgd_param(net, k, lr, o->momentum, apply, fresh);

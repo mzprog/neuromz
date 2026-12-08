@@ -278,7 +278,7 @@ static int act_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 const nmz_layer_ops nmz__activation_ops = {
     "activation", act_setup, act_init, act_forward, act_backward, act_param_count, act_param,
-    act_save, act_load, act_describe, act_destroy, NULL, NMZ_LAYER_BACKEND, NULL, act_buffers};
+    act_save, act_load, act_describe, act_destroy, NULL, NMZ_LAYER_BACKEND, NULL, act_buffers, NULL};
 
 nmz_layer *nmz_layer_activation(nmz_act act, float alpha) {
     act_layer *a;

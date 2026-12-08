@@ -45,6 +45,14 @@ nmz_status nmz_read_u32(nmz_reader *r, uint32_t *v);
 nmz_status nmz_read_f32(nmz_reader *r, float *v);
 nmz_status nmz_read_f64(nmz_reader *r, double *v);
 
+/* A pass's memory, worked out before it runs (the `memory` op below): the
+ * engine adds up what every layer says the pass will shape and run. */
+typedef struct nmz_memory_plan nmz_memory_plan;
+/* the pass shapes t, one of the layer's own tensors, [rank, shape] */
+void nmz_plan_tensor(nmz_memory_plan *plan, const nmz_tensor *t, int rank, const int *shape);
+/* the pass calls backend->gemm with these arguments (its work space) */
+void nmz_plan_gemm(nmz_memory_plan *plan, unsigned flags, int M, int N, int K, int lda, int ldb, int ldc);
+
 typedef struct nmz_layer_ops {
     const char *type;
     /* Shape inference from the per-sample input shape; allocate params. */
@@ -80,6 +88,15 @@ typedef struct nmz_layer_ops {
      * returns how many there are. Lets the engine give their device memory
      * back (moving to the CPU, after running out of device memory). */
     int (*buffers)(nmz_layer *l, nmz_tensor **out, int max);
+    /* What a pass over `rows` samples of T steps each (the first dimension
+     * of an input [steps, features], a sequence's length for its any-length
+     * one; 1 for an input of rank 1) needs besides the parameters and the engine's
+     * activations, before it runs: every tensor of its own the pass shapes
+     * (nmz_plan_tensor, as the pass shapes it) and every product it runs
+     * through the backend (nmz_plan_gemm, with the arguments of the call).
+     * training: a training step (its forward and backward); else a forward
+     * alone. NULL: nothing of its own. Since 2.1.0. */
+    void (*memory)(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *plan);
 } nmz_layer_ops;
 
 /* The layer's input is discrete (token ids): there is no input gradient,

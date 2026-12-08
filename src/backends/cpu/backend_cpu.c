@@ -495,10 +495,25 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
     return NMZ_OK;
 }
 
+/* the reference's work space: nmz_matmul's copies, for a product on whole matrices (cpu_gemm), freed after it */
+static int cpu_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+    size_t b[2];
+    int n, i;
+    (void)be;
+    if (op != NMZ_SCRATCH_GEMM) return 0; /* its layer kernels take none */
+    if (a[4] != (a[0] & NMZ_MM_TRANS_A ? a[1] : a[3]) || a[5] != (a[0] & NMZ_MM_TRANS_B ? a[3] : a[2]) ||
+        a[6] != a[2])
+        return 0; /* strided: the loops of cpu_gemm */
+    n = nmz__matmul_scratch((unsigned)a[0], (int)a[1], (int)a[2], (int)a[3], b);
+    for (i = 0; i < n && i < max; i++) blocks[i] = b[i];
+    return n;
+}
+
 /* ------------------------------------------------------------- the tables */
 
 /* the ops a table may replace: the reference's here, the fast table's below */
 #define OP_GEMM cpu_gemm
+#define OP_SCRATCH cpu_scratch
 #define OP_ACT_FORWARD nmz__cpu_act_forward
 #define OP_ACT_BACKWARD nmz__cpu_act_backward
 #define OP_SOFTMAX_FORWARD nmz__cpu_softmax_forward
@@ -642,7 +657,7 @@ static nmz_status cpu_glu_backward(const nmz_backend *be, nmz_act act, size_t n,
     .adam_preview = cpu_adam_preview, .sumsq = cpu_sumsq, .scale = cpu_scale, .norm_apply = OP_NORM_APPLY,           \
     .gather_rows = cpu_gather_rows, .onehot = cpu_onehot, .count_correct = cpu_count_correct,                    \
     .rmsnorm_forward = cpu_rms_forward, .rmsnorm_backward = cpu_rms_backward, .rope_rotate = cpu_rope_rotate,    \
-    .glu_forward = cpu_glu_forward, .glu_backward = cpu_glu_backward
+    .glu_forward = cpu_glu_forward, .glu_backward = cpu_glu_backward, .scratch = OP_SCRATCH
 
 const nmz_backend nmz__cpu_backend = {
     CPU_OPS,
@@ -903,6 +918,15 @@ static nmz_status fast_loss_grad(const nmz_backend *be, nmz_loss kind, size_t ro
 #define CONV_GROUP 4 /* samples per part of a convolution's batch: their weight gradient is summed in one buffer */
 #define LSTM_CHUNK 8 /* rows per part of an LSTM's batch (never fewer than the GEMM's 6-row tile, see below) */
 
+/* the calling thread's place in its team (0 outside one): its share of an op's work space */
+static int thread_index(void) {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
 /* the threads for `parts` parts of `work` multiply-adds each (small parts: one thread) */
 static int batch_team(int parts, double work) {
     int team = 1;
@@ -922,15 +946,18 @@ static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape 
     const int K = c->C * c->kh * c->kw, P = c->OH * c->OW, F = c->F, B = c->B;
     const size_t in_sample = (size_t)c->C * c->H * c->W, out_sample = (size_t)F * P;
     const int team = batch_team(B, (double)F * K * P);
+    const size_t each = (size_t)K * P + nmz__fast_gemm_scratch(0, F, P, K); /* a thread's columns, its product's */
+    float *all = NULL;
+    void *h;
     int fail = 0;
     if (naive) return nmz__cpu_conv_forward(be, c, naive, x, Wt, bias, y, col); /* the naive loops, as asked */
-    (void)team;
+    if (!(h = nmz__fast_scratch_take((size_t)team * each, &all)))
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's columns");
 #ifdef _OPENMP
 #pragma omp parallel num_threads(team) if (team > 1)
 #endif
     {
-        float *cb = NULL;
-        void *h = nmz__fast_scratch_take((size_t)K * P, &cb);
+        float *cb = all + (size_t)thread_index() * each;
         int s;
         nmz_conv_shape one = *c;
         one.B = 1;
@@ -940,18 +967,14 @@ static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape 
         for (s = 0; s < B; s++) {
             float *ys = y + (size_t)s * out_sample;
             int f, p;
-            if (!cb) {
-                fail = 1;
-                continue;
-            }
             fast_im2col(be, &one, x + (size_t)s * in_sample, cb);
-            if (nmz__fast_gemm(0, F, P, K, Wt, K, cb, P, ys, P) != NMZ_OK) fail = 1;
+            if (nmz__fast_gemm_in(0, F, P, K, Wt, K, cb, P, ys, P, cb + (size_t)K * P) != NMZ_OK) fail = 1;
             for (f = 0; f < F; f++)
                 for (p = 0; p < P; p++) ys[(size_t)f * P + p] += bias[f];
         }
-        nmz__fast_scratch_give(h);
     }
-    return fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's columns") : NMZ_OK;
+    nmz__fast_scratch_give(h);
+    return fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's products") : NMZ_OK;
 }
 
 /* per group of CONV_GROUP samples: db_g, dW_g (= Σ dz_s·col_sᵀ) and dx_s = col2im(Wᵀ·dz_s); then dW and db add
@@ -963,20 +986,23 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
     const int groups = (B + CONV_GROUP - 1) / CONV_GROUP;
     const size_t in_sample = (size_t)c->C * c->H * c->W, out_sample = (size_t)F * P, wsz = (size_t)F * K;
     const int team = batch_team(groups, (double)F * K * P * CONV_GROUP);
+    const size_t g1 = nmz__fast_gemm_scratch(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P),
+                 g2 = dx ? nmz__fast_gemm_scratch(NMZ_MM_TRANS_A, K, P, F) : 0;
+    /* the groups' parts, then per thread its columns, their gradient (with dx) and a product's at a time */
+    const size_t parts = (size_t)groups * (wsz + (size_t)F), each = (size_t)K * P * (dx ? 2 : 1) + (g1 > g2 ? g1 : g2);
     float *part = NULL;
     void *hp;
     int fail = 0, g;
     size_t i;
     if (naive) return nmz__cpu_conv_backward(be, c, naive, x, Wt, dy, dW, db, dx, acc, col, dcol);
-    hp = nmz__fast_scratch_take((size_t)groups * (wsz + (size_t)F), &part);
-    if (!part) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's gradients");
-    (void)team;
+    if (!(hp = nmz__fast_scratch_take(parts + (size_t)team * each, &part)))
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's gradients");
 #ifdef _OPENMP
 #pragma omp parallel num_threads(team) if (team > 1)
 #endif
     {
-        float *cb = NULL, *dc = NULL;
-        void *h1 = nmz__fast_scratch_take((size_t)K * P, &cb), *h2 = dx ? nmz__fast_scratch_take((size_t)K * P, &dc) : NULL;
+        float *cb = part + parts + (size_t)thread_index() * each, *dc = dx ? cb + (size_t)K * P : NULL;
+        float *gw = cb + (size_t)K * P * (dx ? 2 : 1);
         int gi;
         nmz_conv_shape one = *c;
         one.B = 1;
@@ -986,10 +1012,6 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
         for (gi = 0; gi < groups; gi++) {
             float *dWg = part + (size_t)gi * (wsz + (size_t)F), *dbg = dWg + wsz;
             int s, s1 = (gi + 1) * CONV_GROUP < B ? (gi + 1) * CONV_GROUP : B, f;
-            if (!cb || (dx && !dc)) {
-                fail = 1;
-                continue;
-            }
             memset(dWg, 0, (wsz + (size_t)F) * sizeof *dWg);
             for (s = gi * CONV_GROUP; s < s1; s++) {
                 const float *dz = dy + (size_t)s * out_sample;
@@ -1000,15 +1022,14 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
                     for (p = 0; p < P; p++) sum += dz[(size_t)f * P + p];
                     dbg[f] += sum;
                 }
-                if (nmz__fast_gemm(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P, dz, P, cb, P, dWg, K) != NMZ_OK) fail = 1;
+                if (nmz__fast_gemm_in(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P, dz, P, cb, P, dWg, K, gw) != NMZ_OK)
+                    fail = 1;
                 if (dx) {
-                    if (nmz__fast_gemm(NMZ_MM_TRANS_A, K, P, F, Wt, K, dz, P, dc, P) != NMZ_OK) fail = 1;
+                    if (nmz__fast_gemm_in(NMZ_MM_TRANS_A, K, P, F, Wt, K, dz, P, dc, P, gw) != NMZ_OK) fail = 1;
                     cpu_col2im(be, &one, dc, dx + (size_t)s * in_sample);
                 }
             }
         }
-        nmz__fast_scratch_give(h1);
-        nmz__fast_scratch_give(h2);
     }
     if (!fail)
         for (g = 0; g < groups; g++) { /* the groups in order: the same sums at any thread count */
@@ -1017,7 +1038,7 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
             for (i = 0; i < (size_t)F; i++) db[i] += dbg[i];
         }
     nmz__fast_scratch_give(hp);
-    return fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's columns") : NMZ_OK;
+    return fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the convolution's products") : NMZ_OK;
 }
 
 /* the LSTM's rows in parts of LSTM_CHUNK (the last part takes a remainder of fewer than 6 rows with it, so a
@@ -1030,16 +1051,27 @@ static int lstm_parts(int B) {
 }
 static int lstm_lo(int B, int n, int k) { return k == n ? B : k * LSTM_CHUNK; }
 
+/* the packing a part's product M = its rows takes, at most over the parts (the last may have more rows) */
+static size_t lstm_step_scratch(int B, int parts, unsigned flags, int N, int K) {
+    size_t a = nmz__fast_gemm_scratch(flags, parts > 1 ? LSTM_CHUNK : B, N, K),
+           b = nmz__fast_gemm_scratch(flags, B - (parts - 1) * LSTM_CHUNK, N, K);
+    return a > b ? a : b;
+}
+
 /* every part of the batch through all the steps on its own thread: rows never meet in an LSTM's forward pass */
 static nmz_status fast_lstm_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
                                     const float *c0, const float *Wx, const float *Wh, const float *b, float *y,
                                     float *gates, float *c) {
     const int G = 4 * H, parts = lstm_parts(B), team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
+    const size_t step = lstm_step_scratch(B, parts, NMZ_MM_ACCUMULATE, G, H); /* a thread's product at a time */
+    float *all = NULL;
+    void *h = NULL;
     int fail = 0, k;
     nmz_status s = nmz__fast_gemm(0, B * T, G, D, x, D, Wx, G, gates, G); /* a = x·W_x for all steps */
     if (s != NMZ_OK) return s;
     if ((s = cpu_add_bias(be, (size_t)B * T, G, gates, b)) != NMZ_OK) return s;
-    (void)team;
+    if (step && !(h = nmz__fast_scratch_take((size_t)team * step, &all)))
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the LSTM's products");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
 #endif
@@ -1057,11 +1089,24 @@ static nmz_status fast_lstm_forward(const nmz_backend *be, int B, int T, int D, 
             ct.ld = T * H;
             ht.p = y + ((size_t)r0 * T + (size_t)t) * H;
             ht.ld = T * H;
-            if (nmz__fast_gemm(NMZ_MM_ACCUMULATE, m, G, H, prev, t ? T * H : H, Wh, G, a.p, T * G) != NMZ_OK) fail = 1;
+            if (nmz__fast_gemm_in(NMZ_MM_ACCUMULATE, m, G, H, prev, t ? T * H : H, Wh, G, a.p, T * G,
+                                  all ? all + (size_t)thread_index() * step : NULL) != NMZ_OK)
+                fail = 1;
             nmz__fast_ops()->lstm_forward(m, H, a, cp, ct, ht);
         }
     }
+    nmz__fast_scratch_give(h);
     return fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the LSTM's products") : NMZ_OK;
+}
+
+/* the packing of the backward's last products (the weights' gradients, ∂L/∂x), one at a time */
+static size_t lstm_backward_tail(int B, int T, int D, int H, int dx) {
+    const int G = 4 * H;
+    size_t a = nmz__fast_gemm_scratch(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, B * T),
+           b = nmz__fast_gemm_scratch(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, G, B * T),
+           c = dx ? nmz__fast_gemm_scratch(NMZ_MM_TRANS_B, B * T, D, G) : 0;
+    if (b > a) a = b;
+    return c > a ? c : a;
 }
 
 /* the same parts backwards through the steps (∂L/∂a and ∂L/∂h_{t−1} per row), then the weight gradients over all
@@ -1071,20 +1116,18 @@ static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D,
                                      const float *Wx, const float *Wh, const float *dy, float *dWx, float *dWh,
                                      float *db, float *dx, float *dh_next, float *dc_next, const nmz_seq_record *rec) {
     const int G = 4 * H, parts = lstm_parts(B), team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
-    float *da = NULL, *prev = NULL, *WhT = NULL;
-    void *h1, *h2, *h3;
+    const size_t fixed = (size_t)B * T * G + (size_t)B * T * H + (size_t)G * H, step = lstm_step_scratch(B, parts, 0, H, G);
+    size_t last = lstm_backward_tail(B, T, D, H, dx != NULL);
+    float *da = NULL, *prev, *WhT, *work;
+    void *h;
     int fail = 0, k, i, j;
     nmz_status s;
     if (rec) return NMZ_ERR_UNSUPPORTED; /* a traced step: the generic ops record it */
-    h1 = nmz__fast_scratch_take((size_t)B * T * G, &da);
-    h2 = nmz__fast_scratch_take((size_t)B * T * H, &prev);
-    h3 = nmz__fast_scratch_take((size_t)G * H, &WhT);
-    if (!da || !prev || !WhT) {
-        nmz__fast_scratch_give(h1);
-        nmz__fast_scratch_give(h2);
-        nmz__fast_scratch_give(h3);
-        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the LSTM's gradients");
-    }
+    if ((size_t)team * step > last) last = (size_t)team * step; /* the steps' products, then the weights' */
+    if (!(h = nmz__fast_scratch_take(fixed + last, &da))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the LSTM's gradients");
+    prev = da + (size_t)B * T * G;
+    WhT = prev + (size_t)B * T * H;
+    work = WhT + (size_t)G * H;
     /* W_hᵀ once: every step's ∂L/∂h_{t−1} = ∂L/∂a·W_hᵀ is then a product with B as it is, which the GEMM reads in
      * place (a transposed B is packed on every call: per part and per step, that cost more than the product) */
     for (i = 0; i < H; i++)
@@ -1115,22 +1158,22 @@ static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D,
             a.p = da + ((size_t)r0 * T + (size_t)t) * G;
             a.ld = T * G;
             nmz__fast_ops()->lstm_backward(m, H, g, cc, cp, d, hn, cn, a);
-            if (nmz__fast_gemm(0, m, H, G, a.p, T * G, WhT, H, hn.p, H) != NMZ_OK) fail = 1; /* ∂L/∂h_{t−1} */
+            if (nmz__fast_gemm_in(0, m, H, G, a.p, T * G, WhT, H, hn.p, H, work + (size_t)thread_index() * step) != NMZ_OK)
+                fail = 1; /* ∂L/∂h_{t−1} */
         }
     }
     s = fail ? nmz__fail(NMZ_ERR_NOMEM, "out of memory for the LSTM's products") : NMZ_OK;
-    if (s == NMZ_OK) s = nmz__fast_gemm(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, B * T, x, D, da, G, dWx, G);
+    if (s == NMZ_OK) s = nmz__fast_gemm_in(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, B * T, x, D, da, G, dWx, G, work);
     if (s == NMZ_OK) s = nmz__rec_prev(be, B, T, H, h0, y, prev);
-    if (s == NMZ_OK) s = nmz__fast_gemm(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, G, B * T, prev, H, da, G, dWh, G);
+    if (s == NMZ_OK) s = nmz__fast_gemm_in(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, G, B * T, prev, H, da, G, dWh, G, work);
     if (s == NMZ_OK) s = cpu_colsum_add(be, (size_t)B * T, G, da, db);
-    if (s == NMZ_OK && dx) s = nmz__fast_gemm(NMZ_MM_TRANS_B, B * T, D, G, da, G, Wx, G, dx, D);
-    nmz__fast_scratch_give(h1);
-    nmz__fast_scratch_give(h2);
-    nmz__fast_scratch_give(h3);
+    if (s == NMZ_OK && dx) s = nmz__fast_gemm_in(NMZ_MM_TRANS_B, B * T, D, G, da, G, Wx, G, dx, D, work);
+    nmz__fast_scratch_give(h);
     return s;
 }
 
 #undef OP_GEMM
+#undef OP_SCRATCH
 #undef OP_ACT_FORWARD
 #undef OP_ACT_BACKWARD
 #undef OP_SOFTMAX_FORWARD
@@ -1152,6 +1195,7 @@ static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D,
 #undef OP_LOSS_VALUE
 #undef OP_LOSS_GRAD
 #define OP_GEMM fast_gemm
+#define OP_SCRATCH fast_scratch
 #define OP_ACT_FORWARD fast_act_forward
 #define OP_ACT_BACKWARD fast_act_backward
 #define OP_SOFTMAX_FORWARD fast_softmax_forward
@@ -1178,8 +1222,47 @@ static nmz_status fast_dense_forward(const nmz_backend *be, size_t rows, int n_i
     return nmz__fast_dense((int)rows, n_in, units, x, W, b, y, NMZ_ACT_LINEAR, 0.0f, NULL); /* the bias in the epilogue */
 }
 
+/* the fast kernels' work space, as they take it from the pool (cpu_fast.c): every op all of it at once, one block */
+static int fast_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+    size_t n = 0;
+    (void)be;
+    if (max < 1) return 0;
+    if (op == NMZ_SCRATCH_GEMM) {
+        n = nmz__fast_gemm_scratch((unsigned)a[0], (int)a[1], (int)a[2], (int)a[3]);
+    } else if (op == NMZ_SCRATCH_DENSE_FORWARD) {
+        n = nmz__fast_gemm_scratch(0, (int)a[0], (int)a[2], (int)a[1]);
+    } else if ((op == NMZ_SCRATCH_CONV_FORWARD || op == NMZ_SCRATCH_CONV_BACKWARD) && !a[11]) { /* (naive: none) */
+        const int B = (int)a[0], F = (int)a[4], K = (int)a[1] * (int)a[5] * (int)a[6], P = (int)a[9] * (int)a[10];
+        if (op == NMZ_SCRATCH_CONV_FORWARD) { /* per thread: the columns, a product's packing */
+            n = (size_t)batch_team(B, (double)F * K * P) * ((size_t)K * P + nmz__fast_gemm_scratch(0, F, P, K));
+        } else { /* the groups' parts; per thread the columns, their gradient, a product's packing at a time */
+            const int groups = (B + CONV_GROUP - 1) / CONV_GROUP, dx = a[12] != 0;
+            size_t g1 = nmz__fast_gemm_scratch(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P),
+                   g2 = dx ? nmz__fast_gemm_scratch(NMZ_MM_TRANS_A, K, P, F) : 0;
+            n = (size_t)groups * ((size_t)F * K + (size_t)F) +
+                (size_t)batch_team(groups, (double)F * K * P * CONV_GROUP) *
+                    ((size_t)K * P * (dx ? 2 : 1) + (g1 > g2 ? g1 : g2));
+        }
+    } else if (op == NMZ_SCRATCH_LSTM_FORWARD || op == NMZ_SCRATCH_LSTM_BACKWARD) {
+        const int B = (int)a[0], T = (int)a[1], D = (int)a[2], H = (int)a[3], G = 4 * H, parts = lstm_parts(B);
+        const int team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
+        if (op == NMZ_SCRATCH_LSTM_FORWARD) { /* a = x·W_x (the pool's own), then per thread a step's product */
+            size_t first = nmz__fast_gemm_scratch(0, B * T, G, D);
+            n = (size_t)team * lstm_step_scratch(B, parts, NMZ_MM_ACCUMULATE, G, H);
+            if (first > n) n = first;
+        } else { /* ∂L/∂a, the previous states, W_hᵀ; then the steps' products or the weights' */
+            size_t steps = (size_t)team * lstm_step_scratch(B, parts, 0, H, G), tail = lstm_backward_tail(B, T, D, H, a[4] != 0);
+            n = (size_t)B * T * G + (size_t)B * T * H + (size_t)G * H + (steps > tail ? steps : tail);
+        }
+    }
+    if (!n) return 0;
+    blocks[0] = n;
+    return 1;
+}
+
 const nmz_backend nmz__cpu_fast_backend = {
     CPU_OPS,
+    .scratch_kept = 1, /* the pool (cpu_fast.c) */
     .dense_forward = fast_dense_forward,
     .conv_forward = fast_conv_forward,   /* the batch on the threads */
     .conv_backward = fast_conv_backward,
@@ -1189,6 +1272,7 @@ const nmz_backend nmz__cpu_fast_backend = {
     .summary = "the CPU with the fast kernels (packed GEMM, AVX2/FMA when present, threads)",
 };
 #undef OP_GEMM
+#undef OP_SCRATCH
 #undef OP_ACT_FORWARD
 #undef OP_ACT_BACKWARD
 #undef OP_SOFTMAX_FORWARD
@@ -1210,6 +1294,7 @@ const nmz_backend nmz__cpu_fast_backend = {
 #undef OP_LOSS_VALUE
 #undef OP_LOSS_GRAD
 #define OP_GEMM cpu_gemm
+#define OP_SCRATCH cpu_scratch
 #define OP_ACT_FORWARD nmz__cpu_act_forward
 #define OP_ACT_BACKWARD nmz__cpu_act_backward
 #define OP_SOFTMAX_FORWARD nmz__cpu_softmax_forward

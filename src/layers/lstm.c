@@ -496,10 +496,56 @@ static int lstm_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the initial state, the gates and cells (with the backward's gradients of the next state), and the fused
+ * kernels' work space or the generic steps' buffers and products */
+static void lstm_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    lstm_layer *m = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    const int B = rows, H = m->units, D = m->D, G = 4 * H, BT = B * T;
+    int s2[2], s3[3];
+    long a[5];
+    s2[0] = s3[0] = B;
+    s2[1] = H;
+    s3[1] = T;
+    s3[2] = G;
+    a[0] = B, a[1] = T, a[2] = D, a[3] = H, a[4] = 1;
+    nmz_plan_tensor(p, &m->h0, 2, s2);
+    nmz_plan_tensor(p, &m->c0, 2, s2);
+    nmz_plan_tensor(p, &m->gates, 3, s3);
+    s3[2] = H;
+    nmz_plan_tensor(p, &m->c, 3, s3);
+    if (nmz__plan_carry(p)) {
+        s2[1] = 2 * H;
+        nmz_plan_tensor(p, &m->state, 2, s2);
+        s2[1] = H;
+    }
+    if (NMZ_FUSED(be, lstm_forward)) {
+        nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_FORWARD, a);
+    } else {
+        nmz_plan_gemm(p, 0, BT, G, D, D, G, G);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, H, G, T * G); /* each step's (the first reads h0) */
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, T * H, G, T * G);
+    }
+    if (!training) return;
+    nmz_plan_tensor(p, &m->dh_next, 2, s2);
+    nmz_plan_tensor(p, &m->dc_next, 2, s2);
+    if (NMZ_FUSED(be, lstm_backward)) {
+        nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_BACKWARD, a);
+        return;
+    }
+    nmz_plan_tensor(p, &m->gprev, 3, s3);
+    s3[2] = G;
+    nmz_plan_tensor(p, &m->gda, 3, s3);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, G, T * G, G, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, BT, D, G, G);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, G, BT, H, G, G);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, G, G, G, D);
+}
+
 const nmz_layer_ops nmz__lstm_ops = {"lstm",          lstm_setup,  lstm_init,  lstm_forward,  lstm_backward,
                                      lstm_param_count, lstm_param, lstm_save,  lstm_load,     lstm_describe,
                                      lstm_destroy,    lstm_state,  NMZ_LAYER_BACKEND, NULL,
-                                     lstm_buffers};
+                                     lstm_buffers,    lstm_memory};
 
 nmz_layer *nmz_layer_lstm(int units, nmz_init init, float forget_bias) {
     lstm_layer *m;

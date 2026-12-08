@@ -201,7 +201,7 @@ static void embed_destroy(nmz_layer *l) {
 const nmz_layer_ops nmz__embedding_ops = {"embedding",  embed_setup,       embed_init,   embed_forward,
                                           embed_backward, embed_param_count, embed_param, embed_save,
                                           embed_load,   embed_describe,    embed_destroy, NULL,
-                                          NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_BACKEND, NULL, NULL};
+                                          NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_BACKEND, NULL, NULL, NULL};
 
 nmz_layer *nmz_layer_embedding(int vocab, int dim, nmz_init init) {
     embed_layer *e;
@@ -741,10 +741,39 @@ static int rnn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the initial state (with the backward's gradient of the next state), and the generic steps' buffers and
+ * products when no fused kernel computes them */
+static void rnn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    rnn_layer *r = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    const int B = rows, H = r->units, D = r->D, BT = B * T;
+    int s2[2], s3[3];
+    s2[0] = s3[0] = B;
+    s2[1] = s3[2] = H;
+    s3[1] = T;
+    nmz_plan_tensor(p, &r->h0, 2, s2);
+    if (nmz__plan_carry(p)) nmz_plan_tensor(p, &r->state, 2, s2);
+    if (!NMZ_FUSED(be, rnn_forward)) {
+        nmz_plan_tensor(p, &r->z, 3, s3);
+        nmz_plan_gemm(p, 0, BT, H, D, D, H, H);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, H, T * H); /* each step's (the first reads h0) */
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, T * H, H, T * H);
+    }
+    if (!training) return;
+    nmz_plan_tensor(p, &r->dnext, 2, s2);
+    if (NMZ_FUSED(be, rnn_backward)) return;
+    nmz_plan_tensor(p, &r->gdz, 3, s3);
+    nmz_plan_tensor(p, &r->gprev, 3, s3);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, H, T * H, H, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, H, BT, D, H, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, H, BT, H, H, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, H, H, H, D);
+}
+
 const nmz_layer_ops nmz__rnn_ops = {"rnn",        rnn_setup,       rnn_init,  rnn_forward, rnn_backward,
                                     rnn_param_count, rnn_param,    rnn_save,  rnn_load,    rnn_describe,
                                     rnn_destroy,  rnn_state,       NMZ_LAYER_BACKEND, NULL,
-                                    rnn_buffers};
+                                    rnn_buffers,  rnn_memory};
 
 nmz_layer *nmz_layer_rnn(int units, nmz_init init) {
     rnn_layer *r;

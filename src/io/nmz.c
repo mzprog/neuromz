@@ -804,9 +804,12 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
     return NMZ_OK;
 }
 
-/* measure: the layers are shaped and their values passed over, nothing allocated (nmz__measure_begin): the
- * file is read up to its layers and *out stays NULL */
-static nmz_status load_body(nmz_reader *r, nmz_net **out, int measure) {
+/* how load_body reads: every value (LOAD_FULL); measuring, up to the layers and their optimizer state, *out
+ * staying NULL (LOAD_MEASURE); or the whole file with nothing allocated for the values, which are passed over:
+ * a structure-only net (LOAD_STRUCTURE). The last two run between nmz__measure_begin and nmz__measure_end. */
+enum { LOAD_FULL, LOAD_MEASURE, LOAD_STRUCTURE };
+
+static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     unsigned char magic[8] = {0};
     uint32_t version = 0, flags = 0, in_rank = 0, loss = 0, n_classes = 0, n_layers = 0, u = 0;
     uint64_t st = 0, inc = 0, step = 0;
@@ -972,13 +975,13 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int measure) {
             }
         }
     }
-    if (measure) { /* the layers' memory is known: no more is needed */
-        nmz_net_free(net);
-        return r->err;
-    }
-    if ((s = nmz__net_finish_build(net)) != NMZ_OK) {
+    if ((s = nmz__net_finish_build(net)) != NMZ_OK) { /* (and the optimizer's two moments for every parameter) */
         r->err = s;
         goto fail;
+    }
+    if (mode == LOAD_MEASURE) { /* the memory is known: no more is needed */
+        nmz_net_free(net);
+        return r->err;
     }
     if (version >= 3 && read_sections(r, net) != NMZ_OK) goto fail;
     if (net->train.schedule == NMZ_SCHED_STEPS && nmz__train_opts_validate(&net->train) != NMZ_OK) {
@@ -1006,7 +1009,9 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int measure) {
             goto fail;
         }
     }
-    if (flags & NMZ__FILE_STRUCTURE) { /* no values to compute with: no gradients or optimizer state either */
+    if (mode == LOAD_STRUCTURE) {
+        net->structure_only = 1; /* its tensors are shaped, nothing is allocated */
+    } else if (flags & NMZ__FILE_STRUCTURE) { /* no values to compute with: no gradients or optimizer state either */
         if ((s = nmz_net_drop_training_state(net)) != NMZ_OK) {
             r->err = s;
             goto fail;
@@ -1029,18 +1034,222 @@ nmz_status nmz_net_load(nmz_net **out, const char *path) {
     memset(&x, 0, sizeof x);
     x.r.f = nmz__fopen(path, "rb");
     if (!x.r.f) return nmz__open_fail(path, errno);
-    /* first measured (its weights and their gradients, nothing allocated), then read when it fits */
+    /* first measured (its weights, their gradients and the optimizer's moments, nothing allocated), then read
+     * when it fits */
     nmz__measure_begin();
-    s = load_body(&x.r, out, 1);
+    s = load_body(&x.r, out, LOAD_MEASURE);
     need = nmz__measure_end();
-    if (s == NMZ_OK) s = nmz__memory_check(need, "the model's weights and their gradients");
+    if (s == NMZ_OK) s = nmz__memory_check(need, "the model (its weights, their gradients and the optimizer's state)");
     if (s == NMZ_OK) {
         FILE *f = x.r.f;
         memset(&x, 0, sizeof x);
         x.r.f = f;
         rewind(f);
-        s = load_body(&x.r, out, 0);
+        s = load_body(&x.r, out, LOAD_FULL);
     }
     fclose(x.r.f);
+    return s;
+}
+
+nmz_status nmz_net_load_structure(nmz_net **out, const char *path) {
+    reader_ext x;
+    nmz_status s;
+    if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    memset(&x, 0, sizeof x);
+    x.r.f = nmz__fopen(path, "rb");
+    if (!x.r.f) return nmz__open_fail(path, errno);
+    nmz__measure_begin(); /* the values are passed over: nothing is allocated for them */
+    s = load_body(&x.r, out, LOAD_STRUCTURE);
+    nmz__measure_end();
+    fclose(x.r.f);
+    return s;
+}
+
+/* ---------------------------------------------------------- copying a file
+ * A model file copied piece by piece, without its optimizer state (NMZ_SAVE_NO_OPTIMIZER) or without its values
+ * (NMZ_SAVE_STRUCTURE): what it keeps passes through one small buffer, so the memory does not grow with the
+ * model. The source's layout and checksum are checked as it is read; the copy is the file nmz_net_save_ex
+ * writes of the loaded model, with its own checksum. A structure copy keeps which optimizer the state belonged to
+ * and Adam's step (the "opt_state" section) in the place of the state. */
+
+/* n bytes on: written (keep) or passed over */
+static nmz_status pass_bytes(nmz_reader *r, nmz_writer *w, uint64_t n, int keep) {
+    unsigned char b[1 << 16];
+    while (n && r->err == NMZ_OK && w->err == NMZ_OK) {
+        size_t k = n < sizeof b ? (size_t)n : sizeof b;
+        if (get_bytes(r, b, k) != NMZ_OK) break;
+        if (keep) put_bytes(w, b, k);
+        n -= k;
+    }
+    return r->err != NMZ_OK ? r->err : w->err;
+}
+
+static nmz_status copy_u32(nmz_reader *r, nmz_writer *w, uint32_t *v) {
+    uint32_t x = 0;
+    if (nmz_read_u32(r, &x) != NMZ_OK) return r->err;
+    if (v) *v = x;
+    return nmz_write_u32(w, x);
+}
+
+static nmz_status copy_str(nmz_reader *r, nmz_writer *w, char **out) {
+    char *s = NULL;
+    if (read_str(r, &s) != NMZ_OK) return r->err;
+    write_str(w, s);
+    if (out) *out = s;
+    else free(s);
+    return w->err;
+}
+
+/* the sections after this point: whether one is "optimizer" (read ahead, the reader put back where it was) */
+static int has_optimizer_section(FILE *f, uint32_t n) {
+    int64_t at = nmz__ftell64(f);
+    uint32_t i;
+    int found = 0;
+    for (i = 0; i < n && !found; i++) {
+        unsigned char b[4];
+        char tag[16] = "";
+        uint32_t tl, len;
+        if (fread(b, 1, 4, f) != 4) break;
+        tl = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        if (tl < sizeof tag) {
+            if (fread(tag, 1, tl, f) != tl) break;
+        } else if (nmz__fseek64(f, (int64_t)tl, SEEK_CUR)) {
+            break;
+        }
+        if (fread(b, 1, 4, f) != 4) break;
+        len = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        found = !strcmp(tag, "optimizer");
+        if (nmz__fseek64(f, (int64_t)len, SEEK_CUR)) break;
+    }
+    nmz__fseek64(f, at, SEEK_SET);
+    return found;
+}
+
+static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
+    unsigned char magic[8];
+    uint32_t version = 0, flags = 0, in_rank = 0, n = 0, i, j, d, np = 0, rank = 0, u = 0, n_sec = 0;
+    int structure = (keep & NMZ_SAVE_STRUCTURE) != 0, slim = structure || (keep & NMZ_SAVE_NO_OPTIMIZER);
+    if (get_bytes(r, magic, sizeof magic) != NMZ_OK || memcmp(magic, k_magic, sizeof magic))
+        return nmz__fail(NMZ_ERR_FORMAT, "not a NeuroMZ model file (bad magic number)");
+    put_bytes(w, magic, sizeof magic);
+    nmz_read_u32(r, &version);
+    if (nmz_read_u32(r, &flags) != NMZ_OK) return r->err;
+    if (version < 2 || version > NMZ_FORMAT_VERSION)
+        return nmz__fail(NMZ_ERR_FORMAT, "unsupported format version %u (this build reads versions 2 to %u)", version,
+                         NMZ_FORMAT_VERSION);
+    if (flags & ~(uint32_t)NMZ__FILE_STRUCTURE) return nmz__fail(NMZ_ERR_FORMAT, "unsupported format flags 0x%x", flags);
+    nmz_write_u32(w, version);
+    nmz_write_u32(w, flags | (structure ? NMZ__FILE_STRUCTURE : 0u));
+    if (copy_u32(r, w, &in_rank) != NMZ_OK) return r->err;
+    if (in_rank < 1 || in_rank > NMZ_MAX_RANK - 1) return nmz__fail(NMZ_ERR_FORMAT, "corrupt input rank %u", in_rank);
+    for (i = 0; i < in_rank; i++) copy_u32(r, w, NULL);
+    /* loss, the generator (2 x u64), the step (u64), epochs, batch, lr, momentum, shuffle, the target loss (f64);
+     * format 3: the optimizer, beta1, beta2, epsilon, the schedule, its step, gamma, min_lr */
+    if (pass_bytes(r, w, 56 + (version >= 3 ? 32 : 0), 1) != NMZ_OK) return r->err != NMZ_OK ? r->err : w->err;
+    if (copy_u32(r, w, &n) != NMZ_OK) return r->err;
+    if (n > NMZ_MAX_CLASSES) return nmz__fail(NMZ_ERR_FORMAT, "corrupt class count");
+    for (i = 0; i < n; i++)
+        if (copy_str(r, w, NULL) != NMZ_OK) return r->err;
+    if (copy_u32(r, w, &n) != NMZ_OK) return r->err;
+    if (n == 0 || n > NMZ_MAX_LAYERS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt layer count %u", n);
+    for (i = 0; i < n; i++) { /* type, config, then each parameter's name, shape and values */
+        if (copy_str(r, w, NULL) != NMZ_OK || copy_u32(r, w, &u) != NMZ_OK || pass_bytes(r, w, u, 1) != NMZ_OK ||
+            copy_u32(r, w, &np) != NMZ_OK)
+            return r->err != NMZ_OK ? r->err : w->err;
+        if (np > 64) return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter count", i);
+        for (j = 0; j < np; j++) {
+            uint64_t size = 1;
+            if (copy_str(r, w, NULL) != NMZ_OK || copy_u32(r, w, &rank) != NMZ_OK) return r->err;
+            if (rank > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter rank", i);
+            for (d = 0; d < rank; d++) {
+                if (copy_u32(r, w, &u) != NMZ_OK) return r->err;
+                if (u == 0 || u > NMZ_MAX_DIM || size > (uint64_t)NMZ_MAX_ELEMS / u)
+                    return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter shape", i);
+                size *= u;
+            }
+            if (!(flags & NMZ__FILE_STRUCTURE) && pass_bytes(r, w, size * 4, !structure) != NMZ_OK)
+                return r->err != NMZ_OK ? r->err : w->err;
+        }
+    }
+    if (version >= 3) { /* the sections: the optimizer's state left out (a structure keeps its kind and step) */
+        int drop;
+        if (nmz_read_u32(r, &n_sec) != NMZ_OK) return r->err;
+        if (n_sec > NMZ_MAX_SECTIONS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt section count %u", n_sec);
+        drop = slim && !structure && has_optimizer_section(r->f, n_sec);
+        nmz_write_u32(w, n_sec - (drop ? 1u : 0u));
+        for (i = 0; i < n_sec; i++) {
+            char *tag = NULL;
+            uint32_t len = 0;
+            if (read_str(r, &tag) != NMZ_OK || nmz_read_u32(r, &len) != NMZ_OK) {
+                free(tag);
+                return r->err;
+            }
+            if (slim && !strcmp(tag, "optimizer")) {
+                if (structure) { /* what the state was: its kind (u32) and step (u64), not the state */
+                    unsigned char head[12];
+                    if (len < sizeof head || get_bytes(r, head, sizeof head) != NMZ_OK) {
+                        free(tag);
+                        return r->err != NMZ_OK ? r->err : nmz__fail(NMZ_ERR_FORMAT, "corrupt optimizer section");
+                    }
+                    write_str(w, "opt_state");
+                    nmz_write_u32(w, (uint32_t)sizeof head);
+                    put_bytes(w, head, sizeof head);
+                    len -= (uint32_t)sizeof head;
+                }
+                pass_bytes(r, w, len, 0);
+            } else {
+                write_str(w, tag);
+                nmz_write_u32(w, len);
+                pass_bytes(r, w, len, 1);
+            }
+            free(tag);
+            if (r->err != NMZ_OK || w->err != NMZ_OK) return r->err != NMZ_OK ? r->err : w->err;
+        }
+    }
+    { /* the source's checksum, then nothing after it; the copy's own */
+        uint32_t expect = r->crc, stored;
+        unsigned char b[4];
+        if (fread(b, 1, 4, r->f) != 4) return nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file (missing checksum)");
+        stored = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        if (stored != expect) return nmz__fail(NMZ_ERR_FORMAT, "checksum mismatch: the file is corrupted");
+        if (fgetc(r->f) != EOF) return nmz__fail(NMZ_ERR_FORMAT, "unexpected data after the end of the model");
+    }
+    return nmz_write_u32(w, w->crc);
+}
+
+nmz_status nmz_file_copy(const char *src, const char *dst, unsigned keep) {
+    reader_ext x;
+    writer_ext y;
+    char *tmp;
+    size_t n;
+    nmz_status s;
+    if (!src || !dst || !*dst || (keep & ~(NMZ_SAVE_NO_OPTIMIZER | NMZ_SAVE_STRUCTURE)))
+        return nmz__fail(NMZ_ERR_ARG, "nmz_file_copy: bad arguments");
+    memset(&x, 0, sizeof x);
+    memset(&y, 0, sizeof y);
+    if (!(x.r.f = nmz__fopen(src, "rb"))) return nmz__open_fail(src, errno);
+    n = strlen(dst);
+    if (!(tmp = malloc(n + 5))) {
+        fclose(x.r.f);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    memcpy(tmp, dst, n);
+    memcpy(tmp + n, ".tmp", 5);
+    if (!(y.w.f = nmz__fopen(tmp, "wb"))) {
+        s = nmz__fail(NMZ_ERR_IO, "cannot write '%s': %s", tmp, strerror(errno));
+        fclose(x.r.f);
+        free(tmp);
+        return s;
+    }
+    s = copy_body(&x.r, &y.w, keep);
+    fclose(x.r.f);
+    if (fclose(y.w.f) != 0 && s == NMZ_OK) s = nmz__fail(NMZ_ERR_IO, "write failed: %s", strerror(errno));
+    if (s == NMZ_OK && nmz__rename(tmp, dst) != 0) { /* the copy whole, or no copy */
+        nmz__remove(dst);
+        if (nmz__rename(tmp, dst) != 0) s = nmz__fail(NMZ_ERR_IO, "cannot replace '%s': %s", dst, strerror(errno));
+    }
+    if (s != NMZ_OK) nmz__remove(tmp);
+    free(tmp);
     return s;
 }

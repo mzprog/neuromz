@@ -979,7 +979,7 @@ static void sc_destroy(nmz_layer *l) {
     free(c);
 }
 static const nmz_layer_ops k_scale_ops = {"scale", sc_setup, sc_init, sc_forward, sc_backward, sc_count, sc_param,
-                                          sc_save, NULL, sc_describe, sc_destroy, NULL, 0, NULL, NULL};
+                                          sc_save, NULL, sc_describe, sc_destroy, NULL, 0, NULL, NULL, NULL};
 
 static void test_host_layer_on_device(void) {
     int pass;

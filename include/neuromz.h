@@ -235,10 +235,19 @@ nmz_status nmz_backend_memory_limit(size_t bytes);
  * with NMZ_ERR_NOMEM saying what it needs and what is available (on a GPU,
  * the device's free memory). Since 2.1.0. */
 size_t nmz_memory_available(void);
-/* The most host memory the library's checks count as available (0 = what
- * nmz_memory_available says): for a program that shares the machine, and
- * for tests. The device's is nmz_backend_memory_limit. */
+/* The most host memory the library may hold (0 = no limit of its own, its
+ * checks use what nmz_memory_available says): its checks count what is left
+ * under it as available, and an allocation past it fails with NMZ_ERR_NOMEM.
+ * For a program that shares the machine, and for tests. The device's is
+ * nmz_backend_memory_limit. */
 void nmz_memory_limit(size_t bytes);
+/* The host memory the library holds now for tensors and its workspaces,
+ * and the most since nmz_memory_peak_reset (which sets it to the bytes held
+ * now): on the CPU, a training run's peak less what it held before is what
+ * nmz_net_train_memory works out. */
+size_t nmz_memory_used(void);
+size_t nmz_memory_peak(void);
+void nmz_memory_peak_reset(void);
 /* The backends: "cpu", "cuda" and "cpu-generic" (and any nmz_backend_register added). */
 int nmz_backend_count(void);
 const char *nmz_backend_name(int i);
@@ -837,10 +846,13 @@ int nmz_net_context_length(const nmz_net *net);
  * nmz_net_host_bytes: the host memory its tensors hold now (parameters,
  * gradients, optimizer state, activations, the layers' buffers). */
 nmz_status nmz_net_release_device(nmz_net *net);
-/* The memory training still needs, in bytes, beyond what the net holds: the
- * optimizer's state when not yet made, and the activations of a forward and
- * backward pass over batches of `batch` samples (sequences of seq_len
- * positions; 0 = the configured length). Saturates at SIZE_MAX. */
+/* The memory training still needs, in bytes, beyond what the net holds, for
+ * batches of `batch` samples (sequences of seq_len positions; 0 = the
+ * configured length): each layer's buffers and the values it keeps for the
+ * backward pass, the activations and their gradients, the batch, the
+ * evaluation's chunks and the backend's work space, as a pass shapes them;
+ * on a device, also the weights, gradients and optimizer state it does not
+ * hold yet. Saturates at SIZE_MAX. */
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len);
 size_t nmz_net_host_bytes(const nmz_net *net);
 /* Free the gradients and the optimizer state of a net that will only infer
@@ -1534,6 +1546,16 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *ds, const nmz
  * (forward, predict, train, generate) or saving it whole fails with NMZ_ERR_STATE; its gradients and
  * optimizer state are never allocated. No optimizer state is written. */
 #define NMZ_SAVE_STRUCTURE 2u
+/* A model file copied without its optimizer state (NMZ_SAVE_NO_OPTIMIZER) or
+ * without its values (NMZ_SAVE_STRUCTURE), piece by piece: the memory does
+ * not grow with the model, the source is checked (layout, sizes, checksum)
+ * as it is read, and the copy is the file nmz_net_save_ex writes of the
+ * loaded model. A structure file's net, read whole with nmz_net_load_structure,
+ * holds no values either: its tensors are shaped, nothing is allocated, so
+ * any model file is read and checked in memory that does not grow with it.
+ * Since 2.1.0. */
+nmz_status nmz_file_copy(const char *src, const char *dst, unsigned keep);
+nmz_status nmz_net_load_structure(nmz_net **out, const char *path);
 nmz_status nmz_net_save(nmz_net *net, const char *path);
 nmz_status nmz_net_save_ex(nmz_net *net, const char *path, unsigned flags);
 nmz_status nmz_net_load(nmz_net **out, const char *path);

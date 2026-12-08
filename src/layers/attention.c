@@ -482,6 +482,47 @@ static void attn_destroy(nmz_layer *l) {
     free(a);
 }
 
+/* as attn_forward and attn_backward shape them (an untraced pass, no carried state: training carries none) */
+static void attn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    attn_layer *a = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    const int B = rows, D = a->D, E = a->E, H = a->heads, BT = B * T, carry = nmz__plan_carry(p);
+    const int inplace = !carry, fast = inplace && be == &nmz__cpu_fast_backend; /* (a plan's pass is untraced) */
+    int qkv[3], kv[3], P[4], cv[3];
+    qkv[0] = kv[0] = cv[0] = P[0] = B;
+    qkv[1] = kv[1] = cv[1] = P[2] = P[3] = T;
+    qkv[2] = 3 * E;
+    kv[2] = 2 * E;
+    cv[2] = E;
+    P[1] = H;
+    nmz_plan_tensor(p, &a->qkv, 3, qkv);
+    if (!inplace) nmz_plan_tensor(p, &a->kv, 3, kv);
+    nmz_plan_tensor(p, &a->P, 4, P);
+    nmz_plan_tensor(p, &a->cv, 3, cv);
+    if (fast) {
+        long d[3];
+        d[0] = BT, d[1] = D, d[2] = 3 * E;
+        nmz__plan_scratch(p, NMZ_SCRATCH_DENSE_FORWARD, d);
+        d[1] = E, d[2] = D;
+        nmz__plan_scratch(p, NMZ_SCRATCH_DENSE_FORWARD, d);
+    } else {
+        nmz_plan_gemm(p, 0, BT, 3 * E, D, D, 3 * E, 3 * E);
+        nmz_plan_gemm(p, 0, BT, D, E, E, D, D);
+    }
+    if (!training) return;
+    nmz__plan_transient(p, &a->dcv, 3, cv, NMZ__WS_ATTN_DCV);
+    if (!inplace) nmz__plan_transient(p, &a->dkv, 3, kv, NMZ__WS_ATTN_DKV);
+    nmz__plan_transient(p, &a->dqkv, 3, qkv, NMZ__WS_ATTN_DQKV);
+    if (!be->host_memory && be->workspace) /* the scores' gradients in the device backend's one buffer */
+        nmz__plan_device_buffer(p, (size_t)B * H * T * T);
+    else
+        nmz_plan_tensor(p, &a->dP, 4, P);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, E, D, BT, E, D, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, E, D, D, D, E);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, 3 * E, BT, D, 3 * E, 3 * E);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, D, 3 * E, 3 * E, 3 * E, D);
+}
+
 static int attn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     attn_layer *a = l->self;
     nmz_tensor *all[] = {&a->qkv, &a->kv, &a->P, &a->S, &a->cv, &a->state, &a->dcv, &a->dqkv, &a->dkv, &a->dP, &a->tmp[0], &a->tmp[1], &a->tmp[2], &a->tmp[3], &a->tmp[4], &a->tmp[5]};
@@ -490,7 +531,8 @@ static int attn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 const nmz_layer_ops nmz__attention_ops = {"attention",  attn_setup, attn_init,     attn_forward, attn_backward,
                                           attn_param_count, attn_param, attn_save, attn_load,    attn_describe,
-                                          attn_destroy, attn_state, NMZ_LAYER_BACKEND, NULL, attn_buffers};
+                                          attn_destroy, attn_state, NMZ_LAYER_BACKEND, NULL, attn_buffers,
+                                          attn_memory};
 
 nmz_layer *nmz_layer_attention(int heads, int head_dim) {
     attn_layer *a;

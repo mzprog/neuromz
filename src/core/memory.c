@@ -8,10 +8,53 @@
  * layers' setup) gives the exact memory of the parameters and their gradients before the real build. */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static size_t g_limit; /* nmz_memory_limit: 0 = what the system says */
+static size_t g_live, g_peak; /* the library's host memory in use (tensors, workspaces) and its peak; nmz__lock */
+
+int nmz__mem_take(size_t bytes) {
+    int ok;
+    nmz__lock();
+    ok = !g_limit || (g_live <= g_limit && bytes <= g_limit - g_live);
+    if (ok) {
+        g_live += bytes;
+        if (g_live > g_peak) g_peak = g_live;
+    }
+    nmz__unlock();
+    return ok ? 0 : -1;
+}
+
+void nmz__mem_give(size_t bytes) {
+    nmz__lock();
+    g_live = bytes > g_live ? 0 : g_live - bytes;
+    nmz__unlock();
+}
+
+size_t nmz_memory_used(void) {
+    size_t v;
+    nmz__lock();
+    v = g_live;
+    nmz__unlock();
+    return v;
+}
+
+size_t nmz_memory_peak(void) {
+    size_t v;
+    nmz__lock();
+    v = g_peak;
+    nmz__unlock();
+    return v;
+}
+
+void nmz_memory_peak_reset(void) {
+    nmz__lock();
+    g_peak = g_live;
+    nmz__unlock();
+}
 static NMZ_THREAD_LOCAL int t_measuring;
 static NMZ_THREAD_LOCAL size_t t_measured;
 
@@ -51,9 +94,10 @@ size_t nmz__memory_room(int *device) {
     size_t room;
     memset(&d, 0, sizeof d);
     *device = on_device(&d);
-    if (!*device) {
+    if (!*device) { /* the system's available memory, within the library's own limit less what it holds */
+        size_t live = nmz_memory_used(), left = g_limit > live ? g_limit - live : 0;
         room = nmz_memory_available();
-        return g_limit && (room == 0 || g_limit < room) ? g_limit : room;
+        return g_limit && (room == 0 || left < room) ? left : room;
     }
     room = d.mem_free; /* the device's free memory, from its driver */
     if (d.mem_limit && d.mem_limit > d.mem_used && d.mem_limit - d.mem_used < room) room = d.mem_limit - d.mem_used;
@@ -65,43 +109,243 @@ nmz_status nmz__memory_check(size_t need, const char *what) {
     int device = 0;
     size_t room = nmz__memory_room(&device);
     char a[48], b[48];
-    if (need <= room || (!device && room == 0 && need != SIZE_MAX)) return NMZ_OK; /* (0 on the CPU: not known) */
+    if (need <= room || (!device && !g_limit && room == 0 && need != SIZE_MAX))
+        return NMZ_OK; /* (0 on the CPU without a limit: not known) */
     return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of %s; %s is available", what, size_text(need, a, sizeof a),
                      device ? "the GPU's memory" : "memory", size_text(room, b, sizeof b));
 }
 
-/* the elements of a shape per sample, a sequence's any-length dimension counted as T */
-static size_t shape_elems(int rank, const int *shape, int T) {
+/* ------------------------------------------------------------ a pass's plan
+ * Every tensor a pass shapes, at the largest size the passes of a run give it (keyed by the tensor: the
+ * training steps and the evaluations share the activations and the layers' buffers), the device's shared
+ * backward buffers by slot, and the backends' work space: the blocks an op holds at once, largest first,
+ * kept at each rank's largest over the ops (as the fast kernels' pool settles). */
+#define PLAN_BLOCKS 64
+
+typedef struct plan_tensor {
+    const nmz_tensor *t; /* NULL: a tensor of the run's own (a batch), counted whole */
+    size_t n;            /* floats at its largest */
+    int slot;            /* a device backend's shared slot (PLAN_BACKEND_SLOT: a buffer of its own), -1 own memory */
+} plan_tensor;
+#define PLAN_BACKEND_SLOT NMZ_WORKSPACE_SLOTS /* a device backend's own buffer, shared by every layer, no host copy */
+
+static void batch_shape(int rows, int rank, const int *in, int T, int *out);
+
+struct nmz_memory_plan {
+    const nmz_backend *be; /* where the layer planned now computes */
+    plan_tensor *t;
+    int n, cap;
+    size_t blocks[PLAN_BLOCKS]; /* the work space a backend keeps (its pool), largest first */
+    int n_blocks;
+    size_t scratch_op;   /* the pass's largest work space a backend frees after each op */
+    size_t batch;        /* the pass's batch (inputs and targets): the evaluation's lasts only while it runs */
+    size_t passing;      /* the most at once of what lasts only while a pass runs */
+    int carry;  /* the recurrent layers carry their state from pass to pass */
+    int failed; /* out of memory while planning: the plan is not known */
+};
+
+static size_t shape_floats(int rank, const int *shape) {
     size_t n = 1;
     int i;
-    for (i = 0; i < rank; i++) n = nmz__mul_sat(n, (size_t)(shape[i] == NMZ_ANY_LENGTH ? T : shape[i]));
+    for (i = 0; i < rank; i++) n = nmz__mul_sat(n, (size_t)(shape[i] > 0 ? shape[i] : 0));
     return n;
 }
 
-size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
-    size_t need = 0, params = 0, act = 0;
-    int i, T, state = 0;
-    if (!net || batch < 1) return 0;
-    T = seq_len > 0 ? seq_len : net->train.seq_len > 0 ? net->train.seq_len : 1;
-    for (i = 0; i < net->n_layers; i++) {
-        nmz_layer *l = net->layers[i];
-        int p;
-        for (p = 0; p < nmz_layer_param_count(l); p++) params = nmz__add_sat(params, nmz_layer_param_value(l, p)->size);
-        /* a layer's output, its gradient and what it keeps for the backward pass: about three times its output */
-        act = nmz__add_sat(act, nmz__mul_sat(3, shape_elems(l->out_rank, l->out_shape, T)));
-        if (nmz_layer_has_attention(l)) { /* the scores and the weights of every head: T x T each */
-            int heads = nmz__attention_heads(l);
-            act = nmz__add_sat(act, nmz__mul_sat(nmz__mul_sat(2, (size_t)(heads > 0 ? heads : 1)),
-                                                 nmz__mul_sat((size_t)T, (size_t)T)));
+static void plan_add(nmz_memory_plan *p, const nmz_tensor *t, size_t n, int slot) {
+    int i;
+    if (!p || p->failed) return;
+    if (t)
+        for (i = 0; i < p->n; i++)
+            if (p->t[i].t == t) {
+                if (n > p->t[i].n) p->t[i].n = n;
+                if (slot >= 0) p->t[i].slot = slot;
+                return;
+            }
+    if (p->n == p->cap) {
+        int cap = p->cap ? 2 * p->cap : 64;
+        plan_tensor *q = realloc(p->t, (size_t)cap * sizeof *q);
+        if (!q) {
+            p->failed = 1;
+            return;
         }
+        p->t = q;
+        p->cap = cap;
     }
-    if (net->opt_kind < 0) /* the optimizer's state, made at the first step: momentum one copy, Adam two */
-        state = net->train.optimizer == NMZ_OPT_ADAM || net->train.optimizer == NMZ_OPT_ADAMW ? 2
-                : net->train.momentum > 0                                                       ? 1
-                                                                                                : 0;
-    need = nmz__mul_sat(params, (size_t)state);
-    need = nmz__add_sat(need, nmz__mul_sat(act, (size_t)batch));
-    return nmz__mul_sat(need, sizeof(float));
+    p->t[p->n].t = t;
+    p->t[p->n].n = n;
+    p->t[p->n].slot = slot;
+    p->n++;
+}
+
+void nmz_plan_tensor(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape) {
+    plan_add(p, t, shape_floats(rank, shape), -1);
+}
+
+void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot) {
+    const nmz_backend *be = p ? p->be : NULL;
+    int shared = be && !be->host_memory && be->workspace && slot >= 0 && slot < NMZ_WORKSPACE_SLOTS;
+    plan_add(p, t, shape_floats(rank, shape), shared ? slot : -1); /* (as nmz__transient: untraced) */
+}
+
+void nmz__plan_device_buffer(nmz_memory_plan *p, size_t floats) { plan_add(p, NULL, floats, PLAN_BACKEND_SLOT); }
+
+const nmz_backend *nmz__plan_backend(const nmz_memory_plan *p) { return p->be; }
+
+int nmz__plan_carry(const nmz_memory_plan *p) { return p->carry; }
+
+void nmz__plan_batch(nmz_memory_plan *p, const nmz_tensor *t, int rows, int rank, const int *shape, int T) {
+    int full[NMZ_MAX_RANK + 1];
+    batch_shape(rows, rank, shape, T, full);
+    nmz_plan_tensor(p, t, rank + 1, full);
+}
+
+int nmz__plan_rows(const nmz_layer *l, int rows, int T) {
+    int i;
+    for (i = 0; i + 1 < l->in_rank; i++) rows *= l->in_shape[i] == NMZ_ANY_LENGTH ? T : l->in_shape[i];
+    return rows;
+}
+
+static int size_desc(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg) {
+    size_t b[PLAN_BLOCKS];
+    int n, i;
+    if (!p || p->failed || !p->be || !p->be->scratch) return;
+    n = p->be->scratch(p->be, op, arg, b, PLAN_BLOCKS);
+    if (n > PLAN_BLOCKS) n = PLAN_BLOCKS;
+    if (!p->be->scratch_kept) { /* freed when the op returns: the pass's largest op */
+        size_t sum = 0;
+        for (i = 0; i < n; i++) sum = nmz__add_sat(sum, b[i]);
+        if (sum > p->scratch_op) p->scratch_op = sum;
+        return;
+    }
+    qsort(b, (size_t)n, sizeof *b, size_desc);
+    for (i = 0; i < n; i++) {
+        if (i >= p->n_blocks) p->blocks[i] = 0;
+        if (b[i] > p->blocks[i]) p->blocks[i] = b[i];
+    }
+    if (n > p->n_blocks) p->n_blocks = n;
+}
+
+void nmz_plan_gemm(nmz_memory_plan *p, unsigned flags, int M, int N, int K, int lda, int ldb, int ldc) {
+    long a[7];
+    a[0] = (long)flags;
+    a[1] = M;
+    a[2] = N;
+    a[3] = K;
+    a[4] = lda;
+    a[5] = ldb;
+    a[6] = ldc;
+    nmz__plan_scratch(p, NMZ_SCRATCH_GEMM, a);
+}
+
+/* the shape [rows, a layer's or the input's shape], a sequence's any-length dimension as T */
+static void batch_shape(int rows, int rank, const int *in, int T, int *out) {
+    int i;
+    out[0] = rows;
+    for (i = 0; i < rank; i++) out[i + 1] = in[i] == NMZ_ANY_LENGTH ? T : in[i];
+}
+
+/* the steps of a layer's input [steps, features]: a sequence's any-length dimension is T (1 without steps) */
+static int layer_steps(const nmz_layer *l, int T) {
+    if (l->in_rank < 2) return 1;
+    return l->in_shape[0] == NMZ_ANY_LENGTH ? T : l->in_shape[0];
+}
+
+/* one pass over rows samples (T steps): the engine's activations (and their gradients when training), what
+ * every layer says it shapes and runs, and the batch the run gathers (input and targets) */
+static void plan_pass(nmz_net *net, nmz_memory_plan *p, int rows, int T, int training) {
+    int shape[NMZ_MAX_RANK + 1], i, n = net->n_layers, fused = nmz__net_fused_ce(net);
+    batch_shape(rows, net->in_rank, net->in_shape, T, shape);
+    nmz_plan_tensor(p, &net->acts[0], net->in_rank + 1, shape);
+    if (training) nmz_plan_tensor(p, &net->dacts[0], net->in_rank + 1, shape);
+    p->scratch_op = 0;
+    p->batch = shape_floats(net->in_rank + 1, shape); /* the batch's inputs */
+    for (i = 0; i < n; i++) {
+        nmz_layer *l = net->layers[i];
+        batch_shape(rows, l->out_rank, l->out_shape, T, shape);
+        nmz_plan_tensor(p, &net->acts[i + 1], l->out_rank + 1, shape);
+        if (training && (i + 1 < n || !fused)) nmz_plan_tensor(p, &net->dacts[i + 1], l->out_rank + 1, shape);
+        if (i + 1 == n) { /* the batch's targets (on a device, a copy there too) */
+            size_t nt = shape_floats(l->out_rank + 1, shape);
+            if (NMZ__HOST_LOSS(net->loss)) nt = nmz__mul_sat(nt / (size_t)(shape[l->out_rank] > 0 ? shape[l->out_rank] : 1),
+                                                             (size_t)nmz__net_target_cols(net));
+            p->batch = nmz__add_sat(p->batch, nt);
+            if (training && !net->be->host_memory) plan_add(p, &net->tgt, nt, -1);
+        }
+        p->be = !net->be->host_memory && !(l->ops->flags & NMZ_LAYER_BACKEND) ? &nmz__cpu_backend : net->be;
+        if (l->ops->memory) l->ops->memory(l, rows, layer_steps(l, T), training, p);
+    }
+    p->be = net->be;
+    if (training) { /* the training batch lasts the whole run */
+        plan_add(p, NULL, p->batch, -1);
+        if (p->scratch_op > p->passing) p->passing = p->scratch_op;
+    } else if (nmz__add_sat(p->batch, p->scratch_op) > p->passing) {
+        p->passing = nmz__add_sat(p->batch, p->scratch_op);
+    }
+}
+
+/* the bytes the planned tensors take beyond what they hold now, on the host (device 0) or the device */
+static size_t plan_more(const nmz_memory_plan *p, int device) {
+    size_t more = 0, slot[PLAN_BACKEND_SLOT + 1];
+    int i;
+    memset(slot, 0, sizeof slot);
+    for (i = 0; i < p->n; i++) {
+        const plan_tensor *e = &p->t[i];
+        size_t have = !e->t ? 0 : !device ? e->t->capacity : e->t->dev && !e->t->dev->borrowed ? e->t->dev->cap : 0;
+        if (e->slot == PLAN_BACKEND_SLOT && !device) continue; /* the device's alone */
+        if (device && e->slot >= 0) {
+            if (e->n > slot[e->slot]) slot[e->slot] = e->n;
+            continue;
+        }
+        if (e->n > have) more = nmz__add_sat(more, e->n - have);
+    }
+    for (i = 0; device && i <= PLAN_BACKEND_SLOT; i++) more = nmz__add_sat(more, slot[i]);
+    for (i = 0; !device && i < p->n_blocks; i++) more = nmz__add_sat(more, p->blocks[i]);
+    if (!device) more = nmz__add_sat(more, p->passing);
+    return nmz__mul_sat(more, sizeof(float));
+}
+
+/* the bytes of a run's peak beyond what the net holds: training steps on batches of `batch` samples (T steps),
+ * and the evaluations after each epoch in chunks of `chunk`; on the device (device 1) or the host */
+static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int device) {
+    nmz_memory_plan p;
+    size_t more;
+    memset(&p, 0, sizeof p);
+    p.be = net->be;
+    p.carry = carry;
+    plan_pass(net, &p, batch, T, 1);
+    plan_pass(net, &p, chunk, T, 0);
+    more = p.failed ? SIZE_MAX : plan_more(&p, device);
+    free(p.t);
+    return more;
+}
+
+/* an evaluation's rows per pass during training (train.c, evaluate_range_ex): 256 (64 for sequences, 1 carrying
+ * state); on a device or with the fast kernels no more than the batch */
+static int eval_chunk(const nmz_net *net, int batch, int carry, int max_rows) {
+    int chunk = carry ? 1 : nmz_net_is_sequence(net) ? 64 : 256;
+    if ((!net->be->host_memory || net->be == &nmz__cpu_fast_backend) && chunk > batch) chunk = batch;
+    return chunk < max_rows ? chunk : max_rows;
+}
+
+size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, int max_rows, int device) {
+    int T;
+    if (!net || batch < 1 || max_rows < 1 || nmz_net_build(net) != NMZ_OK) return 0;
+    nmz__net_backend(net);
+    T = !nmz_net_is_sequence(net) ? 1 : seq_len > 0 ? seq_len : net->train.seq_len > 0 ? net->train.seq_len : 1;
+    if (batch > max_rows) batch = max_rows;
+    carry = carry && nmz_net_is_sequence(net);
+    return run_more(net, batch, eval_chunk(net, batch, carry, max_rows), T, carry, device);
+}
+
+size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
+    nmz_device_info d;
+    memset(&d, 0, sizeof d);
+    return net ? nmz__train_memory(net, batch, seq_len, net->train.carry_state, INT_MAX, on_device(&d)) : 0;
 }
 
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs) {
@@ -122,8 +366,8 @@ nmz_status nmz__file_memory_check(const char *path) {
     return nmz__memory_check((size_t)n, what);
 }
 
-/* the weights a device does not hold yet (bytes); grads too when with_grads */
-static size_t not_on_device(nmz_net *net, int with_grads) {
+/* the weights a device does not hold yet (bytes); with training, their gradients and the optimizer's state too */
+static size_t not_on_device(nmz_net *net, int training) {
     size_t need = 0;
     int i, p;
     for (i = 0; i < net->n_layers; i++)
@@ -131,32 +375,42 @@ static size_t not_on_device(nmz_net *net, int with_grads) {
             nmz_param pr = nmz__param(net->layers[i], p);
             if (pr.value && !(pr.value->dev && pr.value->dev->ptr))
                 need = nmz__add_sat(need, nmz__mul_sat(pr.value->size, sizeof(float)));
-            if (with_grads && pr.grad && !(pr.grad->dev && pr.grad->dev->ptr))
+            if (training && pr.grad && !(pr.grad->dev && pr.grad->dev->ptr))
                 need = nmz__add_sat(need, nmz__mul_sat(pr.grad->size, sizeof(float)));
         }
+    for (i = 0; training && i < net->n_params; i++) {
+        const nmz_tensor *m = net->opt_m ? &net->opt_m[i] : NULL, *v = net->opt_v ? &net->opt_v[i] : NULL;
+        if (m && m->size && !(m->dev && m->dev->ptr)) need = nmz__add_sat(need, nmz__mul_sat(m->size, sizeof(float)));
+        if (v && v->size && !(v->dev && v->dev->ptr)) need = nmz__add_sat(need, nmz__mul_sat(v->size, sizeof(float)));
+    }
     return need;
 }
 
 nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
-    size_t need, act = 0;
-    int i, T = x->rank > 1 ? x->shape[1] : 1, B = x->rank > 0 ? x->shape[0] : 1;
+    nmz_memory_plan p;
+    size_t need;
+    int B = x->rank > 0 ? x->shape[0] : 1, T = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
     if (!net->n_layers || !(need = not_on_device(net, 0))) return NMZ_OK; /* its weights are there: it ran there */
-    for (i = 0; i < net->n_layers; i++) { /* a forward pass's outputs, and attention's T x T per head */
-        nmz_layer *l = net->layers[i];
-        act = nmz__add_sat(act, shape_elems(l->out_rank, l->out_shape, T));
-        if (nmz_layer_has_attention(l)) {
-            int heads = nmz__attention_heads(l);
-            act = nmz__add_sat(act, nmz__mul_sat((size_t)(heads > 0 ? heads : 1), nmz__mul_sat((size_t)T, (size_t)T)));
-        }
-    }
-    need = nmz__add_sat(need, nmz__mul_sat(nmz__mul_sat(act, (size_t)(B > 0 ? B : 1)), sizeof(float)));
+    memset(&p, 0, sizeof p);
+    p.be = net->be;
+    plan_pass(net, &p, B > 0 ? B : 1, T > 0 ? T : 1, 0); /* a forward pass's activations and buffers */
+    need = nmz__add_sat(need, p.failed ? SIZE_MAX : plan_more(&p, 1));
+    free(p.t);
     return nmz__memory_check(need, "the model on the GPU (its weights and a pass's activations)");
 }
 
-nmz_status nmz__train_memory_check(nmz_net *net, int batch, int seq_len) {
-    size_t need = nmz_net_train_memory(net, batch, seq_len);
+size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best, int device) {
+    size_t need = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, max_rows, device);
+    if (device) need = nmz__add_sat(need, not_on_device(net, 1)); /* the weights, gradients and moments go there */
+    if (keep_best && !device) /* the best epoch's weights, kept on the host */
+        need = nmz__add_sat(need, nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)));
+    return need;
+}
+
+nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best) {
     int device = 0;
     nmz__memory_room(&device);
-    if (device) need = nmz__add_sat(need, not_on_device(net, 1)); /* the weights and gradients go there too */
-    return nmz__memory_check(need, "training (gradients, the optimizer's state and a batch's activations)");
+    return nmz__memory_check(nmz__train_need(net, o, max_rows, keep_best, device),
+                             "training (a batch's activations, their gradients and the layers' buffers; a smaller "
+                             "batch needs less)");
 }

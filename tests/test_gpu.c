@@ -25,6 +25,7 @@
 #endif
 #include "test.h"
 #include "internal.h" /* where a tensor's newest copy is (gen_session_on_device) */
+#include "memory_cases.h"
 #include "neuromz_backend.h"
 #include "neuromz_layer.h"
 
@@ -2787,6 +2788,34 @@ static void test_long_generation_gpu(void) {
     free(text[1]);
 }
 
+/* what training needs on the device, worked out before it runs, against the device memory the run held at most
+ * (its tensors and the backend's workspaces, beyond the data set kept there): within 5% for every family */
+static void test_train_memory_gpu(void) {
+    int i;
+    if (!backends()) return;
+    CHECK_OK(nmz_backend_select("cuda"));
+    for (i = 0; i < mem_case_count(); i++) {
+        mem_case c;
+        size_t est = 0, real = 0, data;
+        double off;
+        if (mem_case_make(i, &c)) {
+            CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+            mem_case_free(&c);
+            continue;
+        }
+        CHECK_OK(mem_case_train(&c, 1, &est, &real));
+        data = mem_case_data(&c);
+        real = real > data ? real - data : 0;
+        off = real ? 100.0 * ((double)est - (double)real) / (double)real : 0.0;
+        test_note("%-16s on the GPU: real %10.3f MiB, estimate %10.3f MiB, %+6.2f%%", c.label, (double)real / 1048576.0,
+                  (double)est / 1048576.0, off);
+        CHECK_MSG(real > 0 && off <= 5.0 && off >= -5.0, "%s: real %zu bytes, estimate %zu (%+.2f%%)", c.label, real,
+                  est, off);
+        mem_case_free(&c);
+    }
+    nmz_backend_select("cpu");
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -2802,6 +2831,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/determinism_and_files", test_determinism_and_files},
                                {"gpu/kv_cache", test_kv_cache_gpu},
                                {"gpu/info_and_out_of_memory", test_info_and_oom},
+                               {"gpu/train_memory", test_train_memory_gpu},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},

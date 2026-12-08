@@ -295,37 +295,50 @@ static void pack_b(int kc, int nc, const float *B, int ldb, int tb, int p0, int 
 
 /* Packing buffers come from a small pool and go back after each product, so
  * a training loop allocates nothing once its first batch has run, and a
- * server's short-lived threads leave nothing behind. */
+ * server's short-lived threads leave nothing behind. An op takes all its
+ * work space at once (the fused ops their threads' columns and products'
+ * packing in one block: nmz__fast_gemm_in), the smallest buffer free that
+ * is large enough, else the largest free one, grown: a thread's buffer
+ * settles at its largest op's (what a memory plan counts,
+ * nmz_net_train_memory). */
 typedef struct ws {
-    float *a, *b;
-    size_t na, nb;
+    float *a, *b; /* the two parts of p this take asked for */
+    float *p;
+    size_t cap;
     struct ws *next;
 } ws;
 static ws *g_free;
 
 static ws *ws_take(size_t na, size_t nb) {
-    ws *w;
+    size_t need = na + nb ? na + nb : 1;
+    ws *w = NULL, **at = NULL, **q;
     nmz__lock();
-    w = g_free;
-    if (w) g_free = w->next;
+    for (q = &g_free; *q; q = &(*q)->next) { /* the smallest that fits, else the largest */
+        ws *e = *q;
+        if (!w || (e->cap >= need ? w->cap < need || e->cap < w->cap : w->cap < need && e->cap > w->cap)) {
+            w = e;
+            at = q;
+        }
+    }
+    if (w) *at = w->next;
     nmz__unlock();
     if (!w && !(w = calloc(1, sizeof *w))) return NULL;
-    if (w->na < na) {
-        float *p = realloc(w->a, na * sizeof *p);
-        if (!p) goto fail;
-        w->a = p;
-        w->na = na;
+    if (w->cap < need) { /* (the library's memory, counted: a pool's buffers stay) */
+        float *p;
+        if (nmz__mem_take((need - w->cap) * sizeof *p)) goto fail;
+        if (!(p = realloc(w->p, need * sizeof *p))) {
+            nmz__mem_give((need - w->cap) * sizeof *p);
+            goto fail;
+        }
+        w->p = p;
+        w->cap = need;
     }
-    if (w->nb < nb) {
-        float *p = realloc(w->b, nb * sizeof *p);
-        if (!p) goto fail;
-        w->b = p;
-        w->nb = nb;
-    }
+    w->a = w->p;
+    w->b = w->p + na;
     return w;
 fail:
-    free(w->a);
-    free(w->b);
+    nmz__mem_give(w->cap * sizeof(float));
+    free(w->p);
     free(w);
     return NULL;
 }
@@ -335,6 +348,21 @@ static void ws_give(ws *w) {
     w->next = g_free;
     g_free = w;
     nmz__unlock();
+}
+
+void nmz__fast_pool_release(void) {
+    ws *w;
+    nmz__lock();
+    w = g_free;
+    g_free = NULL;
+    nmz__unlock();
+    while (w) {
+        ws *n = w->next;
+        nmz__mem_give(w->cap * sizeof(float));
+        free(w->p);
+        free(w);
+        w = n;
+    }
 }
 
 /* the pool for the fused ops' buffers: *p gets n floats; the handle goes back with give */
@@ -392,7 +420,7 @@ static void tile(micro_fn mk, int kc, const float *ap, const float *bp, float *C
 }
 
 static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, const float *A, int lda, const float *B,
-                              int ldb, float *C, int ldc, const epilogue *e) {
+                              int ldb, float *C, int ldc, const epilogue *e, float *buf) {
     typedef void (*row_fn)(int, const float *, const float *, size_t, int, float *, int);
     row_fn row = tb ? row_t_c : row_nt_c;
     const int tasks = (N + SKINNY_NB - 1) / SKINNY_NB, store = !acc;
@@ -406,8 +434,9 @@ static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, cons
     if (ta) { /* op(A)'s few rows are columns of A: made contiguous first (M·K values) */
         int r, k;
         float *d;
-        if (!(w = ws_take((size_t)M * K, 0))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
-        d = w->a;
+        if (!buf && !(w = ws_take((size_t)M * K, 0)))
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
+        d = buf ? buf : w->a;
         for (r = 0; r < M; r++)
             for (k = 0; k < K; k++) d[(size_t)r * K + k] = A[(size_t)k * lda + r];
         ar = d;
@@ -435,13 +464,14 @@ static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, cons
     return NMZ_OK;
 }
 
+/* buf: the caller's buffer of nmz__fast_gemm_scratch floats, or NULL: from the pool */
 static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C,
-                          int ldc, const epilogue *epi) {
+                          int ldc, const epilogue *epi, float *buf) {
     const int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
     const int acc = (flags & NMZ_MM_ACCUMULATE) != 0;
     micro_fn mk = micro();
-    size_t mpad;
-    ws *w;
+    size_t mpad, kc0, npad0;
+    ws *w, own;
     if (M < 0 || N < 0 || K < 0 || (ta && tb)) return nmz__fail(NMZ_ERR_ARG, "gemm: bad sizes or flags");
     if ((size_t)M * N == 0) return NMZ_OK;
     if (K == 0) {
@@ -452,7 +482,7 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
         return NMZ_OK;
     }
     /* fewer rows than the register tile: one row of C at a time, B in place (above) */
-    if (M < MR) return gemm_skinny(ta, tb, acc, M, N, K, A, lda, B, ldb, C, ldc, epi);
+    if (M < MR) return gemm_skinny(ta, tb, acc, M, N, K, A, lda, B, ldb, C, ldc, epi, buf);
     /* small products with B in place: no packing (above); one thread, as they are too small to share */
     if (!tb && N >= NR && (double)M * N * K <= FAST_DIRECT_FLOPS) {
         gemm_direct(ta, acc, M, N, K, A, lda, B, ldb, C, ldc);
@@ -461,8 +491,15 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
     }
     /* all of op(A)'s rows for one depth block at once: the tiles of C are then independent tasks */
     mpad = ((size_t)M + MR - 1) / MR * MR;
-    w = ws_take(mpad * KC, (size_t)KC * NC);
-    if (!w) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
+    kc0 = K < KC ? K : KC;
+    npad0 = ((size_t)(N < NC ? N : NC) + NR - 1) / NR * NR;
+    if (buf) { /* the caller's */
+        own.a = buf;
+        own.b = buf + mpad * kc0;
+        w = &own;
+    } else if (!(w = ws_take(mpad * kc0, (size_t)kc0 * npad0))) {
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
+    }
     {
         /* One parallel region for the whole product (not one per block: each costs barriers), and only as
          * many threads as the product can keep busy: a medium product on a whole team of a 2-core laptop with
@@ -522,13 +559,29 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
             }
         }
     }
-    ws_give(w);
+    if (w != &own) ws_give(w);
     return NMZ_OK;
+}
+
+size_t nmz__fast_gemm_scratch(unsigned flags, int M, int N, int K) { /* as gemm_ex takes it */
+    const int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
+    size_t kc0, npad0;
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (M < MR) return ta ? (size_t)M * K : 0;
+    if (!tb && N >= NR && (double)M * N * K <= FAST_DIRECT_FLOPS) return 0;
+    kc0 = K < KC ? K : KC;
+    npad0 = ((size_t)(N < NC ? N : NC) + NR - 1) / NR * NR;
+    return ((size_t)M + MR - 1) / MR * MR * kc0 + kc0 * npad0;
 }
 
 nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
                           float *C, int ldc) {
-    return gemm_ex(flags, M, N, K, A, lda, B, ldb, C, ldc, NULL);
+    return gemm_ex(flags, M, N, K, A, lda, B, ldb, C, ldc, NULL, NULL);
+}
+
+nmz_status nmz__fast_gemm_in(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
+                             float *C, int ldc, float *work) {
+    return gemm_ex(flags, M, N, K, A, lda, B, ldb, C, ldc, NULL, work);
 }
 
 /* z = x·W + b, and a = act(z) when out is given: a dense layer and the activation after it in one pass */
@@ -540,7 +593,7 @@ nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const 
     e.ldo = units;
     e.act = act;
     e.alpha = alpha;
-    return gemm_ex(0, rows, units, n_in, x, n_in, W, units, z, units, &e);
+    return gemm_ex(0, rows, units, n_in, x, n_in, W, units, z, units, &e, NULL);
 }
 
 nmz_status nmz_matmul_fast(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
