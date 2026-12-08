@@ -1106,8 +1106,8 @@ static nmz_dataset *names(int n) {
 }
 
 /* the names as one running text (windows of 16), its first n windows: the limit cuts off the last, padded piece,
- * so nothing is masked and the set lives on the GPU while it trains (a set of items, padded and masked, is
- * gathered on the host batch by batch) */
+ * so nothing is masked and its one-hot rows live on the GPU too (a masked set's are gathered on the host, batch by
+ * batch: test_masked_sets_gpu) */
 static nmz_dataset *names_running(int n) {
     nmz_dataset *ds = NULL;
     nmz_text_opts to = nmz_text_defaults();
@@ -2215,8 +2215,8 @@ static int most_used(const nmz_batch_info *bi, void *user) {
 
 /* class ids as the cross-entropy targets give the same bits as the one-hot rows (training
  * and evaluation, graphs on and off, with and without dropout), with less memory held while training; the
- * backward buffers in the shared workspace keep the stacked blocks' numbers. A running text: class ids serve a
- * set that lives on the GPU (a set of items is masked and gathered on the host) */
+ * backward buffers in the shared workspace keep the stacked blocks' numbers. A running text without padding:
+ * both kinds of targets live on the GPU */
 static void test_class_ids_and_workspace(void) {
     nmz_dataset *ds = names_running(600);
     int kind;
@@ -2266,6 +2266,120 @@ static void test_class_ids_and_workspace(void) {
     nmz_cuda_graphs_set(1);
     nmz_backend_select("cpu");
     nmz_dataset_free(ds);
+}
+
+
+/* sets with padded positions live on the GPU with class ids, their mask with them: one item per line (padded to
+ * the longest), CSV rows (input,output: only the output counted) and a running text whose last piece is padded.
+ * On the GPU an evaluation's loss and accuracy and the first batch's loss are the CPU's, and a few epochs end
+ * where the CPU's end, within the models' tolerance; graphs on and off give the same weights bit for bit; the
+ * one-hot rows gathered on the host (NMZ_CE_IDS=0) give the same numbers within rounding. The running text has
+ * 300 characters, so its one-hot batches would outweigh the set itself: with class ids the GPU holds less */
+static nmz_dataset *masked_set(int kind) {
+    nmz_dataset *ds = NULL;
+    nmz_text_opts to = nmz_text_defaults();
+    const char *p = test_path(kind == 1 ? "gpu_masked.csv" : "gpu_masked.txt");
+    FILE *f;
+    int i;
+    to.seq_len = 16;
+    if (kind == 0) { /* one name per line */
+        to.items = 1;
+        if (nmz_dataset_load_text(&ds, "examples/names_en.txt", &to) != NMZ_OK) return NULL;
+        nmz_dataset_truncate(ds, 600);
+        return ds;
+    }
+    if (!(f = fopen(p, "wb"))) return NULL;
+    if (kind == 1) { /* CSV rows: a sum and its value */
+        fputs("input,output\n", f);
+        for (i = 0; i < 400; i++) fprintf(f, "%d+%d,%d\n", i % 23, i % 17, i % 23 + i % 17);
+    } else { /* a running text of 3,001 characters (300 of them, U+0400 …): 187 windows of 16 and a last piece of
+              * 8, padded */
+        for (i = 0; i < 3001; i++) {
+            unsigned c = 0x400u + (unsigned)((i * 7 + i / 22) % 300);
+            fputc((int)(0xC0u | (c >> 6)), f);
+            fputc((int)(0x80u | (c & 0x3Fu)), f);
+        }
+    }
+    fclose(f);
+    if (kind == 1 ? nmz_dataset_load_text_csv(&ds, p, &to) != NMZ_OK : nmz_dataset_load_text(&ds, p, &to) != NMZ_OK)
+        return NULL;
+    return ds;
+}
+
+typedef struct batches_seen {
+    double first;   /* the first batch's loss */
+    size_t used;    /* the most device memory held at the end of a batch */
+} batches_seen;
+
+static int on_batch_seen(const nmz_batch_info *bi, void *user) {
+    batches_seen *b = (batches_seen *)user;
+    if (bi->batch == 1) b->first = bi->loss;
+    return most_used(bi, &b->used);
+}
+
+static void test_masked_sets_gpu(void) {
+    static const char *what[3] = {"items", "CSV rows", "running text"};
+    static const char *how[4] = {"CPU", "GPU", "GPU, graphs off", "GPU, one-hot rows"};
+    int kind;
+    for (kind = 0; kind < 3; kind++) {
+        nmz_dataset *ds = masked_set(kind);
+        double L[4], A[4];
+        batches_seen seen[4];
+        nmz_train_result r[4];
+        float *w[4] = {NULL, NULL, NULL, NULL};
+        size_t n[4] = {0, 0, 0, 0};
+        int run;
+        if (!ds) {
+            CHECK_MSG(0, "%s: %s", what[kind], nmz_last_error());
+            continue;
+        }
+        CHECK_MSG(ds->masked == 1 && ds->y_index == 1, "%s: masked %d", what[kind], ds->masked);
+        for (run = 0; run < 4; run++) { /* the CPU; the GPU; graphs off; one-hot rows (gathered on the host) */
+            nmz_net *net;
+            nmz_train_opts o = text_opts(1);
+            nmz_backend_select(run ? "cuda" : "cpu");
+            nmz_cuda_graphs_set(run != 2);
+            set_env("NMZ_CE_IDS", run == 3 ? "0" : "1");
+            net = text_net(ds, 2); /* no dropout: the runs draw nothing */
+            o.clip_norm = 0.0f;    /* (a step with clipping is not a graph) */
+            o.val_fraction = kind == 2 ? 0.0f : 0.2f; /* the running text's padded piece trains */
+            o.on_batch = on_batch_seen;
+            o.user = &seen[run];
+            seen[run].first = NAN;
+            seen[run].used = 0;
+            CHECK_OK(nmz_net_evaluate(net, ds, &L[run], &A[run]));
+            CHECK_OK(nmz_net_train(net, ds, &o, &r[run]));
+            w[run] = all_weights(net, &n[run]);
+            nmz_net_free(net);
+        }
+        for (run = 1; run < 4; run++) {
+            const double tl = 1e-5 * (1 + fabs(L[0])), te = 2e-3 * (1 + fabs(r[0].loss));
+            CHECK_MSG(fabs(L[run] - L[0]) <= tl && fabs(A[run] - A[0]) <= 0.005 &&
+                          fabs(seen[run].first - seen[0].first) <= tl,
+                      "%s, %s: evaluation %.9g / %.5f, first batch %.9g; the CPU's %.9g / %.5f, %.9g", what[kind],
+                      how[run], L[run], A[run], seen[run].first, L[0], A[0], seen[0].first);
+            CHECK_MSG(fabs(r[run].loss - r[0].loss) <= te &&
+                          (kind == 2 || fabs(r[run].val_loss - r[0].val_loss) <= 2e-3 * (1 + fabs(r[0].val_loss))),
+                      "%s, %s: after %d epochs loss %.6f, val %.6f; the CPU's %.6f, %.6f", what[kind], how[run],
+                      r[run].epochs, r[run].loss, r[run].val_loss, r[0].loss, r[0].val_loss);
+        }
+        CHECK_MSG(n[1] == n[2] && n[1] > 0 && !memcmp(w[1], w[2], n[1] * sizeof(float)) && r[1].loss == r[2].loss &&
+                      (kind == 2 || r[1].val_loss == r[2].val_loss) && r[1].accuracy == r[2].accuracy,
+                  "%s: graphs on and off give the same %zu weights bit for bit (loss %.9g vs %.9g)", what[kind], n[1],
+                  r[1].loss, r[2].loss);
+        if (kind == 2)
+            CHECK_MSG(seen[1].used < seen[3].used, "%s: class ids hold less device memory (%zu vs %zu bytes)",
+                      what[kind], seen[1].used, seen[3].used);
+        test_note("%-12s %4d sequences: loss %.4f -> %.4f (CPU), %.4f (GPU), %.4f (one-hot); weights %.2g apart; "
+                  "%zu bytes held (one-hot %zu)",
+                  what[kind], ds->n_samples, L[0], r[0].loss, r[1].loss, r[3].loss,
+                  n[0] == n[1] ? rel(w[0], w[1], n[0]) : NAN, seen[1].used, seen[3].used);
+        for (run = 0; run < 4; run++) free(w[run]);
+        nmz_dataset_free(ds);
+    }
+    set_env("NMZ_CE_IDS", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
 }
 
 
@@ -2521,6 +2635,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/step_queue_nonfinite_stop", test_step_queue_nonfinite},
                                {"gpu/step_queue_callbacks", test_step_queue_callbacks},
                                {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
+                               {"gpu/masked_sets_on_device", test_masked_sets_gpu},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
                                {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},
                                {"gpu/decoder_kv_cache", test_decoder_cache_gpu},

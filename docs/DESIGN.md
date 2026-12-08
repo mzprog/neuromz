@@ -526,7 +526,8 @@ with one-line reasons, so every program gets the same.
   `output` by default, quoted fields may hold newlines; known by `.csv` or that header) each
   `input + output` from position 0. A line longer than the context is refused.
 - **Masked targets**: padding and a row's input get target −1 and are not counted in loss
-  or accuracy (`nmz_dataset.masked`); masked data is gathered on the host.
+  or accuracy (`nmz_dataset.masked`). With class ids (§20) the −1 is the mask on the device
+  too; one-hot targets (a trace, `NMZ_CE_IDS=0`) gather masked data on the host.
 - **A model remembers its data**: path and, for items, sorted 64-bit FNV-1a hashes (8 bytes
   each; a false match ~10⁻¹¹ at 20 000 names), compared after normalisation with the prime,
   so `--new-only` needs no `--data` (which still overrides).
@@ -817,8 +818,9 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 - **Optional ops by ABI**: `trim` (2); `pool2d_*`, `batchnorm_*`, `steps_*` (3); `graph_*`,
   `workspace`, `ce_ids_*` (4); `window_rows` + `nmz_window_src` (5); `rmsnorm_*`, `rope_rotate`,
   `glu_*`, `kv_heads` (6: the decoder layers on the device); `keep_*`, `step_*`,
-  `sgd_update` (7: results kept on the device, a step's loss checked there); `conv_forward/backward`
-  (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
+  `sgd_update` (7: results kept on the device, a step's loss checked there); 8 changes no op's
+  signature: the class-id cross-entropy ops skip a row without a class (a masked position) and
+  average over the rows that have one; `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
 - **Tensors keep host data plus a device copy and a note of which is newer** (Caffe's synced
@@ -842,7 +844,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 - **Training data stays on the device**: copied once (validation too), the shuffled order once
   per epoch, batches gathered (`gather_rows`, `onehot`) and correct predictions counted
   (`count_correct`) there; only batch loss, clip norm and epoch metrics come back. Sets too
-  large, masked text and lazy windows without `window_rows` are gathered on the host.
+  large, masked text with one-hot targets and lazy windows without `window_rows` are gathered
+  on the host.
 - **Out of device memory is a clean error** (`NMZ_ERR_NOMEM`: needed, in use, what to try);
   failed training frees activations and caches (`buffers`), so a retry starts empty.
 - **Adding a backend**: `src/backends/<name>/backend_<name>.<ext>` exporting
@@ -978,7 +981,9 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   are per-thread `workspace` slots shared by all layers of a kind (`borrowed`); off while
   tracing.
 - **Class ids as targets** (resident data, softmax + CE, `ce_ids_*`) replace one-hot rows
-  `[B·T, V]` with the same bits (`NMZ_CE_IDS=0` keeps one-hot).
+  `[B·T, V]` with the same bits (`NMZ_CE_IDS=0` keeps one-hot). An id outside `[0, V)` is a
+  masked position: the ops average over the rows that have a class, counted on the device
+  (graph-friendly), so masked text stays resident.
 - **Lazy windows cut on the device** (`window_rows`): resident series columns (float or
   double), each window's scale (computed once by `nmz__wsrc_scale` on the host threads, or
   ahead by `nmz_dataset_window_scales`, e.g. in another thread while a stage trains),

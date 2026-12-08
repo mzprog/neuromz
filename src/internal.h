@@ -473,8 +473,9 @@ struct nmz_net {
                             SGD update is one op (sgd_update) */
     double loss_pending; /* ... into here, delivered at the sync after the graph ran (or checked on the device:
                             step_check) */
-    double loss_count;   /* > 0: the targets of this pass are masked: the loss is a mean over this
-                            many counted rows, not over all of them (the training loop sets it per batch) */
+    double loss_count;   /* > 0: the one-hot targets of this pass are masked: the loss is a mean over this
+                            many counted rows, not over all of them (the training loop sets it per batch
+                            gathered on the host; class-id targets count their rows on the device) */
     int in_rank;
     int in_shape[NMZ_MAX_RANK];
 

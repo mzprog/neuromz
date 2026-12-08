@@ -969,10 +969,25 @@ __global__ void k_correct(int mode, size_t rows, int cols, const float *y, const
 }
 
 /* the three above against class ids: row r's one-hot row is t[k] = (k == id), so these do the
- * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit */
+ * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit. A row
+ * without a class (an id outside [0, cols): a padded position) counts for nothing: no loss, no gradient, not
+ * a right answer, and not in the mean, which is over the rows that have one (n of them, counted here) */
 __device__ __forceinline__ int row_class(const float *ids, size_t r, int cols) {
     int id = (int)ids[r];
     return id >= 0 && id < cols ? id : -1;
+}
+__global__ void k_count_ids(size_t rows, int cols, const float *ids, double *part) {
+    double s = 0;
+    GRID_STRIDE(r, rows) s += row_class(ids, r, cols) >= 0 ? 1.0 : 0.0;
+    block_reduce_store(s, part);
+}
+/* *out = Σ part / *n (0 when n is 0: nothing counted) */
+__global__ void k_mean_partials(const double *part, int nb, const double *n, double *out) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        double s = 0;
+        for (int i = 0; i < nb; i++) s += part[i];
+        *out = *n > 0 ? s * (1.0 / *n) : 0.0;
+    }
 }
 __global__ void k_ce_rows_ids(size_t rows, int cols, const float *y, const float *ids, const float *z, double *out) {
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
@@ -996,13 +1011,14 @@ __global__ void k_ce_rows_ids(size_t rows, int cols, const float *y, const float
         if (lane == 0) out[r] = total;
     }
 }
-__global__ void k_ce_grad_ids(size_t rows, int cols, double inv, const float *p, const float *ids, float *g) {
+__global__ void k_ce_grad_ids(size_t rows, int cols, const double *n, const float *p, const float *ids, float *g) {
+    const float fi = *n > 0 ? (float)(1.0 / *n) : 0.0f; /* the mean over the n rows with a class */
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *pr = p + r * cols;
         float *gr = g + r * cols;
         const int id = row_class(ids, r, cols);
         int lane = threadIdx.x & 31;
-        const float ts = id >= 0 ? 1.0f : 0.0f, fi = (float)inv;
+        const float ts = id >= 0 ? 1.0f : 0.0f;
         for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - (k == id ? 1.0f : 0.0f)) * fi;
     }
 }
@@ -1016,7 +1032,7 @@ __global__ void k_correct_ids(size_t rows, int cols, const float *y, const float
         for (int k = lane; k < cols; k += 32)
             if (yr[k] > vy) vy = yr[k], iy = k;
         warp_argmax(vy, iy);
-        if (lane == 0) out[r] = iy == (id >= 0 ? id : 0); /* an all-zero row's argmax is its first column */
+        if (lane == 0) out[r] = id >= 0 && iy == id;
     }
 }
 
@@ -2059,29 +2075,43 @@ static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows
     return check("loss gradient");
 }
 
-/* cross-entropy against class ids: cu_loss_value / cu_loss_grad / cu_count_correct's numbers */
+/* cross-entropy against class ids: cu_loss_value / cu_loss_grad / cu_count_correct's numbers, the mean over the
+ * rows that have a class (every row, when none is padding: then the same bits) */
+static void count_ids(size_t rows, int cols, const float *ids, unsigned nb, double *part, double *n) {
+    k_count_ids<<<nb, TPB, 0, TS->stream>>>(rows, cols, ids, part);
+    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0, n, 0);
+}
+
 static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                   const float *z, double *out) {
     unsigned nb = blocks_for(rows);
-    double *part, *row_loss, *slot;
+    double *part, *row_loss, *n, *slot;
     (void)be;
     NEED(y && ids && out);
     if (!rows) return nmz_backend_error(NMZ_ERR_ARG, "loss of an empty batch");
-    if (!(part = (double *)scratch((size_t)nb * sizeof(double) + rows * sizeof(double)))) return nmz__op_failed();
+    /* the loss's partials, each row's loss, the count's partials, the count */
+    if (!(part = (double *)scratch((2 * (size_t)nb + 1) * sizeof(double) + rows * sizeof(double))))
+        return nmz__op_failed();
     row_loss = part + nb;
+    n = row_loss + rows + nb;
+    count_ids(rows, cols, ids, nb, row_loss + rows, n);
     k_ce_rows_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, y, ids, z, row_loss);
     k_sum_rows<<<nb, TPB, 0, TS->stream>>>(rows, row_loss, part);
     if (!(slot = scalar_slot(out))) return nmz__op_failed();
-    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0 / (double)rows, slot, 0);
+    k_mean_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, n, slot);
     return scalar_send();
 }
 
 static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                  float *gr) {
+    unsigned nb = blocks_for(rows);
+    double *part;
     (void)be;
     if (!rows) return NMZ_OK;
     NEED(y && ids && gr);
-    k_ce_grad_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, 1.0 / (double)rows, y, ids, gr);
+    if (!(part = (double *)scratch(((size_t)nb + 1) * sizeof(double)))) return nmz__op_failed();
+    count_ids(rows, cols, ids, nb, part, part + nb);
+    k_ce_grad_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, part + nb, y, ids, gr);
     return check("loss gradient");
 }
 

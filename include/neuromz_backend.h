@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 7 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait) */
+#define NMZ_BACKEND_ABI 8 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -354,9 +354,11 @@ struct nmz_backend {
      * likewise in dqkv), and dP == NULL means a buffer of its own for the score gradients. */
     float *(*workspace)(const nmz_backend *be, int slot, size_t floats);
     /* Cross-entropy against class ids: ids[r], an integer held in a float, is row r's class;
-     * one outside [0, cols) marks a row without one (its one-hot row would be all zeros). The same numbers
-     * as loss_value, loss_grad and count_correct (mode 1) on the one-hot rows, without a [rows, cols]
-     * target in memory. NULL (any of the three): the one-hot rows. */
+     * one outside [0, cols) marks a row without one (a padded position: the mask travels with the ids). The
+     * same numbers as loss_value, loss_grad and count_correct (mode 1) on the one-hot rows, without a [rows,
+     * cols] target in memory, except that a row without a class counts for nothing: the value and the gradient
+     * are means over the n rows that have one (counted in this memory; n = 0: 0), and it is never a right
+     * answer. NULL (any of the three): the one-hot rows. */
     nmz_status (*ce_ids_value)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                const float *z, double *out);
     nmz_status (*ce_ids_grad)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,

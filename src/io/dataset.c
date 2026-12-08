@@ -498,8 +498,7 @@ nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n) {
     if (n < ds->n_samples) {
         ds->n_samples = n;
         /* the rows cut off may have held every target not counted (a text's last, padded piece): a set with
-         * none left is not masked, so it trains on the device like any other (masked sets are gathered on the
-         * host, batch by batch) */
+         * none left is not masked (its loss is the plain mean over every target) */
         if (ds->masked && ds->y_index && ds->y && !ds->lazy) {
             size_t i, m = (size_t)n * (size_t)(ds->time_steps > 0 ? ds->time_steps : 1);
             ds->masked = 0;

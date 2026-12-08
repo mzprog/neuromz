@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Masked text sets train on the GPU with class ids again** (fixes a
+  2.1.0-dev regression): a running text's padded last piece, CSV rows of
+  different lengths and one item per line mark their padding as masked, and
+  a masked set was gathered on the host as one-hot rows. Evaluation went in
+  chunks of 64 sequences of `[T, V]` one-hot targets: GPT-2's one-epoch
+  fine-tune and a 25 M Transformer ran out of GPU memory at the end of the
+  epoch, and a 6.9 M GPT trained at 34,700 instead of 50,000 tokens/s with a
+  4.9 GB instead of a 2.5 GB peak, its validation taking 525 s instead of
+  62 s. The class-id cross-entropy ops now skip a row without a class (id
+  outside `[0, V)`) and average over the rows that have one, counted on the
+  device (inside recorded CUDA graphs too); a masked set stays on the device
+  whenever class ids apply, its mask travelling with the data as those ids.
+  Unmasked sets give the same bits as before. Backend ABI 8 (what the
+  class-id ops compute changed).
 - **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
   `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
   the stored training configuration and the loss as words and text values

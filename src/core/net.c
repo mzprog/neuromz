@@ -816,9 +816,9 @@ static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *
     return NMZ_OK;
 }
 
-/* masked targets: the backend's loss and gradient are means over all the rows, and a target
+/* masked one-hot targets: the backend's loss and gradient are means over all the rows, and a target
  * row of zeros adds nothing to either; the loss is the mean over the counted rows, so both are scaled by
- * rows / counted */
+ * rows / counted. (Class ids carry their mask: those ops count the rows themselves, on the device.) */
 static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
     double f;
     float *p;
@@ -891,7 +891,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
                      : nmz__loss_grad(net->be, net->loss, y, target_on(net, t, &s), &net->dacts[net->n_layers - 1])) !=
             NMZ_OK)
             return s;
-        if ((s = masked_scale(net, &net->dacts[net->n_layers - 1], &L)) != NMZ_OK) return s;
+        if (!ids && (s = masked_scale(net, &net->dacts[net->n_layers - 1], &L)) != NMZ_OK) return s;
         if (net->trace) {
             nmz_ctx ctx = make_ctx(net, -1, net->training);
             nmz_trace_item it[3] = {{"p", y}, {"t", t}, {"dL/dz", &net->dacts[net->n_layers - 1]}};

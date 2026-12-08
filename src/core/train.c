@@ -280,15 +280,27 @@ done:
 }
 #undef ALIGN8
 
+/* class ids as the cross-entropy targets of a data set on the device: no [rows, classes]
+ * one-hot batch, and a padded position's negative id masks it there. NMZ_CE_IDS=0 keeps the one-hot rows (the
+ * same numbers, for comparisons; a masked set's are then gathered on the host) */
+static int class_ids(const nmz_net *net, const nmz_dataset *ds) {
+    const char *e;
+    if (!ds->y_index || !nmz__ce_ids_ok(net->be) || !nmz__net_fused_ce(net) || net->trace) return 0;
+    e = getenv("NMZ_CE_IDS");
+    return !(e && e[0] == '0');
+}
+
 /* Copy a data set to the device: 1 = done, 0 = keep it on the host (a host
- * backend, or it does not fit: then batches are copied one at a time). */
+ * backend, or it does not fit: then batches are copied one at a time). A masked set
+ * (padded positions) goes there with class ids, which carry its mask; with one-hot rows each batch's
+ * counted targets scale its loss, so those batches are gathered on the host, where they are known. */
 static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_status *s) {
     const nmz_backend *be = net->be;
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
     if (be->host_memory) return 0;
-    if (ds->masked) return 0; /* batches gathered on the host, where the counted targets are known */
+    if (ds->masked && !class_ids(net, ds)) return 0;
     if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
         r->be = be;
@@ -403,13 +415,9 @@ static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordere
     return resident_gather_idx(ds, r, NULL, ordered, start, b, ids, xb, tb);
 }
 
-/* class ids as the cross-entropy targets of a data set on the device: no [rows, classes]
- * one-hot batch. NMZ_CE_IDS=0 keeps the one-hot rows (the same numbers, for comparisons) */
+/* class ids as the targets of a data set on the device (see class_ids) */
 static int ids_targets(const nmz_net *net, const nmz_dataset *ds, const resident *r) {
-    const char *e;
-    if (!ds->y_index || !r || !r->x || !nmz__ce_ids_ok(r->be) || !nmz__net_fused_ce(net) || net->trace) return 0;
-    e = getenv("NMZ_CE_IDS");
-    return !(e && e[0] == '0');
+    return r && r->x && class_ids(net, ds);
 }
 
 static int argmax(const float *v, int n) {
@@ -656,8 +664,14 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
         }
         chunk_graph_free(rd->be, &cg);
         for (k = 0; k < c && s == NMZ_OK; k++) {
-            int b = first + count - (first + k * chunk) < chunk ? first + count - (first + k * chunk) : chunk;
-            total += q[2 * k] * b;
+            int at = first + k * chunk, b = first + count - at < chunk ? first + count - at : chunk;
+            if (ds->masked) { /* class ids: the mean over the chunk's counted targets */
+                double n = counted_targets(ds, NULL, at, b);
+                total += q[2 * k] * n;
+                counted += n;
+            } else {
+                total += q[2 * k] * b;
+            }
             correct += (long)q[2 * k + 1];
         }
         free(q);
@@ -1469,8 +1483,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     s = gather(ds, perm, start, b, &xb, &tb);
                 if (s != NMZ_OK) goto done;
                 if ((s = nmz__net_forward(net, &xb, 1, NULL)) != NMZ_OK) goto done;
-                net->loss_count = ds->masked ? counted_targets(ds, perm, start, b) : 0.0;
-                if (ds->masked && net->loss_count <= 0.0) net->loss_count = 1.0; /* nothing counted: zero, not NaN */
+                if (ds->masked && !ids) { /* one-hot rows: the batch's counted targets (class ids count their own) */
+                    net->loss_count = counted_targets(ds, perm, start, b);
+                    if (net->loss_count <= 0.0) net->loss_count = 1.0; /* nothing counted: zero, not NaN */
+                }
                 s = ids ? nmz__net_backward_ids(net, &tb, &bl) : nmz_net_backward(net, &tb, &bl);
                 net->loss_count = 0.0;
                 if (s != NMZ_OK) {
