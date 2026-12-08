@@ -582,7 +582,7 @@ void nmz__net_drop_buffers(nmz_net *net) {
 
 const nmz_backend *nmz__net_backend(nmz_net *net) {
     const nmz_backend *be = nmz_backend_current();
-    if (be == &nmz__cpu_fast_backend && net->trace) be = &nmz__cpu_backend; /* a traced pass: the reference (208) */
+    if (be == &nmz__cpu_fast_backend && net->trace) be = &nmz__cpu_backend; /* a traced pass: the reference */
     if (net->be != be) {
         if (!net->be->host_memory && be->host_memory) to_host(net);
         net->be = be;

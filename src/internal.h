@@ -107,7 +107,7 @@ struct nmz_tensor_dev {
     float *ptr;            /* device memory (NULL until first needed)    */
     size_t cap;            /* floats at ptr                               */
     int where;             /* NMZ__HOST / NMZ__DEVICE: that copy is newer */
-    int borrowed;          /* ptr is a backend workspace (212): never released, contents dead
+    int borrowed;          /* ptr is a backend workspace: never released, contents dead
                             * once the layer's backward returns */
 };
 /* the slow path of the accessors below: binds t to a device backend,
@@ -147,7 +147,7 @@ void nmz__tensor_drop_device(nmz_tensor *t, int keep);
  * backend with a workspace, untraced, its device memory is the shared slot's; else t is the layer's own
  * tensor as before. The contents are written before they are read and are dead after the backward. */
 nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int slot);
-enum { /* the workspace slots of the layers' backward-only buffers (212) */
+enum { /* the workspace slots of the layers' backward-only buffers */
     NMZ__WS_BLOCK_DA,
     NMZ__WS_BLOCK_DH,
     NMZ__WS_BLOCK_DX,
@@ -509,8 +509,8 @@ struct nmz_net {
     int built;
     int have_forward;
     int have_grads;
-    int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state (218) */
-    int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values (221) */
+    int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state */
+    int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values */
     int training;
     int train_batch; /* the batch size of the last training run (device evaluation chunks) */
     nmz_rng rng;

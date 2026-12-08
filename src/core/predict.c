@@ -426,7 +426,7 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     if (ds.time_steps > 0) return nmz__fail(NMZ_ERR_UNSUPPORTED, "permutation importance is for numeric inputs, not text");
     n_in = ds.n_inputs;
     imp = calloc(1, sizeof *imp);
-    lazy = ds.lazy != NULL; /* lazy windows (223): no copy of the inputs; the permutation is the view's */
+    lazy = ds.lazy != NULL; /* lazy windows: no copy of the inputs; the permutation is the view's */
     x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
     saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
@@ -717,7 +717,7 @@ static nmz_status loss_terms(nmz_net *net, const nmz_dataset *ds, const float *x
         for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
         if (x) memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
-        else if ((s = nmz__dataset_rows(ds, NULL, start, b, nmz__hw(&in))) != NMZ_OK) break; /* lazy (223) */
+        else if ((s = nmz__dataset_rows(ds, NULL, start, b, nmz__hw(&in))) != NMZ_OK) break; /* lazy */
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
         target_terms(net, (size_t)b, nmz__hr(out), ds->y + (size_t)start * tcols, terms);
     }
@@ -795,7 +795,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         ds.lazy = NULL;
         ds.n_samples = o.sample;
     }
-    lazy = ds.lazy != NULL; /* lazy windows (223): no copy of the inputs; the permutation is the view's */
+    lazy = ds.lazy != NULL; /* lazy windows: no copy of the inputs; the permutation is the view's */
     x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
     saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);

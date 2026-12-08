@@ -267,7 +267,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
         cfg_str(src->cfg, "hidden_act", act, sizeof act);
         tied = cfg_bool(src->cfg, "tie_word_embeddings");
         if (tied < 0) tied = nmz__weights_find(w, "lm_head.weight") < 0; /* not said: tied when there is no lm_head */
-        bias = nmz__weights_find(w, "model.layers.0.self_attn.q_proj.bias") >= 0; /* the weights say it (245) */
+        bias = nmz__weights_find(w, "model.layers.0.self_attn.q_proj.bias") >= 0; /* the weights say it */
         if (cfg_num(src->cfg, "sliding_window", &v) && v > 0 && (P <= 0 || v < P) && cfg_bool(src->cfg, "use_sliding_window") != 0)
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s/config.json: an attention window of %g positions (sliding_window): "
                                                   "NeuroMZ's attention sees every earlier position", src->dir, v);

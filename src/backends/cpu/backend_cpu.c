@@ -686,7 +686,7 @@ const nmz_backend nmz__cpu_backend = {
     .gru_backward = nmz__cpu_gru_backward,
 };
 
-/* ------------------------------------------------- the fast kernels (208) */
+/* ------------------------------------------------- the fast kernels */
 
 /* The fast table: the generic compositions (like a GPU's: gemm, then the
  * element-wise steps), with the packed, threaded GEMM of cpu_fast.c and the

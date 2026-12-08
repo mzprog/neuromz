@@ -15,7 +15,7 @@ typedef char nmz_static_assert_float[(sizeof(float) == 4 && FLT_MANT_DIG == 24) 
 typedef char nmz_static_assert_double[(sizeof(double) == 8 && DBL_MANT_DIG == 53) ? 1 : -1];
 
 #define NMZ_FORMAT_VERSION 3u  /* written; 2 and 3 are read */
-#define NMZ__FILE_STRUCTURE 1u /* header flag: the parameters have names and shapes, no values (221) */
+#define NMZ__FILE_STRUCTURE 1u /* header flag: the parameters have names and shapes, no values */
 #define NMZ_MAX_SECTIONS 64u
 #define NMZ_MAX_STRING 4096u
 #define NMZ_MAX_LAYERS 100000u
@@ -304,7 +304,7 @@ static void sec_normalize(nmz_net *net, nmz_writer *w) {
     for (g = 0; net->norm_fitted && g < net->norm_groups; g++) nmz_write_f32(w, net->norm_scale[g]);
 }
 
-/* a structure file (221): which optimizer the full file's state belongs to and Adam's t, not the state */
+/* a structure file: which optimizer the full file's state belongs to and Adam's t, not the state */
 static void sec_opt_state(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->opt_kind);
     write_u64(w, (uint64_t)net->opt_t);
@@ -417,7 +417,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
     const nmz_train_opts *o = &net->train;
     put_bytes(w, k_magic, sizeof k_magic);
     nmz_write_u32(w, NMZ_FORMAT_VERSION);
-    nmz_write_u32(w, flags & NMZ_SAVE_STRUCTURE ? NMZ__FILE_STRUCTURE : 0); /* flags (221) */
+    nmz_write_u32(w, flags & NMZ_SAVE_STRUCTURE ? NMZ__FILE_STRUCTURE : 0); /* flags */
     nmz_write_u32(w, (uint32_t)net->in_rank);
     for (i = 0; i < net->in_rank; i++) nmz_write_u32(w, (uint32_t)net->in_shape[i]);
     nmz_write_u32(w, (uint32_t)net->loss);
@@ -459,7 +459,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
             write_str(w, nmz_layer_param_name(l, j));
             nmz_write_u32(w, (uint32_t)v->rank);
             for (d = 0; d < v->rank; d++) nmz_write_u32(w, (uint32_t)v->shape[d]);
-            if (flags & NMZ_SAVE_STRUCTURE) continue; /* the names and shapes only (221) */
+            if (flags & NMZ_SAVE_STRUCTURE) continue; /* the names and shapes only */
             write_f32s(w, vd, v->size);
         }
     }
@@ -474,7 +474,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_groups = with_norm && net->norm_per_element;
         int with_steps = o->schedule == NMZ_SCHED_STEPS;
         int with_loss = NMZ__HOST_LOSS(net->loss);
-        int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's (221) */
+        int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's */
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
         nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_opt_state + with_vocab + with_tnorm + 1 + with_ext2 +
@@ -683,7 +683,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
             read_normalize(r, net);
         else if (!strcmp(tag, "optimizer"))
             read_optimizer(r, net);
-        else if (!strcmp(tag, "opt_state")) { /* a structure file's (221): what nmz_net_optimizer_state reports */
+        else if (!strcmp(tag, "opt_state")) { /* a structure file's: what nmz_net_optimizer_state reports */
             uint32_t k = 0;
             uint64_t t = 0;
             nmz_read_u32(r, &k);
@@ -965,7 +965,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
                 nmz__fail(NMZ_ERR_FORMAT, "layer %u parameter %u does not match the layer's shape", i, j);
                 goto fail;
             }
-            if (!(flags & NMZ__FILE_STRUCTURE)) { /* a structure file has no values (221) */
+            if (!(flags & NMZ__FILE_STRUCTURE)) { /* a structure file has no values */
                 if (read_f32s(r, nmz__hw(v), v->size) != NMZ_OK) goto fail;
             }
         }
@@ -1000,7 +1000,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
             goto fail;
         }
     }
-    if (flags & NMZ__FILE_STRUCTURE) { /* no values to compute with: no gradients or optimizer state either (221) */
+    if (flags & NMZ__FILE_STRUCTURE) { /* no values to compute with: no gradients or optimizer state either */
         if ((s = nmz_net_drop_training_state(net)) != NMZ_OK) {
             r->err = s;
             goto fail;

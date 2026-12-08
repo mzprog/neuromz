@@ -318,7 +318,7 @@ if(NMZ_BUILD_EXAMPLES)
   target_link_libraries(bench_cpu PRIVATE neuromz nmz_warnings)
   add_executable(bench_windows bench/bench_windows.c) # lazy windows against windows made at once
   target_link_libraries(bench_windows PRIVATE neuromz nmz_warnings)
-  add_executable(bench_gpu bench/bench_gpu.c) # training steps on the GPU: the driver guide, CUDA graphs (210-212)
+  add_executable(bench_gpu bench/bench_gpu.c) # training steps on the GPU: the driver guide, CUDA graphs
   target_link_libraries(bench_gpu PRIVATE neuromz nmz_warnings)
   foreach(ex api_xor api_mnist bench_conv bench_matmul bench_device)
     add_executable(${ex} examples/${ex}.c)

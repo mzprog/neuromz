@@ -211,7 +211,7 @@ struct cu_thread {
     int *kcount = NULL;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
-    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots (212) */
+    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots */
     size_t work_cap[N_WORK] = {};
     /* cuDNN: this thread's handle, its workspace (counted), one entry per convolution shape */
     struct nmz_cudnn_context *dnn = NULL;
@@ -373,7 +373,7 @@ static void cu_release(const nmz_backend *be, void *p) {
     cudaFree(p);
 }
 
-/* ------------------------------------------- the per-thread state pool (203) */
+/* ------------------------------------------- the per-thread state pool */
 
 #define KEEP_IDLE 4                     /* started states nobody holds, kept for the next threads */
 #define MAX_EXTRA 16                    /* torn down at most per take                              */
@@ -887,7 +887,7 @@ __global__ void k_softmax(size_t rows, int cols, const float *z, float *p) {
         mx = warp_max(mx);
         for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx);
         sum = warp_sumd(sum);
-        const float inv = (float)(1.0 / sum); /* one reciprocal per row, not a float64 division per value (212) */
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row, not a float64 division per value */
         for (int k = lane; k < cols; k += 32) pr[k] = expf(zr[k] - mx) * inv;
     }
 }
@@ -915,7 +915,7 @@ __global__ void k_ce_rows(size_t rows, int cols, const float *y, const float *t,
             double sum = 0, lse;
             for (int k = lane; k < cols; k += 32) mx = fmaxf(mx, zr[k]);
             mx = warp_max(mx);
-            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx); /* float exp, float64 sum (212) */
+            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx); /* float exp, float64 sum */
             sum = warp_sumd(sum);
             lse = mx + log(sum);
             for (int k = lane; k < cols; k += 32)
@@ -940,7 +940,7 @@ __global__ void k_ce_grad(size_t rows, int cols, double inv, const float *p, con
         double tsum = 0;
         for (int k = lane; k < cols; k += 32) tsum += tr[k];
         tsum = warp_sumd(tsum);
-        const float ts = (float)tsum, fi = (float)inv; /* per value in float (212) */
+        const float ts = (float)tsum, fi = (float)inv; /* per value in float */
         for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - tr[k]) * fi;
     }
 }
@@ -1187,7 +1187,7 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *g = dy + r * D, *h = xh + r * D;
         int lane = threadIdx.x & 31;
-        double m1 = 0, m2 = 0; /* sums in float64, values in float (212) */
+        double m1 = 0, m2 = 0; /* sums in float64, values in float */
         float rs = rstd[r], f1, f2;
         for (int k = lane; k < D; k += 32) {
             float d = g[k] * gain[k];
@@ -1394,7 +1394,7 @@ __global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, float *S, flo
         mx = warp_max(mx);
         for (int j = lane; j <= last; j += 32) sum += expf(sr[j] - mx);
         sum = warp_sumd(sum);
-        const float inv = (float)(1.0 / sum); /* one reciprocal per row (212) */
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row */
         for (int j = lane; j < Tk; j += 32) {
             if (j <= last) {
                 pr[j] = expf(sr[j] - mx) * inv;
@@ -1411,7 +1411,7 @@ __global__ void k_attn_softmax_bwd(size_t rows, int T, int Tk, int Tp, const flo
         int lane = threadIdx.x & 31, last = Tp + (int)(r % T);
         const float *pr = P + r * Tk;
         float *dr = dP + r * Tk;
-        double dot = 0; /* the sum in float64, each value in float (212) */
+        double dot = 0; /* the sum in float64, each value in float */
         for (int j = lane; j <= last; j += 32) dot += pr[j] * dr[j];
         const float df = (float)warp_sumd(dot);
         for (int j = lane; j < Tk; j += 32) dr[j] = j <= last ? pr[j] * (dr[j] - df) : 0.0f;

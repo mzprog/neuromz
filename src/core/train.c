@@ -289,7 +289,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
     *s = NMZ_OK;
     if (be->host_memory) return 0;
     if (ds->masked) return 0; /* batches gathered on the host, where the counted targets are known */
-    if (ds->lazy) { /* the windows cut on the device (225), or on the host and uploaded per batch (223) */
+    if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
         r->be = be;
         r->n = ds->n_samples;
@@ -385,7 +385,7 @@ static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const 
                          : be->gather_rows(be, b, (size_t)ds->n_inputs, idx, r->x, px)) != NMZ_OK ||
             (s = be->gather_rows(be, b, yw, idx, r->y, py)) != NMZ_OK)
             return s;
-    } else if (r->lazy) { /* windows start ... start + b - 1, cut on the device (225) */
+    } else if (r->lazy) { /* windows start ... start + b - 1, cut on the device */
         if ((s = be->window_rows(be, &r->win, b, NULL, start, px)) != NMZ_OK ||
             (s = be->copy(be, 1, (size_t)b * yw, r->y + (size_t)start * yw, (size_t)b * yw, py, (size_t)b * yw)) != NMZ_OK)
             return s;

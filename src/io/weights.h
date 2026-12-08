@@ -70,7 +70,7 @@ typedef struct nmz__import_src {
     int gguf;
     char gguf_arch[32]; /* GGUF's general.architecture: the prefix of its settings */
 } nmz__import_src;
-void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *user); /* import.c (243) */
+void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *user); /* import.c */
 int nmz__probe_gpt2(const nmz__import_src *src);  /* the weights hold its tensors */
 int nmz__probe_llama(const nmz__import_src *src);
 nmz_status nmz__import_gpt2_src(nmz_net **out, const nmz__import_src *src, nmz_line_fn print, void *user); /* gpt2.c */

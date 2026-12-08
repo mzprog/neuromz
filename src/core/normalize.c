@@ -261,7 +261,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
         const nmz_dataset *ds = parts[k];
         size_t rows = counts ? (size_t)counts[k] : (size_t)ds->n_samples, chunk = 256, c0 = (size_t)-1;
         float *buf = NULL;
-        if (ds->lazy && !(buf = malloc(chunk * per * sizeof *buf + 1))) { /* lazy windows, a chunk at a time (223) */
+        if (ds->lazy && !(buf = malloc(chunk * per * sizeof *buf + 1))) { /* lazy windows, a chunk at a time */
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto out;
         }
