@@ -2328,7 +2328,7 @@ typedef struct batches_seen {
 
 static int on_batch_seen(const nmz_batch_info *bi, void *user) {
     batches_seen *b = (batches_seen *)user;
-    if (bi->batch == 1) b->first = bi->loss;
+    if (bi->epoch == 1 && bi->batch == 1) b->first = bi->loss; /* before any step */
     return most_used(bi, &b->used);
 }
 
