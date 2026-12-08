@@ -798,15 +798,20 @@ void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, f
     for (task = 0; task < g->B * K; task++) op->attend(g, q, kv, P, ctx, task / K, task % K);
 }
 
-void nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
-                           float *dP, float *dq, float *dkv) {
+nmz_status nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                 const float *dctx, float *dP, float *dq, float *dkv) {
     const nmz_fast_ops *op = nmz__fast_ops();
     const int K = g->H / g->G;
+    float *rows = dP ? NULL : malloc((size_t)g->B * K * (g->Tk > 0 ? g->Tk : 1) * sizeof *rows); /* a task's row */
     int task;
+    if (!dP && !rows) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads())     if (g->B * K > 1 && (double)g->B * g->H * g->T * g->Tk * g->d > 1e6)
 #endif
-    for (task = 0; task < g->B * K; task++) op->attend_back(g, q, kv, P, dctx, dP, dq, dkv, task / K, task % K);
+    for (task = 0; task < g->B * K; task++)
+        op->attend_back(g, q, kv, P, dctx, dP, dq, dkv, task / K, task % K, rows ? rows + (size_t)task * g->Tk : NULL);
+    free(rows);
+    return NMZ_OK;
 }
 
 static nmz_status fast_attention_forward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
@@ -820,8 +825,7 @@ static nmz_status fast_attention_backward(const nmz_backend *be, const nmz_attn_
                                           const float *kv, const float *P, const float *dctx, float *dP, float *dq,
                                           float *dkv) {
     (void)be;
-    nmz__fast_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
-    return NMZ_OK;
+    return nmz__fast_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
 }
 
 static nmz_status fast_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,

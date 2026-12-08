@@ -648,12 +648,10 @@ static nmz_status rope_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
                                 nmz_tensor *dx, const nmz_ctx *ctx) {
     rope_layer *a = l->self;
     const int B = x->shape[0], T = x->shape[1], D = a->D, H = a->H, K = a->K, d = a->d, HD = H * d, KD = K * d;
-    const int G = H / K, Tp = a->past, Tk = Tp + T;
-    const double scale = 1.0 / sqrt((double)d);
+    const int Tp = a->past, Tk = Tp + T;
     const float *px, *pq, *pkv, *pP, *pcv;
     float *pdq, *pdkv, *pdcv;
     int shape[3], b;
-    long bb;
     nmz_status s;
     (void)y;
     if (a->P.rank != 4 || a->P.shape[0] != B || a->P.shape[2] != T || a->P.shape[3] != Tk)
@@ -680,43 +678,10 @@ static nmz_status rope_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     if ((s = mm(ctx, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, HD, D, B * T, pcv, HD, nmz__hr(dy), D, nmz__hu(&a->dWo), D)) != NMZ_OK ||
         (s = mm(ctx, NMZ_MM_TRANS_B, B * T, HD, D, nmz__hr(dy), D, nmz__hr(&a->Wo), D, pdcv, HD)) != NMZ_OK)
         return s;
-    /* the heads of one row share its key/value heads: one thread per row */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B > 1 && (double)T * Tk * HD > 2e4)
-#endif
-    for (bb = 0; bb < B; bb++) {
-        int h, t, j, e;
-        for (h = 0; h < H; h++) {
-            const int kh = h / G;
-            for (t = 0; t < T; t++) {
-                const int last = Tp + t;
-                const float *q = pq + ((size_t)bb * T + t) * HD + (size_t)h * d;
-                const float *p = pP + (((size_t)bb * H + h) * T + t) * Tk;
-                const float *dc = pdcv + ((size_t)bb * T + t) * HD + (size_t)h * d;
-                float *dq = pdq + ((size_t)bb * T + t) * HD + (size_t)h * d;
-                double dot = 0.0, *g = NULL;
-                double gs[512];
-                g = last + 1 <= 512 ? gs : malloc((size_t)(last + 1) * sizeof *g);
-                if (!g) continue; /* out of memory: that row's gradient is lost (never for T <= 512) */
-                for (j = 0; j <= last; j++) {
-                    const float *v = pkv + ((size_t)bb * Tk + j) * 2 * KD + KD + (size_t)kh * d;
-                    float *dv = pdkv + ((size_t)bb * Tk + j) * 2 * KD + KD + (size_t)kh * d;
-                    g[j] = nmz__dot(dc, v, d);
-                    dot += p[j] * g[j];
-                    for (e = 0; e < d; e++) dv[e] += p[j] * dc[e];
-                }
-                for (j = 0; j <= last; j++) {
-                    const float *kj = pkv + ((size_t)bb * Tk + j) * 2 * KD + (size_t)kh * d;
-                    float *dk = pdkv + ((size_t)bb * Tk + j) * 2 * KD + (size_t)kh * d;
-                    const float gg = (float)(p[j] * (g[j] - dot) * scale);
-                    for (e = 0; e < d; e++) {
-                        dq[e] += gg * kj[e];
-                        dk[e] += gg * q[e];
-                    }
-                }
-                if (g != gs) free(g);
-            }
-        }
+    { /* the attention core's gradients (the scores' gradient a row at a time: this layer keeps none on the host) */
+        const nmz_attn_dims g = rope_dims(a, B, T, Tp);
+        const nmz_backend *hb = host_be(ctx);
+        if ((s = hb->attention_backward(hb, &g, pq, pkv, pP, pdcv, NULL, pdq, pdkv)) != NMZ_OK) return s;
     }
     /* back through the rotations; then the projections (only the new positions have an input) */
     for (b = 0; b < B; b++) {

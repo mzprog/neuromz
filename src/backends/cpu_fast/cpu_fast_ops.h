@@ -638,9 +638,9 @@ static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV
 }
 
 /* backward of the core for row b's key | value head kh and its G query heads, one head after another (the key |
- * value gradients sum theirs in head order) */
+ * value gradients sum theirs in head order); DP NULL: a score row's gradient in row (Tk) */
 static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const float *KV, const float *P, const float *DC,
-                              float *DP, float *DQ, float *DKV, int b, int kh) {
+                              float *DP, float *DQ, float *DKV, int b, int kh, float *row) {
     const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
     const float scale = 1.0f / sqrtf((float)d);
     const size_t at_kv = (size_t)b * Tk * g->kvs + (size_t)kh * d;
@@ -653,7 +653,7 @@ static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const floa
             const size_t at = (((size_t)b * H + h) * T + t) * Tk;
             const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
             const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
-            float *dp = DP + at, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
+            float *dp = DP ? DP + at : row, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
             float dot = 0.0f;
             for (j = 0; j <= last; j++) {
                 const float pj = p[j], gj = dotf(dc, vals + (size_t)j * g->kvs, d);
@@ -667,7 +667,7 @@ static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const floa
                 axpy(gs, keys + (size_t)j * g->kvs, dq, d);
                 axpy(gs, q, dkeys + (size_t)j * g->kvs, d);
             }
-            for (j = last + 1; j < Tk; j++) dp[j] = 0.0f;
+            for (j = last + 1; DP && j < Tk; j++) dp[j] = 0.0f;
         }
 }
 

@@ -71,11 +71,12 @@ static inline int nmz__attn_team(const nmz_attn_dims *g) {
  * and the fast one (float, vectorised) */
 void nmz__ref_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *S, float *ctx);
 void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx);
-/* the core's backward: the reference (attention.c) and the fast one */
-void nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
-                          float *dP, float *dq, float *dkv);
-void nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
-                           float *dP, float *dq, float *dkv);
+/* the core's backward: the reference (attention.c) and the fast one; dP NULL: the scores' gradient is not kept (a
+ * row of it at a time) */
+nmz_status nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                const float *dctx, float *dP, float *dq, float *dkv);
+nmz_status nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                 const float *dctx, float *dP, float *dq, float *dkv);
 nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
                            nmz_act act, float alpha, float *out);
 /* a dense layer and the activation layer after it in one pass on the fast kernels (dense.c); 1 = done */
@@ -94,7 +95,7 @@ typedef struct nmz_fast_ops {
                                const float *gain, float *dx, float *ag, float *ab);
     void (*attend)(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx, int b, int kh);
     void (*attend_back)(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
-                        float *dP, float *dq, float *dkv, int b, int kh);
+                        float *dP, float *dq, float *dkv, int b, int kh, float *row); /* row: Tk, when dP is NULL */
     void (*adam)(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float decay, float *w,
                  const float *g, float *m, float *v);
     void (*norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,

@@ -421,17 +421,23 @@ static void test_fast_ops_avx2_equals_c(void) {
             SAME(P1, P2, Hh * T * T);
             SAME(c1, c2, T * E);
             for (hh = 0; hh < Hh; hh++) {
-                c->attend_back(&g, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh);
-                a->attend_back(&g, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh);
+                c->attend_back(&g, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh, NULL);
+                a->attend_back(&g, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh, NULL);
             }
             SAME(dP1, dP2, Hh * T * T);
             SAME(dq1, dq2, T * 3 * E);
             memset(dq1, 0, sizeof dq1);
             memset(dq2, 0, sizeof dq2);
-            c->attend_back(&gq, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, 0); /* grouped: both heads' into head 0's */
-            a->attend_back(&gq, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, 0);
+            c->attend_back(&gq, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, 0, NULL); /* grouped: both heads' into head 0's */
+            a->attend_back(&gq, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, 0, NULL);
             SAME(dP1, dP2, Hh * T * T);
             SAME(dq1, dq2, T * 3 * E);
+            { /* no dP: a row at a time, the same gradients */
+                static float dq3[5 * 3 * 2 * 41], row[5];
+                memset(dq3, 0, sizeof dq3);
+                a->attend_back(&gq, qkv, qkv + E, P1, c1, NULL, dq3, dq3 + E, 0, 0, row);
+                SAME(dq2, dq3, T * 3 * E);
+            }
         }
         { /* Adam, SGD, the normalization, softmax, the losses */
             double l1, l2;

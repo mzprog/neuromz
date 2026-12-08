@@ -185,9 +185,10 @@ nmz_status nmz__cpu_attention_forward(const nmz_backend *be, const nmz_attn_dims
 }
 
 /* backward of the core for row b's key | value head kh and its G query heads, one head after another (the key |
- * value gradients sum theirs in head order) */
+ * value gradients sum theirs in head order): a score row's ∂L/∂weights in gr (Tk, double), its ∂L/∂scores rounded
+ * once into the queries' and keys' gradients and into DP when there is one (a trace's) */
 static void attend_back(const nmz_attn_dims *g, const float *Q, const float *KV, const float *P, const float *DC,
-                        float *DP, float *DQ, float *DKV, int b, int kh) {
+                        float *DP, float *DQ, float *DKV, int b, int kh, double *gr) {
     const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
     const double scale = 1.0 / sqrt((double)d);
     const size_t at_kv = (size_t)b * Tk * g->kvs + (size_t)kh * d;
@@ -200,48 +201,52 @@ static void attend_back(const nmz_attn_dims *g, const float *Q, const float *KV,
             const size_t at = (((size_t)b * H + h) * T + t) * Tk;
             const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
             const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
-            float *dp = DP + at, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
+            float *dp = DP ? DP + at : NULL, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
             double dot = 0.0;
             for (j = 0; j <= last; j++) {
                 const float *v = vals + (size_t)j * g->kvs;
                 float *dv = dvals + (size_t)j * g->kvs;
                 const float pj = p[j];
-                double gj = nmz__dot(dc, v, d); /* ∂L/∂a_tj */
+                const double gj = nmz__dot(dc, v, d); /* ∂L/∂a_tj */
                 dot += pj * gj;
-                dp[j] = (float)gj;
+                gr[j] = gj;
                 for (k = 0; k < d; k++) dv[k] += pj * dc[k];
             }
             for (j = 0; j <= last; j++) {
                 const float *kj = keys + (size_t)j * g->kvs;
                 float *dk = dkeys + (size_t)j * g->kvs;
-                const float ds = (float)(p[j] * (dp[j] - dot)); /* ∂L/∂s_tj */
+                const double ds = p[j] * (gr[j] - dot); /* ∂L/∂s_tj */
                 const float gs = (float)(ds * scale);
-                dp[j] = ds;
+                if (dp) dp[j] = (float)ds;
                 for (k = 0; k < d; k++) {
                     dq[k] += gs * kj[k];
                     dk[k] += gs * q[k];
                 }
             }
-            for (j = last + 1; j < Tk; j++) dp[j] = 0.0f;
+            for (j = last + 1; dp && j < Tk; j++) dp[j] = 0.0f;
         }
 }
 
-void nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
-                          float *dP, float *dq, float *dkv) {
+nmz_status nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                const float *dctx, float *dP, float *dq, float *dkv) {
     const int K = g->H / g->G;
+    double *rows = malloc((size_t)g->B * K * (g->Tk > 0 ? g->Tk : 1) * sizeof *rows); /* a task's score row */
     int task;
+    if (!rows) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) \
     if (g->B * K > 1 && (double)g->G * g->T * g->Tk * g->d > 2e4)
 #endif
-    for (task = 0; task < g->B * K; task++) attend_back(g, q, kv, P, dctx, dP, dq, dkv, task / K, task % K);
+    for (task = 0; task < g->B * K; task++)
+        attend_back(g, q, kv, P, dctx, dP, dq, dkv, task / K, task % K, rows + (size_t)task * g->Tk);
+    free(rows);
+    return NMZ_OK;
 }
 
 nmz_status nmz__cpu_attention_backward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
                                        const float *P, const float *dctx, float *dP, float *dq, float *dkv) {
     (void)be;
-    nmz__ref_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
-    return NMZ_OK;
+    return nmz__ref_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
 }
 
 /* rows of keys | values: kv[b, Tp + t] = qkv[b, t] columns E … 3E (and back

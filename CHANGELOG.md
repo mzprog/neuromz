@@ -138,6 +138,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `no_cache` passes are one whole window, the reference the blocks are
   tested against (the same text, bit for bit, with the reference kernels;
   the GPU's in blocks is the CPU's in one pass).
+- **One CPU attention core for training too:** the decoder layers' CPU
+  attention gradients had loops of their own; they now come from the
+  Transformer's core, a task per row and key/value head that reads each key
+  and value once for all its query heads. With the reference kernels the
+  gradients are the former loops' bits (tested against them); with the fast
+  kernels they are computed in float, as the Transformer's are, within
+  1e-5 of them. The core keeps a score row's gradient in double before it
+  is rounded once, as the decoder did: the Transformer's reference
+  gradients rounded it twice, so they change in their last bits.
 - **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
   `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
   `nmz_net_survival`): the views the program printed of a trace or a step

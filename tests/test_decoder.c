@@ -10,6 +10,7 @@
  * Linear weights were folded into nameless MatMul constants); a quantised GGUF
  * tensor, a pickle that names os.system and a Keras file are refused. */
 #include "test.h"
+#include "../src/internal.h" /* the attention core */
 #include "io/weights.h" /* the import registry's reader and its dequantisation */
 
 #include <math.h>
@@ -819,6 +820,84 @@ static void test_long_generation(void) {
     nmz_net_free(net);
 }
 
+/* ------------------------------------- the attention core's gradients */
+
+/* the decoder's own loop for its attention gradients on the CPU before 2.1.0 moved them to the shared core: a score
+ * row's ∂L/∂weights in double, ∂L/∂s/√d rounded once, heads in order */
+static void former_decoder_loop(const nmz_attn_dims *g, const float *pq, const float *pkv, const float *pP,
+                                const float *pdcv, float *pdq, float *pdkv) {
+    const int B = g->B, H = g->H, G = g->G, T = g->T, Tk = g->Tk, Tp = g->Tp, d = g->d, HD = H * d, KD = H / G * d;
+    const double scale = 1.0 / sqrt((double)d);
+    int bb, h, t, j, e;
+    for (bb = 0; bb < B; bb++)
+        for (h = 0; h < H; h++) {
+            const int kh = h / G;
+            for (t = 0; t < T; t++) {
+                const int last = Tp + t;
+                const float *q = pq + ((size_t)bb * T + t) * HD + (size_t)h * d;
+                const float *p = pP + (((size_t)bb * H + h) * T + t) * Tk;
+                const float *dc = pdcv + ((size_t)bb * T + t) * HD + (size_t)h * d;
+                float *dq = pdq + ((size_t)bb * T + t) * HD + (size_t)h * d;
+                double dot = 0.0, gr[64];
+                for (j = 0; j <= last; j++) {
+                    const float *v = pkv + ((size_t)bb * Tk + j) * 2 * KD + KD + (size_t)kh * d;
+                    float *dv = pdkv + ((size_t)bb * Tk + j) * 2 * KD + KD + (size_t)kh * d;
+                    gr[j] = nmz__dot(dc, v, d);
+                    dot += p[j] * gr[j];
+                    for (e = 0; e < d; e++) dv[e] += p[j] * dc[e];
+                }
+                for (j = 0; j <= last; j++) {
+                    const float *kj = pkv + ((size_t)bb * Tk + j) * 2 * KD + (size_t)kh * d;
+                    float *dk = pdkv + ((size_t)bb * Tk + j) * 2 * KD + (size_t)kh * d;
+                    const float gg = (float)(p[j] * (gr[j] - dot) * scale);
+                    for (e = 0; e < d; e++) {
+                        dq[e] += gg * kj[e];
+                        dk[e] += gg * q[e];
+                    }
+                }
+            }
+        }
+}
+
+static double worst_rel(const float *a, const float *b, size_t n) {
+    double big = 0.0, worst = 0.0;
+    size_t i;
+    for (i = 0; i < n; i++) big = fabs(a[i]) > big ? fabs(a[i]) : big;
+    for (i = 0; i < n; i++) worst = fabs(a[i] - b[i]) > worst ? fabs(a[i] - b[i]) : worst;
+    return big > 0.0 ? worst / big : worst;
+}
+
+/* The decoder's attention gradients on the CPU come from the shared core with no scores' gradient kept (dP NULL): the
+ * decoder's former loop's bits, with 6 query heads over 2 key | value heads and 4 cached positions. With dP the core
+ * gives the same gradients; the fast core gives them within 1e-5 of the largest. */
+static void test_attention_core(void) {
+    enum { B = 2, H = 6, K = 2, T = 5, Tp = 4, d = 8, Tk = Tp + T, HD = H * d, KD = K * d };
+    const nmz_attn_dims g = {B, H, H / K, T, Tk, Tp, d, (size_t)HD, (size_t)2 * KD, (size_t)KD, (size_t)HD};
+    static float q[B * T * HD], kv[B * Tk * 2 * KD], P[B * H * T * Tk], ctx[B * T * HD], dc[B * T * HD],
+        dP[B * H * T * Tk], dq[4][B * T * HD], dkv[4][B * Tk * 2 * KD];
+    nmz_rng r;
+    size_t i;
+    nmz_rng_seed(&r, 5, 0);
+    for (i = 0; i < sizeof q / sizeof *q; i++) q[i] = (float)(2.0 * nmz_rng_uniform(&r) - 1.0);
+    for (i = 0; i < sizeof kv / sizeof *kv; i++) kv[i] = (float)(2.0 * nmz_rng_uniform(&r) - 1.0);
+    for (i = 0; i < sizeof dc / sizeof *dc; i++) dc[i] = (float)(2.0 * nmz_rng_uniform(&r) - 1.0);
+    nmz__ref_attend(&g, q, kv, P, NULL, ctx); /* the weights */
+    memset(dq, 0, sizeof dq);
+    memset(dkv, 0, sizeof dkv);
+    former_decoder_loop(&g, q, kv, P, dc, dq[0], dkv[0]);
+    CHECK_OK(nmz__ref_attend_back(&g, q, kv, P, dc, NULL, dq[1], dkv[1]));
+    CHECK_OK(nmz__ref_attend_back(&g, q, kv, P, dc, dP, dq[2], dkv[2]));
+    CHECK_OK(nmz__fast_attend_back(&g, q, kv, P, dc, NULL, dq[3], dkv[3]));
+    CHECK_MSG(!memcmp(dq[0], dq[1], sizeof dq[0]) && !memcmp(dkv[0], dkv[1], sizeof dkv[0]),
+              "the core without dP: the decoder's former loop, bit for bit");
+    CHECK_MSG(!memcmp(dq[1], dq[2], sizeof dq[1]) && !memcmp(dkv[1], dkv[2], sizeof dkv[1]),
+              "the core with dP: the same gradients");
+    CHECK_MSG(worst_rel(dq[0], dq[3], sizeof dq[0] / sizeof(float)) <= 1e-5 &&
+                  worst_rel(dkv[0], dkv[3], sizeof dkv[0] / sizeof(float)) <= 1e-5,
+              "the fast core: within 1e-5 (%.2e, %.2e)", worst_rel(dq[0], dq[3], sizeof dq[0] / sizeof(float)),
+              worst_rel(dkv[0], dkv[3], sizeof dkv[0] / sizeof(float)));
+}
+
 /* A prompt longer than a block of the cache's (600 characters: blocks of 512 and 88 positions, the second against the
  * first's keys and values) gives the text of one pass over the whole window at every step (no_cache), bit for bit
  * with the reference kernels. */
@@ -850,6 +929,7 @@ const test_case decoder_tests[] = {
     {"decoder/cache_and_file", test_cache_and_file},
     {"decoder/long_generation", test_long_generation},
     {"decoder/long_prompt", test_long_prompt},
+    {"decoder/attention_core", test_attention_core},
     {"decoder/import", test_import},
     {"decoder/digits", test_digits},
     {"decoder/digits_import", test_digits_import},
