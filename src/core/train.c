@@ -977,7 +977,8 @@ typedef struct part {
  * each step's loss one step later, while the device computes the next. A loss
  * that is not finite is seen one step late, but nothing it stopped was
  * changed: the run ends there with the message it always gave, the net as it
- * was after that step's pass (the net's step and the optimizer's t put back).
+ * was after that step's pass (the net's step and the optimizer's t put back:
+ * a step whose loss is not finite is no step, as op by op).
  * The batch callbacks come in order, one step late; one that asks to stop
  * ends the run after the step queued behind it (applied, as it has run; no
  * callback). NMZ_STEP_QUEUE=0 waits for every step, as before (the same
@@ -1033,7 +1034,7 @@ static nmz_status steps_read(nmz_net *net, step_queue *q, long upto, const nmz_t
         if (s != NMZ_OK) return s;
         q->done++;
         if (!isfinite(L)) {
-            net->step = e->step0 + 1; /* its pass ran, as when the host checked it before the update */
+            net->step = e->step0; /* a step whose loss is not finite is no step (net_backward) */
             net->opt_t = e->opt0;
             net->have_forward = net->have_grads = 1;
             if ((s = be->sync(be)) != NMZ_OK) return s; /* the steps behind it have run, changing nothing */
@@ -1118,7 +1119,10 @@ static nmz_status graph_step(nmz_net *net, const nmz_train_opts *o, float lr, co
         *bl = net->loss_pending;
     }
     net->have_grads = 1;
-    if (!isfinite(*bl)) return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", *bl);
+    if (!isfinite(*bl)) {
+        net->step = step0; /* no step (net_backward) */
+        return nmz__fail(NMZ_ERR_NUMERIC, "loss became %g (try a smaller learning rate)", *bl);
+    }
     step_numbers(net, o, lr, sc);
     if (!g->opt) { /* record the optimizer step (its host part runs now: the optimizer's t) */
         long t0 = net->opt_t;

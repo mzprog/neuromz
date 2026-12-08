@@ -34,7 +34,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A step that runs out of memory is no step:** the weights, the step count
   and the optimizer's state stay as they were (the update brings every
   tensor it touches to where it computes before it changes a weight), and
-  the same step runs once there is room.
+  the same step runs once there is room. A step whose loss is not finite is
+  no step either, whether the GPU's steps wait, run as recorded graphs or
+  are queued: the saved net is the same, byte for byte.
 - **Model files read and copied without their values**
   (`nmz_net_load_structure`, `nmz_file_copy` with `NMZ_SAVE_NO_OPTIMIZER` or
   `NMZ_SAVE_STRUCTURE`): every byte checked (lengths, CRC), in memory

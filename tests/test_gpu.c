@@ -2092,8 +2092,8 @@ static void test_pass_graphs_identical(void) {
 
 /* a loss that is not finite (an infinite target in the 5th batch) ends the run at once, with the same message and
  * the same net (weights, running statistics, optimizer state, step: the saved file's bytes) whether every step
- * waits (graphs off; graphs on with NMZ_STEP_QUEUE=0) or the steps are queued; for Adam, SGD with momentum and
- * batch normalization */
+ * waits (graphs off; graphs on with NMZ_STEP_QUEUE=0) or the steps are queued; that batch is no step (the net's step
+ * 4); for Adam, SGD with momentum and batch normalization */
 static void test_step_queue_nonfinite(void) {
     static const int kinds[] = {G_MLP_ADAM, G_MLP_SGD, G_CNN_BN};
     int i;
@@ -2134,7 +2134,7 @@ static void test_step_queue_nonfinite(void) {
                   k_gname[k], (int)st[0], (int)st[1], (int)st[2]);
         CHECK_MSG(!strcmp(msg[0], msg[1]) && !strcmp(msg[0], msg[2]), "%s: the same message: \"%s\" | \"%s\" | \"%s\"",
                   k_gname[k], msg[0], msg[1], msg[2]);
-        CHECK_MSG(step[0] == 5 && step[1] == 5 && step[2] == 5, "%s: the net's step 5 each time (%ld %ld %ld)",
+        CHECK_MSG(step[0] == 4 && step[1] == 4 && step[2] == 4, "%s: the net's step 4 each time (%ld %ld %ld)",
                   k_gname[k], step[0], step[1], step[2]);
         CHECK_MSG(h[0] && h[1] == h[0] && h[2] == h[0], "%s: the same saved net, byte for byte (%llx %llx %llx)",
                   k_gname[k], h[0], h[1], h[2]);
