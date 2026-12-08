@@ -26,8 +26,14 @@ two places, and each table says which:
   untimed, only the updates timed, the data resident on the GPU, the median
   of three runs.
 
-Nothing was measured again for this page. Where neither source gives the
-hardware, a version or a method, this page says "not recorded".
+**The laptop's CPU numbers were measured again on 2026-12-08** with
+NeuroMZ 2.1.0-dev (library commit e363f76), the laptop running nothing else:
+the CPU training table, the text models, the CPU kernels and the lazy
+windows. **The Windows machine's numbers — its CPU tables (MSVC, vectorised
+kernels), every GPU table and the experiments — are from the earlier code
+and wait for measurements on that machine with the current code.** Where
+neither source gives the hardware, a version or a method, this page says
+"not recorded".
 
 NeuroMZ has two CPU paths. The **reference** kernels are the library's
 default: the loops that every result was first checked against, and what
@@ -44,16 +50,20 @@ faster.
 
 | comparison | result | source |
 |---|---|---|
-| CPU training, laptop, GCC, 1–4 threads | fast kernels at 0.82–1.26× PyTorch's time; PyTorch faster for the Transformer at every thread count, the LSTM at 2 and 4 threads, the MLP at 4 | fast kernels |
+| CPU training, laptop, GCC, 1–4 threads (2026-12-08) | fast kernels at 0.46–1.02× PyTorch's time; PyTorch faster only for the Transformer at 1 thread (1.02×), equal at 2 | fast kernels, measured again |
 | CPU training, Windows, MSVC, 1–6 threads | 0.45–1.02× PyTorch's time; PyTorch faster only for the Transformer at 6 threads (1.02×) | vectorised kernels |
 | CPU training of whole models, Windows, before the vectorised kernels | the fast kernels at 1.40–2.52× PyTorch's time (the CIFAR-10 CNN and VGG, a GPT); not measured again since | the experiments |
-| CPU memory, training | NeuroMZ 14–49 MiB with the fast kernels (up to 135 MiB with the reference), PyTorch 325–756 MiB, PyTorch's figure including its libraries (~210 MiB on the laptop, 506 MiB on Windows) | fast kernels, MSVC, vectorised kernels |
+| CPU memory, training (laptop, 2026-12-08) | NeuroMZ 15–48 MiB with the fast kernels (up to 122 MiB with the reference), PyTorch 325–379 MiB, PyTorch's figure including its libraries (~210 MiB) | fast kernels, measured again |
 | CPU generation, GPT-2 124M | about equal: 24.9 against 24.6 tokens/s on one thread; PyTorch ahead at 6 threads (25.5 against 24.0). The experiments' run: 24.3 against 24.7, and 23.7 against 25.6 | MSVC; the experiments |
 | GPU, one convolution block | NeuroMZ (native or cuDNN) faster on 6 of 14 shapes, the small ones and a 1×1 convolution; PyTorch faster on the other 8, by 25–60 % on the large ones | cuDNN |
 | GPU, CIFAR-10 training | VGG with cuDNN 9.35 s per epoch against PyTorch's 9.44 (`cudnn.benchmark` on) and 10.09 (off); the small CNN 0.91 s (cuDNN) and 1.43 s (native) against 4.23–4.44 | the experiments |
 | GPU, a small net's training step | NeuroMZ 0.12–0.98 ms against PyTorch's 1.85–2.48 ms for MLPs; PyTorch faster on a large convolution block (3.03 against 3.91 ms) | graphs |
 | GPU, a GPT's training | PyTorch 1.04× faster (52,600 against 50,338 tokens/s) and uses less memory (2022 against 2536.6 MB); over a whole pre-training run, 1.06× (147.0 against 139.3 s per epoch) and 2538 against 2022 MB | GPT; the experiments |
 | GPU, GPT-2 124M | generation: NeuroMZ 91.1 tokens/s against transformers' 67.1; fine-tuning: 2844 against PyTorch's 3045 tokens/s | the experiments |
+
+The rows whose source is MSVC, the vectorised kernels, cuDNN, graphs, GPT or the
+experiments were measured on the Windows machine with the earlier code: they
+wait for its measurements with the current code.
 | accuracy against PyTorch | the same within the spread of seeds: CIFAR-10 test accuracy 64.76 against 64.40 % (CNN) and 81.78 against 82.02 % (VGG); the GPT's validation loss 2.1478 against 2.1492; GPT-2's logits within 1.2e-3 of transformers', its greedy continuations identical | the experiments |
 
 ## Hardware and software
@@ -62,9 +72,9 @@ faster.
 |---|---|---|
 | CPU | Intel Core i7-7500U, 2 cores with 2 hyper-threads each (fast kernels) | Intel Core i5-8500, 6 cores, no hyper-threads (MSVC, vectorised kernels); 32 GB of memory |
 | GPU | none used | NVIDIA GeForce GTX 1660 Ti, 6 GB (Turing, sm_75, no tensor cores) (cuDNN, graphs, GPT) ¹ |
-| operating system | not recorded | Windows 11 (the graphs notes name WDDM, Windows' display driver model) |
-| compiler | GCC (named in the MSVC and vectorised-kernels notes); version and flags not recorded (`bench/run.sh` asks for a Release build with OpenMP) | MSVC 19.52, Release (MSVC); `/O2`, the AVX2 file with `/arch:AVX2` (vectorised kernels) |
-| PyTorch, CPU | 2.15.0, CPU build with oneDNN (fast kernels) | 2.14.1+cu130 (its CUDA build, run on the CPU), eager, oneDNN (MSVC, vectorised kernels, the experiments) |
+| operating system | Debian 12, Linux 6.1 (2026-12-08) | Windows 11 (the graphs notes name WDDM, Windows' display driver model) |
+| compiler | GCC 12.2, Release (`-O3`) with OpenMP (2026-12-08) | MSVC 19.52, Release (MSVC); `/O2`, the AVX2 file with `/arch:AVX2` (vectorised kernels) |
+| PyTorch, CPU | 2.15.0+cpu with oneDNN (fast kernels; the same on 2026-12-08) | 2.14.1+cu130 (its CUDA build, run on the CPU), eager, oneDNN (MSVC, vectorised kernels, the experiments) |
 | PyTorch, GPU | — | the same 2.14.1+cu130, with its cuDNN 9.24, eager (cuDNN, graphs, GPT, the experiments); `torch.compile` does not run there (no Triton on Windows) |
 | cuDNN for NeuroMZ | — | 9.28.1 for CUDA 13 (cuDNN) |
 | CUDA toolkit, NVIDIA driver | — | CUDA 13.5, driver 621.40 |
@@ -76,9 +86,8 @@ benchmarks and of the experiments, whose notes record the operating system,
 the memory, CUDA, the driver and the
 PyTorch build of this column.
 
-The laptop was not idle: during the fast-kernels runs another program used
-about half a core, and its numbers move by ±15 % between runs. The
-vectorised-kernels notes call it "a noisy machine".
+For the measurements of 2026-12-08 the laptop ran nothing else, one
+benchmark at a time.
 
 ## Method
 
@@ -93,14 +102,14 @@ sizes, Adam with learning rate 1e-3, float32:
 | MLP | 784 → 256 relu → 128 relu → 10 softmax | 12 800 × 64 |
 | CNN | 1×28×28: conv 8 3×3 relu → pool 2 → conv 16 3×3 relu → pool 2 → 64 relu → 10 | 3 200 × 32 |
 | LSTM | 32 steps × 16 features → LSTM 64 → last step → 1 | 3 200 × 32 |
-| Transformer | 32 × 16 → projection 64 → learned positions → 2 pre-LN blocks (4 heads, feed-forward 256, GELU) → LayerNorm → last step → 1 | 3 200 × 32 |
+| Transformer | 32 × 16 → projection 64 → learned positions → 2 pre-LN blocks (4 heads, feed-forward 256, GELU) → last step → 1 (`32x16 64:proj 64:heads=4:ff=256 64:heads=4:ff=256 64:last 1:linear`; until 2026-12 a LayerNorm before the last step) | 3 200 × 32 |
 
 (The layer details are those of `bench/bench_cpu.c`'s header.)
 
 - **Time:** the seconds of the updates of one epoch (the loop over the
   shuffled mini-batches, without NeuroMZ's evaluation of the training set
   after the epoch). Fast kernels: the best of two epochs after a warm-up
-  epoch. MSVC: "the updates of one epoch". Vectorised kernels: 3 epochs
+  epoch (one process per run, 2026-12-08). MSVC: "the updates of one epoch". Vectorised kernels: 3 epochs
   per run on Windows; its laptop figures are the median of 3 interleaved
   runs.
 - **Threads:** `OMP_NUM_THREADS` for NeuroMZ (an OpenMP build);
@@ -137,38 +146,34 @@ transformers' `generate`, 100 new tokens, top-k 40, the median of three).
 
 ### The laptop, GCC (fast kernels)
 
-Seconds of the updates of one epoch; peak resident memory in MiB.
+Seconds of the updates of one epoch; peak resident memory in MiB. Measured
+on 2026-12-08 (`sh bench/run.sh build/bench_cpu python3 1 2 4`, library
+e363f76, PyTorch 2.15.0+cpu):
 
 | model | threads | reference | fast | PyTorch | fast / PyTorch | MiB ref / fast / torch |
 |---|---|---|---|---|---|---|
-| MLP | 1 | 4.96 | 0.48 | 0.59 | 0.82× | 48 / 47 / 348 |
-|  | 2 | 5.29 | 0.68 | 0.81 | 0.84× | |
-|  | 4 | 6.07 | 0.62 | 0.57 | 1.08× | |
-| CNN | 1 | 1.11 | 0.50 | 0.54 | 0.92× | 35 / 23 / 340 |
-|  | 2 | 1.32 | 0.49 | 0.52 | 0.95× | |
-|  | 4 | 1.29 | 0.39 | 0.41 | 0.95× | |
-| LSTM | 1 | 2.45 | 0.38 | 0.40 | 0.94× | 23 / 14 / 325 |
-|  | 2 | 2.44 | 0.36 | 0.31 | 1.17× | |
-|  | 4 | 2.44 | 0.47 | 0.37 | 1.26× | |
-| Transformer | 1 | 5.62 | 1.95 | 1.83 | 1.07× | 135 / 34 / 376 |
-|  | 2 | 4.75 | 1.50 | 1.42 | 1.05× | |
-|  | 4 | 6.12 | 1.76 | 1.63 | 1.08× | |
+| MLP | 1 | 5.05 | 0.40 | 0.50 | 0.81× | 48 / 48 / 344 |
+|  | 2 | 5.34 | 0.28 | 0.45 | 0.62× | |
+|  | 4 | 5.10 | 0.32 | 0.70 | 0.46× | |
+| CNN | 1 | 0.93 | 0.38 | 0.45 | 0.85× | 36 / 18 / 336 |
+|  | 2 | 0.87 | 0.27 | 0.38 | 0.70× | |
+|  | 4 | 1.20 | 0.28 | 0.43 | 0.66× | |
+| LSTM | 1 | 2.47 | 0.39 | 0.75 | 0.52× | 23 / 16 / 325 |
+|  | 2 | 2.49 | 0.28 | 0.35 | 0.80× | |
+|  | 4 | 2.47 | 0.33 | 0.43 | 0.75× | |
+| Transformer | 1 | 6.29 | 1.95 | 1.91 | 1.02× | 122 / 32 / 371 |
+|  | 2 | 4.92 | 1.49 | 1.49 | 1.00× | |
+|  | 4 | 6.73 | 1.91 | 2.04 | 0.94× | |
 
-Before the fast kernels NeuroMZ trained 4–9× slower than PyTorch on this
-laptop (an MLP 8.7×, an LSTM 6×). With 2 cores and 2 hyper-threads
-each, 4 threads gain little or nothing over 2 for either library.
-PyTorch is faster for the Transformer at every thread count and for the
-LSTM at 2 and 4 threads; the LSTM case is attributed to PyTorch's
-threading of the recurrent step.
-
-The vectorised-kernels change also threaded the batch of the CNN and the
-LSTM. On the laptop (GCC; seconds of updates per epoch, median of 3
-interleaved runs;
-`bench_cpu`): CNN 0.442 → 0.437 s at 1 thread and 0.416 → 0.293 s at 2;
-LSTM 0.414 → 0.390 s at 1 and 0.427 → 0.363 s at 2. PyTorch was not run
-again on the laptop for it.
+The fast kernels are now at or below PyTorch's time for every model and
+thread count but the one-thread Transformer (1.02×). With 2 cores and 2
+hyper-threads each, 4 threads gain nothing over 2 for either library.
+PyTorch's LSTM has 21 057 weights against NeuroMZ's 20 801 (its two bias
+vectors per gate); the other models have the same counts on both sides.
 
 ### The Windows machine, MSVC, before the vectorised kernels (MSVC)
+
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
 
 Seconds of the updates of one epoch at 1 thread; fast ÷ PyTorch at 1 / 2 /
 4 / 6 threads; peak working set in MiB.
@@ -188,6 +193,8 @@ recurrent step ran on one thread.
 
 ### The Windows machine, MSVC, with the vectorised kernels
 
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+
 The same machine and script as the table above; 3 epochs; seconds of
 updates per epoch; fast ÷ PyTorch at 1 / 2 / 4 / 6 threads.
 
@@ -206,6 +213,8 @@ times did not change (2.33 s LSTM, 6.73 s Transformer at one thread).
 PyTorch is still faster for the Transformer at 6 threads (1.02×).
 
 ### Whole models on the Windows machine (the experiments)
+
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
 
 Before the vectorised kernels (library 2799762: the fast kernels of the
 fast-kernels and MSVC benchmarks), 1 and 6 threads; the CNN's test accuracy
@@ -231,6 +240,8 @@ threads. These runs were not repeated after it.
 
 ## CPU generation (MSVC)
 
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+
 GPT-2 124M, 100 new tokens, tokens per second, on the Windows machine:
 the MSVC benchmark's own run, and the experiments' run (NeuroMZ's generation
 against transformers' `generate`, the median of three).
@@ -248,6 +259,8 @@ is faster than the fast kernels (25.5 against 24.0), and NeuroMZ's
 reference is slightly faster than its fast kernels (24.6).
 
 ## GPU
+
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
 
 All on the GTX 1660 Ti (see ¹ under the hardware table).
 
@@ -407,11 +420,11 @@ float rounding in the loss.
 
 ## Where NeuroMZ is slower, and where it is faster
 
-Slower than PyTorch:
+Slower than PyTorch (the Windows and GPU items are from the earlier code and wait
+for its measurements):
 
-- CPU training on the laptop (GCC): the Transformer at 1, 2 and 4 threads
-  (1.05–1.08×), the LSTM at 2 and 4 threads (1.17×, 1.26×), the MLP at 4
-  threads (1.08×) (fast kernels).
+- CPU training on the laptop (GCC, 2026-12-08): only the Transformer at 1
+  thread (1.02×; equal at 2 threads, faster at 4) (fast kernels).
 - CPU training on Windows (MSVC): the Transformer at 6 threads (1.02×)
   (vectorised kernels); before them, the LSTM and the Transformer at every
   thread count and the CNN from 2 threads on (MSVC).
@@ -428,12 +441,13 @@ Slower than PyTorch:
 
 Faster than PyTorch, or equal:
 
-- CPU training of the MLP and the CNN on one thread on both machines, and
+- CPU training on the laptop (2026-12-08): every model at every thread count
+  but the one-thread Transformer, 0.46–1.00× PyTorch's time (fast kernels);
   on Windows with the vectorised kernels every model at 1–4 threads and all
-  but the Transformer at 6 (fast kernels, vectorised kernels).
-- CPU memory: 14–49 MiB with the fast kernels against 325–756 MiB,
-  PyTorch's including 210–506 MiB of its own libraries (fast kernels, MSVC,
-  vectorised kernels).
+  but the Transformer at 6 (vectorised kernels).
+- CPU memory: 15–48 MiB with the fast kernels against 325–379 MiB on the
+  laptop (2026-12-08), PyTorch's including about 210 MiB of its own
+  libraries; 724–756 MiB on Windows (MSVC, vectorised kernels).
 - CPU generation of GPT-2 on one thread: 24.9 against 24.6 tokens/s (MSVC).
 - GPU training steps of small nets: 0.12–0.98 ms against 1.85–2.48 ms for
   the MLPs of the graphs benchmark, and 6 of the 14 convolution blocks of
@@ -444,8 +458,8 @@ Faster than PyTorch, or equal:
 - GPU generation of GPT-2: 91.1 against transformers' 67.1 tokens/s.
 
 The reference kernels, the library's default, are slower than PyTorch on
-every CPU training benchmark here (4.29 s against 0.42 s for the MLP on
-Windows, MSVC); they exist to be read and checked, not for speed.
+every CPU training benchmark here (5.05 s against 0.50 s for the MLP on
+the laptop, 2026-12-08); they exist to be read and checked, not for speed.
 
 ## NeuroMZ on its own: models, kernels and devices
 
@@ -454,106 +468,115 @@ against device, one architecture against another), on the same two machines; the
 they support are in `docs/DESIGN.md`. The benchmarks are deterministic and were run one
 at a time, so their losses reproduce to every digit.
 
-### Text models (the laptop, reference kernels)
+### Text models (the laptop)
 
 Validation loss in nats per character. "Alice" is *Alice in Wonderland*, "Kalila" the
 Arabic prose of Kalila wa-Dimna, the names lists are `examples/names_en.txt` and
-`examples/names_ar.txt` (504 names, 2.7 k characters).
+`examples/names_ar.txt` (504 names, 2.7 k characters). Measured again on 2026-12-08
+with the fast kernels on one thread, seed 42, one run at a time (the sweeps: one
+`new` and `train` per line below; the comparisons: `examples/benchmark_gated.sh`
+and `examples/benchmark_transformer.sh` of the program). Validation is 10 % of the
+data; for a list of names, items taken at random.
 
 Learning rates, swept per architecture:
 
 | model, data | rate → loss |
 |---|---|
-| LSTM, English names | 0.005 → 2.038; 0.01 → 2.028 |
-| GRU, English names | 2.061 → 2.056 (the same sweep) |
-| LSTM, Alice, 20 epochs | 0.004 / 0.006 / 0.01 → 1.648 / 1.639 / 1.621 |
-| RNN, English names | 0.003 → 2.118; 0.006 → 2.108 (within noise) |
-| RNN, Alice | 0.004 → 1.638; 0.008 → 1.667 |
-| Transformer (char-gpt), Alice, batch 16, 30 epochs | 0.001 / 0.002 / 0.003 / 0.005 / 0.01 / 0.02 → 2.30 / 2.02 / 1.82 / 1.72 / 1.67 / 1.66 |
-| the same at 0.01 | batch 8: 1.633; sinusoidal positions: 1.637; dropout 0.1: 1.70 |
-| Transformer, English names, batch 16 | 0.01 → 2.109; 0.003 → 2.166–2.176; 0.01 with dropout 0.1 → 2.097 |
+| LSTM, English names | 0.005 → 1.947; 0.01 → 1.974 |
+| GRU, English names | 0.005 → 1.954; 0.01 → 1.985 |
+| LSTM, Alice, 20 epochs | 0.004 / 0.006 / 0.01 → 1.551 / 1.571 / 1.586 |
+| RNN, English names | 0.003 → 1.995; 0.006 → 1.980; Glorot W_hh at 0.003 → 1.925 |
+| RNN, Alice, 20 epochs | 0.004 → 1.637; 0.008 → 1.623; Glorot W_hh at 0.004 → 1.653 |
+| Transformer (char-gpt), Alice, batch 16, 30 epochs | 0.001 / 0.002 / 0.003 / 0.005 / 0.01 / 0.02 → 2.30 / 2.02 / 1.83 / 1.72 / 1.67 / 1.66 |
+| the same at 0.01, batch 8 | 1.637; sinusoidal positions: 1.640; dropout 0.1: 1.675 |
+| Transformer, English names, batch 16 | 0.01 → 1.871; 0.003 → 1.923; 0.01 with dropout 0.1 → 1.901 |
 
-Tiny Transformers want about ten times Adam's usual 0.001. The LSTM was still improving
-at 20 epochs on Alice. The Arabic names overfit after about 7–15 epochs (recurrent) and
-after nine (Transformer).
+Tiny Transformers still want about ten times Adam's usual 0.001. The gated layers now
+do better at half the rate they were tuned for (0.005 on the names, 0.004 for the LSTM
+on Alice, which was still improving at 20 epochs), the plain RNN at twice its rate on
+Alice. One seed per line: differences of a few hundredths are within the run-to-run
+spread of seeds.
 
 At equal parameter budgets (128:rnn ≈ 64:lstm ≈ 75:gru; the names Transformer 24 085 weights,
 names-lstm 25 029; char-gpt 32 043, the 64-cell character LSTM 32 107):
 
 | data | RNN | LSTM | GRU | Transformer |
 |---|---|---|---|---|
-| Alice | 1.638 (Glorot W_hh: 1.634) | 1.614 | 1.580 | 1.633 |
-| Kalila | — | 1.951 | 1.938 | 1.940 |
-| English names | 2.118 (Glorot: 2.112) | 2.028 | 2.056 | 2.097 |
-| Arabic names | — | best recurrent 2.46 | | 2.77 |
+| Alice | 1.637 (Glorot W_hh: 1.653) | **1.586** | 1.615 | 1.637 |
+| Kalila | 1.953 | **1.909** | 1.930 | 1.954 |
+| English names | 1.995 (Glorot: 1.925) | 1.974 | 1.985 | **1.901** |
+| Arabic names | 2.348 | 2.387 | **2.323** | 2.479 |
 
-- The gated layers win on all four texts at equal size, by 0.2 nats on the Arabic names
-  but only 0.01–0.06 on the books. Orthogonal initialisation makes no measurable
-  difference to the RNN. The GRU hardly uses its direct path on Alice yet is the best
-  model there.
-- Larger models: a 213 k-weight Transformer with dropout reaches 1.564 on Alice; on
-  Kalila the 162 k arabic-gpt reaches 1.883 against two stacked LSTMs of 96 (130 k
-  weights) at 1.863. The Transformer trains 1.2–4× more slowly per run.
-- A model trained with carried state, evaluated without it, reads 1.671 on Alice after 20
-  epochs against the shuffled model's 1.615; evaluated with its state carried it reaches
-  1.591 by epoch 16.
-- The gradient that survives through time (backward pass with only the last step's loss):
-  on Alice an LSTM's cell-state gradient shrinks ×0.859 per step over the window against
-  the RNN's ×0.803, and ×0.942 against ×0.820 from 16 steps back (12 of 64 cells keep
-  Π f ≥ 0.5 over the window). 63 characters back the Transformer receives 0.86 % (Alice) /
-  0.29 % (Kalila) of the last prediction's gradient, an LSTM's cell 7.1e-5 / 4.9e-7, the
-  GRU 4.6e-7 / 1.8e-5. Next-character prediction depends mostly on the last few
-  characters, so that reach buys little loss at this scale.
-- Attention heads: every trained model's first layer turned into local n-gram detectors
-  (previous character, two back, itself, the start of the word; the clearest put 50–64 %
-  of its weight on the previous character); deeper heads spread over 14–22 positions; a
-  word-start head appeared in the Arabic model's second layer (where Arabic attaches its
-  prefixes); no induction head formed (every head within 2 points of uniform on that
-  pattern).
-- Batch generation (rows that finish leave the batch): 500 names in 37–42 ms against
-  38–43 ms one at a time; 50 × 300 characters of Alice in 218–235 ms against 226–228 ms.
-  Without removing finished rows, 500 names took 4× as long. On one thread the arithmetic
-  per row does not change; reusing each weight row across the batch's rows would.
-- Preset times (one laptop core, two epochs each): mnist-cnn ~30 s per epoch, mnist-mlp
-  ~20 s, the names RNN / names-lstm ~2 s, the names Transformer ~1.5 s, the character RNN / LSTM / char-gpt
-  ~9–10 s, two LSTMs of 96 on Kalila ~1 min, arabic-gpt ~50 s. The VGG-style CIFAR-10 net: ≈ 70 % test accuracy after
-  two epochs with He init and Adam. `examples/api_mnist.c` (mnist-cnn, one epoch on 20 000
-  images): 96.6 % test accuracy.
-- Quick-mode rates: for softmax + cross-entropy, lr 0.05 stalled at 66.7 % on some Iris
+- At equal size the cells are close: the LSTM leads on both books by 0.02–0.05 nats,
+  the Transformer (two blocks of 32, dropout 0.1) on the English names, the GRU on the
+  Arabic names; most gaps are within the spread of seeds (about 0.04 on the names).
+  Glorot W_hh against orthogonal moves the RNN by 0.07 on the names and 0.016 on Alice,
+  in opposite directions.
+- Larger models: a 213 k-weight Transformer with dropout reaches 1.565 on Alice (386 s);
+  on Kalila the 162 k arabic-gpt reaches 1.883 (306 s) against two stacked LSTMs of 96
+  (130 k weights) at 1.831 (115 s). The Transformers train 1.7–3× more slowly per run.
+- The gradient that survives through time (backward pass with only the last step's loss,
+  65 characters of the validation part): on Alice an LSTM's cell-state gradient shrinks
+  ×0.785 per step over the window against the RNN's ×0.800 (×0.821 against ×0.815 from 16
+  steps back), and no LSTM cell keeps Π f ≥ 0.5 over the window. 63 characters back the
+  Transformer receives 0.85 % (Alice) / 2.7 % (Kalila) of the last prediction's gradient,
+  an LSTM's cell 2.4e-7 / 7.9e-6, the GRU 4.2e-7 / 4.5e-5. Next-character prediction
+  depends mostly on the last few characters, so that reach buys little loss at this scale.
+- Attention heads: the first layer of both trained Transformers turned into local n-gram
+  detectors (previous character, two back, itself; the clearest puts 63 % of its weight on
+  the previous character, arabic-gpt); deeper heads spread out; a word-start head appeared
+  in arabic-gpt's second layer (14 %, where Arabic attaches its prefixes); no induction head
+  formed (the best, 10 % against 7 % uniform, in arabic-gpt's third layer).
+- The KV cache: 20 × 300 characters from the trained char-gpt in 121 ms, against 3 171 ms
+  recomputing the window; the same text.
+- Not measured again (earlier code): a model trained with carried state, evaluated without
+  it, read 1.671 on Alice after 20 epochs against the shuffled model's 1.615; batch
+  generation, rows that finish leaving the batch, made 500 names in 37–42 ms against 38–43
+  ms one at a time.
+- Training times (one laptop core, fast kernels, seed 42): mnist-cnn ~10 s per epoch,
+  mnist-mlp ~4 s, the names models 0.5–1 s, the character RNN / LSTM / GRU 1.5–2.5 s on
+  Alice, char-gpt ~3.6 s, two LSTMs of 96 on Kalila ~8 s, arabic-gpt ~15 s. Not measured
+  again (earlier code): the VGG-style CIFAR-10 net, ≈ 70 % test accuracy after two epochs
+  (CIFAR-10 is not on the laptop). `examples/api_mnist.c` (mnist-cnn, one epoch on 20 000
+  images): 96.56 % test accuracy.
+- Quick-mode rates (earlier code, not measured again): for softmax + cross-entropy, lr 0.05 stalled at 66.7 % on some Iris
   seeds while 0.02 converged on 30 of 30; Iris's training loss plateaus near 0.06–0.07.
   For sigmoid + MSE, lr 0.5 with target 0.001 trains XOR on 20 of 20 seeds.
 - Weight tying: in char-gpt, 2 400 of the 32 043 weights would otherwise be a second
   (output) table.
-- Gradient-check kinks: in a trained CNN one dense unit sat 0.006 from its relu kink while
+- Gradient-check kinks (earlier code): in a trained CNN one dense unit sat 0.006 from its relu kink while
   its input was 6.9, so ε = 0.001 crossed the kink for 144 weights at once.
 
 ### CPU kernels
 
 | what | measured |
 |---|---|
-| blocked product (`bench_matmul`, one i7-7500U core, the shapes of a D = 64 model) | 15–19 GFLOP/s against 1.7–1.9 for the naive loops (7–10×; 35× for the weight gradient, where the naive loop reads A by columns); a 4 × 8 register tile 4–6 GFLOP/s (kept on the stack by GCC), the plain row loop 11–12 |
-| im2col against the naive convolution, MNIST CNN | 2.1–2.4× faster at -O3; ~1.1× at -O2 (GCC 12 does not vectorise the inner loops there); the two agree to 1e-5 |
+| blocked product (`bench_matmul 5`, one i7-7500U core, the shapes of a D = 64 model; 2026-12-08) | 12.5–24.5 GFLOP/s against the naive loops' 9.0–13.0× slower time (46× for the weight gradient dW1 = xᵀ·dz, where the naive loop reads A by columns) |
+| im2col against the naive convolution, MNIST CNN (`bench_conv`, one epoch on 10 000 images; 2026-12-08) | 4.31 s against 9.35 s: 2.17× faster at -O3, the losses within 4.7e-4 |
 | four partial sums in the recurrent backward dot products | the LSTM backward about a third faster (gprof, Alice) |
-| OpenMP, laptop (2 cores, 4 threads) | matrix products 1.1–2× faster with 2 threads; an epoch of a 113 k-parameter model 16.2 s → 11.2 s at 2 threads, 14.6 s at 4 |
-| convolution threads, 6 cores | the VGG-style CIFAR-10 net 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
-| GPT-2 generation, reference, products of a few rows | reading Bᵀ in place and sharing by columns: 5.2 → 15.0 tokens/s on one thread, 5.1 → 24.2 on six (copying Bᵀ cost 154 MB per token); PyTorch 24.4 |
-| fast GEMM, 1024³ | 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, 4.2 at the default; ~80 GFLOP/s at 512³ on one core |
-| fast GEMM packing | 8 allocations per epoch (all in the run's setup) against 1 608 per-product transposes for the reference Transformer |
+| OpenMP, laptop (2 cores, 4 threads; 2026-12-08) | the fast kernels' products (`bench_cpu gemm`) 45–78 GFLOP/s on one thread, 70–161 on two, 51–139 on four; training (the table above) 1.3–1.4× faster on two threads, slower again on four |
+| convolution threads, 6 cores (the Windows machine, earlier code: waiting for its measurement) | the VGG-style CIFAR-10 net 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
+| GPT-2 generation, reference, products of a few rows (the Windows machine, earlier code: waiting for its measurement) | reading Bᵀ in place and sharing by columns: 5.2 → 15.0 tokens/s on one thread, 5.1 → 24.2 on six (copying Bᵀ cost 154 MB per token); PyTorch 24.4 |
+| fast GEMM, 1024³ (the Windows machine, earlier code: waiting for its measurement) | 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, 4.2 at the default; ~80 GFLOP/s at 512³ on one core |
+| fast GEMM packing (earlier code, not measured again) | 8 allocations per epoch (all in the run's setup) against 1 608 per-product transposes for the reference Transformer |
 
 Lazy windows on the CPU (`bench/bench_windows`, laptop, 2 threads; 200-bar windows of 72
-features, stride 1, z-scored; a net of 16 hidden units, batch 64):
+features, stride 1, z-scored; a net of 16 hidden units, batch 64; 2026-12-08):
 
 | bars | windows | dataset | resident after / at most | epoch |
 |---|---|---|---|---|
-| 30 000, made at once | 29 801 | 1 637 MiB | 1 648 / 1 704 MiB | 16.5 s |
-| 30 000, lazy | 29 801 | 8.5 MiB | 13 / 75 MiB | 21.8 s |
-| 2 000 000, lazy | 1 999 801 | 565 MiB | 569 / 1 132 MiB | 1 159 s |
+| 30 000, made at once | 29 801 | 1 637 MiB | 1 648 / 1 704 MiB | 15.6 s |
+| 30 000, lazy | 29 801 | 8.5 MiB | 13 / 75 MiB | 15.4 s |
+| 2 000 000, lazy | 1 999 801 | 565 MiB | 569 / 1 132 MiB | 1 113 s |
 | 2 000 000, made at once | — | 107 GiB: does not fit | | |
 
-The losses are the same both ways. Cutting costs 32 % per epoch here, where the net is
-small (14 400 values copied per sample against 230 000 weights).
+The losses are the same both ways. Cutting the windows during training now costs
+nothing measurable per epoch (15.4 s against 15.6 s; the earlier code took 21.8 s
+against 16.5 s).
 
 ### GPU against the CPU (the Windows machine)
+
+*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
 
 `bench_device`, time per epoch (updates and evaluation of the training and validation
 sets):

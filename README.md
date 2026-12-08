@@ -253,7 +253,8 @@ trace events — what a layer reports and under which names — are listed in
 
 ## Performance
 
-One core of an Intel Core i7-7500U (a 2017 laptop, 2.7 GHz), GCC `-O3`.
+One core of an Intel Core i7-7500U (a 2017 laptop, 2.7 GHz), GCC 12.2 `-O3`; measured on
+2026-12-08 with library commit e363f76.
 
 Convolution is implemented twice: naive loops that mirror the formula, and
 im2col (receptive fields copied into a matrix, then contiguous matrix
@@ -262,11 +263,10 @@ products; the default). Both pass the same gradient checks and agree to
 
 | conv implementation | 1 epoch, 10 000 images |
 |---|---|
-| naive loops | 10.3 s |
-| im2col (default) | 5.0 s (2.1× faster; 2.1–2.4× over repeated runs) |
+| naive loops | 9.35 s |
+| im2col (default) | 4.31 s (2.17× faster) |
 
-With `-O2` instead of `-O3` im2col was only ~1.1× faster: GCC 12's `-O2` does
-not vectorise the inner loops, so `-O3` is the default.
+`-O3` is the default: GCC's `-O2` does not vectorise the inner loops.
 
 Attention and the feed-forward net are matrix products; `nmz_matmul`
 computes them cache-blocked, keeping a 1 × 32 tile of the result in
@@ -276,29 +276,28 @@ exact. `bench_matmul` (`--target bench`), one core of the i7-7500U:
 
 | product (M × N × K), as in a D = 64 model | naive loops | blocked, 1 thread | speedup | GFLOP/s | 2 threads (OpenMP) |
 |---|---|---|---|---|---|
-| `x·W_qkv` 4096 × 192 × 64 | 40.5 ms | 5.75 ms | 7.0× | 17.5 | 3.20 ms (31.5 GFLOP/s) |
-| `a·W2` 4096 × 64 × 256 | 71.7 ms | 6.80 ms | 10.5× | 19.8 | 5.97 ms (22.5) |
-| `x·W1` 4096 × 256 × 64 | 59.9 ms | 8.98 ms | 6.7× | 14.9 | 4.71 ms (28.5) |
-| `dW1 = xᵀ·dz` 64 × 256 × 4096 | 488 ms | 13.5 ms | 36× | 9.9 | 7.01 ms (19.1) |
-| `dx = dz·W1ᵀ` 4096 × 64 × 256 | 64.5 ms | 6.93 ms | 9.3× | 19.4 | 3.45 ms (38.9) |
+| `x·W_qkv` 4096 × 192 × 64 | 41.7 ms | 4.39 ms | 9.5× | 22.9 | 3.05 ms (33.1 GFLOP/s) |
+| `a·W2` 4096 × 64 × 256 | 71.3 ms | 5.48 ms | 13.0× | 24.5 | 2.68 ms (50.2) |
+| `x·W1` 4096 × 256 × 64 | 60.4 ms | 6.72 ms | 9.0× | 20.0 | 3.55 ms (37.8) |
+| `dW1 = xᵀ·dz` 64 × 256 × 4096 | 496 ms | 10.8 ms | 46× | 12.5 | 6.54 ms (20.5) |
+| `dx = dz·W1ᵀ` 4096 × 64 × 256 | 64.7 ms | 5.52 ms | 11.7× | 24.3 | 2.71 ms (49.6) |
 
 (The naive weight-gradient loop reads A by columns; the blocked version
-copies Aᵀ once.) A 4 × 8 register tile, the textbook choice, came out at
-4–6 GFLOP/s — GCC kept it on the stack — and the plain row loop at 11–12.
+copies Aᵀ once.)
 
 `-DNMZ_OPENMP=ON` builds with OpenMP (off by default; the library stays
 dependency-free): the row blocks of each product, the (row, head) pairs
 of attention and the work of each sample in a convolution are shared among
 threads, each number is still computed by one thread in the same order, so
-results stay bit-identical (all tests pass in both builds). One training epoch of a 113 k-weight model: 16.2 s
-on one thread, 11.2 s on 2 threads; 4 threads (hyper-threads) 14.6 s.
+results stay bit-identical (all tests pass in both builds). The Transformer of `bench/run.sh` trains an
+epoch in 6.29 s on one thread with the reference kernels, 4.92 s on 2 threads, 6.73 s on 4 (hyper-threads).
 
 Everything above is the reference code, the library's default. The fast
 CPU kernels (`nmz_cpu_kernels_set(NMZ_CPU_FAST)`; the program and the
 server choose them) pack the operands of
 each product for a 6 × 16 register tile updated by an AVX2 + FMA
-micro-kernel (chosen at run time; a portable one elsewhere): 3–9× the
-reference's product on one core (~80 GFLOP/s at 512³). A forward pass
+micro-kernel (chosen at run time; a portable one elsewhere): 2.7–4.5× the
+reference's product on one core at the shapes of `bench_cpu gemm`, 45–78 GFLOP/s. A forward pass
 agrees with the reference within 1e-5 (tested), and the result does not
 depend on the thread count. `bench/run.sh` compares four small
 models with PyTorch on the CPU; [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
@@ -310,7 +309,9 @@ An Intel Core i5-8500 (6 cores) and an NVIDIA GeForce GTX 1660 Ti (6 GB,
 Turing, no tensor cores), Windows 11, MSVC, CUDA 13.5; `bench_device`
 ([`examples/bench_device.c`](examples/bench_device.c)): the second epoch of
 each model, including the evaluation of the training and validation sets
-the CLI reports after every epoch.
+the CLI reports after every epoch. *Measured on the Windows machine with the
+earlier code; waiting for its measurement with the current code (the tables
+of this section).*
 
 | model | weights | CPU, 1 thread | CPU, 6 threads (OpenMP) | GPU | GPU vs 1 / 6 threads | GPU memory, peak |
 |---|---|---|---|---|---|---|
@@ -346,7 +347,8 @@ grow: 10× at
 per epoch.
 
 Training reaches the same quality on both devices (`ctest -L gpu`; the
-same seeds; times are whole runs):
+same seeds; times are whole runs; the Windows machine, earlier code: waiting
+for its measurement with the current code):
 
 | run | CPU | GPU |
 |---|---|---|
@@ -367,23 +369,23 @@ runs on the same GPU give identical model files.
 
 Measured with the CLI's benchmark scripts ([details, samples, attention
 patterns and the gradient-survival comparison](https://github.com/mzprog/neuromz-cli#results)); one core
-of the same laptop; validation loss in nats per character (lower is
-better).
+of the same laptop with the fast kernels, seed 42, 2026-12-08; validation
+loss in nats per character (lower is better).
 
 | task | model | result |
 |---|---|---|
-| MNIST (10 000 test images) | small CNN, 27.6 k weights, 3 epochs, 114 s | **98.8%** test accuracy |
-| MNIST | MLP 784 → 128 → 10, 5 epochs, 100 s | 97.0% |
-| English names (5163) | LSTM / GRU / Transformer, ~25 k weights | **2.028** / 2.056 / 2.097 |
-| Alice in Wonderland | LSTM / GRU / Transformer, ~32 k weights | 1.614 / **1.580** / 1.633 |
-| Alice in Wonderland | Transformer, 4 blocks of 64, 213 k weights, 22 min | **1.564** |
-| Kalila wa-Dimna (Arabic) | LSTM / GRU / Transformer, ~30 k weights | 1.951 / **1.938** / 1.940 |
-| Kalila wa-Dimna | two LSTMs of 96 (130 k) / Transformer (162 k) | **1.863** / 1.883 |
+| MNIST (10 000 test images) | small CNN, 27.6 k weights, 3 epochs, 31 s | **98.8%** test accuracy |
+| MNIST | MLP 784 → 128 relu → 10, 5 epochs, 18 s | 97.7% |
+| English names (5163) | LSTM / GRU / Transformer, ~25 k weights | 1.974 / 1.985 / **1.901** |
+| Alice in Wonderland | LSTM / GRU / Transformer, ~32 k weights | **1.586** / 1.615 / 1.637 |
+| Alice in Wonderland | Transformer, 4 blocks of 64, 213 k weights, 6.4 min | **1.565** |
+| Kalila wa-Dimna (Arabic) | LSTM / GRU / Transformer, ~30 k weights | **1.909** / 1.930 / 1.954 |
+| Kalila wa-Dimna | two LSTMs of 96 (130 k) / Transformer (162 k) | **1.831** / 1.883 |
 
-At equal size the Transformer does not beat the gated recurrent models on
-these small texts; its advantage is the gradient path (63 characters back
-it still receives 0.86% of the last prediction's gradient on Alice, against
-7·10⁻⁵ along an LSTM's cell state).
+At equal size the Transformer beats the gated recurrent models only on the
+English names; on the books the LSTM leads by 0.02–0.05. Its advantage is
+the gradient path: 63 characters back it still receives 0.85% of the last
+prediction's gradient on Alice, against 2.4·10⁻⁷ along an LSTM's cell state.
 
 ## Tests
 
