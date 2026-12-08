@@ -66,6 +66,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
   `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
   `kv_heads` is gone.
+- **What a character model does over a text** (`nmz_vocab_encode`,
+  `nmz_net_gate_stats`, `nmz_net_attention_stats`, `nmz_attn_stats_add`
+  for a recorded trace's events): a text's ids under the
+  model's vocabulary (read as a text file is, normalised, an unknown
+  character named), the activity of every LSTM and GRU gate, and what every
+  attention head attends to with one head's weights over the first window.
+  The program's `show gates` and `show attention` computed these numbers
+  themselves; a program and a server now compute them with the same code,
+  so a server's model is examined where it is and gives the same numbers.
+
 - **`nmz_import_files`:** the files an import of a path reads (the weights,
   an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
   `tokenizer.json`), each with a path below one folder and the path to

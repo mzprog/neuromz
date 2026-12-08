@@ -1583,6 +1583,75 @@ const nmz_trace_event *nmz_trace_recorder_get(const nmz_trace_recorder *rec, siz
 /* NMZ_ERR_NOMEM if a copy failed while recording (events were dropped). */
 nmz_status nmz_trace_recorder_status(const nmz_trace_recorder *rec);
 
+/* ------------------------------------ what a character model does over a text
+ * Computed where the model is (a program's own model, a server's model) so
+ * that every program reports the same numbers. Each call puts back the net's
+ * trace callback and its carry setting. Since 2.1.0. */
+
+/* The ids of a text under a character vocabulary, read as the text loader
+ * reads a file (a leading BOM dropped, CRLF and a lone CR as LF) and
+ * normalised with the vocabulary's flags. A character outside the
+ * vocabulary: NMZ_ERR_ARG naming it, the character in *bad (may be NULL).
+ * *ids is malloc'd. */
+nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int **ids, int *n_ids, uint32_t *bad);
+
+/* Gate activity of every LSTM and GRU layer over ids[0..n): one stream in
+ * evaluation mode, the state carried through passes of 256 positions. */
+typedef struct nmz_gate_layer {
+    int layer;        /* the layer's index */
+    int lstm;         /* 1: lstm (gate blocks i f g o), 0: gru (z r h~) */
+    int units;
+    long steps;       /* positions read */
+    double *unit_sum; /* [4 × units]: each block's values summed per unit (the candidate block, g or h~: 0) */
+    long hist[4][4];  /* per block: values < 0.1, 0.1-0.5, 0.5-0.9, > 0.9 */
+} nmz_gate_layer;
+typedef struct nmz_gate_stats {
+    nmz_gate_layer *layers;
+    int n;
+} nmz_gate_stats;
+nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stats *out);
+void nmz_gate_stats_free(nmz_gate_stats *s);
+
+/* What every attention head attends to over ids[0..n), in windows of the
+ * context length (256 without one), each from position 0, in evaluation
+ * mode: per head, the attention weight on each kind of key position against
+ * what uniform attention gives, its entropy and its top weight, summed over
+ * the queries from position 2 on. With them, the weights of one layer
+ * (`layer`, a net layer index) and head (`head`, from 0) over the first
+ * window, for a heatmap. */
+enum {
+    NMZ_ATTN_SELF,   /* the query's own position */
+    NMZ_ATTN_PREV,   /* the previous character */
+    NMZ_ATTN_PREV2,  /* the character two back */
+    NMZ_ATTN_SAME,   /* earlier copies of the same character */
+    NMZ_ATTN_AFTER,  /* the character after an earlier copy */
+    NMZ_ATTN_WORD,   /* the start of the current word */
+    NMZ_ATTN_SEP,    /* the last space or punctuation */
+    NMZ_ATTN_FIRST,  /* the window's first position */
+    NMZ_ATTN_FAR,    /* more than 16 positions back */
+    NMZ_ATTN_PATTERNS
+};
+typedef struct nmz_attn_layer {
+    int layer, heads;
+    long queries;          /* the queries summed */
+    double *mass, *base;   /* [heads × NMZ_ATTN_PATTERNS]: the weight on each pattern, and uniform attention's */
+    double *entropy, *top; /* [heads]: the entropy of the weights, the largest weight */
+} nmz_attn_layer;
+typedef struct nmz_attn_stats {
+    nmz_attn_layer *layers;
+    int n;
+    int window;     /* positions per window */
+    int heads;      /* the chosen layer's heads */
+    int T;          /* positions of the first window */
+    float *weights; /* [T × T]: the chosen head over the first window (query × key); NULL when head >= heads */
+} nmz_attn_stats;
+nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int layer, int head, nmz_attn_stats *out);
+/* The same per-head numbers from one forward attention event over ids
+ * (positions from 0), e.g. one recorded by a trace: added to s (zeroed
+ * before the first). Other events are skipped. */
+nmz_status nmz_attn_stats_add(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz_vocab *v);
+void nmz_attn_stats_free(nmz_attn_stats *s);
+
 /* ---------------------------------------------------------- gradient check */
 
 typedef struct nmz_gradcheck_result {

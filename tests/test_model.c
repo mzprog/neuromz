@@ -5,6 +5,7 @@
  * output with what it printed before the move, byte for byte. */
 #include "test.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct lines {
@@ -398,7 +399,110 @@ static void test_train_settings(void) {
     nmz_net_free(net);
 }
 
-const test_case model_tests[] = {{"model/text_syntax", test_text_syntax},
+
+/* what a character model does over a text: the ids, the gates, the attention heads */
+static void test_inspect(void) {
+    char *rnn[] = {"text", "16", "8:embed", "12:lstm", "10:gru", "53:out", "--vocab", "examples/names_en.txt", "--seed", "3"};
+    char *gpt[] = {"text", "32", "16:embed", "16:heads=2", "53:out", "--vocab", "examples/names_en.txt", "--seed", "4"};
+    const char *text = "\xEF\xBB\xBF" "Emma\r\nOlivia\rAva\nSophia\nIsabella\nMia\n";
+    lines l;
+    nmz_net *net = NULL;
+    int *ids = NULL, n = 0, *again = NULL, m = 0, i, k;
+    uint32_t bad = 0;
+    nmz_gate_stats gs;
+    nmz_attn_stats as;
+    CHECK_OK(build(10, rnn, &l, &net));
+    if (!net) return;
+    /* the BOM goes, CRLF and CR are LF: the same ids as the text written with LF */
+    CHECK_OK(nmz_vocab_encode(nmz_net_vocab(net), text, strlen(text), &ids, &n, &bad));
+    CHECK_OK(nmz_vocab_encode(nmz_net_vocab(net), "Emma\nOlivia\nAva\nSophia\nIsabella\nMia\n", 36, &again, &m, NULL));
+    CHECK(n == 36 && m == n && ids && again && !memcmp(ids, again, (size_t)n * sizeof *ids));
+    free(again);
+    CHECK(nmz_vocab_encode(nmz_net_vocab(net), "Emma~", 5, &again, &m, &bad) == NMZ_ERR_ARG && bad == '~' && !again &&
+          strstr(nmz_last_error(), "'~' (U+007E) is not in the model's vocabulary"));
+    CHECK_OK(nmz_net_gate_stats(net, ids, n, &gs));
+    CHECK(gs.n == 2 && gs.layers[0].layer == 1 && gs.layers[0].lstm && gs.layers[0].units == 12 &&
+          gs.layers[1].layer == 2 && !gs.layers[1].lstm && gs.layers[1].units == 10);
+    for (i = 0; i < gs.n; i++) {
+        const nmz_gate_layer *a = &gs.layers[i];
+        CHECK(a->steps == n);
+        for (k = 0; k < 4; k++) { /* every value of a gate in one bin; the candidate block none */
+            long total = a->hist[k][0] + a->hist[k][1] + a->hist[k][2] + a->hist[k][3];
+            int gate = k != 2 && (a->lstm || k < 3);
+            CHECK(total == (gate ? (long)n * a->units : 0));
+        }
+    }
+    { /* the same numbers twice: the state starts afresh */
+        nmz_gate_stats g2;
+        CHECK_OK(nmz_net_gate_stats(net, ids, n, &g2));
+        CHECK(g2.n == gs.n && !memcmp(g2.layers[0].unit_sum, gs.layers[0].unit_sum, 4 * 12 * sizeof(double)));
+        nmz_gate_stats_free(&g2);
+    }
+    nmz_gate_stats_free(&gs);
+    CHECK(nmz_net_attention_stats(net, ids, n, 1, 0, &as) == NMZ_ERR_ARG); /* no attention layer */
+    nmz_net_free(net);
+    net = NULL;
+    CHECK_OK(build(9, gpt, &l, &net));
+    if (!net) {
+        free(ids);
+        return;
+    }
+    CHECK(nmz_net_gate_stats(net, ids, n, &gs) == NMZ_ERR_ARG && strstr(nmz_last_error(), "no gated layer"));
+    for (i = 0; i < nmz_net_layer_count(net) && !nmz_layer_has_attention(nmz_net_layer(net, i)); i++) {
+    }
+    CHECK_OK(nmz_net_attention_stats(net, ids, n, i, 1, &as));
+    { /* windows of the context length (32): 32 positions, then 4; queries from position 2 of each */
+        int W = nmz_net_context_length(net) > 0 ? nmz_net_context_length(net) : 256, s0;
+        long q = 0;
+        for (s0 = 0; s0 < n; s0 += W) q += n - s0 < W ? (n - s0 >= 3 ? n - s0 - 2 : 0) : W - 2;
+        CHECK(W == 32 && as.window == W && as.T == W && as.n == 1 && as.layers[0].layer == i && as.heads == 2 &&
+              as.layers[0].heads == 2 && as.layers[0].queries == q && q == 32 && as.weights);
+    }
+    if (as.weights) { /* each query's weights: a distribution over itself and the positions before it */
+        int t, j;
+        for (t = 0; t < as.T; t++) {
+            double sum = 0;
+            for (j = 0; j < as.T; j++) {
+                if (j > t) CHECK(as.weights[t * as.T + j] == 0.0f);
+                sum += as.weights[t * as.T + j];
+            }
+            CHECK(fabs(sum - 1.0) < 1e-4);
+        }
+    }
+    nmz_attn_stats_free(&as);
+    CHECK_OK(nmz_net_attention_stats(net, ids, n, i, 2, &as)); /* a head the layer lacks: the numbers, no heatmap */
+    CHECK(as.heads == 2 && !as.weights && as.n == 1);
+    nmz_attn_stats_free(&as);
+    { /* a recorded trace's events give the same numbers (one window: 20 positions) */
+        nmz_trace_recorder *rec = NULL;
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        nmz_attn_stats ts;
+        int shape[2] = {1, 20}, q;
+        size_t e;
+        memset(&ts, 0, sizeof ts);
+        CHECK_OK(nmz_net_attention_stats(net, ids, 20, i, 0, &as));
+        CHECK_OK(nmz_trace_recorder_create(&rec));
+        CHECK_OK(nmz_tensor_init(&x, 2, shape));
+        for (q = 0; q < 20; q++) x.data[q] = (float)ids[q];
+        nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
+        CHECK_OK(nmz_net_forward(net, &x, NULL));
+        nmz_net_set_trace(net, NULL, NULL);
+        for (e = 0; e < nmz_trace_recorder_count(rec); e++)
+            CHECK_OK(nmz_attn_stats_add(&ts, nmz_trace_recorder_get(rec, e), ids, nmz_net_vocab(net)));
+        CHECK(ts.n == 1 && as.n == 1 && ts.layers[0].queries == as.layers[0].queries &&
+              !memcmp(ts.layers[0].mass, as.layers[0].mass, 2 * NMZ_ATTN_PATTERNS * sizeof(double)) &&
+              !memcmp(ts.layers[0].top, as.layers[0].top, 2 * sizeof(double)));
+        nmz_attn_stats_free(&ts);
+        nmz_attn_stats_free(&as);
+        nmz_tensor_free(&x);
+        nmz_trace_recorder_free(rec);
+    }
+    free(ids);
+    nmz_net_free(net);
+}
+
+const test_case model_tests[] = {{"model/inspect", test_inspect},
+                                 {"model/text_syntax", test_text_syntax},
                                  {"model/train_settings", test_train_settings},
                                  {"model/text_seed", test_text_seed},
                                  {"model/gen_settings", test_gen_settings},
