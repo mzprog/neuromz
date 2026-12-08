@@ -798,15 +798,15 @@ static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, in
     return NMZ_OK;
 }
 
-nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                               float *P, float *ctx) {
+void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx) {
     const nmz_fast_ops *op = nmz__fast_ops();
-    int bh;
+    const int K = g->H / g->G;
+    int task;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)B * H * T * Tk * d > 1e6)
+    const int team = nmz__attn_team(g);
+#pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
 #endif
-    for (bh = 0; bh < B * H; bh++) op->attend(H, T, Tk, Tp, d, E, kvs, qkv, kv, P, ctx, bh / H, bh % H);
-    return NMZ_OK;
+    for (task = 0; task < g->B * K; task++) op->attend(g, q, kv, P, ctx, task / K, task % K);
 }
 
 nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
@@ -822,8 +822,10 @@ nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, 
 
 static nmz_status fast_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
                                          const float *qkv, const float *kv, float *P, float *S, float *ctx) {
+    const nmz_attn_dims g = {B, H, 1, T, Tk, Tp, d, (size_t)3 * E, (size_t)2 * E, (size_t)E, (size_t)E};
     if (S) return nmz__cpu_attention_forward(be, B, H, T, Tk, Tp, d, E, qkv, kv, P, S, ctx);
-    return nmz__fast_attention(B, H, T, Tk, Tp, d, E, 2 * E, qkv, kv, P, ctx);
+    nmz__fast_attend(&g, qkv, kv, P, ctx);
+    return NMZ_OK;
 }
 
 static nmz_status fast_attention_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,

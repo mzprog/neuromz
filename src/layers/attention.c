@@ -22,8 +22,9 @@
  *
  * KV cache (generation): with carry on, the keys and values of every
  * position seen so far are the layer's state [B, Tc, 2E] (k | v per
- * position). A forward pass over T new positions appends to it and lets the
- * new queries attend to all Tc + T positions. Each query's scores, softmax
+ * position). A forward pass over T new positions appends to it in place
+ * (nmz__tensor_extend: no copy per step) and lets the new queries attend to
+ * all Tc + T positions, read from the cache itself. Each query's scores, softmax
  * and weighted sum are computed by the same code with the same operation
  * order as without the cache, so the result is bit-identical (tested).
  * The gradient into cached keys/values is dropped, like the
@@ -39,7 +40,7 @@ typedef struct attn_layer {
     int heads, hd, hd_req, E, D;
     nmz_tensor Wqkv, bqkv, Wo, bo, dWqkv, dbqkv, dWo, dbo;
     nmz_tensor qkv;   /* [B, T, 3E] of the last forward                          */
-    nmz_tensor kv;    /* [B, Tk, 2E]: keys | values of every visible position      */
+    nmz_tensor kv;    /* [B, Tk, 2E]: keys | values (no cache; the cache's spare)  */
     nmz_tensor P;     /* [B, H, T, Tk]: attention weights (0 where masked)         */
     nmz_tensor S;     /* [B, H, T, Tk]: raw scores (tracing only)                  */
     nmz_tensor cv;    /* [B, T, E]: contexts, heads side by side                   */
@@ -48,7 +49,11 @@ typedef struct attn_layer {
     nmz_tensor dcv, dqkv, dkv, dP;
     nmz_tensor tmp[6];
     int inplace;      /* the fast CPU kernels, no cache: keys | values read in qkv */
+    int cached;       /* the last forward read them from the cache (state) itself  */
 } attn_layer;
+
+/* the tensor that holds the last forward's keys | values */
+static nmz_tensor *keys_of(attn_layer *a) { return a->cached ? &a->state : &a->kv; }
 
 /* columns col0 … col0+n−1 of a [B, R, C] tensor into [B, R, n] */
 static nmz_status cols3(const nmz_tensor *src, int col0, int n, nmz_tensor *dst) {
@@ -118,59 +123,74 @@ static nmz_status attn_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 }
 
 /* ------------------------------------------------- the CPU kernels
- * The core for one (row b, head h): scores, softmax, weighted sum — the
- * reference loops, the dot products in double. */
-typedef struct core {
-    int H, T, Tk, Tp, d, E;
-    const float *qkv, *kv, *P, *dcv;
-    float *Pw, *S, *cv, *dP, *dqkv, *dkv;
-} core;
-
-static void attend(const core *a, int b, int h) {
-    const int E = a->E, d = a->d, H = a->H, T = a->T, Tk = a->Tk, Tp = a->Tp;
+ * The core for row b's key | value head kh and its G query heads (nmz_attn_dims, internal.h): scores, softmax,
+ * weighted sum — the reference loops, the dot products in double. */
+static void attend(const nmz_attn_dims *g, const float *Q, const float *KV, float *P, float *S, float *C, int b,
+                   int kh) {
+    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d, h0 = kh * G;
     const double scale = 1.0 / sqrt((double)d);
-    int t, j, k;
+    const float *keys = KV + (size_t)b * Tk * g->kvs + (size_t)kh * d, *vals = keys + g->vo;
+    const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
+    int t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = Tp + t; /* keys 0 … last are visible */
-        const float *q = a->qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = a->Pw + (((size_t)b * H + h) * T + t) * Tk;
-        float *c = a->cv + ((size_t)b * T + t) * E + (size_t)h * d;
-        double mx = -HUGE_VAL, sum = 0.0;
+        const int last = g->Tp + t; /* keys 0 … last are visible */
+        const size_t at = (((size_t)b * H + h0) * T + t) * Tk;
+        const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
+        float *p0 = P + at, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
         for (j = 0; j <= last; j++) {
-            const float *kj = a->kv + ((size_t)b * Tk + j) * 2 * E + (size_t)h * d;
-            p[j] = (float)(nmz__dot(q, kj, d) * scale);
-            if (p[j] > mx) mx = p[j];
+            const float *kj = keys + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) p0[i * ps + j] = (float)(nmz__dot(q + (size_t)i * d, kj, d) * scale);
         }
-        if (a->S) memcpy(a->S + (((size_t)b * H + h) * T + t) * Tk, p, (size_t)(last + 1) * sizeof(float));
-        for (j = 0; j <= last; j++) {
-            double e = exp((double)p[j] - mx);
-            sum += e;
-            p[j] = (float)e;
+        for (i = 0; i < G; i++) {
+            float *p = p0 + i * ps;
+            double mx = -HUGE_VAL, sum = 0.0;
+            for (j = 0; j <= last; j++)
+                if (p[j] > mx) mx = p[j];
+            if (S) memcpy(S + at + i * ps, p, (size_t)(last + 1) * sizeof(float));
+            for (j = 0; j <= last; j++) {
+                double e = exp((double)p[j] - mx);
+                sum += e;
+                p[j] = (float)e;
+            }
+            for (j = 0; j <= last; j++) p[j] = (float)(p[j] / sum);
+            for (j = last + 1; j < Tk; j++) p[j] = 0.0f; /* masked: the future */
+            for (k = 0; k < d; k++) c[(size_t)i * d + k] = 0.0f;
         }
-        for (j = 0; j <= last; j++) p[j] = (float)(p[j] / sum);
-        for (j = last + 1; j < Tk; j++) p[j] = 0.0f; /* masked: the future */
-        for (k = 0; k < d; k++) c[k] = 0.0f;
         for (j = 0; j <= last; j++) {
-            const float pj = p[j], *v = a->kv + ((size_t)b * Tk + j) * 2 * E + E + (size_t)h * d;
-            for (k = 0; k < d; k++) c[k] += pj * v[k];
+            const float *v = vals + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) {
+                const float pj = p0[i * ps + j];
+                float *ci = c + (size_t)i * d;
+                for (k = 0; k < d; k++) ci[k] += pj * v[k];
+            }
         }
     }
 }
 
+void nmz__ref_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *S, float *ctx) {
+    const int K = g->H / g->G;
+    int task;
+#ifdef _OPENMP
+    const int team = nmz__attn_team(g);
+#pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
+#endif
+    for (task = 0; task < g->B * K; task++) attend(g, q, kv, P, S, ctx, task / K, task % K);
+}
+
 nmz_status nmz__cpu_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
                                       const float *qkv, const float *kv, float *P, float *S, float *ctx) {
-    core a;
-    int bh;
+    const nmz_attn_dims g = {B, H, 1, T, Tk, Tp, d, (size_t)3 * E, (size_t)2 * E, (size_t)E, (size_t)E};
     (void)be;
-    memset(&a, 0, sizeof a);
-    a.H = H, a.T = T, a.Tk = Tk, a.Tp = Tp, a.d = d, a.E = E;
-    a.qkv = qkv, a.kv = kv, a.Pw = P, a.S = S, a.cv = ctx;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (B * H > 1 && (double)T * Tk * d > 2e4)
-#endif
-    for (bh = 0; bh < B * H; bh++) attend(&a, bh / H, bh % H);
+    nmz__ref_attend(&g, qkv, kv, P, S, ctx);
     return NMZ_OK;
 }
+
+/* the backward's arguments, for one (row b, head h) at a time */
+typedef struct core {
+    int H, T, Tk, Tp, d, E;
+    const float *qkv, *kv, *P, *dcv;
+    float *dP, *dqkv, *dkv;
+} core;
 
 /* backward of the core for one (row b, head h) */
 static void attend_back(const core *a, int b, int h) {
@@ -261,6 +281,7 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
      * stride 3E) instead of copying them into kv: one copy fewer each way, and no kv, dkv tensors. */
     a->inplace = (be == &nmz__cpu_fast_backend || (!be->host_memory && be->workspace)) && Tp == 0 && !ctx->carry &&
                  !tracing;
+    a->cached = ctx->carry;
     shape[0] = B;
     shape[1] = T;
     shape[2] = 3 * E;
@@ -270,8 +291,8 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (a->inplace) {
         nmz_tensor_free(&a->kv);
         nmz_tensor_free(&a->dkv);
-    } else if ((s = nmz__tensor_reshape_growing(&a->kv, 3, shape, ctx->carry, be)) != NMZ_OK) { /* carrying: a
-                                                                                                * position more a step */
+    } else if ((s = ctx->carry ? nmz__tensor_extend(&a->state, &a->kv, B, T, 2 * E, be) /* kv: its spare */
+                               : nmz_tensor_reshape(&a->kv, 3, shape)) != NMZ_OK) {
         return s;
     }
     shape[0] = B;
@@ -292,40 +313,31 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     pWo = nmz__r(be, &a->Wo);
     pbo = nmz__r(be, &a->bo);
     pqkv = nmz__w(be, &a->qkv);
-    pkv = a->inplace ? pqkv + E : nmz__w(be, &a->kv);
+    pkv = a->inplace ? pqkv + E : ctx->carry ? nmz__u(be, &a->state) : nmz__w(be, &a->kv);
     pP = nmz__w(be, &a->P);
     pcv = nmz__w(be, &a->cv);
     py = nmz__w(be, y);
     if (!px || !pWqkv || !pbqkv || !pWo || !pbo || !pqkv || !pkv || !pP || !pcv || !py) return nmz__op_failed();
     if (a->inplace && be == &nmz__cpu_fast_backend) { /* the fast path: the bias in the GEMM, the core on qkv as it is */
-        if ((s = nmz__fast_dense(B * T, D, 3 * E, px, pWqkv, pbqkv, pqkv, NMZ_ACT_LINEAR, 0.0f, NULL)) != NMZ_OK ||
-            (s = nmz__fast_attention(B, H, T, Tk, 0, a->hd, E, 3 * E, pqkv, pkv, pP, pcv)) != NMZ_OK ||
-            (s = nmz__fast_dense(B * T, E, D, pcv, pWo, pbo, py, NMZ_ACT_LINEAR, 0.0f, NULL)) != NMZ_OK)
+        const nmz_attn_dims g = {B, H, 1, T, Tk, 0, a->hd, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
+        if ((s = nmz__fast_dense(B * T, D, 3 * E, px, pWqkv, pbqkv, pqkv, NMZ_ACT_LINEAR, 0.0f, NULL)) != NMZ_OK)
             return s;
-        return NMZ_OK;
+        nmz__fast_attend(&g, pqkv, pkv, pP, pcv);
+        return nmz__fast_dense(B * T, E, D, pcv, pWo, pbo, py, NMZ_ACT_LINEAR, 0.0f, NULL);
     }
     /* [q | k | v] = x·W_qkv + b_qkv */
     if ((s = be->gemm(be, 0, B * T, 3 * E, D, px, D, pWqkv, 3 * E, pqkv, 3 * E)) != NMZ_OK ||
         (s = be->add_bias(be, (size_t)B * T, 3 * E, pqkv, pbqkv)) != NMZ_OK)
         return s;
-    if (Tp) { /* the cached positions, then the new keys | values */
-        const float *pst = nmz__r(be, &a->state);
-        if (!pst) return nmz__op_failed();
-        if ((s = be->copy(be, (size_t)B, (size_t)Tp * 2 * E, pst, (size_t)Tp * 2 * E, pkv, (size_t)Tk * 2 * E)) != NMZ_OK)
-            return s;
-    }
-    if (!a->inplace && (s = kv_rows(be, B, T, Tk, Tp, E, pqkv, pkv, 1)) != NMZ_OK) return s;
+    if (!a->inplace && (s = kv_rows(be, B, T, Tk, Tp, E, pqkv, pkv, 1)) != NMZ_OK) return s; /* the new positions */
     if ((s = be->attention_forward(be, B, H, T, Tk, Tp, a->hd, E, pqkv, pkv, pP, pS, pcv)) != NMZ_OK) return s;
     if ((s = be->gemm(be, 0, B * T, D, E, pcv, E, pWo, D, py, D)) != NMZ_OK ||
         (s = be->add_bias(be, (size_t)B * T, D, py, pbo)) != NMZ_OK)
         return s;
-    if (ctx->carry && ((s = nmz__tensor_reshape_growing(&a->state, 3, a->kv.shape, 1, be)) != NMZ_OK ||
-                       (s = nmz_tensor_copy(&a->state, &a->kv)) != NMZ_OK))
-        return s;
     if (tracing) {
         nmz_tensor *tp = a->tmp;
-        if ((s = cols3(&a->qkv, 0, E, &tp[0])) != NMZ_OK || (s = cols3(&a->kv, 0, E, &tp[1])) != NMZ_OK ||
-            (s = cols3(&a->kv, E, E, &tp[2])) != NMZ_OK)
+        if ((s = cols3(&a->qkv, 0, E, &tp[0])) != NMZ_OK || (s = cols3(keys_of(a), 0, E, &tp[1])) != NMZ_OK ||
+            (s = cols3(keys_of(a), E, E, &tp[2])) != NMZ_OK)
             return s;
         {
             nmz_trace_scalar sc[3] = {{"heads", H}, {"head_dim", a->hd}, {"past", Tp}};
@@ -354,7 +366,7 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     if (shared_dp) nmz_tensor_free(&a->dP);
     /* backward-only: on a device, the shared workspace */
     if ((s = nmz__transient(ctx, &a->dcv, 3, a->cv.shape, NMZ__WS_ATTN_DCV)) != NMZ_OK ||
-        (!a->inplace && (s = nmz__transient(ctx, &a->dkv, 3, a->kv.shape, NMZ__WS_ATTN_DKV)) != NMZ_OK) ||
+        (!a->inplace && (s = nmz__transient(ctx, &a->dkv, 3, keys_of(a)->shape, NMZ__WS_ATTN_DKV)) != NMZ_OK) ||
         (s = nmz__transient(ctx, &a->dqkv, 3, a->qkv.shape, NMZ__WS_ATTN_DQKV)) != NMZ_OK ||
         (!shared_dp && (s = nmz_tensor_reshape(&a->dP, 4, a->P.shape)) != NMZ_OK))
         return s;
@@ -363,7 +375,7 @@ static nmz_status attn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     pcv = nmz__r(be, &a->cv);
     pWo = nmz__r(be, &a->Wo);
     pqkv = nmz__r(be, &a->qkv);
-    pkv = a->inplace ? pqkv + E : nmz__r(be, &a->kv);
+    pkv = a->inplace ? pqkv + E : nmz__r(be, keys_of(a));
     pP = nmz__r(be, &a->P);
     pWqkv = nmz__r(be, &a->Wqkv);
     pdWo = nmz__u(be, &a->dWo);

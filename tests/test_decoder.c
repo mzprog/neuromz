@@ -1,6 +1,7 @@
 /* test_decoder.c — the decoder layers and the import of a
  * decoder made elsewhere: gradients of rmsnorm,
  * rope_attention and glu_ffn; the KV cache gives what a whole pass gives;
+ * a long generation on the CPU keeps its speed and its text;
  * a model file keeps the layers; a tiny decoder written by this test as a
  * safetensors checkpoint and as a GGUF file (q and k rows in llama.cpp's
  * order, F16 and BF16 tensors, the tokenizer in its metadata) becomes the
@@ -14,6 +15,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static void report(const char *label, const nmz_gradcheck_result *res) {
     CHECK_MSG(res->failures == 0 && res->checked > 0,
@@ -768,10 +770,148 @@ static void test_dequant(void) {
     free(want);
 }
 
+/* ------------------------------------- a long generation on the CPU */
+
+/* the time of each streamed token (a character of this vocabulary: one piece each) */
+typedef struct tok_clock {
+    double t[256];
+    int n;
+} tok_clock;
+
+static double now_s(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static int tick(void *user, const char *text, size_t n) {
+    tok_clock *c = user;
+    (void)text, (void)n;
+    if (c->n < 256) c->t[c->n++] = now_s();
+    return 0;
+}
+
+/* the shortest time of a token over tokens [from, from + n): what the code costs there, since whatever else the
+ * machine does only adds time */
+static double least_step(const tok_clock *c, int from, int n) {
+    double least = HUGE_VAL;
+    int i;
+    for (i = 0; i < n; i++) {
+        const double d = c->t[from + i + 1] - c->t[from + i];
+        if (d < least) least = d;
+    }
+    return least;
+}
+
+/* A decoder of 4 blocks (6 query heads over 2 key | value heads) generates 200 characters after its prime, its
+ * cache growing to 208 positions. The text equals the whole pass's (no_cache) with the reference kernels, and a
+ * batch row's (where the cache's rows move apart) with the fast kernels. The cache is extended in place and the
+ * core reads each key and value once per key | value head, so what grows with the text is that read alone. The
+ * shortest step of the last 32 tokens may take 1.6 times the shortest of the first 32 (a busy machine only adds
+ * time), and of up to three runs the least slowed counts (a busy moment slows one run, the code every run). On the
+ * development machine: 1.19 to 1.41 times in 30 runs, and 1.70 to 2.22 times in 10 runs (all failing) with the
+ * 2.1.0 fix round's code, which copied the cache at every token. */
+static void test_long_generation(void) {
+    static const char text[] = "the cat sat on the mat. a bat ate a rat, and the dog ran far.\n";
+    enum { LEN = 200, WIN = 32, RUNS = 3 };
+    const double limit = 1.6;
+    nmz_net *net = NULL;
+    nmz_layer *a[2], *f[2];
+    nmz_vocab *v = NULL;
+    uint32_t *cp = NULL;
+    size_t n = 0, bad = 0;
+    int shape[1] = {NMZ_ANY_LENGTH}, blk, ok = 1;
+    nmz_rng r;
+    CHECK_OK(nmz_utf8_decode(text, strlen(text), &cp, &n, &bad));
+    CHECK_OK(nmz_vocab_build(&v, cp, n));
+    free(cp);
+    CHECK_OK(nmz_net_create(&net, 1, shape, 41));
+    if (!v || !net) {
+        nmz_vocab_free(v);
+        nmz_net_free(net);
+        return;
+    }
+    ok &= nmz_net_add(net, nmz_layer_embedding(v->size, 192, NMZ_INIT_AUTO)) == NMZ_OK;
+    for (blk = 0; blk < 4; blk++) {
+        a[0] = nmz_layer_rmsnorm(1e-5);
+        a[1] = nmz_layer_rope_attention(6, 2, 32, 10000.0, 256, 0);
+        f[0] = nmz_layer_rmsnorm(1e-5);
+        f[1] = nmz_layer_glu_ffn(512, 0);
+        ok &= nmz_net_add(net, nmz_layer_residual(2, a)) == NMZ_OK && nmz_net_add(net, nmz_layer_residual(2, f)) == NMZ_OK;
+    }
+    ok &= nmz_net_add(net, nmz_layer_rmsnorm(1e-5)) == NMZ_OK && nmz_net_add(net, nmz_layer_tied_output_nobias(v->size)) == NMZ_OK &&
+          nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0)) == NMZ_OK &&
+          nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY) == NMZ_OK && nmz_net_build(net) == NMZ_OK &&
+          nmz_net_set_vocab(net, v) == NMZ_OK;
+    CHECK(ok);
+    if (ok) {
+        nmz_gen_opts g = nmz_gen_defaults();
+        tok_clock clk;
+        char *cached = NULL, *whole = NULL, *rows[2] = {NULL, NULL}, *fast = NULL;
+        double start = 0.0, end = 0.0, ratio = HUGE_VAL;
+        int run;
+        nmz_rng_seed(&r, 42, 0);
+        randomize_params(net, &r, 0.3);
+        g.prime = "the cat ";
+        g.length = LEN;
+        g.top_k = 1;
+        g.stop_at_end = 0;
+        /* the reference kernels: the cache gives the whole pass's text */
+        nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE);
+        CHECK_OK(nmz_net_generate(net, &g, &cached, NULL));
+        g.no_cache = 1;
+        CHECK_OK(nmz_net_generate(net, &g, &whole, NULL));
+        g.no_cache = 0;
+        CHECK_MSG(cached && whole && strlen(cached) == LEN && !strcmp(cached, whole),
+                  "%d positions: the cache's text is the whole pass's", LEN + 8);
+        /* the fast kernels, timed: one row (up to three runs, the same text), then a batch of two (rows that move
+         * apart) gives it again */
+        nmz_cpu_kernels_set_thread(NMZ_CPU_FAST);
+        g.on_text = tick;
+        g.user = &clk;
+        for (run = 0; run < RUNS && ratio > limit; run++) {
+            char *again = NULL;
+            memset(&clk, 0, sizeof clk);
+            CHECK_OK(nmz_net_generate(net, &g, fast ? &again : &fast, NULL));
+            CHECK_MSG(clk.n == LEN, "run %d: %d tokens streamed", run + 1, clk.n);
+            if (clk.n != LEN) break;
+            if (again) CHECK_MSG(!strcmp(again, fast), "run %d: the text differs", run + 1);
+            free(again);
+            { /* the start after the first token, which includes the prime */
+                const double s = least_step(&clk, 1, WIN), e = least_step(&clk, LEN - 1 - WIN, WIN);
+                if (e / s < ratio) {
+                    start = s;
+                    end = e;
+                    ratio = e / s;
+                }
+            }
+        }
+        g.on_text = NULL;
+        CHECK_OK(nmz_net_generate_batch(net, &g, 2, rows, NULL));
+        nmz_cpu_kernels_set_thread(-1);
+        CHECK_MSG(fast && rows[0] && rows[1] && !strcmp(fast, rows[0]) && !strcmp(fast, rows[1]),
+                  "the fast kernels: one row's text is a batch row's");
+        if (ratio < HUGE_VAL) {
+            CHECK_MSG(ratio <= limit, "a token at the end takes %.3f ms, at the start %.3f ms (%d runs)", end * 1e3,
+                      start * 1e3, run);
+            test_note("%d positions: %.3f ms a token at the start, %.3f ms at the end (%.2fx, %d run%s)", LEN + 8,
+                      start * 1e3, end * 1e3, ratio, run, run > 1 ? "s" : "");
+        }
+        free(cached);
+        free(whole);
+        free(rows[0]);
+        free(rows[1]);
+        free(fast);
+    }
+    nmz_vocab_free(v);
+    nmz_net_free(net);
+}
+
 const test_case decoder_tests[] = {
     {"decoder/gradients", test_gradients},
     {"decoder/rmsnorm_by_hand", test_rmsnorm_by_hand},
     {"decoder/cache_and_file", test_cache_and_file},
+    {"decoder/long_generation", test_long_generation},
     {"decoder/import", test_import},
     {"decoder/digits", test_digits},
     {"decoder/digits_import", test_digits_import},

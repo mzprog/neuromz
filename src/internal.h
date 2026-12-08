@@ -51,9 +51,34 @@ void nmz__row_nt_avx2(int K, const float *a, const float *b, size_t ldb, int n, 
 void nmz__row_t_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
 nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
                           float *C, int ldc);
-/* the attention core on the fast kernels with keys | values at row stride kvs (attention.c reads them in place) */
-nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                               float *P, float *ctx);
+/* One call of the attention core on the CPU (the Transformer's attention and the decoder's): B rows of T new
+ * positions after Tp cached ones (Tk = Tp + T visible keys), H query heads of d values over H / G key | value
+ * heads (query head h reads key | value head h / G). The queries are rows of stride qs, the keys | values of every
+ * visible position rows of stride kvs (the values vo after the keys), the contexts rows of stride cs; the weights
+ * P are [B, H, T, Tk] (0 where masked). A task is a row's key | value head with its G query heads: each key and
+ * value is read once for them, and the tasks share the threads once there is enough work. Every query's sums run
+ * in the same order whatever T and the threads, so a cached pass equals the whole pass bit for bit. */
+typedef struct nmz_attn_dims {
+    int B, H, G, T, Tk, Tp, d;
+    size_t qs, kvs, vo, cs;
+} nmz_attn_dims;
+/* the core's threads: no more than its tasks, and only as many as its work keeps busy (2^15 multiply-adds of scores
+ * each), as the fast products size their teams: a short core on a whole team would wake threads that the products
+ * around it (a generation step's few rows) leave asleep, which costs more than the core */
+static inline int nmz__attn_team(const nmz_attn_dims *g) {
+    const int tasks = g->B * (g->H / g->G);
+    const double work = (double)g->B * g->H * g->T * g->Tk * g->d;
+    int team = nmz_threads();
+    if (work < 32768.0 * team) team = (int)(work / 32768.0);
+    if (team > tasks) team = tasks;
+    return team < 1 ? 1 : team;
+}
+/* the reference core (attention.c: the loops, dot products and softmax in double; S: the raw scores too, or NULL)
+ * and the fast one (float, vectorised) */
+void nmz__ref_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *S, float *ctx);
+void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx);
+/* the attention core's backward on the fast kernels with keys | values at row stride kvs (attention.c reads them in
+ * place) */
 nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
                                     const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv);
 nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
@@ -72,8 +97,7 @@ typedef struct nmz_fast_ops {
                               float *xhat, float *mean, float *rstd);
     void (*layernorm_backward)(size_t rows, int D, const float *dy, const float *xhat, const float *rstd,
                                const float *gain, float *dx, float *ag, float *ab);
-    void (*attend)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv, float *P,
-                   float *ctx, int b, int h);
+    void (*attend)(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx, int b, int kh);
     void (*attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
                         const float *P, const float *dctx, float *dP, float *dqkv, float *dkv, int b, int h);
     void (*adam)(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float decay, float *w,
@@ -285,6 +309,12 @@ nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
  * allocation is exact, as is every reshape with growing = 0. The contents are unspecified after a growth, as with
  * nmz_tensor_reshape. */
 nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape, int growing, const nmz_backend *be);
+/* t [B, R, C] grown to [B, R + n, C] with every row's R·C values kept, in be's memory (a carried KV cache, which a
+ * pass extends by its new positions; t of another shape counts as empty: it becomes [B, n, C]). The new positions
+ * are unspecified. One row (B = 1) grows in place, and is copied only when it outgrows its storage, which then has
+ * room to grow (half as much again): no copy per step. The rows of a batch move apart: one copy into spare, which
+ * becomes t (spare then holds t's old storage). */
+nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, int C, const nmz_backend *be);
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
 
 /* ----- byte I/O (io/nmz.c) */

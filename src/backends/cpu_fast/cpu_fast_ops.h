@@ -596,36 +596,44 @@ FINLINE void axpy(float a, const float *x, float *y, int d) {
     for (; k < d; k++) y[k] += a * x[k];
 }
 
-/* the core for one (row b, head h), as the reference's attend() but in float, with fexp */
-/* kvs: the row stride of kv (2E for the separate keys | values; 3E when they are read in place in qkv) */
-static void FAST(attend)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv, float *Pw,
-                         float *cv, int b, int h) {
+/* the core for row b's key | value head kh and its G query heads (nmz_attn_dims), as the reference's but in float,
+ * with fexp; each key and value is read once for the G heads */
+static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV, float *P, float *C, int b, int kh) {
+    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d, h0 = kh * G;
     const float scale = 1.0f / sqrtf((float)d);
-    int t, j, k;
+    const float *keys = KV + (size_t)b * Tk * g->kvs + (size_t)kh * d, *vals = keys + g->vo;
+    int t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = Tp + t;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = Pw + (((size_t)b * H + h) * T + t) * Tk, *c = cv + ((size_t)b * T + t) * E + (size_t)h * d;
-        float mx = -3.0e38f, sum = 0.0f, inv;
+        const int last = g->Tp + t;
+        const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
+        float *p0 = P + (((size_t)b * H + h0) * T + t) * Tk, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
+        const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
         for (j = 0; j <= last; j++) {
-            p[j] = dotf(q, kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d, d) * scale;
-            mx = p[j] > mx ? p[j] : mx;
+            const float *kj = keys + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) p0[i * ps + j] = dotf(q + (size_t)i * d, kj, d) * scale;
         }
-        {
-            const v8 vm = vset(mx);
-            for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, fexp8(vsub(vld(p + j), vm)));
-            for (; j <= last; j++) p[j] = fexp(p[j] - mx);
+        for (i = 0; i < G; i++) {
+            float *p = p0 + i * ps, mx = -3.0e38f, sum = 0.0f, inv;
+            for (j = 0; j <= last; j++) mx = p[j] > mx ? p[j] : mx;
+            {
+                const v8 vm = vset(mx);
+                for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, fexp8(vsub(vld(p + j), vm)));
+                for (; j <= last; j++) p[j] = fexp(p[j] - mx);
+            }
+            for (j = 0; j <= last; j++) sum += p[j];
+            inv = 1.0f / sum;
+            {
+                const v8 vi = vset(inv);
+                for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, vmul(vld(p + j), vi));
+                for (; j <= last; j++) p[j] *= inv;
+            }
+            for (j = last + 1; j < Tk; j++) p[j] = 0.0f;
+            for (k = 0; k < d; k++) c[(size_t)i * d + k] = 0.0f;
         }
-        for (j = 0; j <= last; j++) sum += p[j];
-        inv = 1.0f / sum;
-        {
-            const v8 vi = vset(inv);
-            for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, vmul(vld(p + j), vi));
-            for (; j <= last; j++) p[j] *= inv;
+        for (j = 0; j <= last; j++) {
+            const float *vj = vals + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) axpy(p0[i * ps + j], vj, c + (size_t)i * d, d);
         }
-        for (j = last + 1; j < Tk; j++) p[j] = 0.0f;
-        for (k = 0; k < d; k++) c[k] = 0.0f;
-        for (j = 0; j <= last; j++) axpy(p[j], kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d, c, d);
     }
 }
 

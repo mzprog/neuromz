@@ -174,9 +174,10 @@ typedef struct nmz_tensor {
   `/fp:precise`, CUDA `--fmad=false`; platforms agree where libm does (XOR quick mode: 172
   epochs on GCC/Linux and MSVC/Windows).
 - **OpenMP (`-DNMZ_OPENMP=ON`) changes no result**: one thread computes each number in the
-  serial order (product row blocks, attention (row, head) pairs, a convolution sample's
-  im2col/dcol rows, filters and col2im channels, samples in order); small products stay
-  serial (an `if` clause) so generation pays no thread start; pragmas sit in `#ifdef
+  serial order (product row blocks, attention (row, key/value head) groups, a convolution
+  sample's im2col/dcol rows, filters and col2im channels, samples in order); small products
+  stay serial (an `if` clause) and the attention core takes a thread per 2¹⁵ multiply-adds,
+  so generation pays no thread start; pragmas sit in `#ifdef
   _OPENMP` (GCC `-Wall`); without OpenMP the build is serial with a warning.
 - **The thread count is the library's** (`nmz_threads_set(n)`, 0 = OpenMP's default;
   `nmz_threads()` in every region), since the runtime reads `OMP_NUM_THREADS` before `main`
@@ -337,6 +338,11 @@ typedef struct nmz_tensor {
   ops, or a traced pass, runs the host code, which is the CPU's arithmetic. `res` composes
   them into pre-norm blocks, and `nmz_layer_has_attention` / `nmz_net_context_length` look
   inside `res`.
+- **On the host the core shares the Transformer's** (`nmz__ref_attend`, `nmz__fast_attend`
+  with the fast kernels): a task is a row and a key/value head, whose H/K query heads score
+  each key and weigh each value of the cache in one read, in place in `[B, T, 2·K·d]`. Each
+  query's arithmetic and order are a single head's, so a cached pass equals the whole pass
+  at any thread count.
 
 ## 7. Losses, links and metrics
 
@@ -585,7 +591,10 @@ in that grammar's one line.
   starts from them (length 0 = the caller asks; temperature else 0.7; the end as `stop`, not
   returned, so callers' stops stay in `stops`).
 - **The KV cache is carried state**, so reset, gradcheck and row removal apply unchanged; a
-  new position costs one row per layer, and since a row's product ignores the others, cached
+  new position costs one row per layer, appended in place (`nmz__tensor_extend`): a single
+  row grows into its storage's room, and only an outgrown storage or a batch (whose rows
+  move apart) is copied, once, into the spare buffer with half as much room again, which
+  then holds the cache. Since a row's product ignores the others, cached
   output is bit-identical to recomputing (`no_cache`). **Past the window it slides by half**
   (the newest context/2 re-encoded from position 0), as positions are absolute and sliding by
   one would cost a pass per token.
@@ -885,6 +894,10 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   gates, LayerNorm, softmax, attention, Adam, SGD, input normalisation, MSE, CE.
 - **Memory**: attention reads k and v in place (stride 3E); evaluation uses training-batch
   chunks.
+- **Attention by key/value head** (`nmz__fast_attend`, the decoder's too): a task is a row
+  and a key/value head, its query heads scoring a key and weighing a value in one read; a
+  thread per 2¹⁵ multiply-adds and at most one per task, since a larger team woke sleeping
+  threads in every layer of every generated token.
 - **The batch on the threads, partitioned by the batch alone**: convolution samples on
   threads with pooled columns, weight gradients summed per 4 samples in order; LSTM parts of
   8 rows (a remainder under 6 joins the last, staying above the 6-row tile) through all
@@ -982,7 +995,7 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 - **The KV cache grows with room**: generating, the cache and the tensors sized by it gain a
   position a step; when outgrown they get half as much again, on the host and the device
   (`nmz__tensor_reshape_growing`), so n steps allocate O(log n) times (a `cudaFree` waits for
-  the GPU).
+  the GPU); the cache itself is extended in place (§11.4), its earlier positions not copied.
 - **Backward-only buffers** (a block's d_a, d_h, d_x, d_o; ffn dz; attention dcv, dqkv, dkv)
   are per-thread `workspace` slots shared by all layers of a kind (`borrowed`); off while
   tracing.

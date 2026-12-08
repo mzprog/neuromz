@@ -67,6 +67,35 @@ nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape
     return nmz_tensor_reshape(t, rank, shape); /* within both capacities now: only the shape changes */
 }
 
+nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, int C, const nmz_backend *be) {
+    const int R = t->rank == 3 && t->shape[0] == B && t->shape[2] == C ? t->shape[1] : 0;
+    const struct nmz_tensor_dev *d = t->dev;
+    int shape[3];
+    size_t need;
+    nmz_tensor tmp;
+    nmz_status s;
+    shape[0] = B;
+    shape[1] = R + n;
+    shape[2] = C;
+    if ((s = nmz__shape_size(3, shape, &need)) != NMZ_OK) return s;
+    if (B == 1 && R > 0 && need <= t->capacity &&
+        (be->host_memory ? !d || d->where != NMZ__DEVICE : d && d->be == be && d->ptr && need <= d->cap))
+        return nmz_tensor_reshape(t, 3, shape); /* in place: the row ends where the storage has room */
+    /* the rows move apart, or the storage is outgrown: a copy into spare, shaped with room, which becomes t */
+    if ((s = nmz__tensor_reshape_growing(spare, 3, shape, 1, be)) != NMZ_OK) return s;
+    if (R > 0) {
+        const float *src = nmz__r(be, t);
+        float *dst = nmz__w(be, spare);
+        if (!src || !dst) return nmz__op_failed();
+        if ((s = be->copy(be, (size_t)B, (size_t)R * C, src, (size_t)R * C, dst, (size_t)(R + n) * C)) != NMZ_OK)
+            return s;
+    }
+    tmp = *t;
+    *t = *spare;
+    *spare = tmp;
+    return NMZ_OK;
+}
+
 nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int *shape) {
     nmz_status s;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");

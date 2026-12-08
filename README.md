@@ -492,8 +492,10 @@ present), and in CI a consumer of the installed package:
   their heads; tables from CSV and `.nmzd` (every byte flipped, every
   truncation), windows, several data sets per run, batch prediction and
   permutation importance; byte-level BPE and GPT-2's files; safetensors
-  and a GPT-2 import; the decoder layers' gradients and KV cache, and a
-  tiny decoder imported from safetensors, GGUF, .bin and ONNX;
+  and a GPT-2 import; the decoder layers' gradients and KV cache, a
+  208-position CPU generation whose last steps take at most 1.6 times its
+  first, and a tiny decoder
+  imported from safetensors, GGUF, .bin and ONNX;
 * CSV and IDX parsing errors; every API entry point with `NULL`/bad input.
 * the training data a model remembers (path and item hashes) through
   save/load, and older files without it.

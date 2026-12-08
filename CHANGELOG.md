@@ -29,6 +29,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   warp. SmolLM-135M on a GTX 1660 Ti: 512 tokens at about 112 tokens/s from
   the first to the last (before: 72 tokens/s falling to 14, 24.4 s in all
   instead of 6.3 s); the text is the CPU's.
+- **Generation on the CPU no longer slows down as the text grows:** each
+  new position copied the whole attention cache twice in every layer (into
+  the pass's buffer and back), and the decoder layers' CPU attention read
+  a shared key/value head once for each of its query heads. The cache is
+  now extended in place, on the CPU and the GPU: it is copied only when its
+  storage is outgrown (then with room for half as much again), and for a
+  batch once a step, since its rows move apart. The decoder's CPU attention
+  is the Transformer's core, a task per row and key/value head that reads
+  each key and value once for all its query heads, with a thread per 2¹⁵
+  multiply-adds at most. With the fast kernels it computes in float, as the
+  Transformer's does; the reference kernels compute the same numbers in the
+  same order as before. SmolLM-135M on an Intel Core i5-8500 (6 cores, fast
+  kernels): 512 tokens at 29.6 tokens/s at the start and 27.4 at the end
+  (before: 26.7 falling to 17.9; 19.8 s in all instead of 26.7 s), and a
+  three-turn chat at 28.1, 28.2 and 27.5 tokens/s (before: 25.9, 22.9 and
+  16.3). The greedy text is the GPU's, byte for byte.
 - **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
   `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
   the stored training configuration and the loss as words and text values

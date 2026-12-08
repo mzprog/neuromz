@@ -404,13 +404,19 @@ static void test_fast_ops_avx2_equals_c(void) {
             const int Hh = 2, T = 5, E = Hh * n;
             static float qkv[5 * 3 * 2 * 41], P1[2 * 5 * 5], P2[2 * 5 * 5], c1[5 * 2 * 41], c2[5 * 2 * 41];
             static float dq1[5 * 3 * 2 * 41], dq2[5 * 3 * 2 * 41], dP1[2 * 5 * 5], dP2[2 * 5 * 5];
+            const nmz_attn_dims g = {1, Hh, 1, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
+            const nmz_attn_dims gq = {1, Hh, Hh, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
             int hh;
             fill_vals(qkv, (size_t)(T * 3 * E), n + 2);
             memset(dq1, 0, sizeof dq1);
             memset(dq2, 0, sizeof dq2);
+            c->attend(&gq, qkv, qkv + E, P1, c1, 0, 0); /* grouped: both query heads read key | value head 0 */
+            a->attend(&gq, qkv, qkv + E, P2, c2, 0, 0);
+            SAME(P1, P2, Hh * T * T);
+            SAME(c1, c2, T * E);
             for (hh = 0; hh < Hh; hh++) {
-                c->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, 0, hh);
-                a->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P2, c2, 0, hh);
+                c->attend(&g, qkv, qkv + E, P1, c1, 0, hh);
+                a->attend(&g, qkv, qkv + E, P2, c2, 0, hh);
             }
             SAME(P1, P2, Hh * T * T);
             SAME(c1, c2, T * E);
