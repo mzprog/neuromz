@@ -646,6 +646,7 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     for (r = 0; r < n; r++) rows[r] = v.r0 + r;
     ds->n_samples = n;
     ds->n_inputs = ni;
+    if ((s = nmz__dataset_memory_check((size_t)n, (size_t)ni, (size_t)(nt > 0 ? nt : 1))) != NMZ_OK) goto done;
     ds->x = malloc((size_t)n * (size_t)ni * sizeof(float) + 1);
     if (!ds->x) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -1007,20 +1008,17 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         double win_bytes = (double)n_win * ((double)w.window * ni + (one_hot ? t->nclass[tc[0]] : nt)) * 4.0;
         double lazy_bytes = (double)nmz__wsrc_bytes(src) + (double)n_win * (one_hot ? t->nclass[tc[0]] : nt) * 4.0;
         double bytes = w.lazy ? lazy_bytes : win_bytes;
-        if (w.max_bytes && bytes > (double)w.max_bytes) {
-            if (w.lazy)
-                s = nmz__fail(NMZ_ERR_ARG, "the series of %d rows x %d column(s) and the targets of %d windows take %.0f MiB, "
-                              "more than the limit of %.0f MiB", t->rows, src->ncol, n_win, bytes / 1048576.0,
-                              (double)w.max_bytes / 1048576.0);
-            else
-                s = nmz__fail(NMZ_ERR_ARG, "%d windows of %d x %d values take %.0f MiB, more than the limit of %.0f MiB",
-                              n_win, w.window, ni, bytes / 1048576.0, (double)w.max_bytes / 1048576.0);
-            goto done;
-        }
+        char what[200];
         if (bytes > (double)SIZE_MAX / 2) {
             s = nmz__fail(NMZ_ERR_ARG, "%d windows of %d x %d values are too many", n_win, w.window, ni);
             goto done;
         }
+        if (w.lazy)
+            snprintf(what, sizeof what, "the series of %d rows x %d column(s) and the targets of %d windows", t->rows,
+                     src->ncol, n_win);
+        else
+            snprintf(what, sizeof what, "%d windows of %d x %d values", n_win, w.window, ni);
+        if ((s = nmz__memory_check((size_t)bytes, what)) != NMZ_OK) goto done;
     }
     if (w.scale == NMZ_WSCALE_LAST) /* every window's reference, checked now (the first bad one, in order) */
         for (k = 0; k < n_win; k++) {

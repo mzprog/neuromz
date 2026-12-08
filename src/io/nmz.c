@@ -189,7 +189,7 @@ static nmz_status read_f32s(nmz_reader *r, float *v, size_t n) {
     while (at < n && r->err == NMZ_OK) {
         size_t k, m = n - at < sizeof b / 4 ? n - at : sizeof b / 4;
         if (get_bytes(r, b, 4 * m) != NMZ_OK) break;
-        for (k = 0; k < m; k++) {
+        for (k = 0; v && k < m; k++) { /* (no v: measuring, the values are passed over) */
             uint32_t u = (uint32_t)b[4 * k] | (uint32_t)b[4 * k + 1] << 8 | (uint32_t)b[4 * k + 2] << 16 |
                          (uint32_t)b[4 * k + 3] << 24;
             memcpy(&v[at + k], &u, 4);
@@ -804,7 +804,9 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
     return NMZ_OK;
 }
 
-static nmz_status load_body(nmz_reader *r, nmz_net **out) {
+/* measure: the layers are shaped and their values passed over, nothing allocated (nmz__measure_begin): the
+ * file is read up to its layers and *out stays NULL */
+static nmz_status load_body(nmz_reader *r, nmz_net **out, int measure) {
     unsigned char magic[8] = {0};
     uint32_t version = 0, flags = 0, in_rank = 0, loss = 0, n_classes = 0, n_layers = 0, u = 0;
     uint64_t st = 0, inc = 0, step = 0;
@@ -970,6 +972,10 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out) {
             }
         }
     }
+    if (measure) { /* the layers' memory is known: no more is needed */
+        nmz_net_free(net);
+        return r->err;
+    }
     if ((s = nmz__net_finish_build(net)) != NMZ_OK) {
         r->err = s;
         goto fail;
@@ -1017,12 +1023,24 @@ fail:
 nmz_status nmz_net_load(nmz_net **out, const char *path) {
     reader_ext x;
     nmz_status s;
+    size_t need;
     if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
     memset(&x, 0, sizeof x);
     x.r.f = nmz__fopen(path, "rb");
     if (!x.r.f) return nmz__open_fail(path, errno);
-    s = load_body(&x.r, out);
+    /* first measured (its weights and their gradients, nothing allocated), then read when it fits */
+    nmz__measure_begin();
+    s = load_body(&x.r, out, 1);
+    need = nmz__measure_end();
+    if (s == NMZ_OK) s = nmz__memory_check(need, "the model's weights and their gradients");
+    if (s == NMZ_OK) {
+        FILE *f = x.r.f;
+        memset(&x, 0, sizeof x);
+        x.r.f = f;
+        rewind(f);
+        s = load_body(&x.r, out, 0);
+    }
     fclose(x.r.f);
     return s;
 }

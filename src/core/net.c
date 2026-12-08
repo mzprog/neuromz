@@ -657,6 +657,7 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
         return nmz__fail(NMZ_ERR_SHAPE, "input must have shape [batch, %d] (got %d values per sample)",
                          nmz_net_input_size(net), x->rank >= 1 ? (int)(x->size / (size_t)x->shape[0]) : 0);
     }
+    if (!net->be->host_memory && (s = nmz__device_entry_check(net, x)) != NMZ_OK) return s; /* first on a device */
     net->have_forward = net->have_grads = 0;
     if (!net->be->host_memory && !x->dev && (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
         (s = nmz__check_ids(net->layers[0], x->data, x->size)) != NMZ_OK) /* a device kernel cannot report a bad id */

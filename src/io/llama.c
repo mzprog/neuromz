@@ -221,7 +221,7 @@ static int used(const char *name, int L, int gguf, int tied, int bias) {
 nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line_fn print, void *user) {
     const nmz__weights *w = src->w;
     double v;
-    int L = 0, D = 0, H = 0, K = 0, F = 0, P = 0, V = 0, hd = 0, i, tied, bias = 0, shape[1] = {NMZ_ANY_LENGTH};
+    int L = 0, D = 0, H = 0, K = 0, F = 0, P = 0, V = 0, hd = 0, i, pass, tied, bias = 0, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-6, theta = 10000.0;
     char act[32] = "silu";
     names nm;
@@ -284,31 +284,40 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     tell(print, user, "configuration: %d layers, %d heads (%d key/value) x %d, width %d, feed-forward %d, context %d, "
                       "vocabulary %d, rope theta %g, %s output",
          L, H, K, hd, D, F, P, V, theta, tied ? "tied" : "separate");
-    /* the net */
-    if ((s = nmz_net_create(&net, 1, shape, 1)) != NMZ_OK) return s;
-    if ((s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO))) != NMZ_OK) goto done;
-    for (i = 0; i < L; i++) {
-        nmz_layer *a[2], *f[2];
-        a[0] = nmz_layer_rmsnorm(eps);
-        a[1] = nmz_layer_rope_attention(H, K, hd, theta, P, bias);
-        f[0] = nmz_layer_rmsnorm(eps);
-        f[1] = nmz_layer_glu_ffn(F, act[0] == 'g');
-        if (!a[0] || !a[1] || !f[0] || !f[1]) {
-            nmz_layer_free(a[0]);
-            nmz_layer_free(a[1]);
-            nmz_layer_free(f[0]);
-            nmz_layer_free(f[1]);
-            s = NMZ_ERR_NOMEM;
-            goto done;
+    /* the net: measured first (its layers shaped, nothing allocated), then built when it fits */
+    for (pass = 0; pass < 2; pass++) {
+        if (!pass) nmz__measure_begin();
+        if ((s = nmz_net_create(&net, 1, shape, 1)) != NMZ_OK) goto done;
+        if ((s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO))) != NMZ_OK) goto done;
+        for (i = 0; i < L; i++) {
+            nmz_layer *a[2], *f[2];
+            a[0] = nmz_layer_rmsnorm(eps);
+            a[1] = nmz_layer_rope_attention(H, K, hd, theta, P, bias);
+            f[0] = nmz_layer_rmsnorm(eps);
+            f[1] = nmz_layer_glu_ffn(F, act[0] == 'g');
+            if (!a[0] || !a[1] || !f[0] || !f[1]) {
+                nmz_layer_free(a[0]);
+                nmz_layer_free(a[1]);
+                nmz_layer_free(f[0]);
+                nmz_layer_free(f[1]);
+                s = NMZ_ERR_NOMEM;
+                goto done;
+            }
+            if ((s = nmz_net_add(net, nmz_layer_residual(2, a))) != NMZ_OK || (s = nmz_net_add(net, nmz_layer_residual(2, f))) != NMZ_OK)
+                goto done;
         }
-        if ((s = nmz_net_add(net, nmz_layer_residual(2, a))) != NMZ_OK || (s = nmz_net_add(net, nmz_layer_residual(2, f))) != NMZ_OK)
+        if ((s = nmz_net_add(net, nmz_layer_rmsnorm(eps))) != NMZ_OK ||
+            (s = nmz_net_add(net, tied ? nmz_layer_tied_output_nobias(V) : nmz_layer_dense(V, NMZ_INIT_AUTO))) != NMZ_OK ||
+            (s = nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0))) != NMZ_OK)
             goto done;
+        if (!pass) {
+            size_t need = nmz__measure_end();
+            nmz_net_free(net);
+            net = NULL;
+            if ((s = nmz__memory_check(need, "the model's weights and their gradients")) != NMZ_OK) goto done;
+        }
     }
-    if ((s = nmz_net_add(net, nmz_layer_rmsnorm(eps))) != NMZ_OK ||
-        (s = nmz_net_add(net, tied ? nmz_layer_tied_output_nobias(V) : nmz_layer_dense(V, NMZ_INIT_AUTO))) != NMZ_OK ||
-        (s = nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0))) != NMZ_OK ||
-        (s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK)
-        goto done;
+    if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
     tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
     /* the weights */
     if ((s = fill(w, tname(&nm, "model.embed_tokens.weight", "token_embd.weight", -1), nmz_layer_param_value(nmz_net_layer(net, 0), 0), 0,
@@ -395,6 +404,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     *out = net;
     net = NULL;
 done:
+    nmz__measure_end(); /* (a refusal while measuring) */
     nmz_bpe_free(bpe);
     nmz_net_free(net);
     return s;

@@ -264,6 +264,22 @@ extern const nmz_layer_ops nmz__rmsnorm_ops;
 extern const nmz_layer_ops nmz__rope_attention_ops;
 extern const nmz_layer_ops nmz__glu_ffn_ops;
 int nmz__rope_max_len(const nmz_layer *l);
+int nmz__rope_heads(const nmz_layer *l);
+int nmz__attention_heads(const nmz_layer *l); /* an attention layer's (or block's) heads, 0 for another layer */
+/* memory.c: sizes that saturate at SIZE_MAX; measuring (tensors shaped, nothing allocated, the bytes added
+ * up); the room where the computation runs and the check against it (NMZ_ERR_NOMEM saying both) */
+size_t nmz__add_sat(size_t a, size_t b);
+size_t nmz__mul_sat(size_t a, size_t b);
+void nmz__measure_begin(void);
+size_t nmz__measure_end(void);
+int nmz__measuring(void);
+void nmz__measure_add(size_t bytes);
+size_t nmz__memory_room(int *device);
+nmz_status nmz__memory_check(size_t need, const char *what);
+nmz_status nmz__train_memory_check(nmz_net *net, int batch, int seq_len); /* before the first step */
+nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x); /* a net's first pass on a device */
+nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs); /* before its arrays */
+nmz_status nmz__file_memory_check(const char *path);                                 /* a file read whole */
 const nmz_layer *nmz__residual_stateful(const nmz_layer *l); /* the part of a res(...) that carries state, or NULL */
 int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);

@@ -17,6 +17,13 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");
     s = nmz__shape_size(rank, shape, &n);
     if (s != NMZ_OK) return s;
+    if (nmz__measuring()) { /* only the bytes it would take: nothing is allocated */
+        if (n > t->capacity) nmz__measure_add(nmz__mul_sat(n - t->capacity, sizeof(float)));
+        t->rank = rank;
+        for (i = 0; i < NMZ_MAX_RANK; i++) t->shape[i] = i < rank ? shape[i] : 0;
+        t->size = n;
+        return NMZ_OK;
+    }
     if (n > t->capacity) {
         float *p;
         if (t->dev && t->dev->where == NMZ__DEVICE) t->dev->where = NMZ__HOST; /* growing: contents unspecified */

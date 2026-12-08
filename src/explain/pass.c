@@ -1,0 +1,130 @@
+/* pass.c — the passes a trace, a step and a comparison explain, made the same way by a program and a server:
+ * one sample forward and backward with every event recorded (and the update previewed, or applied by a step);
+ * for a text model first a pass of the last step's loss alone, to see how far its gradient reaches back. */
+#include "explain.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+void nmz_trace_pass_free(nmz_trace_pass *p) {
+    if (!p) return;
+    nmz_trace_recorder_free(p->rec);
+    nmz_survival_free(&p->sv);
+    free(p->grad_e);
+    memset(p, 0, sizeof *p);
+}
+
+/* the n-th (from 1) recurrent layer's index, -1 when there is none */
+static int recurrent_layer(const nmz_net *net, int n) {
+    int i;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        if (nmz_layer_is_recurrent(nmz_net_layer((nmz_net *)net, i)) && --n == 0) return i;
+    return -1;
+}
+
+static int has_attention(const nmz_net *net) {
+    int i;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        if (nmz_layer_has_attention(nmz_net_layer((nmz_net *)net, i))) return 1;
+    return 0;
+}
+
+/* a text model's first pass: the loss of the last step alone, followed back through time (a view, not a step) */
+static nmz_status view_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, int layer, nmz_trace_pass *out) {
+    nmz_tensor tl = NMZ_TENSOR_EMPTY;
+    nmz_status s;
+    int T = x->shape[1], V = t->shape[2], k;
+    size_t i;
+    if ((s = nmz_tensor_copy(&tl, t)) != NMZ_OK) return s;
+    for (k = 0; k < T - 1; k++) memset(tl.data + (size_t)k * V, 0, (size_t)V * sizeof(float)); /* the last step's */
+    nmz_net_set_trace(net, nmz_trace_recorder_fn, out->rec);
+    s = nmz_net_forward_mode(net, x, 0, NULL);
+    if (s == NMZ_OK) s = nmz_net_backward_view(net, &tl, NULL);
+    nmz_net_set_trace(net, NULL, NULL);
+    nmz_tensor_free(&tl);
+    if (s != NMZ_OK) return s;
+    if (nmz_survival_collect(out->rec, layer, T, &out->sv)) nmz_survival_free(&out->sv); /* no recurrent layer: no view */
+    if (has_attention(net) && (out->grad_e = calloc((size_t)T, sizeof *out->grad_e)) != NULL) /* |dL/dx_t| */
+        for (i = 0; i < nmz_trace_recorder_count(out->rec); i++) {
+            const nmz_trace_event *ev = nmz_trace_recorder_get(out->rec, i);
+            const nmz_tensor *de = nmz_trace_find(ev, "dL/de");
+            int d;
+            if (ev->phase != NMZ_TRACE_BACKWARD || strcmp(ev->layer_type, "embedding") || !de || de->rank != 3) continue;
+            for (k = 0; k < T; k++) {
+                double sq = 0;
+                for (d = 0; d < de->shape[2]; d++) {
+                    double v = de->data[(size_t)k * de->shape[2] + d];
+                    sq += v * v;
+                }
+                out->grad_e[k] = sqrt(sq);
+            }
+        }
+    nmz_trace_recorder_clear(out->rec);
+    return NMZ_OK;
+}
+
+nmz_status nmz_net_trace_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, const nmz_train_opts *o, int apply,
+                              unsigned flags, int layer, nmz_trace_pass *out) {
+    nmz_status s;
+    int seq;
+    if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_trace_pass: bad arguments");
+    memset(out, 0, sizeof *out);
+    if (!net || !x || !t || !o) return nmz__fail(NMZ_ERR_ARG, "nmz_net_trace_pass: bad arguments");
+    seq = nmz_net_is_sequence(net) && nmz_net_vocab(net) && x->rank == 2 && t->rank == 3;
+    if ((s = nmz_trace_recorder_create(&out->rec)) != NMZ_OK) return s;
+    if (seq) out->T = x->shape[1];
+    if (seq && (flags & NMZ_PASS_VIEWS) && (s = view_pass(net, x, t, layer, out)) != NMZ_OK) goto fail;
+    /* the pass itself: a trace is an evaluation pass and the update previewed (nothing changes); a step trains */
+    if (flags & NMZ_PASS_RECORD) nmz_net_set_trace(net, nmz_trace_recorder_fn, out->rec);
+    s = nmz_net_forward_mode(net, x, apply, NULL);
+    if (s == NMZ_OK) s = nmz_net_backward(net, t, &out->loss);
+    if (s == NMZ_OK && o->clip_norm > 0) s = nmz_net_clip_gradients(net, o->clip_norm, NULL, NULL);
+    if (s == NMZ_OK)
+        s = apply ? nmz_net_optimizer_step(net, o, o->learning_rate) : nmz_net_optimizer_preview(net, o, o->learning_rate);
+    nmz_net_set_trace(net, NULL, NULL);
+    if (s == NMZ_OK && (s = nmz_trace_recorder_status(out->rec)) != NMZ_OK)
+        s = nmz__fail(s, "out of memory while recording the trace");
+    if (s == NMZ_OK) return NMZ_OK;
+fail:
+    nmz_trace_pass_free(out);
+    return s;
+}
+
+nmz_status nmz_net_survival(nmz_net *net, const int *ids, int T, int layer_n, nmz_survival *sv, double *loss) {
+    const nmz_vocab *v = nmz_net_vocab(net);
+    nmz_trace_recorder *rec = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    int xs[2], ts[3], k, layer, ctx;
+    nmz_status s;
+    if (sv) memset(sv, 0, sizeof *sv);
+    if (!net || !ids || !sv || !loss || T < 2 || !v || !nmz_net_is_sequence(net))
+        return nmz__fail(NMZ_ERR_ARG, "a comparison needs a text model and a text of at least 3 characters");
+    layer = recurrent_layer(net, layer_n);
+    ctx = nmz_net_context_length(net);
+    if (layer < 0 && !has_attention(net)) return nmz__fail(NMZ_ERR_ARG, "the model has no recurrent layer number %d", layer_n);
+    if (ctx > 0 && T > ctx) return nmz__fail(NMZ_ERR_ARG, "the text has %d steps but the model sees at most %d positions", T, ctx);
+    xs[0] = ts[0] = 1;
+    xs[1] = ts[1] = T;
+    ts[2] = v->size;
+    if ((s = nmz_tensor_init(&x, 2, xs)) != NMZ_OK || (s = nmz_tensor_init(&t, 3, ts)) != NMZ_OK ||
+        (s = nmz_trace_recorder_create(&rec)) != NMZ_OK)
+        goto out;
+    for (k = 0; k < T; k++) x.data[k] = (float)ids[k];
+    t.data[(size_t)(T - 1) * v->size + ids[T]] = 1.0f; /* the loss of the LAST prediction only */
+    nmz_net_reset_state(net);
+    nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
+    s = nmz_net_forward_mode(net, &x, 0, NULL);
+    if (s == NMZ_OK) s = nmz_net_backward(net, &t, loss);
+    nmz_net_set_trace(net, NULL, NULL);
+    if (s != NMZ_OK) goto out;
+    *loss *= T; /* the mean over T rows, of which only the last has a target */
+    if (nmz_trace_recorder_status(rec) != NMZ_OK || nmz_survival_collect(rec, layer, T, sv))
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory while recording the trace");
+out:
+    nmz_trace_recorder_free(rec);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    if (s != NMZ_OK) nmz_survival_free(sv);
+    return s;
+}

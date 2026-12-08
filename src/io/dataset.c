@@ -132,6 +132,14 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
     d->n_tokens = d->invalid_utf8 = d->n_removed = 0;
     d->masked = 0;
     d->n_samples = (int)total;
+    {
+        nmz_status cs = nmz__dataset_memory_check(total, (size_t)a->n_inputs, yw);
+        if (cs != NMZ_OK) {
+            d->n_classes = 0;
+            nmz_dataset_free(d);
+            return cs;
+        }
+    }
     d->x = malloc((size_t)total * (size_t)a->n_inputs * sizeof *d->x);
     d->y = malloc((size_t)total * yw * sizeof *d->y);
     if (!d->x || !d->y) goto nomem;
@@ -177,6 +185,10 @@ nmz_status nmz_dataset_create(nmz_dataset **out, int n_samples, int n_inputs, in
         return nmz__fail(NMZ_ERR_ARG, "dataset needs samples, inputs, outputs and data");
     nx = (size_t)n_samples * (size_t)n_inputs;
     ny = (size_t)n_samples * (size_t)n_outputs;
+    {
+        nmz_status s = nmz__dataset_memory_check((size_t)n_samples, (size_t)n_inputs, (size_t)n_outputs);
+        if (s != NMZ_OK) return s;
+    }
     ds = calloc(1, sizeof *ds);
     if (!ds) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     ds->x = malloc(nx * sizeof(float));
@@ -241,9 +253,12 @@ int nmz__csv_number(const char *s, float *out) {
 }
 
 nmz_status nmz__csv_read_all(const char *path, char **out) {
-    FILE *f = nmz__fopen(path, "rb");
+    FILE *f;
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
+    nmz_status s = nmz__file_memory_check(path); /* it is read whole */
+    if (s != NMZ_OK) return s;
+    f = nmz__fopen(path, "rb");
     if (!f) return nmz__open_fail(path, errno);
     for (;;) {
         if (cap - len < 4097) {
@@ -412,6 +427,8 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     }
     ds->n_samples = n_rows - first;
     ds->n_inputs = n_in;
+    if ((s = nmz__dataset_memory_check((size_t)ds->n_samples, (size_t)n_in, categorical ? 1 : (size_t)o.n_targets)) != NMZ_OK)
+        goto done;
     ds->x = malloc((size_t)ds->n_samples * (size_t)n_in * sizeof(float));
     labels = categorical ? malloc((size_t)ds->n_samples * sizeof *labels) : NULL;
     if (!ds->x || (categorical && !labels)) {
@@ -578,6 +595,7 @@ nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, cons
     ds->sample_shape[0] = 1;
     ds->sample_shape[1] = (int)di[1];
     ds->sample_shape[2] = (int)di[2];
+    if ((s = nmz__dataset_memory_check(n, pix, (size_t)ds->n_outputs)) != NMZ_OK) goto done;
     ds->x = malloc(n * pix * sizeof(float));
     ds->y = calloc(n * (size_t)ds->n_outputs, sizeof(float));
     ds->class_names = calloc((size_t)ds->n_classes, sizeof *ds->class_names);
@@ -658,6 +676,7 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
     ds->sample_shape[0] = 3;
     ds->sample_shape[1] = 32;
     ds->sample_shape[2] = 32;
+    if ((s = nmz__dataset_memory_check(n, PIX, 10)) != NMZ_OK) goto done;
     ds->x = malloc(n * PIX * sizeof(float));
     ds->y = calloc(n * 10, sizeof(float));
     ds->class_names = calloc(10, sizeof *ds->class_names);

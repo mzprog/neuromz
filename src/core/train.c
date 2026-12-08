@@ -1312,6 +1312,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     for (k = 0; k < n_parts; k++)
         if ((s = nmz__net_check_dataset(net, parts[k])) != NMZ_OK) return part_fail(s, k, n_parts);
     nmz__net_backend(net);
+    if ((s = nmz__train_memory_check(net, o.batch_size, o.seq_len)) != NMZ_OK) return s; /* before anything is made */
     if (val) { /* a separate validation set: all of every part trains, val_fraction is ignored */
         if ((s = nmz__net_check_dataset(net, val)) != NMZ_OK) return s;
         if (val->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "the validation data set is empty");

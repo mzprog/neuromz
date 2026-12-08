@@ -847,6 +847,10 @@ int nmz__rope_max_len(const nmz_layer *l) {
     return l && l->ops == &nmz__rope_attention_ops ? ((const rope_layer *)l->self)->max_len : 0;
 }
 
+int nmz__rope_heads(const nmz_layer *l) {
+    return l && l->ops == &nmz__rope_attention_ops ? ((const rope_layer *)l->self)->H : 0;
+}
+
 /* ================================================================ glu ffn */
 
 typedef struct glu_layer {

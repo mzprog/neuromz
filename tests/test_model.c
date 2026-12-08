@@ -5,6 +5,8 @@
  * output with what it printed before the move, byte for byte. */
 #include "test.h"
 
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -501,7 +503,148 @@ static void test_inspect(void) {
     nmz_net_free(net);
 }
 
-const test_case model_tests[] = {{"model/inspect", test_inspect},
+
+/* memory: a model is measured before anything is allocated, a file before it is read, training before its
+ * first step; each refused with what it needs and what is available. Absurd sizes are refused, not wrapped. */
+static void test_memory_checks(void) {
+    char *big[] = {"2", "600", "600", "1", "--seed", "1"}; /* 361 k weights: 2.8 MiB with their gradients */
+    char *absurd[] = {"2", "100000000", "100000000", "1"};
+    float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
+    lines l;
+    nmz_net *net = NULL;
+    nmz_dataset *ds = NULL;
+    const char *path = "build/t_memory.nmz";
+    CHECK(nmz_memory_available() > 0); /* MemAvailable, not MemFree */
+    nmz_memory_limit((size_t)1 << 20);
+    CHECK(build(6, big, &l, &net) == NMZ_ERR_NOMEM && !net &&
+          strstr(nmz_last_error(), "the model's weights and their gradients needs 2.8 MiB of memory; 1.0 MiB is available"));
+    nmz_memory_limit(0);
+    CHECK(build(4, absurd, &l, &net) != NMZ_OK && !net); /* too large to count: refused before any allocation */
+    CHECK_OK(build(6, big, &l, &net));
+    if (!net) return;
+    CHECK_OK(nmz_net_save(net, path));
+    nmz_net_free(net);
+    net = NULL;
+    nmz_memory_limit((size_t)1 << 20);
+    CHECK(nmz_net_load(&net, path) == NMZ_ERR_NOMEM && !net && strstr(nmz_last_error(), "1.0 MiB is available"));
+    nmz_memory_limit(0);
+    CHECK_OK(nmz_net_load(&net, path));
+    CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, x, y));
+    if (net && ds) {
+        nmz_train_opts o = *nmz_net_train_config(net);
+        o.max_epochs = 1;
+        o.val_fraction = 0;
+        o.optimizer = NMZ_OPT_ADAM; /* its two moments: 2.8 MiB, made at the first step */
+        nmz_memory_limit((size_t)2 << 20);
+        CHECK(nmz_net_train(net, ds, &o, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "training (") &&
+              nmz_net_step(net) == 0); /* refused before anything changed */
+        nmz_memory_limit(0);
+        CHECK_OK(nmz_net_train(net, ds, &o, NULL));
+        CHECK(nmz_net_train_memory(net, 4, 0) < nmz_net_train_memory(net, 400, 0));
+    }
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+    remove(path);
+}
+
+
+/* the memory available, not the free memory: with a large page cache (Linux), a model larger than MemFree and
+ * smaller than MemAvailable is built, not refused */
+static void test_memory_available(void) {
+#if defined(__linux__)
+    unsigned long long free_kb = 0, avail_kb = 0;
+    char line[160];
+    FILE *f = fopen("/proc/meminfo", "r");
+    size_t got = nmz_memory_available();
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        sscanf(line, "MemFree: %llu kB", &free_kb);
+        sscanf(line, "MemAvailable: %llu kB", &avail_kb);
+    }
+    fclose(f);
+    /* within 10% of MemAvailable as read here (it changes between the two reads) */
+    CHECK(got > 0 && (double)got > 0.9 * (double)avail_kb * 1024 && (double)got < 1.1 * (double)avail_kb * 1024);
+    if (avail_kb > free_kb + 1024 * 1024) { /* more than 1 GiB of cache the kernel gives back */
+        double need = (double)free_kb * 1024 + 256.0 * 1048576; /* past the free memory, well within the available */
+        char width[24], *args[] = {"2", width, width, "1", "--seed", "1"};
+        lines l;
+        nmz_net *net = NULL;
+        snprintf(width, sizeof width, "%d", (int)sqrt(need / 8) + 1); /* a width x width matrix and its gradients */
+        CHECK_OK(build(6, args, &l, &net));
+        CHECK(net && (double)nmz_net_param_count(net) * 8 > (double)free_kb * 1024);
+        nmz_net_free(net);
+    } else {
+        printf("      (the page cache is small here: %llu MiB free, %llu MiB available; the build is not tried)\n",
+               free_kb / 1024, avail_kb / 1024);
+    }
+#endif
+}
+
+
+/* the views in words: a pass and its trace view (the lines through the caller's function), ASCII when asked; a
+ * text model's survival */
+typedef struct view_lines {
+    int n, forward, wide;
+} view_lines;
+
+static void count_line(const char *line, void *user) {
+    view_lines *v = user;
+    const unsigned char *p;
+    v->n++;
+    v->forward |= strstr(line, "FORWARD PASS") != NULL;
+    for (p = (const unsigned char *)line; *p; p++) v->wide |= *p >= 0x80;
+}
+
+static void test_explain(void) {
+    char *xor_args[] = {"2", "4", "1", "--seed", "1"};
+    char *rnn[] = {"text", "16", "8:embed", "12:lstm", "53:out", "--vocab", "examples/names_en.txt", "--seed", "3"};
+    lines l;
+    nmz_net *net = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    int xs[2] = {1, 2}, ts[2] = {1, 1};
+    nmz_trace_pass p;
+    nmz_explain_opts o = nmz_explain_defaults();
+    view_lines v;
+    CHECK_OK(build(5, xor_args, &l, &net));
+    if (!net) return;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    x.data[0] = 1;
+    t.data[0] = 1;
+    CHECK_OK(nmz_net_trace_pass(net, &x, &t, nmz_net_train_config(net), 0, NMZ_PASS_RECORD, -1, &p));
+    CHECK(p.rec && nmz_trace_recorder_count(p.rec) > 0);
+    CHECK(p.loss > 0);
+    CHECK(!p.sv.T); /* a model of one sample: no survival */
+    memset(&v, 0, sizeof v);
+    CHECK_OK(nmz_explain_trace(p.rec, net, &o, 0, NULL, count_line, &v));
+    CHECK(v.n > 20 && v.forward && v.wide); /* Unicode symbols by default */
+    memset(&v, 0, sizeof v);
+    o.ascii = 1;
+    CHECK_OK(nmz_explain_trace(p.rec, net, &o, 0, NULL, count_line, &v));
+    CHECK(v.n > 20 && v.forward && !v.wide);
+    nmz_trace_pass_free(&p);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+    net = NULL;
+    CHECK_OK(build(9, rnn, &l, &net));
+    if (net) {
+        int ids[6] = {0}, k;
+        nmz_survival sv;
+        double loss = 0;
+        for (k = 0; k < 6; k++) ids[k] = 10 + k;
+        CHECK_OK(nmz_net_survival(net, ids, 5, 1, &sv, &loss));
+        CHECK(sv.T == 5 && !strcmp(sv.kind, "lstm") && sv.h && sv.c && sv.gate_prod && loss > 0);
+        nmz_survival_free(&sv);
+        CHECK(nmz_net_survival(net, ids, 5, 2, &sv, &loss) == NMZ_ERR_ARG); /* one recurrent layer */
+        nmz_net_free(net);
+    }
+}
+
+const test_case model_tests[] = {{"model/explain", test_explain},
+                                 {"model/memory_available", test_memory_available},
+                                 {"model/memory_checks", test_memory_checks},
+                                 {"model/inspect", test_inspect},
                                  {"model/text_syntax", test_text_syntax},
                                  {"model/train_settings", test_train_settings},
                                  {"model/text_seed", test_text_seed},

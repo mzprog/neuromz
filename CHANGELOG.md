@@ -66,6 +66,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
   `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
   `kv_heads` is gone.
+- **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
+  `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
+  `nmz_net_survival`): the views the program printed of a trace or a step
+  (every value with its formula, a text model unrolled, attention step by
+  step), of a text model's gates and attention, and a comparison's numbers,
+  as lines through a callback. A program and a server make the same pass and
+  print the same lines, so a server's model is explained where it is and
+  only the lines travel. The views write per thread (a server explains
+  several passes at once).
+- **Memory is measured before it is allocated, against what is available**
+  (`nmz_memory_available`, `nmz_memory_limit`, `nmz_net_train_memory`): a
+  model built (`nmz_model_new`), read (`nmz_net_load`) or imported is first
+  measured (its layers shaped, nothing allocated), training checks its
+  gradients, optimizer state and a batch's activations before the first
+  step, a model's first pass on a GPU its weights and activations, and a
+  dataset its arrays (and a CSV or .nmzd file its bytes) before they are
+  made; each is refused with `NMZ_ERR_NOMEM` saying what it needs and what
+  is available: MemAvailable on Linux (not the free memory: a large page
+  cache leaves little free but most of it available), the available
+  physical memory on Windows, the GPU's free memory. Sizes saturate, so an
+  absurd description is refused, never wrapped. `nmz_window_opts`'
+  `max_bytes` is removed: windows are measured the same way.
 - **What a character model does over a text** (`nmz_vocab_encode`,
   `nmz_net_gate_stats`, `nmz_net_attention_stats`, `nmz_attn_stats_add`
   for a recorded trace's events): a text's ids under the

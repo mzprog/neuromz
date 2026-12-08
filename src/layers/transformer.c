@@ -527,6 +527,15 @@ int nmz_layer_has_attention(const nmz_layer *l) {
     return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops || l->ops == &nmz__rope_attention_ops);
 }
 
+int nmz__attention_heads(const nmz_layer *l) {
+    int heads = 0;
+    if (l && l->ops == &nmz__residual_ops) return nmz__attention_heads(nmz__residual_stateful(l));
+    if (l && l->ops == &nmz__attention_ops) nmz__attention_dims(l, &heads, NULL, NULL);
+    else if (l && l->ops == &nmz__block_ops) nmz__attention_dims(((const block_layer *)l->self)->sub[SUB_ATTN], &heads, NULL, NULL);
+    else if (l && l->ops == &nmz__rope_attention_ops) heads = nmz__rope_heads(l);
+    return heads;
+}
+
 int nmz_net_context_length(const nmz_net *net) {
     int i, best = 0;
     if (!net) return 0;

@@ -8,7 +8,8 @@
  *   - with the CUDA backend, loading a CUDA library at run time (cuBLAS:
  *     LoadLibrary on Windows, dlopen elsewhere), so that a CUDA build
  *     starts on a machine without the library.
- *   - seeking in files larger than 2 GiB (_fseeki64 / fseeko).
+ *   - seeking in files larger than 2 GiB (_fseeki64 / fseeko);
+ *   - the memory available now (MemAvailable, the available physical memory).
  * Everything else in the library is plain C11. */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L /* fseeko, ftello under strict C11 */
@@ -23,6 +24,7 @@
 #include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time */
 #if defined(__APPLE__)
 #include <mach-o/dyld.h> /* _NSGetExecutablePath: macOS has no /proc/self/exe */
+#include <mach/mach.h>   /* host_statistics64: the memory available */
 #include <stdint.h>
 #endif
 #include <pthread.h>
@@ -379,5 +381,33 @@ void *nmz__cuda_lib_symbol(void *lib, const char *name) {
     return (void *)GetProcAddress((HMODULE)lib, name);
 #else
     return dlsym(lib, name);
+#endif
+}
+
+/* ------------------------------------------------------- memory available */
+
+/* What a program can use now without swapping: on Linux MemAvailable (the free memory plus the page cache
+ * and buffers the kernel gives back), on Windows the available physical memory (free, standby and zeroed
+ * pages), on macOS the free, inactive and purgeable pages. Never "free" alone: a large page cache leaves
+ * little memory free while most of it is available. */
+size_t nmz_memory_available(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (size_t)m.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return 0;
+    return (size_t)(vs.free_count + vs.inactive_count + vs.purgeable_count) * (size_t)sysconf(_SC_PAGESIZE);
+#else
+    char line[160];
+    unsigned long long kb = 0;
+    int found = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof line, f)) found = sscanf(line, "MemAvailable: %llu kB", &kb) == 1;
+    fclose(f);
+    return found ? (size_t)(kb * 1024ULL) : 0;
 #endif
 }

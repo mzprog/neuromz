@@ -224,6 +224,21 @@ nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *hel
  * training then crawls). The environment variable NMZ_CUDA_MEMORY (MiB)
  * sets it at start. No effect on the CPU. */
 nmz_status nmz_backend_memory_limit(size_t bytes);
+/* The host memory a program can use now without swapping: MemAvailable on
+ * Linux (the free memory plus the page cache and buffers the kernel gives
+ * back), the available physical memory on Windows, the free, inactive and
+ * purgeable pages on macOS; 0 when unknown. Never "free" alone: a large page
+ * cache leaves little memory free while most of it is available. The
+ * library's own checks use it: a model built (nmz_model_new) or read
+ * (nmz_net_load) is measured before anything is allocated, and training
+ * checks its gradients, optimizer state and activations first, each refused
+ * with NMZ_ERR_NOMEM saying what it needs and what is available (on a GPU,
+ * the device's free memory). Since 2.1.0. */
+size_t nmz_memory_available(void);
+/* The most host memory the library's checks count as available (0 = what
+ * nmz_memory_available says): for a program that shares the machine, and
+ * for tests. The device's is nmz_backend_memory_limit. */
+void nmz_memory_limit(size_t bytes);
 /* The backends: "cpu", "cuda" and "cpu-generic" (and any nmz_backend_register added). */
 int nmz_backend_count(void);
 const char *nmz_backend_name(int i);
@@ -822,6 +837,11 @@ int nmz_net_context_length(const nmz_net *net);
  * nmz_net_host_bytes: the host memory its tensors hold now (parameters,
  * gradients, optimizer state, activations, the layers' buffers). */
 nmz_status nmz_net_release_device(nmz_net *net);
+/* The memory training still needs, in bytes, beyond what the net holds: the
+ * optimizer's state when not yet made, and the activations of a forward and
+ * backward pass over batches of `batch` samples (sequences of seq_len
+ * positions; 0 = the configured length). Saturates at SIZE_MAX. */
+size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len);
 size_t nmz_net_host_bytes(const nmz_net *net);
 /* Free the gradients and the optimizer state of a net that will only infer
  * (forward, predict, evaluate, generate): a loaded model then holds its
@@ -1254,7 +1274,6 @@ typedef struct nmz_window_opts {
     const char *scale_ref;     /* last: the reference column (NULL: the last scale column) */
     int scale_targets;         /* 0 no, 1 like the inputs, 2 the scale only      */
     const char *series;        /* a column that splits the series, or NULL      */
-    size_t max_bytes;          /* > 0: refuse windows larger than this in memory */
     /* more scalings (all optional: zero / NULL keeps the behaviour above) */
     int has_range;             /* minmax: 1 = map [min, max] to [range_lo, range_hi] instead of [0, 1]:
                                   x' = range_lo + (x - min) * (range_hi - range_lo) / (max - min) */
@@ -1268,8 +1287,9 @@ typedef struct nmz_window_opts {
                                   (strides, offsets, split boundaries chosen by the data); stride 1 */
     /* lazy windows */
     int lazy;                  /* 1: keep the series (the columns the windows read) and cut each window when a
-                                  batch needs it: memory is the series, not the windows; max_bytes then limits
-                                  the series and the targets. The same numbers as the windows made at once. */
+                                  batch needs it: memory is the series, not the windows. The same numbers as
+                                  the windows made at once. Either is refused before it is made when it does
+                                  not fit in the memory available (nmz_memory_available). */
 } nmz_window_opts;
 /* A dataset's inputs, rows idx[first .. first + n) (idx NULL: rows first .. first + n), into out (n x n_inputs):
  * the same values for a lazy dataset as for one whose x holds them. */
@@ -1748,6 +1768,85 @@ typedef struct nmz_model_env {
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **out);
 /* One explanation line: "  WHAT  VALUE  [TAG]  WHY" in the columns `new` uses. */
 void nmz_model_format(char *buf, size_t n, const char *what, const char *value, const char *tag, const char *why);
+
+/* ------------------------------------------------ passes explained in words
+ * The views a program prints of a pass (trace, step), of a text model's
+ * gates and attention, and the numbers of a comparison, made by the library
+ * so that a program and a server print the same lines from the same
+ * numbers: a server computes where the model is and sends the lines. Every
+ * view writes whole lines (without '\n') through print. Since 2.1.0. */
+typedef struct nmz_explain_opts {
+    int ascii;     /* ASCII symbols and labels instead of Unicode ones */
+    int legend;    /* the legends: what each table and symbol means */
+    int full;      /* nothing left out */
+    int max_rows;  /* table rows before the rest is left out (0: every row) */
+    int max_terms; /* sum terms written out before the rest is left out (0: every one) */
+    int at_set, at_c, at_y, at_x; /* a convolution's position to follow (from 0) */
+} nmz_explain_opts;
+nmz_explain_opts nmz_explain_defaults(void); /* 12 rows, 6 terms */
+
+/* How much of the last step's loss gradient reaches every step of a text,
+ * at one recurrent layer (or, for a Transformer, at its first block's
+ * input), from a pass of that loss alone. */
+typedef struct nmz_survival {
+    int T, layer;      /* steps; the layer's index */
+    char kind[8];      /* "rnn", "lstm", "gru", "gpt" */
+    double *h;         /* |dL/dh_t| (gpt: |dL/dx_t|) */
+    double *c;         /* lstm: |dL/dc_t|, else NULL */
+    double *gate_prod; /* lstm: the mean over cells of the product of f after t; gru: of z */
+    double *x;         /* |dL/de_t| at the embedding's output */
+    int *n_keep;       /* lstm, gru: units whose product from t on is at least 0.5 */
+    int units;
+} nmz_survival;
+/* from a recorded pass: layer < 0 = the first recurrent layer; 0 = made */
+int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int T, nmz_survival *sv);
+void nmz_survival_free(nmz_survival *sv);
+/* the mean factor per step from v[T-1] back to v[0]; *left = v[0] / v[T-1] */
+double nmz_survival_rate(const double *v, int T, double *left);
+/* a comparison's numbers for one model: ids[0..T] (the text), the loss of
+ * predicting ids[T] alone, followed back; layer_n: the recurrent layer from 1 */
+nmz_status nmz_net_survival(nmz_net *net, const int *ids, int T, int layer_n, nmz_survival *sv, double *loss);
+
+/* One sample's pass as trace and step make it: the update previewed
+ * (apply 0) or applied (a step); with NMZ_PASS_RECORD every event recorded;
+ * with NMZ_PASS_VIEWS, for a text model, first a pass of the last step's loss
+ * alone (its survival at recurrent layer `layer`, an index or -1; a
+ * Transformer's |dL/dx_t|). */
+typedef struct nmz_trace_pass {
+    nmz_trace_recorder *rec;
+    double loss;
+    int T;            /* a text model's steps (0 otherwise) */
+    nmz_survival sv;  /* sv.T 0: none */
+    double *grad_e;   /* a Transformer's |dL/dx_t| of the last step's loss, [T]; else NULL */
+} nmz_trace_pass;
+#define NMZ_PASS_RECORD 1u /* every event into out->rec */
+#define NMZ_PASS_VIEWS 2u  /* a text model's pass of the last step's loss first (out->sv, out->grad_e) */
+nmz_status nmz_net_trace_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, const nmz_train_opts *o, int apply,
+                              unsigned flags, int layer, nmz_trace_pass *out);
+void nmz_trace_pass_free(nmz_trace_pass *p);
+
+/* what to follow in a text model's views: unit, layer (an index), pos and
+ * head from 0 or -1 (the view picks), attn_n the attention layer from 1 */
+typedef struct nmz_explain_seq {
+    int unit, layer, pos, head, attn_n;
+    const nmz_survival *sv; /* how far the gradient reaches (may be NULL) */
+    const double *grad_e;   /* a Transformer's |dL/dx_t| (may be NULL) */
+} nmz_explain_seq;
+/* every value of a recorded pass with its formula (seq: a text model's
+ * choices, NULL = the view picks); applied: a step's update, else a preview */
+nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, const nmz_explain_opts *o, int applied,
+                             const nmz_explain_seq *seq, nmz_line_fn print, void *user);
+/* a text model's gate activity (nmz_net_gate_stats) */
+nmz_status nmz_explain_gates(const nmz_gate_stats *gs, const nmz_net *net, const nmz_explain_opts *o, nmz_line_fn print,
+                             void *user);
+/* a matrix as rows of numbers (max_rows, max_cols 0: all of them; title may be NULL) */
+nmz_status nmz_explain_matrix(const char *title, const nmz_tensor *t, int max_rows, int max_cols, const nmz_explain_opts *o,
+                              nmz_line_fn print, void *user);
+/* one character for v on a scale lo..hi: ' ' (lo) to '@' (hi) */
+char nmz_explain_heat(double v, double lo, double hi);
+/* what its heads attend to and one head's heatmap (nmz_net_attention_stats; ids: the first window's) */
+nmz_status nmz_explain_attention(const nmz_attn_stats *as, const int *ids, int layer_n, int head_n, const nmz_net *net,
+                                 const nmz_explain_opts *o, nmz_line_fn print, void *user);
 /* A Hugging Face GPT-2 directory (config.json, model.safetensors, vocab.json,
  * merges.txt, e.g. openai-community/gpt2) as a NeuroMZ net with the same
  * arithmetic: embedding, learned positions, pre-LN

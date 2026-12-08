@@ -37,7 +37,7 @@ static nmz_status pos_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     if (p->kind == NMZ_POS_LEARNED && (s = nmz_tensor_init(&p->dP, 2, s2)) != NMZ_OK) return s;
     if (p->kind == NMZ_POS_SINUSOIDAL) {
         float *P = nmz__hw(&p->P);
-        for (t = 0; t < p->max_len; t++)
+        for (t = 0; P && t < p->max_len; t++) /* (measuring: nothing to write) */
             for (i = 0; i < p->D; i++) {
                 double freq = pow(10000.0, -(double)(i - i % 2) / p->D); /* 1/10000^(2k/D) for columns 2k, 2k+1 */
                 P[(size_t)t * p->D + i] = (float)(i % 2 ? cos(t * freq) : sin(t * freq));

@@ -129,7 +129,7 @@ nmz_status nmz__import_gpt2_src(nmz_net **out, const nmz__import_src *src, nmz_l
 static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user) {
     char path[1100], vj[1100], mt[1100], act_name[32] = "", *cfg = NULL;
     double v;
-    int L = 0, H = 0, D = 0, P = 0, V = 0, i, shape[1] = {NMZ_ANY_LENGTH};
+    int L = 0, H = 0, D = 0, P = 0, V = 0, i, pass, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-5;
     nmz_act act = NMZ_ACT_GELU_TANH;
     nmz_net *net = NULL;
@@ -170,18 +170,27 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "activation_function '%s' (gelu_new, gelu_pytorch_tanh and gelu are known)", act_name);
     tell(print, user, "configuration: %d layers, %d heads, width %d, context %d, vocabulary %d, %s", L, H, D, P, V,
          nmz_act_name(act));
-    /* the net */
-    if ((s = nmz_net_create(&net, 1, shape, 1)) != NMZ_OK) return s;
-    if ((s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO))) != NMZ_OK ||
-        (s = nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, P))) != NMZ_OK)
-        goto done;
-    for (i = 0; i < L; i++)
-        if ((s = nmz_net_add(net, nmz_layer_block(H, D / H, 4 * D, act, 0.0f))) != NMZ_OK) goto done;
-    if ((s = nmz_net_add(net, nmz_layer_layernorm())) != NMZ_OK ||
-        (s = nmz_net_add(net, nmz_layer_tied_output_nobias(V))) != NMZ_OK ||
-        (s = nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0))) != NMZ_OK ||
-        (s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK)
-        goto done;
+    /* the net: measured first (its layers shaped, nothing allocated), then built when it fits */
+    for (pass = 0; pass < 2; pass++) {
+        if (!pass) nmz__measure_begin();
+        if ((s = nmz_net_create(&net, 1, shape, 1)) != NMZ_OK) goto done;
+        if ((s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO))) != NMZ_OK ||
+            (s = nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, P))) != NMZ_OK)
+            goto done;
+        for (i = 0; i < L; i++)
+            if ((s = nmz_net_add(net, nmz_layer_block(H, D / H, 4 * D, act, 0.0f))) != NMZ_OK) goto done;
+        if ((s = nmz_net_add(net, nmz_layer_layernorm())) != NMZ_OK ||
+            (s = nmz_net_add(net, nmz_layer_tied_output_nobias(V))) != NMZ_OK ||
+            (s = nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0))) != NMZ_OK)
+            goto done;
+        if (!pass) {
+            size_t need = nmz__measure_end();
+            nmz_net_free(net);
+            net = NULL;
+            if ((s = nmz__memory_check(need, "the model's weights and their gradients")) != NMZ_OK) goto done;
+        }
+    }
+    if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
     tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
     /* the weights */
     snprintf(path, sizeof path, "%.1000s", weights);
@@ -242,6 +251,7 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
     *out = net;
     net = NULL;
 done:
+    nmz__measure_end(); /* (a refusal while measuring) */
     nmz_bpe_free(bpe);
     nmz_net_free(net);
     return s;

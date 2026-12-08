@@ -78,12 +78,12 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
         if ((s = nmz_tensor_init(&n->rmean, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->rvar, 1, &F)) != NMZ_OK)
             return s;
         v = nmz__hw(&n->rvar);
-        for (i = 0; i < F; i++) v[i] = 1.0f;
+        for (i = 0; v && i < F; i++) v[i] = 1.0f; /* (measuring: nothing to write) */
         n->F = F;
     }
     {
         float *g = nmz__hw(&n->gamma);
-        for (i = 0; i < F; i++) g[i] = 1.0f; /* a file's values replace these */
+        for (i = 0; g && i < F; i++) g[i] = 1.0f; /* a file's values replace these */
     }
     *out_rank = in_rank;
     for (i = 0; i < in_rank; i++) out_shape[i] = in_shape[i];
@@ -297,9 +297,12 @@ static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
         }
         rm = nmz__hw(&n->rmean);
         rv = nmz__hw(&n->rvar);
-        for (f = 0; f < F; f++) nmz_read_f32(r, &rm[f]);
-        for (f = 0; f < F; f++) nmz_read_f32(r, &rv[f]);
-        for (f = 0; f < F && r->err == NMZ_OK; f++)
+        for (f = 0; f < 2 * F; f++) { /* (measuring: no arrays, the values are passed over) */
+            float v = 0;
+            nmz_read_f32(r, &v);
+            if (rm) (f < F ? rm : rv)[f % F] = v;
+        }
+        for (f = 0; rm && f < F && r->err == NMZ_OK; f++)
             if (!isfinite(rm[f]) || !(rv[f] >= 0.0f) || !isfinite(rv[f])) {
                 nmz_layer_free(*out);
                 *out = NULL;
