@@ -879,8 +879,10 @@ typedef struct nmz_gen_opts {
                            window slides: the newest context/2 characters
                            are kept and re-encoded from position 0        */
     int no_cache;       /* Transformers: 1 = recompute the whole window at
-                           every step instead of using the KV cache (the
-                           reference; the text is bit-identical)         */
+                           every step, in one pass, instead of using the
+                           KV cache (the reference; the text is
+                           bit-identical). The cache takes a long prime in
+                           blocks of 512 positions                       */
     const char *stop;   /* NULL, or text that ends the output when it
                            appears in it (not included), e.g. "\nUser:"    */
     /* more sampling controls (all off by default; with them off the text is what it was, bit for bit) */

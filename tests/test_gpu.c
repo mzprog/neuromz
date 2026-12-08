@@ -2809,6 +2809,33 @@ static void test_long_generation_gpu(void) {
     free(text[1]);
 }
 
+/* decoder/long_prompt on the GPU: a prompt of 600 characters goes into the cache in blocks of 512 and 88 positions
+ * (the second a long block whose 6 query heads are stacked over their 2 key | value heads, against 600 keys), and
+ * the text is the CPU's in one pass over the whole window at every step */
+static void test_long_prompt_gpu(void) {
+    nmz_gen_opts g = test_prompt_opts();
+    char *text[2] = {NULL, NULL};
+    int dev;
+    if (!backends()) return;
+    CHECK(g.prime != NULL);
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = test_long_decoder();
+        CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+        if (!net) continue;
+        g.no_cache = !dev;
+        CHECK_OK(nmz_net_generate(net, &g, &text[dev], NULL));
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    CHECK_MSG(text[0] && text[1] && !strcmp(text[0], text[1]), "the GPU's '%s' in blocks, the CPU's '%s' in one pass",
+              text[1] ? text[1] : "", text[0] ? text[0] : "");
+    free((char *)g.prime);
+    free(text[0]);
+    free(text[1]);
+}
+
 /* what training needs on the device, worked out before it runs, against the device memory the run held at most
  * (its tensors and the backend's workspaces, beyond the data set kept there): within 5% for every family */
 static void test_train_memory_gpu(void) {
@@ -2871,6 +2898,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/gen_session_on_device", test_gen_session_gpu},
                                {"gpu/long_kv_cache", test_long_cache_gpu},
                                {"gpu/long_generation", test_long_generation_gpu},
+                               {"gpu/long_prompt", test_long_prompt_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */

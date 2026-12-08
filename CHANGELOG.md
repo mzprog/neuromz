@@ -129,6 +129,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   not share a key/value head stay where they are (stacking them costs 14 to
   20 %). Backend ABI 11: `NMZ_SCRATCH_ATTENTION_FORWARD` and `_BACKWARD`,
   the stacked heads' buffer in training's memory.
+- **A long prompt goes into the cache in blocks of 512 positions**, each
+  against the keys and values of the ones before: a pass's attention
+  weights grow with the block times the window instead of the window's
+  square. A 2,047-token prompt of SmolLM-135M was refused on a 6 GiB GPU
+  (its one pass needed 8.0 GiB) and is now encoded in 0.35 s; 1,023 tokens
+  take 0.163 to 0.166 s instead of 0.176 to 0.181 s, the same next token.
+  `no_cache` passes are one whole window, the reference the blocks are
+  tested against (the same text, bit for bit, with the reference kernels;
+  the GPU's in blocks is the CPU's in one pass).
 - **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
   `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
   `nmz_net_survival`): the views the program printed of a trace or a step

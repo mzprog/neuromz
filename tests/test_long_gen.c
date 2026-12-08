@@ -7,8 +7,9 @@
 
 #include "test.h"
 
+static const char long_text[] = "the cat sat on the mat. a bat ate a rat, and the dog ran far.\n";
+
 nmz_net *test_long_decoder(void) {
-    static const char text[] = "the cat sat on the mat. a bat ate a rat, and the dog ran far.\n";
     nmz_net *net = NULL;
     nmz_layer *a[2], *f[2];
     nmz_vocab *v = NULL;
@@ -16,7 +17,7 @@ nmz_net *test_long_decoder(void) {
     size_t n = 0, bad = 0;
     int shape[1] = {NMZ_ANY_LENGTH}, blk, i, j, ok;
     nmz_rng r;
-    if (nmz_utf8_decode(text, strlen(text), &cp, &n, &bad) != NMZ_OK) return NULL;
+    if (nmz_utf8_decode(long_text, sizeof long_text - 1, &cp, &n, &bad) != NMZ_OK) return NULL;
     ok = nmz_vocab_build(&v, cp, n) == NMZ_OK && nmz_net_create(&net, 1, shape, 41) == NMZ_OK;
     free(cp);
     ok = ok && nmz_net_add(net, nmz_layer_embedding(v->size, 192, NMZ_INIT_AUTO)) == NMZ_OK;
@@ -55,6 +56,19 @@ nmz_gen_opts test_long_opts(int length) {
     g.length = length;
     g.top_k = 1;
     g.stop_at_end = 0;
+    return g;
+}
+
+nmz_gen_opts test_prompt_opts(void) {
+    nmz_gen_opts g = test_long_opts(TEST_PROMPT_GEN);
+    char *p = malloc(TEST_PROMPT_LEN + 1);
+    const size_t n = sizeof long_text - 1;
+    int i;
+    if (p) {
+        for (i = 0; i < TEST_PROMPT_LEN; i++) p[i] = long_text[(size_t)i % n];
+        p[TEST_PROMPT_LEN] = '\0';
+    }
+    g.prime = p;
     return g;
 }
 

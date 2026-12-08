@@ -819,11 +819,37 @@ static void test_long_generation(void) {
     nmz_net_free(net);
 }
 
+/* A prompt longer than a block of the cache's (600 characters: blocks of 512 and 88 positions, the second against the
+ * first's keys and values) gives the text of one pass over the whole window at every step (no_cache), bit for bit
+ * with the reference kernels. */
+static void test_long_prompt(void) {
+    nmz_net *net = test_long_decoder();
+    CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+    if (net) {
+        nmz_gen_opts g = test_prompt_opts();
+        char *blocks = NULL, *whole = NULL;
+        CHECK(g.prime != NULL);
+        nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE);
+        CHECK_OK(nmz_net_generate(net, &g, &blocks, NULL));
+        g.no_cache = 1;
+        CHECK_OK(nmz_net_generate(net, &g, &whole, NULL));
+        nmz_cpu_kernels_set_thread(-1);
+        CHECK_MSG(blocks && whole && strlen(blocks) == TEST_PROMPT_GEN && !strcmp(blocks, whole),
+                  "a prompt of %d characters: '%s' in blocks, '%s' in one pass", TEST_PROMPT_LEN, blocks ? blocks : "",
+                  whole ? whole : "");
+        free((char *)g.prime);
+        free(blocks);
+        free(whole);
+    }
+    nmz_net_free(net);
+}
+
 const test_case decoder_tests[] = {
     {"decoder/gradients", test_gradients},
     {"decoder/rmsnorm_by_hand", test_rmsnorm_by_hand},
     {"decoder/cache_and_file", test_cache_and_file},
     {"decoder/long_generation", test_long_generation},
+    {"decoder/long_prompt", test_long_prompt},
     {"decoder/import", test_import},
     {"decoder/digits", test_digits},
     {"decoder/digits_import", test_digits_import},

@@ -1,6 +1,6 @@
 /* generate.c — sample text from a character-level model.
  *
- * The prime is fed as one sequence (from a zero state), then the model runs
+ * The prime is fed as a sequence (from a zero state), then the model runs
  * one step at a time with its hidden state carried over: each step turns the
  * logits z of the last time step into probabilities
  *     p_k = exp(z_k / τ) / Σ_j exp(z_j / τ)          (τ = temperature)
@@ -26,9 +26,17 @@
  * (one full pass), then single steps continue — positions are absolute, so
  * a cached key cannot simply be shifted to a new position. With no_cache
  * the whole window is recomputed at every step instead; the window rule is
- * the same, so the text is bit-identical (tested). */
+ * the same, so the text is bit-identical (tested).
+ *
+ * A long prime (or window) goes in blocks of GEN_BLOCK positions, each
+ * against the state the ones before it left (the cache, a recurrent state):
+ * a pass's attention weights then grow with the block times the window,
+ * not with the window's square (a 2048-token prompt of SmolLM-135M needed
+ * 8 GiB of activations in one pass). With no_cache every pass is one
+ * whole window: the reference the blocks are tested against. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -304,6 +312,29 @@ struct nmz_gen_session {
 
 /* 1: every carried state of the net is a KV cache of n positions (attention) or a position counter at n,
  * with at least one KV cache: such a cache can be cut back to any prefix */
+/* positions in one pass while the prime or a window goes in */
+#define GEN_BLOCK 512
+
+/* positions from … to − 1 of rows ids + map[k]·stride (map NULL: row k) into the net, in blocks of at most block
+ * positions, each carrying the state of the one before; x holds the last block, whose outputs are the net's */
+static nmz_status feed(nmz_net *net, nmz_tensor *x, int rows, const int *map, const int *ids, size_t stride, int from,
+                       int to, int block) {
+    nmz_status s = NMZ_OK;
+    int at, n, k, j, shape[2];
+    for (at = from; at < to && s == NMZ_OK; at += n) {
+        n = to - at < block ? to - at : block;
+        shape[0] = rows;
+        shape[1] = n;
+        if ((s = nmz_tensor_reshape(x, 2, shape)) != NMZ_OK) return s;
+        for (k = 0; k < rows; k++) {
+            const int *row = ids + (size_t)(map ? map[k] : k) * stride + at;
+            for (j = 0; j < n; j++) x->data[(size_t)k * n + j] = (float)row[j];
+        }
+        s = nmz__net_forward(net, x, 0, NULL);
+    }
+    return s;
+}
+
 static int cache_is(nmz_net *net, int n) {
     int i, kv = 0;
     for (i = 0; i < net->n_layers; i++) {
@@ -392,7 +423,7 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     uint32_t *pcp = NULL;
     size_t np = 0, bad = 0, i;
     int *ids = NULL, *act = NULL, *keep = NULL, V, id, end_id, r, n_act, k, VS;
-    int attn = 0, L = 0, K = 0, wlen = 0, full = 0, reuse = 0, slid = 0, keep_cache = 0;
+    int attn = 0, L = 0, K = 0, wlen = 0, full = 0, reuse = 0, slid = 0, keep_cache = 0, block;
     int *win = NULL; /* Transformers: the last ≤ L ids of every row (row r at win + r·(L+1)) */
     double *probs = NULL;
     gen_pair *pairs = NULL;
@@ -540,18 +571,10 @@ primed:
     net->trace = NULL;
     if (!reuse) nmz_net_reset_state(net);
     net->carry = 1;
-    {
-        int shape[2];
-        shape[0] = count;
-        shape[1] = attn ? wlen - reuse : (int)np;
-        if ((s = nmz_tensor_reshape(&x, 2, shape)) != NMZ_OK) goto done;
-        if (attn)
-            for (r = 0; r < count; r++)
-                for (k = reuse; k < wlen; k++) x.data[(size_t)r * (wlen - reuse) + (k - reuse)] = (float)win[(size_t)r * (L + 1) + k];
-        else
-            for (i = 0; i < np * (size_t)count; i++) x.data[i] = (float)ids[i];
-        if ((s = nmz__net_forward(net, &x, 0, NULL)) != NMZ_OK) goto done;
-    }
+    block = o.no_cache ? INT_MAX : GEN_BLOCK;
+    s = attn ? feed(net, &x, count, NULL, win, (size_t)L + 1, reuse, wlen, block)
+             : feed(net, &x, count, NULL, ids, np, 0, (int)np, block);
+    if (s != NMZ_OK) goto done;
     /* act[k] = the output row of batch row k; finished rows leave the batch */
     n_act = o.length > 0 ? count : 0;
     for (r = 0; r < n_act; r++) act[r] = r;
@@ -624,14 +647,8 @@ primed:
         }
         n_act = n_keep;
         if (attn && full) { /* the whole window from position 0 (no cache, or after a slide) */
-            int shape[2];
             nmz_net_reset_state(net);
-            shape[0] = n_act;
-            shape[1] = wlen;
-            if ((s = nmz_tensor_reshape(&x, 2, shape)) != NMZ_OK) goto done;
-            for (k = 0; k < n_act; k++)
-                for (r = 0; r < wlen; r++) x.data[(size_t)k * wlen + r] = (float)win[(size_t)act[k] * (L + 1) + r];
-            if ((s = nmz__net_forward(net, &x, 0, NULL)) != NMZ_OK) goto done;
+            if ((s = feed(net, &x, n_act, act, win, (size_t)L + 1, 0, wlen, block)) != NMZ_OK) goto done;
         } else {
             int shape[2];
             shape[0] = n_act;
