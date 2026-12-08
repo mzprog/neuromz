@@ -1736,6 +1736,21 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
 /* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."). */
 void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n);
 
+/* A net's training settings by name, as a program's `set NAME VALUE` and `show` write them: the stored
+ * training configuration (the one training starts from when a run gives no options of its own) and the loss.
+ * Names: optimizer lr schedule batch epochs loss (the main ones), momentum beta1 beta2 eps weight-decay
+ * decay-all warmup step-size gamma min-lr lr-steps target-loss shuffle val patience clip seq-len carry.
+ * Values are text: numbers, the names nmz_train_option takes, on/off for decay-all, shuffle and carry, a loss
+ * spec for loss, `none` for lr-steps when there are none. Since 2.1.0. */
+int nmz_train_setting_count(void);
+const char *nmz_train_setting_name(int i);   /* NULL out of range */
+int nmz_train_setting_main(int i);           /* 1: one of the main ones */
+int nmz_train_setting_index(const char *name); /* -1: not a setting */
+nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n);
+/* change one, checked as nmz_train_option (and nmz_net_set_loss_spec) check it; on an error the net is
+ * unchanged and the message names the setting */
+nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char *value);
+
 #ifdef __cplusplus
 }
 #endif

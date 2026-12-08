@@ -87,7 +87,8 @@ src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, c
 src/io/         nmz.c, table.c, csv.c, nmzd.c, table_internal.h, dataset.c (CSV, IDX, CIFAR-10),
                 safetensors.c, weights.c/.h, pytorch_zip.c, onnx.c, dequant.c, import.c, gpt2.c, llama.c
 src/text/       text.c (UTF-8, vocabularies, text datasets), bpe.c (+ unicode_tables.h), generate.c
-src/model/      model.c (`new`), spec.c (layer grammar), spec_old.c (older forms), train_opts.c, defaults.c
+src/model/      model.c (`new`), spec.c (layer grammar), spec_old.c (older forms), train_opts.c,
+                train_settings.c (the training settings by name), defaults.c
 src/platform/   platform.c
 tests/          test_*.c, data/ (fixtures), package/ (a find_package consumer)
 examples/       xor.csv, xor_and.csv, iris*.csv, names_en.txt, names_ar.txt, DATASETS.md, api_xor.c,
@@ -729,8 +730,9 @@ gradcheck, `nmz_build_id`.
 - **Models described in words belong to the library** (`nmz_model_new`: `new`'s arguments,
   an explanation-line callback, a data-path callback for servers, device-line hooks;
   `nmz_model_format`; `nmz_train_option` parses options as the program spells them;
-  `nmz_train_describe` gives one line), so program, server and web client build and explain
-  the same models.
+  `nmz_train_describe` gives one line; `nmz_net_train_setting` and `nmz_net_set_train_setting`
+  read and change the training settings by name, as a program's `show` and `set` write them), so
+  program, server and web client build, explain and change the same models.
 - **Errors**: `nmz_status` (`NMZ_OK` 0; `NMZ_ERR_NOMEM, ARG, SHAPE, STATE, IO, FORMAT,
   UNSUPPORTED, NUMERIC` < 0); constructors return objects through out-parameters so they can
   return a status; arguments are validated at the boundary. The message is **thread-local**

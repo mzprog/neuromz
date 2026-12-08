@@ -350,7 +350,56 @@ static void test_chat_format(void) {
     remove(path);
 }
 
+/* the training settings by name: read as `show` lists them, changed as `set` changes them, all or nothing */
+static void test_train_settings(void) {
+    char *a[] = {"2", "4:tanh", "1:sigmoid", "--optimizer", "adam", "--lr", "0.01", "--seed", "1"};
+    lines l;
+    nmz_net *net = NULL;
+    char v[256];
+    int i, mains = 0;
+    nmz_train_opts before;
+    CHECK_OK(build(9, a, &l, &net));
+    if (!net) return;
+    CHECK(nmz_train_setting_count() == 24 && nmz_train_setting_index("lr") == 1 && nmz_train_setting_index("x") < 0);
+    for (i = 0; i < nmz_train_setting_count(); i++) mains += nmz_train_setting_main(i);
+    CHECK(mains == 6 && !nmz_train_setting_name(-1) && !nmz_train_setting_name(24));
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("optimizer"), v, sizeof v));
+    CHECK(!strcmp(v, "adam"));
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("lr"), v, sizeof v));
+    CHECK(!strcmp(v, "0.01"));
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("loss"), v, sizeof v));
+    CHECK(!strcmp(v, "mse"));
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("shuffle"), v, sizeof v));
+    CHECK(!strcmp(v, "on"));
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("lr-steps"), v, sizeof v));
+    CHECK(!strcmp(v, "none"));
+    /* changed by name, each value written back as it was given */
+    CHECK_OK(nmz_net_set_train_setting(net, "lr", "0.005"));
+    CHECK_OK(nmz_net_set_train_setting(net, "batch", "16"));
+    CHECK_OK(nmz_net_set_train_setting(net, "schedule", "cosine"));
+    CHECK_OK(nmz_net_set_train_setting(net, "shuffle", "off"));
+    CHECK_OK(nmz_net_set_train_setting(net, "loss", "huber"));
+    CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", "0.01x2,0.001"));
+    CHECK(nmz_net_train_config(net)->n_lr_steps == 2 && nmz_net_train_config(net)->schedule == NMZ_SCHED_STEPS);
+    CHECK(nmz_net_train_config(net)->batch_size == 16 && !nmz_net_train_config(net)->shuffle &&
+          nmz_net_loss_kind(net) == NMZ_LOSS_HUBER);
+    CHECK_OK(nmz_net_train_setting(net, nmz_train_setting_index("lr-steps"), v, sizeof v));
+    CHECK(!strcmp(v, "0.01x2,0.001"));
+    /* refusals: named, and nothing changed */
+    before = *nmz_net_train_config(net);
+    CHECK(nmz_net_set_train_setting(net, "lr", "-1") == NMZ_ERR_ARG && strstr(nmz_last_error(), "lr needs a positive"));
+    CHECK(nmz_net_set_train_setting(net, "shuffle", "maybe") == NMZ_ERR_ARG && strstr(nmz_last_error(), "on or off"));
+    CHECK(nmz_net_set_train_setting(net, "speed", "1") == NMZ_ERR_ARG &&
+          strstr(nmz_last_error(), "'speed' is not a training setting (they are: optimizer lr schedule"));
+    CHECK(nmz_net_set_train_setting(net, "loss", "bce") != NMZ_OK && /* bce after the sigmoid output */
+          strstr(nmz_last_error(), "sigmoid"));
+    CHECK(nmz_net_loss_kind(net) == NMZ_LOSS_HUBER); /* the loss as it was */
+    CHECK(!memcmp(&before, nmz_net_train_config(net), sizeof before));
+    nmz_net_free(net);
+}
+
 const test_case model_tests[] = {{"model/text_syntax", test_text_syntax},
+                                 {"model/train_settings", test_train_settings},
                                  {"model/text_seed", test_text_seed},
                                  {"model/gen_settings", test_gen_settings},
                                  {"model/chat_format", test_chat_format},

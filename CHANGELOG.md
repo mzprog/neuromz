@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
+  `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
+  the stored training configuration and the loss as words and text values
+  (`lr` `0.005`, `shuffle` `off`, `loss` `mse:0-1,bce:2`), read for a
+  program's `show` and changed for its `set`, checked as
+  `nmz_train_option` checks them; a refused value changes nothing.
 - **The dead-unit count of `nmz_net_health` counts relu units only:** a
   leaky_relu unit passes alpha·z below zero and never dies, but it was
   counted, so a net like `16:relu:he 8:leaky_relu=0.05` warned "N of 24
