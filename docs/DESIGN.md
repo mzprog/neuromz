@@ -427,7 +427,10 @@ typedef struct nmz_tensor {
   whether it keeps it (the fast pool) or frees it (the reference's copies, counted per pass with
   the evaluation's batch). Against the library's allocator (`nmz_memory_peak`), the 14 models of
   `tests/memory_cases.c` (7 families, small and large) come out exact with both CPU kernel sets and any thread count; the GPU
-  test compares the device's peak. Before: three times each layer's output, 40–90 % off.
+  test compares the device's peak (within 1.1 %): a device backend's buffers 0 … `NMZ_WORKSPACE_SLOTS`−1
+  are its workspace slots, the plan takes the largest need of each buffer over the passes, less
+  what the thread holds already; a fused op the backend declines is planned as the layer's
+  generic ops. Before: three times each layer's output, 40–90 % off.
 - **A step that runs out of memory is no step**: the forward and backward allocate before they
   change anything, a failed backward leaves the step count as it was, and the update brings
   every tensor it touches to where it computes before it changes a weight; the error says what
@@ -858,7 +861,9 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   average over the rows that have one; 9: the attention ops take `nmz_attn_dims` (query heads
   over shared key/value heads, the row strides of queries, keys | values and contexts), so a
   core reads keys and values wherever they are, and `kv_heads` (6) is gone; `scratch`,
-  `scratch_kept` (10: the work space an op takes for itself, for the memory plan);
+  `scratch_kept` (10: the work space an op takes for itself, for the memory plan; 11: buffers
+  by index, `NMZ_SCRATCH_HELD` for what the thread holds, -1 for an op the backend declines,
+  the GRU's, RNN's and loss's);
   `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.

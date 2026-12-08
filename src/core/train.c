@@ -283,7 +283,7 @@ done:
 /* class ids as the cross-entropy targets of a data set on the device: no [rows, classes]
  * one-hot batch, and a padded position's negative id masks it there. NMZ_CE_IDS=0 keeps the one-hot rows (the
  * same numbers, for comparisons; a masked set's are then gathered on the host) */
-static int class_ids(const nmz_net *net, const nmz_dataset *ds) {
+int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds) {
     const char *e;
     if (!ds->y_index || !nmz__ce_ids_ok(net->be) || !nmz__net_fused_ce(net) || net->trace) return 0;
     e = getenv("NMZ_CE_IDS");
@@ -300,7 +300,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
     if (be->host_memory) return 0;
-    if (ds->masked && !class_ids(net, ds)) return 0;
+    if (ds->masked && !nmz__class_ids(net, ds)) return 0;
     if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
         r->be = be;
@@ -415,9 +415,9 @@ static nmz_status resident_gather(const nmz_dataset *ds, resident *r, int ordere
     return resident_gather_idx(ds, r, NULL, ordered, start, b, ids, xb, tb);
 }
 
-/* class ids as the targets of a data set on the device (see class_ids) */
+/* class ids as the targets of a data set on the device (see nmz__class_ids) */
 static int ids_targets(const nmz_net *net, const nmz_dataset *ds, const resident *r) {
-    return r && r->x && class_ids(net, ds);
+    return r && r->x && nmz__class_ids(net, ds);
 }
 
 static int argmax(const float *v, int n) {
@@ -1315,7 +1315,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
         if (parts[k]->n_samples > most) most = parts[k]->n_samples;
     if (val && val->n_samples > most) most = val->n_samples;
-    if ((s = nmz__train_memory_check(net, &o, most, o.patience > 0 && (val || o.val_fraction > 0.0f))) != NMZ_OK)
+    if ((s = nmz__train_memory_check(net, &o, parts[0], most, o.patience > 0 && (val || o.val_fraction > 0.0f))) !=
+        NMZ_OK)
         return s; /* before anything is made */
     if (val) { /* a separate validation set: all of every part trains, val_fraction is ignored */
         if ((s = nmz__net_check_dataset(net, val)) != NMZ_OK) return s;

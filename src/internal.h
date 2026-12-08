@@ -290,15 +290,20 @@ void nmz__measure_add(size_t bytes);
 size_t nmz__memory_room(int *device);
 nmz_status nmz__memory_check(size_t need, const char *what);
 /* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
- * sets of at most max_rows samples (carry: carrying the state, as nmz_train_opts); checked before the first step,
+ * sets of at most max_rows samples like ds (carry: carrying the state, as nmz_train_opts; ds: its targets, class ids
+ * on the device as nmz__class_ids says, one per step; NULL: a row of the output's); checked before the first step,
  * with the best epoch's weights when they are kept */
-size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, int max_rows, int device);
-size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best, int device);
-nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, int max_rows, int keep_best);
+int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds); /* train.c: a data set's targets as class ids there */
+size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
+                         int device);
+size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
+                       int device);
+nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
+                                   int keep_best);
 /* the layers' memory plans (memory.c): a buffer a backward borrows from a device's shared slot (as
  * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
 void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);
-void nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg);
+int nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg); /* 0: the backend declines the op */
 void nmz__plan_device_buffer(nmz_memory_plan *p, size_t floats); /* a device backend's own buffer, shared by all */
 const nmz_backend *nmz__plan_backend(const nmz_memory_plan *p);
 int nmz__plan_carry(const nmz_memory_plan *p); /* the passes carry the recurrent layers' state */

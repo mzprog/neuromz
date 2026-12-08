@@ -523,10 +523,9 @@ static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
     zs[0] = c->filters;
     zs[1] = N;
     for (pass = 0; pass < (training ? 2 : 1); pass++) { /* the forward, then the backward */
-        if (pass ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) {
-            nmz__plan_scratch(p, pass ? NMZ_SCRATCH_CONV_BACKWARD : NMZ_SCRATCH_CONV_FORWARD, a);
-            continue;
-        }
+        if ((pass ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) &&
+            nmz__plan_scratch(p, pass ? NMZ_SCRATCH_CONV_BACKWARD : NMZ_SCRATCH_CONV_FORWARD, a))
+            continue; /* (a backend may decline it: the generic ops then) */
         nmz_plan_tensor(p, &c->gcol, 2, cs);
         nmz_plan_tensor(p, &c->gz, 2, zs);
         if (!pass) {

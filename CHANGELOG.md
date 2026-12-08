@@ -17,6 +17,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   series model, small and large) come out within 1.6 % with the reference
   kernels and exact with the fast ones, on one thread or several; the
   estimate it replaces (three times each layer's output) was 40–90 % off.
+  On the GPU the same 14 come out within 1.1 % of the device memory the run
+  held at most (before, 8 of them were 6 to 94 % off): the CUDA backend
+  reports each of its buffers by index (the workspace slots, the attention's
+  and the fused sequences' work, the reductions, cuBLAS's workspace, cuDNN's)
+  and what the thread holds already, a fused op it would decline is planned
+  as the layer's own ops (a convolution without cuDNN, a recurrent layer too
+  wide for its kernel), and targets kept on the device as class ids are
+  counted as such (backend ABI 11: `NMZ_SCRATCH_HELD`, the GRU's, RNN's and
+  the loss's scratch, -1 for a declined op).
   Training that does not fit is refused before its first step, saying what
   it needs, what is available and that a smaller batch needs less.
 - **The library counts its memory:** `nmz_memory_used`, `nmz_memory_peak`

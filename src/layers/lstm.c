@@ -519,9 +519,7 @@ static void lstm_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
         nmz_plan_tensor(p, &m->state, 2, s2);
         s2[1] = H;
     }
-    if (NMZ_FUSED(be, lstm_forward)) {
-        nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_FORWARD, a);
-    } else {
+    if (!NMZ_FUSED(be, lstm_forward) || !nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_FORWARD, a)) {
         nmz_plan_gemm(p, 0, BT, G, D, D, G, G);
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, H, G, T * G); /* each step's (the first reads h0) */
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, T * H, G, T * G);
@@ -529,10 +527,7 @@ static void lstm_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
     if (!training) return;
     nmz_plan_tensor(p, &m->dh_next, 2, s2);
     nmz_plan_tensor(p, &m->dc_next, 2, s2);
-    if (NMZ_FUSED(be, lstm_backward)) {
-        nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_BACKWARD, a);
-        return;
-    }
+    if (NMZ_FUSED(be, lstm_backward) && nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_BACKWARD, a)) return;
     nmz_plan_tensor(p, &m->gprev, 3, s3);
     s3[2] = G;
     nmz_plan_tensor(p, &m->gda, 3, s3);

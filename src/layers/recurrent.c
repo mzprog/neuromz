@@ -741,19 +741,21 @@ static int rnn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
-/* the initial state (with the backward's gradient of the next state), and the generic steps' buffers and
- * products when no fused kernel computes them */
+/* the initial state (with the backward's gradient of the next state), and the fused kernels' work space, or the
+ * generic steps' buffers and products when no fused kernel computes them */
 static void rnn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
     rnn_layer *r = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
     const int B = rows, H = r->units, D = r->D, BT = B * T;
     int s2[2], s3[3];
+    long a[5];
     s2[0] = s3[0] = B;
     s2[1] = s3[2] = H;
     s3[1] = T;
+    a[0] = B, a[1] = T, a[2] = D, a[3] = H, a[4] = 1;
     nmz_plan_tensor(p, &r->h0, 2, s2);
     if (nmz__plan_carry(p)) nmz_plan_tensor(p, &r->state, 2, s2);
-    if (!NMZ_FUSED(be, rnn_forward)) {
+    if (!NMZ_FUSED(be, rnn_forward) || !nmz__plan_scratch(p, NMZ_SCRATCH_RNN_FORWARD, a)) {
         nmz_plan_tensor(p, &r->z, 3, s3);
         nmz_plan_gemm(p, 0, BT, H, D, D, H, H);
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, H, T * H); /* each step's (the first reads h0) */
@@ -761,7 +763,7 @@ static void rnn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
     }
     if (!training) return;
     nmz_plan_tensor(p, &r->dnext, 2, s2);
-    if (NMZ_FUSED(be, rnn_backward)) return;
+    if (NMZ_FUSED(be, rnn_backward) && nmz__plan_scratch(p, NMZ_SCRATCH_RNN_BACKWARD, a)) return;
     nmz_plan_tensor(p, &r->gdz, 3, s3);
     nmz_plan_tensor(p, &r->gprev, 3, s3);
     nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, H, T * H, H, H);

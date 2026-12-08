@@ -3544,6 +3544,106 @@ static nmz_status cu_memory_limit(const nmz_backend *be, size_t bytes) {
     return NMZ_OK;
 }
 
+/* ------------------------------------------------ the work space of an op (scratch, ABI 10 and 11)
+ * A thread's buffers by index, in floats, as the engine plans them: 0 … NMZ_WORKSPACE_SLOTS − 1 the workspace
+ * slots (work[5 + k]), SB_ATTN the attention ops' (work[4]), SB_SEQ … SB_SEQ + 3 the fused sequences' (work[0 … 3]),
+ * then the reductions' partial sums, the thread's own (cuBLAS's workspace and the scalars on their way to the
+ * host, made by its first op) and cuDNN's workspace. Every op counts the thread's own and the reductions' least. */
+enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_THREAD, SB_DNN, SB_COUNT };
+
+static size_t floats_of(size_t bytes) { return (bytes + sizeof(float) - 1) / sizeof(float); }
+
+/* colsum's partial sums over rows × cols (bytes) */
+static size_t colsum_bytes(size_t rows, size_t cols) {
+    size_t gy = (rows + 255) / 256;
+    return (gy > 256 ? 256 : gy) * cols * sizeof(double);
+}
+
+/* cuDNN's workspace for a convolution (bytes), as dnn_entry picks it; -1: cuDNN declines it (the native code)
+ * or does not run it on this thread. A shape this thread has not run yet counts the most dnn_entry allows. */
+static long long dnn_need(const long *a, int backward) {
+    const cu_thread *t = t_claim.t;
+    nmz_conv_shape s;
+    size_t fr = 0, tot = 0;
+    int i;
+    if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load()) return -1;
+    s.B = (int)a[0], s.C = (int)a[1], s.H = (int)a[2], s.W = (int)a[3], s.F = (int)a[4], s.kh = (int)a[5];
+    s.kw = (int)a[6], s.stride = (int)a[7], s.pad = (int)a[8], s.OH = (int)a[9], s.OW = (int)a[10];
+    for (i = 0; t && t->started && i < t->n_convs; i++) {
+        const dnn_conv *c = &t->convs[i];
+        if (memcmp(&c->s, &s, sizeof s)) continue;
+        if (!backward) return c->fwd < 0 ? -1 : (long long)c->ws_fwd;
+        if (c->bwd_filter < 0 || (a[12] && c->bwd_data < 0)) return -1;
+        return (long long)(c->ws_filter > (a[12] ? c->ws_data : 0) ? c->ws_filter : (a[12] ? c->ws_data : 0));
+    }
+    cudaMemGetInfo(&fr, &tot);
+    (void)cudaGetLastError();
+    return (long long)(fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX);
+}
+
+static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+    size_t b[SB_COUNT], reduce = 65536; /* scratch()'s least */
+    int i;
+    (void)be;
+    memset(b, 0, sizeof b);
+    if (op == NMZ_SCRATCH_HELD) { /* the calling thread's state, without taking one */
+        const cu_thread *t = t_claim.t;
+        if (!t || !t->started) return 0;
+        for (i = 0; i < NMZ_WORKSPACE_SLOTS; i++) b[i] = t->work[5 + i] ? t->work_cap[5 + i] : 0;
+        b[SB_ATTN] = t->work[4] ? t->work_cap[4] : 0;
+        for (i = 0; i < 4; i++) b[SB_SEQ + i] = t->work[i] ? t->work_cap[i] : 0;
+        b[SB_REDUCE] = floats_of(t->scratch ? t->scratch_cap : 0);
+        b[SB_THREAD] = floats_of((t->blas_ws ? BLAS_WS_BYTES : 0) + (t->dscal ? MAX_PENDING * sizeof(double) : 0));
+        b[SB_DNN] = floats_of(t->dnn_ws ? t->dnn_ws_cap : 0);
+    } else {
+        switch (op) { /* the fused sequences' limits and buffers are those of cu_*_forward and cu_*_backward */
+        case NMZ_SCRATCH_CONV_FORWARD:
+        case NMZ_SCRATCH_CONV_BACKWARD: {
+            const long long ws = dnn_need(a, op == NMZ_SCRATCH_CONV_BACKWARD);
+            if (ws < 0) return -1;
+            b[SB_DNN] = floats_of((size_t)ws);
+            break;
+        }
+        case NMZ_SCRATCH_LSTM_FORWARD:
+            if (4 * a[3] > 1024) return -1;
+            break;
+        case NMZ_SCRATCH_GRU_FORWARD:
+            if (2 * a[3] > 1024) return -1;
+            break;
+        case NMZ_SCRATCH_RNN_FORWARD:
+            if (a[3] > 1024) return -1;
+            b[SB_SEQ + 1] = (size_t)a[0] * a[1] * a[3]; /* z */
+            break;
+        case NMZ_SCRATCH_LSTM_BACKWARD:
+        case NMZ_SCRATCH_GRU_BACKWARD:
+        case NMZ_SCRATCH_RNN_BACKWARD: {
+            const size_t BT = (size_t)a[0] * a[1], H = (size_t)a[3],
+                         G = op == NMZ_SCRATCH_LSTM_BACKWARD ? 4 * H : op == NMZ_SCRATCH_GRU_BACKWARD ? 3 * H : H;
+            if (G > 1024) return -1;
+            b[SB_SEQ] = G * H;      /* W_hᵀ */
+            b[SB_SEQ + 1] = BT * G; /* the gates' gradient */
+            b[SB_SEQ + 2] = BT * H; /* the previous states (seq_grads) */
+            if (op == NMZ_SCRATCH_GRU_BACKWARD) b[SB_SEQ + 3] = BT * H; /* r ⊙ h */
+            if (colsum_bytes(BT, G) > reduce) reduce = colsum_bytes(BT, G);
+            break;
+        }
+        case NMZ_SCRATCH_LOSS: { /* the per-row losses after the blocks' partials, the counted ids, MSE's partials */
+            const size_t rows = (size_t)a[0], nb = blocks_for(rows), ce = (2 * nb + 1 + rows) * sizeof(double),
+                         mse = blocks_for(rows * (size_t)a[1]) * sizeof(double);
+            if (ce > reduce) reduce = ce;
+            if (mse > reduce) reduce = mse;
+            break;
+        }
+        default: /* a product (cuBLAS's workspace) or an op of the engine's own */
+            break;
+        }
+        b[SB_REDUCE] = floats_of(reduce);
+        b[SB_THREAD] = floats_of((g.set_workspace ? BLAS_WS_BYTES : 0) + MAX_PENDING * sizeof(double));
+    }
+    for (i = 0; i < SB_COUNT && i < max; i++) blocks[i] = b[i];
+    return SB_COUNT;
+}
+
 static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     size_t fr = 0, tot = 0;
     (void)be;
@@ -3939,5 +4039,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->lstm_backward = cu_lstm_backward;
     b->gru_forward = cu_gru_forward;
     b->gru_backward = cu_gru_backward;
+    b->scratch = cu_scratch; /* ABI 10: this thread's buffers, kept */
+    b->scratch_kept = 1;
     return b;
 }
