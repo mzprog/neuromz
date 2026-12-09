@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Builds with clang-cl:** the fast CPU kernels check for AVX2 with
+  `__cpuid` wherever the MSVC runtime is used. clang-cl defines `__clang__`
+  too, and took `__builtin_cpu_supports`, which needs compiler-rt (absent
+  with that runtime): the server and the program did not link. Without
+  OpenMP, `matmul.c` keeps no thread count it never reads. The library,
+  server and program build with clang-cl and `-Wshadow -Wpedantic
+  -Wstrict-prototypes -Wmissing-prototypes -Wvla` as errors.
 - **Training's state only for training:** a model loaded, built, created or
   imported holds its weights only. The gradients are allocated by the first
   backward pass (training, a step, a gradient check, clipping) and the

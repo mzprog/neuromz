@@ -60,15 +60,19 @@
 #define SMALL_M 8 /* up to this many rows: shared by columns, Bᵀ read in place */
 #endif
 
+#ifdef _OPENMP
 /* nmz_threads_set's number; 0: OpenMP's default. Read without the lock, as the CPU
- * kernels' choice is: an int, set at start-up. */
+ * kernels' choice is: an int, set at start-up. Without OpenMP there is one thread. */
 static int g_threads;
+#endif
 
 nmz_status nmz_threads_set(int n) {
     if (n < 0 || n > 4096) return nmz__fail(NMZ_ERR_ARG, "threads: %d is not 0..4096", n);
+#ifdef _OPENMP
     nmz__lock();
     g_threads = n;
     nmz__unlock();
+#endif
     return NMZ_OK;
 }
 

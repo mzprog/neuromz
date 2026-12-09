@@ -89,15 +89,16 @@ static const char *g_isa = "portable C";
 
 #ifdef NMZ_FAST_AVX2 /* its only caller: an arm64 build (Apple silicon) has no AVX2 kernel to choose */
 static int cpu_has_avx2_fma(void) {
-#if defined(NMZ_FAST_AVX2) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#elif defined(NMZ_FAST_AVX2) && defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    /* the MSVC runtime first: clang-cl defines __clang__ too, but its runtime has no __builtin_cpu_supports */
+#if defined(NMZ_FAST_AVX2) && defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     int r[4];
     __cpuid(r, 1);
     if (!(r[2] & (1 << 12)) || !(r[2] & (1 << 27)) || (_xgetbv(0) & 6) != 6) return 0; /* FMA, OSXSAVE, YMM saved */
     __cpuidex(r, 7, 0);
     return (r[1] & (1 << 5)) != 0; /* AVX2 */
+#elif defined(NMZ_FAST_AVX2) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
     return 0;
 #endif
