@@ -866,9 +866,11 @@ nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y
                 s = be->copy(be, 1, (size_t)b * n_out, nmz__r(be, out), (size_t)b * n_out, ob + (size_t)(start - at) * n_out,
                              (size_t)b * n_out);
             }
-            /* the block's outputs to the host (the one wait), then the loss's links, as nmz_net_predict_batch */
+            /* the block's outputs to the host (the one wait), then the loss's links on every row of them, as
+             * nmz_net_predict_batch */
             if (s != NMZ_OK || (s = be->download(be, raw, ob, (size_t)nb * n_out * sizeof *raw)) != NMZ_OK ||
-                (s = nmz_net_output_links(net, (size_t)nb, raw, y + (size_t)at * n_out)) != NMZ_OK)
+                (s = nmz_net_output_links(net, (size_t)nb * n_out / (size_t)nmz__net_out_cols(net), raw,
+                                          y + (size_t)at * n_out)) != NMZ_OK)
                 break;
         }
         if (done) *done = at + nb;

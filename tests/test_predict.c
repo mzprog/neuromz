@@ -50,6 +50,40 @@ static void test_predict_batch(void) {
     nmz_dataset_free(d);
 }
 
+/* a sample whose output has several rows (a dense layer on [5, 3] gives [5, 4]): every row's numbers, the same as
+ * one sample at a time, over two chunks; and nmz_net_predict_dataset's the same */
+static void test_predict_batch_rows(void) {
+    enum { N = 300, IN = 15, OUT = 20 };
+    char *argv[] = {"5x3", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *d = NULL;
+    float *x = malloc(N * IN * sizeof *x), *t = calloc(N * OUT, sizeof *t), *yb = malloc(N * OUT * sizeof *yb);
+    float *yd = malloc(N * OUT * sizeof *yd), y1[OUT];
+    int i, bad = -1;
+    memset(&env, 0, sizeof env);
+    CHECK_OK(nmz_model_new(8, argv, &env, &net));
+    if (!net || !x || !t || !yb || !yd) goto out;
+    CHECK(nmz_net_output_size(net) == OUT);
+    for (i = 0; i < N * IN; i++) x[i] = (float)((i * 7) % 11) / 11.0f - 0.5f;
+    CHECK_OK(nmz_net_predict_batch(net, x, N, yb));
+    for (i = 0; i < N && bad < 0; i++) {
+        CHECK_OK(nmz_net_predict(net, x + (size_t)i * IN, y1));
+        if (memcmp(yb + (size_t)i * OUT, y1, sizeof y1)) bad = i;
+    }
+    CHECK_MSG(bad < 0, "sample %d: the batch's outputs differ from one sample's", bad);
+    CHECK_OK(nmz_dataset_create(&d, N, IN, OUT, x, t));
+    if (d) CHECK_OK(nmz_net_predict_dataset(net, d, yd, NULL, NULL, NULL));
+    CHECK(d && !memcmp(yb, yd, N * OUT * sizeof *yb));
+out:
+    nmz_dataset_free(d);
+    nmz_net_free(net);
+    free(x);
+    free(t);
+    free(yb);
+    free(yd);
+}
+
 /* on_rows: the rows done, each call's; stops at the first call when *user's stop is set */
 typedef struct rows_seen {
     int calls, last, total, stop;
@@ -368,6 +402,7 @@ static void test_importance_groups_windows(void) {
 
 const test_case predict_tests[] = {
     {"predict_batch", test_predict_batch},
+    {"predict_batch_rows", test_predict_batch_rows},
     {"predict_dataset", test_predict_dataset},
     {"importance", test_importance},
     {"importance_set", test_importance_set},

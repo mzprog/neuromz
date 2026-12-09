@@ -36,8 +36,11 @@ nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y) 
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
         memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
-        /* the predictions: the loss's links (probabilities, standard deviations), as nmz_net_predict */
-        if ((s = nmz_net_output_links(net, (size_t)b, nmz__hr(out), y + (size_t)start * n_out)) != NMZ_OK) break;
+        /* the predictions: the loss's links (probabilities, standard deviations) on every row of the output, as
+         * nmz_net_predict (a sample's output may have several: a dense layer on [H, W] gives [H, units]) */
+        if ((s = nmz_net_output_links(net, out->size / (size_t)nmz__net_out_cols(net), nmz__hr(out),
+                                      y + (size_t)start * n_out)) != NMZ_OK)
+            break;
     }
     nmz_tensor_free(&in);
     return s;

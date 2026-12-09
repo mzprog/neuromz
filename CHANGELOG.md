@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Batch prediction gives every row of a sample's output:** for a model
+  whose output has several rows (a dense layer on `[H, W]` inputs gives
+  `[H, units]`), `nmz_net_predict_batch` and `nmz_net_predict_dataset` (on
+  the CPU and the GPU) wrote one value in H of each chunk of samples and
+  left the rest unset; `predict --rows` printed numbers from uninitialised
+  memory after the first samples. They take every row now, as
+  `nmz_net_predict` did. The bug was in 2.0.0 too.
 - **Builds with clang-cl:** the fast CPU kernels check for AVX2 with
   `__cpuid` wherever the MSVC runtime is used. clang-cl defines `__clang__`
   too, and took `__builtin_cpu_supports`, which needs compiler-rt (absent

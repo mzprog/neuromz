@@ -2642,6 +2642,42 @@ out:
     nmz_table_free(t);
 }
 
+/* a sample whose output has several rows (a dense layer on [5, 3] gives [5, 4]): on the GPU, nmz_net_predict_dataset
+ * (computed on the device) gives every row's numbers, those of nmz_net_predict_batch; the CPU's within 1e-5 */
+static void test_predict_rows_gpu(void) {
+    enum { N = 300, IN = 15, OUT = 20 };
+    char *argv[] = {"5x3", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *d = NULL;
+    float *x = malloc(N * IN * sizeof *x), *t = calloc(N * OUT, sizeof *t), *y[3];
+    double cpu_rel = 1.0;
+    int i, k;
+    for (k = 0; k < 3; k++) y[k] = malloc(N * OUT * sizeof(float));
+    memset(&env, 0, sizeof env);
+    if (!backends() || !x || !t || !y[0] || !y[1] || !y[2]) goto out;
+    for (i = 0; i < N * IN; i++) x[i] = (float)((i * 7) % 11) / 11.0f - 0.5f;
+    CHECK_OK(nmz_dataset_create(&d, N, IN, OUT, x, t));
+    for (k = 0; k < 2 && d; k++) { /* 0: the GPU, 1: the CPU (the same weights: seed 3) */
+        nmz_backend_select(k ? "cpu" : "cuda");
+        CHECK_OK(nmz_model_new(8, argv, &env, &net));
+        if (!net) break;
+        CHECK_OK(nmz_net_predict_dataset(net, d, y[k], NULL, NULL, NULL));
+        if (!k) CHECK_OK(nmz_net_predict_batch(net, x, N, y[2]));
+        nmz_net_free(net);
+        net = NULL;
+    }
+    CHECK_MSG(d && !memcmp(y[0], y[2], N * OUT * sizeof(float)), "on the GPU, the dataset's outputs are the batch's");
+    if (d) cpu_rel = rel(y[1], y[0], N * OUT);
+    CHECK_MSG(cpu_rel <= 1e-5, "the CPU's outputs differ by %.3g of the largest", cpu_rel);
+out:
+    nmz_backend_select("cpu");
+    nmz_dataset_free(d);
+    free(x);
+    free(t);
+    for (k = 0; k < 3; k++) free(y[k]);
+}
+
 /* a generation session (a chat) on the GPU: its KV caches stay on the device between calls, a call takes from
  * them what the CPU's session takes, and the text is the CPU's (greedy, so float rounding cannot change a token) */
 static void test_gen_session_gpu(void) {
@@ -2912,6 +2948,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/masked_sets_on_device", test_masked_sets_gpu},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
                                {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},
+                               {"gpu/predict_rows_on_device", test_predict_rows_gpu},
                                {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
                                {"gpu/gen_session_on_device", test_gen_session_gpu},
                                {"gpu/long_kv_cache", test_long_cache_gpu},
