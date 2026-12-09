@@ -928,12 +928,12 @@ static void test_long_prompt(void) {
  * dot product with its group's rotated key over sqrt(d), and the weights are the scores' softmax */
 static void test_rope_trace(void) {
     nmz_net *net = tiny_decoder(20, 5);
-    nmz_trace_recorder *rec = NULL;
-    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    nmz_trace_recorder *rec = NULL, *pre = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, x8 = NMZ_TENSOR_EMPTY;
     const nmz_trace_event *ev = NULL;
     const nmz_tensor *q, *k, *v, *s, *w;
     double H = 0, K = 0, d = 0, err_s = 0, err_w = 0;
-    int xs[2] = {1, 7}, i, h, t, j;
+    int xs[2] = {1, 7}, x8s[2] = {1, 8}, i, h, t, j, future = 0;
     size_t e;
     nmz_rng r;
     CHECK(net != NULL);
@@ -941,8 +941,14 @@ static void test_rope_trace(void) {
     nmz_rng_seed(&r, 9, 1);
     randomize_params(net, &r, 0.2);
     CHECK_OK(nmz_trace_recorder_create(&rec));
+    CHECK_OK(nmz_trace_recorder_create(&pre));
     CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&x8, 2, x8s));
+    for (i = 0; i < 8; i++) x8.data[i] = (float)((i * 3 + 1) % 20);
     for (i = 0; i < 7; i++) x.data[i] = (float)((i * 7 + 3) % 20);
+    /* a longer traced pass first: its scores lie where this pass's future is, unless the layer clears them */
+    nmz_net_set_trace(net, nmz_trace_recorder_fn, pre);
+    CHECK_OK(nmz_net_forward(net, &x8, NULL));
     nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
     CHECK_OK(nmz_net_forward(net, &x, NULL));
     nmz_net_set_trace(net, NULL, NULL);
@@ -974,10 +980,14 @@ static void test_rope_trace(void) {
                 }
                 for (j = 0; j <= t; j++) sum += exp(sr[j] - mx);
                 for (j = 0; j <= t; j++) err_w = fmax(err_w, fabs(exp(sr[j] - mx) / sum - wr[j]));
+                for (j = t + 1; j < 7; j++) future += sr[j] != 0.0f; /* masked: 0, as the weights */
             }
         CHECK(err_s < 1e-5 && err_w < 1e-6);
+        CHECK_MSG(future == 0, "%d future scores are not 0", future);
     }
     nmz_tensor_free(&x);
+    nmz_tensor_free(&x8);
+    nmz_trace_recorder_free(pre);
     nmz_trace_recorder_free(rec);
     nmz_net_free(net);
 }

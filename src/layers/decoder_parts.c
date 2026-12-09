@@ -631,12 +631,13 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
             memcpy(dst + KD, pv + ((size_t)b * T + t) * KD, (size_t)KD * sizeof(float));
         }
     }
-    if (NMZ_TRACING(ctx)) { /* the scores too, for the views */
+    if (NMZ_TRACING(ctx)) { /* the scores too, for the views; the core writes the visible ones, the future stays 0 */
         shape[0] = B;
         shape[1] = H;
         shape[2] = T;
         shape[3] = Tk;
         if ((s = nmz_tensor_reshape(&a->ts, 4, shape)) != NMZ_OK) return s;
+        nmz_tensor_zero(&a->ts);
     }
     {
         const nmz_attn_dims g = rope_dims(a, B, T, Tp);
