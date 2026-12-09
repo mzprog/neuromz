@@ -1898,6 +1898,17 @@ typedef struct nmz_explain_seq {
  * choices, NULL = the view picks); applied: a step's update, else a preview */
 nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, const nmz_explain_opts *o, int applied,
                              const nmz_explain_seq *seq, nmz_line_fn print, void *user);
+/* nmz_net_trace_pass (NMZ_PASS_VIEWS) with what one view prints recorded,
+ * and nothing more: nmz_explain_trace of out->rec, with the same o->full
+ * and seq's layer and attn_n (seq NULL: the defaults), prints the lines it
+ * prints of the whole pass; with other choices it is refused (NMZ_ERR_ARG).
+ * Of each weight's update it keeps the rows the view's table shows (all of
+ * them with o->full), so a large model's trace is about its pass's values
+ * (SmolLM-135M over 15 positions: a peak of 2.6 GiB instead of 6.8). The
+ * pass, its loss and a step's update are nmz_net_trace_pass's. A trace kept
+ * whole (to write it, or for more than one view) needs nmz_net_trace_pass. */
+nmz_status nmz_net_trace_view(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, const nmz_train_opts *o, int apply,
+                              const nmz_explain_opts *eo, const nmz_explain_seq *seq, nmz_trace_pass *out);
 /* a text model's gate activity (nmz_net_gate_stats) */
 nmz_status nmz_explain_gates(const nmz_gate_stats *gs, const nmz_net *net, const nmz_explain_opts *o, nmz_line_fn print,
                              void *user);

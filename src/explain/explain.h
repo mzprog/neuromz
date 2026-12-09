@@ -58,7 +58,8 @@ int nmz__ex_cols(const char *s);
 #define print_rule nmz__ex_print_rule
 #define print_matrix nmz__ex_print_matrix
 #define print_matrix_cols nmz__ex_print_matrix_cols
-#define update_rows nmz__ex_update_rows
+#define update_summary nmz__ex_update_summary
+#define fmt_index_shape nmz__ex_fmt_index_shape
 #define print_sgd_update nmz__ex_print_sgd_update
 #define print_trace_all nmz__ex_print_trace_all
 #define pr_focus_reset nmz__ex_focus_reset
@@ -91,8 +92,13 @@ const char *fmt_num(char *buf, size_t n, double v);
 void print_rule(void);
 void print_matrix(const char *title, const nmz_tensor *t, int max_rows);
 void print_matrix_cols(const char *title, const nmz_tensor *t, int max_rows, int max_cols);
-size_t *update_rows(const nmz_tensor *w, const nmz_tensor *delta, const print_opts *o, size_t *n_rows);
-void print_sgd_update(const nmz_trace_event *ev, const print_opts *o);
+/* a weight's update table: its rows (kept: the recorder's, else chosen in own; NULL: out of memory), an item's value
+ * at row r, the line over the table */
+const nmz__trace_rows *nmz__ex_update_rows(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o,
+                                           nmz__trace_rows *own);
+double nmz__ex_row_value(const nmz_tensor *t, const nmz__trace_rows *rs, size_t r);
+void update_summary(const nmz__trace_rows *rs);
+void print_sgd_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o);
 void print_trace_all(const nmz_trace_recorder *rec, const print_opts *o, int applied);
 void pr_focus_reset(void);
 char heat_char(double v, double lo, double hi);
@@ -108,8 +114,9 @@ int is_map(const nmz_tensor *t);
 void pr_act_map_forward(const nmz_trace_event *ev, const print_opts *o);
 void pr_act_map_backward(const nmz_trace_event *ev, const print_opts *o);
 void fmt_index(char *buf, size_t n, const nmz_tensor *t, size_t e);
+void fmt_index_shape(char *buf, size_t n, int rank, const int *shape, size_t e);
 void pr_adam_header(const nmz_trace_event *ev);
-void pr_adam_update(const nmz_trace_event *ev, const print_opts *o);
+void pr_adam_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o);
 int seq_is_recurrent_type(const char *type);
 void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int applied, int unit,
                      int layer, const nmz_survival *sv);
@@ -122,5 +129,19 @@ void attn_stats_print(const nmz_attn_stats *ap, const nmz_net *net);
 void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__units *u, int from, int to);
 void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int pos, int attn_n,
                       int head, const double *grad_e, const nmz_net *net);
+
+/* keep.c: what a view reads of a recorded pass, as a recorder's filter (nmz__trace_recorder_filter): the trace view
+ * of a model of samples (every event), of a recurrent text model, of a Transformer, or the views' pass of a text
+ * model (nmz_net_trace_pass) */
+enum { NMZ__VIEW_ALL, NMZ__VIEW_SEQ, NMZ__VIEW_ATTN, NMZ__VIEW_PASS };
+typedef struct nmz__view_keep {
+    int kind, full, attn_n, layer; /* the view and its choices (--full, the attention layer from 1, a layer's index) */
+    int recurrent;                 /* the recurrent layer followed (layer < 0: the first one, once met) */
+    int attn_layer, attn_seen;     /* the attention layers met so far */
+} nmz__view_keep;
+int nmz__view_kind(const nmz_net *net);
+/* kind < 0: the net's trace view; o, seq NULL: the defaults */
+nmz__view_keep nmz__view_keep_make(const nmz_net *net, int kind, const nmz_explain_opts *o, const nmz_explain_seq *seq);
+int nmz__view_keep_fn(void *state, const nmz_trace_event *ev, unsigned char *keep, nmz__trace_rows *rows);
 
 #endif

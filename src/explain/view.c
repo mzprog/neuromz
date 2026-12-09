@@ -114,18 +114,13 @@ int nmz__ex_cols(const char *s) {
 
 /* ------------------------------------------------------------------ the views */
 
-static int has_attention(const nmz_net *net) {
-    int i;
-    for (i = 0; i < nmz_net_layer_count(net); i++)
-        if (nmz_layer_has_attention(nmz_net_layer((nmz_net *)net, i))) return 1;
-    return 0;
-}
-
 nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, const nmz_explain_opts *o, int applied,
                              const nmz_explain_seq *seq, nmz_line_fn print, void *user) {
     nmz__ex_view v;
     nmz_explain_seq none;
     nmz__units u;
+    const nmz__view_keep *kept;
+    int kind;
     if (!rec || !net) return nmz__fail(NMZ_ERR_ARG, "nmz_explain_trace: bad arguments");
     if (!seq) {
         memset(&none, 0, sizeof none);
@@ -133,12 +128,19 @@ nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, 
         none.attn_n = 1;
         seq = &none;
     }
+    kind = nmz__view_kind(net);
+    if ((kept = nmz__trace_recorder_filter_state(rec)) != NULL) { /* recorded for a view: this one */
+        const nmz__view_keep k = nmz__view_keep_make(net, kind, o, seq);
+        if (kept->kind != k.kind || kept->full != k.full || kept->attn_n != k.attn_n || kept->layer != k.layer)
+            return nmz__fail(NMZ_ERR_ARG, "this trace holds what another view prints (its --full, --layer); record "
+                                          "the whole pass (NMZ_PASS_RECORD) to print more than one view");
+    }
     u = nmz__net_units(net);
     nmz__ex_begin(&v, o, print, user);
-    if (nmz_net_is_sequence(net) && nmz__units_count(&u) && has_attention(net)) {
+    if (kind == NMZ__VIEW_ATTN) {
         print_attn_trace(rec, &u, &v.o, seq->pos, seq->attn_n, seq->head, seq->grad_e, net);
         print_update_section(rec, &v.o, applied);
-    } else if (nmz_net_is_sequence(net) && nmz__units_count(&u)) {
+    } else if (kind == NMZ__VIEW_SEQ) {
         print_seq_trace(rec, &u, &v.o, applied, seq->unit, seq->layer, seq->sv);
     } else {
         print_trace_all(rec, &v.o, applied);

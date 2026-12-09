@@ -949,7 +949,285 @@ static void test_units(void) {
     }
 }
 
+/* ------------------------------------------------- a pass recorded for its view */
+
+typedef struct view_text {
+    char *p;
+    size_t n, cap;
+    int oom;
+} view_text;
+
+static void add_line(const char *line, void *user) {
+    view_text *v = user;
+    size_t k = strlen(line);
+    if (v->oom) return;
+    if (v->n + k + 2 > v->cap) {
+        size_t cap = (v->n + k + 2) * 2;
+        char *p = realloc(v->p, cap);
+        if (!p) {
+            v->oom = 1;
+            return;
+        }
+        v->p = p;
+        v->cap = cap;
+    }
+    memcpy(v->p + v->n, line, k);
+    v->n += k;
+    v->p[v->n++] = '\n';
+    v->p[v->n] = '\0';
+}
+
+/* the values a recorder holds */
+static size_t rec_values(const nmz_trace_recorder *rec) {
+    size_t i, s = 0;
+    int k;
+    for (i = 0; i < nmz_trace_recorder_count(rec); i++) {
+        const nmz_trace_event *ev = nmz_trace_recorder_get(rec, i);
+        for (k = 0; k < ev->n_items; k++)
+            if (ev->items[k].t) s += ev->items[k].t->size;
+    }
+    return s;
+}
+
+/* the first line where two views differ */
+static void first_difference(const view_text *a, const view_text *b, char *out, size_t n) {
+    size_t i = 0, start = 0;
+    while (i < a->n && i < b->n && a->p[i] == b->p[i]) {
+        if (a->p[i] == '\n') start = i + 1;
+        i++;
+    }
+    snprintf(out, n, "whole: \"%.100s\" / for the view: \"%.100s\"", a->p ? a->p + start : "",
+             b->p ? b->p + start : "");
+}
+
+typedef nmz_net *(*make_fn)(void);
+
+/* one model and one view's choices: what nmz_explain_trace prints of the whole pass and of the pass recorded for that
+ * view (each on a net made alike: a step changes its net) is the same, the latter holds fewer values (or as many, for
+ * a model whose view prints every value), and another view of it is refused */
+static void same_view(make_fn make, const nmz_tensor *x, const nmz_tensor *t, int apply, const nmz_explain_opts *o,
+                      const nmz_explain_seq *choice, int fewer, const char *what) {
+    nmz_net *a = make(), *b = make();
+    nmz_trace_pass pw, pv;
+    nmz_explain_seq sw, sv;
+    view_text tw, tv;
+    char diff[300];
+    memset(&pw, 0, sizeof pw);
+    memset(&pv, 0, sizeof pv);
+    memset(&tw, 0, sizeof tw);
+    memset(&tv, 0, sizeof tv);
+    memset(&sw, 0, sizeof sw);
+    sw.unit = sw.layer = sw.pos = sw.head = -1;
+    sw.attn_n = 1;
+    if (choice) sw = *choice;
+    sv = sw;
+    CHECK_MSG(a && b, "%s: the model", what);
+    if (!a || !b) goto out;
+    CHECK_OK(
+        nmz_net_trace_pass(a, x, t, nmz_net_train_config(a), apply, NMZ_PASS_RECORD | NMZ_PASS_VIEWS, sw.layer, &pw));
+    CHECK_OK(nmz_net_trace_view(b, x, t, nmz_net_train_config(b), apply, o, choice, &pv));
+    if (!pw.rec || !pv.rec) goto out;
+    CHECK_MSG(pw.loss == pv.loss && pw.sv.T == pv.sv.T && !pw.grad_e == !pv.grad_e, "%s: the same pass", what);
+    sw.sv = pw.sv.T ? &pw.sv : NULL;
+    sw.grad_e = pw.grad_e;
+    sv.sv = pv.sv.T ? &pv.sv : NULL;
+    sv.grad_e = pv.grad_e;
+    CHECK_OK(nmz_explain_trace(pw.rec, a, o, apply, choice ? &sw : NULL, add_line, &tw));
+    CHECK_OK(nmz_explain_trace(pv.rec, b, o, apply, choice ? &sv : NULL, add_line, &tv));
+    first_difference(&tw, &tv, diff, sizeof diff);
+    CHECK_MSG(!tw.oom && !tv.oom && tw.n > 200 && tw.n == tv.n && !memcmp(tw.p, tv.p, tw.n), "%s: %s", what, diff);
+    CHECK_MSG(fewer ? rec_values(pv.rec) < rec_values(pw.rec) : rec_values(pv.rec) <= rec_values(pw.rec),
+              "%s: %zu values for the view, %zu whole", what, rec_values(pv.rec), rec_values(pw.rec));
+    { /* the view with other choices: refused, not printed from what was left out */
+        nmz_explain_opts other = *o;
+        other.full = !o->full;
+        CHECK_STATUS(nmz_explain_trace(pv.rec, b, &other, apply, choice ? &sv : NULL, add_line, &tv), NMZ_ERR_ARG);
+    }
+out:
+    free(tw.p);
+    free(tv.p);
+    nmz_trace_pass_free(&pw);
+    nmz_trace_pass_free(&pv);
+    nmz_net_free(a);
+    nmz_net_free(b);
+}
+
+static nmz_net *made(int argc, char **argv) {
+    lines l;
+    nmz_net *net = NULL;
+    return build(argc, argv, &l, &net) == NMZ_OK ? net : NULL;
+}
+
+static nmz_net *make_mlp(void) {
+    char *a[] = {"2", "12", "3", "--seed", "1", "--optimizer", "sgd", "--momentum", "0.9"};
+    return made(9, a);
+}
+
+static nmz_net *make_cnn(void) {
+    char *a[] = {"1x8x8", "4:conv:k=3:relu", "4:pool:k=2", "10:softmax", "--seed", "2", "--optimizer", "adam",
+                 "--normalize", "none"};
+    return made(10, a);
+}
+
+static nmz_net *make_lstm(void) {
+    char *a[] = {"text", "16", "8:embed", "12:lstm", "10:lstm", "53:out", "--vocab", "examples/names_en.txt",
+                 "--seed", "3"};
+    return made(10, a);
+}
+
+static nmz_net *make_gru(void) {
+    char *a[] = {"text", "16", "8:embed", "12:gru", "53:out", "--vocab", "examples/names_en.txt", "--seed", "3"};
+    return made(9, a);
+}
+
+static nmz_net *make_rnn(void) {
+    char *a[] = {"text",   "16", "8:embed", "12:rnn", "53:out", "--vocab", "examples/names_en.txt", "--seed", "3",
+                 "--optimizer", "sgd"};
+    return made(11, a);
+}
+
+static nmz_net *make_gpt(void) {
+    char *a[] = {"text", "32", "16:embed", "16:heads=2", "16:heads=2", "53:out", "--vocab", "examples/names_en.txt",
+                 "--seed", "4"};
+    return made(10, a);
+}
+
+static nmz_net *make_bpe(void) {
+    char *a[] = {"text", "32", "16:embed", "16:heads=2", "300:out", "--vocab", "examples/names_en.txt", "--bpe", "300",
+                 "--seed", "4"};
+    return made(11, a);
+}
+
+/* a decoder of SmolLM's layers (rotary attention, 4 heads sharing 2 key/value heads; a GLU feed-forward; RMS norms; the
+ * output tied to the embedding) over the characters of make_gpt's vocabulary */
+static nmz_net *make_rope(void) {
+    nmz_net *chars = make_gpt(), *net = NULL;
+    nmz_layer *a[2], *f[2];
+    int shape[1] = {NMZ_ANY_LENGTH}, ok;
+    if (!chars) return NULL;
+    ok = nmz_net_create(&net, 1, shape, 5) == NMZ_OK;
+    if (ok) {
+        a[0] = nmz_layer_rmsnorm(1e-5);
+        a[1] = nmz_layer_rope_attention(4, 2, 4, 10000.0, 64, 0);
+        f[0] = nmz_layer_rmsnorm(1e-5);
+        f[1] = nmz_layer_glu_ffn(24, 0);
+        ok = nmz_net_add(net, nmz_layer_embedding(53, 16, NMZ_INIT_AUTO)) == NMZ_OK &&
+             nmz_net_add(net, nmz_layer_residual(2, a)) == NMZ_OK &&
+             nmz_net_add(net, nmz_layer_residual(2, f)) == NMZ_OK &&
+             nmz_net_add(net, nmz_layer_rmsnorm(1e-5)) == NMZ_OK &&
+             nmz_net_add(net, nmz_layer_tied_output_nobias(53)) == NMZ_OK &&
+             nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0)) == NMZ_OK &&
+             nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY) == NMZ_OK && nmz_net_build(net) == NMZ_OK &&
+             nmz_net_set_vocab(net, nmz_net_vocab(chars)) == NMZ_OK;
+    }
+    nmz_net_free(chars);
+    if (!ok) {
+        nmz_net_free(net);
+        return NULL;
+    }
+    return net;
+}
+
+/* a text's ids as a sample: x the units, t the next one of each (one-hot over V) */
+static void text_sample(make_fn make, const char *text, nmz_tensor *x, nmz_tensor *t) {
+    nmz_net *net = make();
+    int *ids = NULL, n = 0, k, xs[2] = {1, 0}, ts[3] = {1, 0, 0};
+    CHECK(net != NULL);
+    if (!net) return;
+    CHECK_OK(nmz_net_encode(net, text, strlen(text), &ids, &n, NULL));
+    if (ids && n >= 3) {
+        xs[1] = ts[1] = n - 1;
+        ts[2] = nmz_net_output_size(net);
+        CHECK_OK(nmz_tensor_init(x, 2, xs));
+        CHECK_OK(nmz_tensor_init(t, 3, ts));
+        for (k = 0; k + 1 < n && x->data && t->data; k++) {
+            x->data[k] = (float)ids[k];
+            t->data[(size_t)k * ts[2] + ids[k + 1]] = 1.0f;
+        }
+    }
+    free(ids);
+    nmz_net_free(net);
+}
+
+/* a trace or a step printed records what its view shows (nmz_net_trace_view): for every kind of model and view, and
+ * the choices each takes, the same lines as the whole pass gives */
+static void test_trace_view(void) {
+    nmz_explain_opts o = nmz_explain_defaults(), full = nmz_explain_defaults(), ascii = nmz_explain_defaults(),
+                     at = nmz_explain_defaults();
+    nmz_explain_seq c;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    int xs[2] = {1, 2}, ts[2] = {1, 3}, is[4] = {1, 1, 8, 8}, cs[2] = {1, 10}, k, apply;
+    full.full = 1;
+    ascii.ascii = ascii.legend = 1;
+    at.at_set = 1;
+    at.at_c = 1;
+    at.at_y = 2;
+    at.at_x = 3;
+    /* models of samples: every event printed, of each weight's update its 8 largest changes (all with --full) */
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, ts));
+    x.data[0] = 1;
+    x.data[1] = -0.5f;
+    t.data[2] = 1;
+    for (apply = 0; apply <= 1; apply++) {
+        same_view(make_mlp, &x, &t, apply, &o, NULL, 1, "MLP, SGD");
+        same_view(make_mlp, &x, &t, apply, &full, NULL, 0, "MLP, SGD, --full");
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    CHECK_OK(nmz_tensor_init(&x, 4, is));
+    CHECK_OK(nmz_tensor_init(&t, 2, cs));
+    for (k = 0; k < 64; k++) x.data[k] = (float)((k * 37) % 11) / 10.0f;
+    t.data[4] = 1;
+    same_view(make_cnn, &x, &t, 0, &o, NULL, 1, "CNN, Adam");
+    same_view(make_cnn, &x, &t, 1, &at, NULL, 1, "CNN, Adam, a position followed");
+    same_view(make_cnn, &x, &t, 0, &full, NULL, 0, "CNN, Adam, --full");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    /* recurrent text models: the layer followed, its unit */
+    text_sample(make_lstm, "Emma\nAva\nMia\n", &x, &t);
+    memset(&c, 0, sizeof c);
+    c.unit = c.layer = c.pos = c.head = -1;
+    c.attn_n = 1;
+    for (apply = 0; apply <= 1; apply++) {
+        same_view(make_lstm, &x, &t, apply, &o, NULL, 1, "LSTM");
+        same_view(make_lstm, &x, &t, apply, &o, &c, 1, "LSTM, the view's choices");
+    }
+    c.layer = 2; /* the second LSTM */
+    c.unit = 3;
+    same_view(make_lstm, &x, &t, 0, &o, &c, 1, "LSTM, the second layer, unit 4");
+    same_view(make_lstm, &x, &t, 0, &full, &c, 1, "LSTM, the second layer, --full");
+    same_view(make_gru, &x, &t, 0, &ascii, NULL, 1, "GRU, ASCII");
+    same_view(make_rnn, &x, &t, 1, &o, NULL, 1, "RNN, SGD");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    /* Transformers: the attention layer, the position and the head followed */
+    text_sample(make_gpt, "Emma\nAva\nMia\nSophia\n", &x, &t);
+    c.unit = c.layer = c.pos = c.head = -1;
+    for (apply = 0; apply <= 1; apply++) same_view(make_gpt, &x, &t, apply, &o, NULL, 1, "Transformer");
+    c.attn_n = 2;
+    c.pos = 5;
+    c.head = 1;
+    same_view(make_gpt, &x, &t, 0, &o, &c, 1, "Transformer, the second attention layer, position 6, head 2");
+    same_view(make_gpt, &x, &t, 0, &full, &c, 1, "Transformer, the second attention layer, --full");
+    c.attn_n = 3;
+    same_view(make_gpt, &x, &t, 0, &o, &c, 1, "Transformer, an attention layer it does not have");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    text_sample(make_bpe, "Emma Ava Mia Sophia Isabella", &x, &t);
+    same_view(make_bpe, &x, &t, 0, &o, NULL, 1, "BPE Transformer");
+    same_view(make_bpe, &x, &t, 1, &ascii, NULL, 1, "BPE Transformer, ASCII, a step");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    text_sample(make_rope, "Emma\nAva\nMia\n", &x, &t);
+    same_view(make_rope, &x, &t, 0, &o, NULL, 1, "rotary attention, GLU, RMS norms");
+    same_view(make_rope, &x, &t, 1, &full, NULL, 1, "rotary attention, GLU, RMS norms, --full, a step");
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
 const test_case model_tests[] = {{"model/units", test_units},
+                                 {"model/trace_view", test_trace_view},
                                  {"model/training_state", test_training_state},
                                  {"model/file_copy", test_file_copy},
                                  {"model/explain", test_explain},

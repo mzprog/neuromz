@@ -79,7 +79,7 @@ endif()
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES # by directory
     src/core/error.c src/core/tensor.c src/core/rng.c src/core/loss.c src/core/loss_heads.c src/core/net.c
-    src/core/train.c src/core/trace.c src/core/inspect.c src/core/memory.c src/explain/view.c src/explain/pass.c src/explain/stats.c src/explain/trace.c
+    src/core/train.c src/core/trace.c src/core/inspect.c src/core/memory.c src/explain/view.c src/explain/pass.c src/explain/keep.c src/explain/stats.c src/explain/trace.c
     src/explain/conv.c src/explain/seq.c src/explain/attn.c src/core/gradcheck.c src/core/predict.c src/core/normalize.c
     src/core/build_id.c
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c

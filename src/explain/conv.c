@@ -370,16 +370,19 @@ void pr_act_map_backward(const nmz_trace_event *ev, const print_opts *o) {
 
 /* ------------------------------------------------------------ Adam table */
 
-void fmt_index(char *buf, size_t n, const nmz_tensor *t, size_t e) {
+void fmt_index_shape(char *buf, size_t n, int rank, const int *shape, size_t e) {
     int d, w = 0;
     size_t rest = e, idx[NMZ_MAX_RANK];
-    for (d = t->rank - 1; d >= 0; d--) {
-        idx[d] = rest % (size_t)t->shape[d];
-        rest /= (size_t)t->shape[d];
+    for (d = rank - 1; d >= 0; d--) {
+        idx[d] = rest % (size_t)shape[d];
+        rest /= (size_t)shape[d];
     }
     buf[0] = '\0';
-    for (d = 0; d < t->rank && w >= 0 && (size_t)w < n; d++) w += snprintf(buf + w, n - (size_t)w, d ? ",%zu" : "%zu", idx[d] + 1);
+    for (d = 0; d < rank && w >= 0 && (size_t)w < n; d++)
+        w += snprintf(buf + w, n - (size_t)w, d ? ",%zu" : "%zu", idx[d] + 1);
 }
+
+void fmt_index(char *buf, size_t n, const nmz_tensor *t, size_t e) { fmt_index_shape(buf, n, t->rank, t->shape, e); }
 
 void pr_adam_header(const nmz_trace_event *ev) {
     double lr = 0, b1 = 0, b2 = 0, eps = 0, t = 0;
@@ -403,24 +406,27 @@ void pr_adam_header(const nmz_trace_event *ev) {
                sym("̂", "_hat"), sym("ε", "eps"), sym("λ", "lambda"), DOT, sym("λ", "lambda"));
 }
 
-void pr_adam_update(const nmz_trace_event *ev, const print_opts *o) {
+void pr_adam_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o) {
     const nmz_tensor *w = item(ev, "value"), *g = item(ev, "grad"), *m = item(ev, "m"), *v = item(ev, "v"),
                      *mh = item(ev, "m_hat"), *vh = item(ev, "v_hat"), *dl = item(ev, "delta");
-    size_t r, nr, *rows, n = w->size;
+    nmz__trace_rows own;
+    const nmz__trace_rows *rs = nmz__ex_update_rows(ev, kept, o, &own);
+    size_t r;
     double wd = 0;
-    ex_printf("\n[layer %d] %s %s  (%zu value%s)", ev->layer, ev->layer_type, ev->detail, n, n == 1 ? "" : "s");
+    if (!rs) return;
+    ex_printf("\n[layer %d] %s %s  (%zu value%s)", ev->layer, ev->layer_type, ev->detail, rs->n, rs->n == 1 ? "" : "s");
     if (nmz_trace_scalar_get(ev, "weight_decay", &wd)) ex_printf("   %s = %g", sym("λ", "lambda"), wd);
     ex_printf("\n");
-    if (!(rows = update_rows(w, dl, o, &nr))) return;
+    update_summary(rs);
     ex_printf("  %10s %10s %10s %10s %10s %10s %10s %10s %10s\n", "index", "w old", "grad", "m", "v", "m_hat", "v_hat",
            "delta", "w new");
-    for (r = 0; r < nr; r++) {
+    for (r = 0; r < rs->k; r++) {
         char idx[48];
-        size_t e = rows[r];
-        fmt_index(idx, sizeof idx, w, e);
-        ex_printf("  %10s %10s %10s %10s %10s %10s %10s %10s %10s\n", idx, c7(w->data[e]), c7(g->data[e]),
-               c7(m->data[e]), c7(v->data[e]), c7(mh->data[e]), c7(vh->data[e]), c7(dl->data[e]),
-               c7((double)w->data[e] + dl->data[e]));
+        const float we = (float)nmz__ex_row_value(w, rs, r), de = (float)nmz__ex_row_value(dl, rs, r);
+        fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->idx[r]);
+        ex_printf("  %10s %10s %10s %10s %10s %10s %10s %10s %10s\n", idx, c7(we), c7(nmz__ex_row_value(g, rs, r)),
+                  c7(nmz__ex_row_value(m, rs, r)), c7(nmz__ex_row_value(v, rs, r)), c7(nmz__ex_row_value(mh, rs, r)),
+                  c7(nmz__ex_row_value(vh, rs, r)), c7(de), c7((double)we + de));
     }
-    free(rows);
+    if (rs == &own) nmz__trace_rows_free(&own);
 }

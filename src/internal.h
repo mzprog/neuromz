@@ -361,6 +361,28 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
 /* a forward event of an attention layer: "attention", or "rope_attention" (rotary positions, shared key | value
  * heads: its "kv_heads" says how many) */
 int nmz__is_attention_event(const nmz_trace_event *ev);
+/* trace.c: a recorder with a filter, for a pass recorded for its view alone (explain/keep.c). The filter says which
+ * items of an event to keep (keep[i] = 1) and, for a weight's update, the rows to keep of each item (rows->idx, with
+ * rows->gathered: the items hold those rows alone, in that order); it returns 1 to keep the event, 0 to leave it out,
+ * -1 when out of memory. The recorder keeps a copy of the filter's state (size bytes) as long as it lives. */
+typedef struct nmz__trace_rows {
+    size_t n;                      /* the weight's values */
+    int rank, shape[NMZ_MAX_RANK]; /* its shape (a row's index is written in it) */
+    double sum_abs, max_abs;       /* sum of |delta| and the largest |delta|, over all of them */
+    size_t top;                    /* the first of the largest |delta| */
+    size_t k, *idx;                /* the rows shown, in their order */
+    int gathered;                  /* the event's items hold those rows alone */
+} nmz__trace_rows;
+typedef int (*nmz__trace_keep_fn)(void *state, const nmz_trace_event *ev, unsigned char *keep, nmz__trace_rows *rows);
+nmz_status nmz__trace_recorder_filter(nmz_trace_recorder *rec, nmz__trace_keep_fn fn, const void *state, size_t size);
+const void *nmz__trace_recorder_filter_state(const nmz_trace_recorder *rec);
+/* event i's rows when its items hold only some (NULL: its items are whole) */
+const nmz__trace_rows *nmz__trace_recorder_rows(const nmz_trace_recorder *rec, size_t i);
+void nmz__trace_rows_free(nmz__trace_rows *r);
+/* explain/trace.c: the rows of a weight's update its table shows: every one (all, or no more than
+ * NMZ__UPDATE_ROWS), else the NMZ__UPDATE_ROWS largest |delta| (equal ones by index) */
+#define NMZ__UPDATE_ROWS 8
+nmz_status nmz__update_rows_select(const nmz_tensor *w, const nmz_tensor *delta, int all, nmz__trace_rows *out);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
@@ -746,10 +768,11 @@ nmz_status nmz__optimizer_read_back(nmz_net *net);
  * and an inference pass's activations. A training pass no larger than one that fitted on the same backend is not
  * planned again (net->pass_be). nmz__moments_check: an optimizer step's, what is not stored yet (the gradients, the
  * state of `optimizer`; on a device, also the weights it does not hold). nmz__trace_check: a traced training pass
- * (nmz_net_trace_pass), the pass's and what the trace records of it, its values and each weight's update. */
+ * (nmz_net_trace_pass, nmz_net_trace_view), the pass's and what the trace records of it, its values and of each
+ * weight's update `per_weight` values at most (SIZE_MAX: all of them). */
 nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra);
 nmz_status nmz__moments_check(nmz_net *net, int optimizer);
-nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer);
+nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer, size_t per_weight);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
 

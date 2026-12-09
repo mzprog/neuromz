@@ -736,6 +736,14 @@ The callback and event struct are in [FORMATS.md, Trace events](FORMATS.md#trace
   weight its value, gradient and the update's terms: 7 copies with Adam, 4 with SGD, and the
   terms computed aside for the largest weight). SmolLM-135M's trace of a 9-token text: 5.7 GiB
   beyond its weights, refused with that number under a smaller limit.
+- **A pass recorded for one view** (`nmz_net_trace_view`, `src/explain/keep.c`): the recorder
+  takes a filter (`nmz__trace_recorder_filter`: a function and a copy of its state) that says,
+  per event, which items are kept and, of a weight's update, which rows (`nmz__trace_rows`: the
+  8 largest |Δ| of `nmz__update_rows_select`, with Σ|Δ| and the largest), gathered as the items
+  are copied. The printers take an update's rows from the recorder (`nmz__trace_recorder_rows`)
+  or choose them the same way; `nmz_explain_trace` reads the filter's state and refuses a view
+  with other choices. The check counts 8 values per weight for such a trace: SmolLM-135M's
+  view of 15 positions asks 2.2 GiB instead of 5.7, and peaks at 2,657 MiB instead of 6,953.
 - **Output**: `nmz_trace_recorder` deep-copies events; `nmz_trace_event_write_json` writes
   one line per event with every field (`time_step: -1`, `detail: ""`; `layer_type` as
   `"type"`), the streaming form; `nmz_trace_event_write_json_obj` writes an object for a

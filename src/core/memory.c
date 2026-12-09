@@ -504,9 +504,9 @@ nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int 
 
 /* what a traced training pass records beyond the pass itself, in bytes: the trace's copy of the pass's values (its
  * activations, their gradients and the layers' buffers, as planned) and of each weight's update (the weight, its
- * gradient and the optimizer's terms: Adam's m, v, m-hat, v-hat and delta, SGD's two velocities), and the update's
- * terms computed aside for the largest weight */
-static size_t trace_bytes(nmz_net *net, int rows, int steps, int optimizer) {
+ * gradient and the optimizer's terms: Adam's m, v, m-hat, v-hat and delta, SGD's two velocities; per_weight values of
+ * each at most), and the update's terms computed aside for the largest weight */
+static size_t trace_bytes(nmz_net *net, int rows, int steps, int optimizer, size_t per_weight) {
     nmz_memory_plan p;
     size_t floats = 0, largest = 0;
     const int adam = nmz__optimizer_uses_v(optimizer), copies = adam ? 7 : 4, aside = adam ? 5 : 1;
@@ -520,7 +520,7 @@ static size_t trace_bytes(nmz_net *net, int rows, int steps, int optimizer) {
     for (i = 0; i < net->n_params; i++) {
         const nmz_tensor *w = nmz__param(net->layers[net->param_refs[i].layer], net->param_refs[i].index).value;
         size_t n = w ? w->size : 0;
-        floats = nmz__add_sat(floats, nmz__mul_sat(n, (size_t)copies));
+        floats = nmz__add_sat(floats, nmz__mul_sat(n < per_weight ? n : per_weight, (size_t)copies));
         if (n > largest) largest = n;
     }
     for (i = 0; i < aside; i++)
@@ -528,8 +528,8 @@ static size_t trace_bytes(nmz_net *net, int rows, int steps, int optimizer) {
     return nmz__mul_sat(floats, sizeof(float));
 }
 
-nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer) {
-    return pass_check(net, rows, steps, 1, optimizer, trace_bytes(net, rows, steps, optimizer),
+nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer, size_t per_weight) {
+    return pass_check(net, rows, steps, 1, optimizer, trace_bytes(net, rows, steps, optimizer, per_weight),
                       "a traced training pass (the gradients, the optimizer's state, a batch's activations, their "
                       "gradients and the layers' buffers, and the trace's copy of each value it records)");
 }

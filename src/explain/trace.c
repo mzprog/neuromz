@@ -510,65 +510,96 @@ static void dense_backward(const nmz_trace_event *ev, const print_opts *o) {
  * A matrix has hundreds of weights; by default the table shows the
  * UPDATE_TOP that moved most (largest |Δ| first) after a one-line summary
  * of the whole matrix; --full lists every weight in index order. */
-#define UPDATE_TOP 8
+#define UPDATE_TOP NMZ__UPDATE_ROWS
 
-static NMZ_THREAD_LOCAL const nmz_tensor *g_abs_delta; /* qsort has no user pointer */
-static int cmp_abs_delta(const void *a, const void *b) {
-    double x = fabs(g_abs_delta->data[*(const size_t *)a]), y = fabs(g_abs_delta->data[*(const size_t *)b]);
-    if (x != y) return x < y ? 1 : -1;
-    return *(const size_t *)a < *(const size_t *)b ? -1 : 1;
+/* row a before row b: the larger |Δ|, of two equal ones the first */
+static int before_abs_delta(const float *d, size_t a, size_t b) {
+    double x = fabs(d[a]), y = fabs(d[b]);
+    if (x != y) return !(x < y);
+    return a < b;
 }
 
-size_t *update_rows(const nmz_tensor *w, const nmz_tensor *delta, const print_opts *o, size_t *n_rows) {
-    size_t n = delta->size, e, top = 0, *rows = malloc((n ? n : 1) * sizeof *rows);
-    double sum = 0;
+/* The rows a weight's update table shows (a trace recorded for its view keeps these alone): every one when all or
+ * there are UPDATE_TOP or fewer, else the UPDATE_TOP largest |Δ| in that order (one pass, UPDATE_TOP kept sorted);
+ * and over all of them Σ|Δ|, the largest |Δ| and where it first is. */
+nmz_status nmz__update_rows_select(const nmz_tensor *w, const nmz_tensor *delta, int all, nmz__trace_rows *out) {
+    const size_t n = delta->size;
+    const float *d = delta->data;
+    size_t e, k;
+    memset(out, 0, sizeof *out);
+    out->n = n;
+    out->rank = w->rank;
+    memcpy(out->shape, w->shape, sizeof out->shape);
+    out->k = all || n <= UPDATE_TOP ? n : UPDATE_TOP;
+    if (!(out->idx = malloc((out->k ? out->k : 1) * sizeof *out->idx))) return NMZ_ERR_NOMEM;
+    for (e = 0, k = 0; e < n; e++) {
+        out->sum_abs += fabs(d[e]);
+        if (fabs(d[e]) > fabs(d[out->top])) out->top = e;
+        if (out->k == n) {
+            out->idx[e] = e;
+        } else if (k < out->k || before_abs_delta(d, e, out->idx[k - 1])) { /* among the largest so far */
+            size_t j = k < out->k ? k++ : k - 1;
+            for (; j > 0 && before_abs_delta(d, e, out->idx[j - 1]); j--) out->idx[j] = out->idx[j - 1];
+            out->idx[j] = e;
+        }
+    }
+    out->max_abs = n ? fabs(d[out->top]) : 0.0;
+    return NMZ_OK;
+}
+
+/* the rows of an update event: its recorder's (the items hold those alone), else chosen now; NULL: out of memory */
+const nmz__trace_rows *nmz__ex_update_rows(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o,
+                                           nmz__trace_rows *own) {
+    if (kept) return kept;
+    return nmz__update_rows_select(nmz_trace_find(ev, "value"), nmz_trace_find(ev, "delta"), o->full, own) == NMZ_OK
+               ? own
+               : NULL;
+}
+
+/* an item's value at row r of the table */
+double nmz__ex_row_value(const nmz_tensor *t, const nmz__trace_rows *rs, size_t r) {
+    return t->data[rs->gathered ? r : rs->idx[r]];
+}
+
+/* the line over a weight's update table: its values, their mean and largest |Δ|, and which rows follow */
+void update_summary(const nmz__trace_rows *rs) {
     char idx[48];
-    *n_rows = 0;
-    if (!rows) return NULL;
-    for (e = 0; e < n; e++) {
-        rows[e] = e;
-        sum += fabs(delta->data[e]);
-        if (fabs(delta->data[e]) > fabs(delta->data[top])) top = e;
-    }
-    if (n == 0) return rows;
-    fmt_index(idx, sizeof idx, w, top);
-    ex_printf("  %zu value%s: mean |%s| = %s, max |%s| = %s at [%s]", n, n == 1 ? "" : "s", S_UPD, num(sum / (double)n),
-           S_UPD, num(fabs(delta->data[top])), idx);
-    if (o->full || n <= UPDATE_TOP) {
+    if (rs->n == 0) return;
+    fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->top);
+    ex_printf("  %zu value%s: mean |%s| = %s, max |%s| = %s at [%s]", rs->n, rs->n == 1 ? "" : "s", S_UPD,
+              num(rs->sum_abs / (double)rs->n), S_UPD, num(rs->max_abs), idx);
+    if (rs->k == rs->n)
         ex_printf("\n");
-        *n_rows = n;
-        return rows;
-    }
-    ex_printf("; the %d largest |%s| (--full: all %zu)\n", UPDATE_TOP, S_UPD, n);
-    g_abs_delta = delta;
-    qsort(rows, n, sizeof *rows, cmp_abs_delta);
-    *n_rows = UPDATE_TOP;
-    return rows;
+    else
+        ex_printf("; the %d largest |%s| (--full: all %zu)\n", UPDATE_TOP, S_UPD, rs->n);
 }
 
-void print_sgd_update(const nmz_trace_event *ev, const print_opts *o) {
+void print_sgd_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o) {
     const nmz_tensor *w = nmz_trace_find(ev, "value"), *g = nmz_trace_find(ev, "grad"),
                      *v0 = nmz_trace_find(ev, "velocity_prev"), *dl = nmz_trace_find(ev, "delta");
-    int n = (int)w->size;
-    size_t r, nr, *rows;
-    ex_printf("\n[layer %d] %s %s  (%d value%s)\n", ev->layer, ev->layer_type, ev->detail, n, n == 1 ? "" : "s");
-    if (!(rows = update_rows(w, dl, o, &nr))) return;
+    nmz__trace_rows own;
+    const nmz__trace_rows *rs = nmz__ex_update_rows(ev, kept, o, &own);
+    size_t r;
+    if (!rs) return;
+    ex_printf("\n[layer %d] %s %s  (%d value%s)\n", ev->layer, ev->layer_type, ev->detail, (int)rs->n,
+              rs->n == 1 ? "" : "s");
+    update_summary(rs);
     ex_printf("  ");
-    rpad(w->rank == 2 ? "i,j" : w->rank == 4 ? "f,c,ky,kx" : "j", 10);
+    rpad(rs->rank == 2 ? "i,j" : rs->rank == 4 ? "f,c,ky,kx" : "j", 10);
     rpad("w old", 13);
     rpad(print_is_ascii() ? "dL/dw" : "∂L/∂w", 13);
     rpad("v old", 13);
     rpad(print_is_ascii() ? "v new=delta" : "v new = Δ", 13);
     rpad("w new", 13);
     ex_printf("\n");
-    for (r = 0; r < nr; r++) {
+    for (r = 0; r < rs->k; r++) {
         char idx[48];
-        size_t e = rows[r];
-        fmt_index(idx, sizeof idx, w, e);
-        ex_printf("  %10s %12s %12s %12s %12s %12s\n", idx, num(w->data[e]), num(g->data[e]), num(v0->data[e]),
-               num(dl->data[e]), num((double)w->data[e] + dl->data[e]));
+        const float we = (float)nmz__ex_row_value(w, rs, r), de = (float)nmz__ex_row_value(dl, rs, r);
+        fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->idx[r]);
+        ex_printf("  %10s %12s %12s %12s %12s %12s\n", idx, num(we), num(nmz__ex_row_value(g, rs, r)),
+                  num(nmz__ex_row_value(v0, rs, r)), num(de), num((double)we + de));
     }
-    free(rows);
+    if (rs == &own) nmz__trace_rows_free(&own);
 }
 
 /* -------------------------------------------------------------- dispatch */
@@ -636,7 +667,7 @@ void print_trace_all(const nmz_trace_recorder *rec, const print_opts *o, int app
             }
             break;
         case NMZ_TRACE_UPDATE:
-            if (nmz_trace_find(ev, "m")) pr_adam_update(ev, o);
+            if (nmz_trace_find(ev, "m")) pr_adam_update(ev, nmz__trace_recorder_rows(rec, i), o);
             else if (!strcmp(ev->layer_type, "clip")) {
                 double gn = 0, mx = 0, sc = 1;
                 nmz_trace_scalar_get(ev, "norm", &gn);
@@ -644,7 +675,7 @@ void print_trace_all(const nmz_trace_recorder *rec, const print_opts *o, int app
                 nmz_trace_scalar_get(ev, "scale", &sc);
                 ex_printf("\n[clip] global gradient norm %s %s %s  ->  %s\n", num(gn), sc < 1 ? ">" : "<=", num(mx),
                        sc < 1 ? "every gradient scaled down" : "unchanged");
-            } else print_sgd_update(ev, o);
+            } else print_sgd_update(ev, nmz__trace_recorder_rows(rec, i), o);
             break;
         }
     }

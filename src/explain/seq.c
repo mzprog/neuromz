@@ -770,9 +770,9 @@ void print_update_section(const nmz_trace_recorder *rec, const print_opts *o, in
             if (!header && nmz_trace_find(ev, "m")) pr_adam_header(ev);
             header = 1;
             if (nmz_trace_find(ev, "m"))
-                pr_adam_update(ev, o);
+                pr_adam_update(ev, nmz__trace_recorder_rows(rec, i), o);
             else
-                print_sgd_update(ev, o);
+                print_sgd_update(ev, nmz__trace_recorder_rows(rec, i), o);
         }
 }
 }

@@ -32,6 +32,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   5.1 on the GPU (GPT-2: 4.8 instead of 5.7, 3.7 instead of 4.7). The files
   are the same bytes but for the new section and the footer; the generated
   text and the trainings' results are unchanged.
+- **A trace records what its view prints** (`nmz_net_trace_view`): the
+  pass of `nmz_net_trace_pass`, with a recorder that keeps what
+  `nmz_explain_trace` prints for the same choices (`full`, the recurrent
+  layer, the attention layer) and nothing more: of each weight's update,
+  the rows its table shows (the 8 largest changes; every row with `full`);
+  of a text model's pass, the events and values its view reads. The view
+  printed from it is the same, byte for byte; a view with other choices is
+  refused (`NMZ_ERR_ARG`). The up-front check counts 8 values per weight
+  for it. Tracing SmolLM-135M over 15 positions: a peak of 2,657 MiB
+  instead of 6,953 MiB on the CPU (2,972 instead of 7,268 with the GPU),
+  in 6.8 s instead of 47 s; the check asks 2.2 GiB instead of 5.7.
+  `nmz_net_trace_pass` still records every value.
 - **Every pass that trains is checked first:** a step, a backward pass, a
   gradient check and an optimizer step take the memory check of
   `nmz_net_train` before they allocate, on the CPU and the GPU, and are
