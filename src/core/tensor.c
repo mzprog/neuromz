@@ -123,6 +123,34 @@ nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int *shape) {
     return s;
 }
 
+nmz_status nmz__tensor_shape_only(nmz_tensor *t, int rank, const int *shape) {
+    size_t n;
+    nmz_status s;
+    int i;
+    if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");
+    memset(t, 0, sizeof *t);
+    if ((s = nmz__shape_size(rank, shape, &n)) != NMZ_OK) return s;
+    t->rank = rank;
+    for (i = 0; i < rank; i++) t->shape[i] = shape[i];
+    t->size = n;
+    return NMZ_OK;
+}
+
+nmz_status nmz__tensor_storage(nmz_tensor *t) {
+    nmz_status s;
+    if (nmz__tensor_stored(t)) return NMZ_OK;
+    if ((s = nmz_tensor_reshape(t, t->rank, t->shape)) != NMZ_OK) return s; /* (more than its capacity: allocated) */
+    memset(t->data, 0, t->size * sizeof(float));
+    return NMZ_OK;
+}
+
+void nmz__tensor_unstore(nmz_tensor *t) {
+    int rank = t->rank, shape[NMZ_MAX_RANK], i;
+    for (i = 0; i < NMZ_MAX_RANK; i++) shape[i] = t->shape[i];
+    nmz_tensor_free(t);
+    nmz__tensor_shape_only(t, rank, shape);
+}
+
 nmz_status nmz_tensor_copy(nmz_tensor *dst, const nmz_tensor *src) {
     nmz_status s;
     if (!dst || !src) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");

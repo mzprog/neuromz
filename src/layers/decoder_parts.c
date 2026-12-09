@@ -102,7 +102,7 @@ static nmz_status rms_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     nmz_status s;
     if (in_rank < 1) return nmz__fail(NMZ_ERR_SHAPE, "rmsnorm needs features to normalise");
     k->D = in_shape[in_rank - 1];
-    if ((s = nmz_tensor_init(&k->g, 1, &k->D)) != NMZ_OK || (s = nmz_tensor_init(&k->dg, 1, &k->D)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&k->g, 1, &k->D)) != NMZ_OK || (s = nmz__tensor_shape_only(&k->dg, 1, &k->D)) != NMZ_OK) return s;
     *out_rank = in_rank;
     memcpy(out_shape, in_shape, sizeof(int) * (size_t)in_rank);
     return NMZ_OK;
@@ -331,17 +331,17 @@ static nmz_status rope_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     KD = a->K * a->d;
     s2[0] = a->D;
     s2[1] = HD;
-    if ((s = nmz_tensor_init(&a->Wq, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWq, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&a->Wq, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWq, 2, s2)) != NMZ_OK) return s;
     s2[1] = KD;
-    if ((s = nmz_tensor_init(&a->Wk, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWk, 2, s2)) != NMZ_OK ||
-        (s = nmz_tensor_init(&a->Wv, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWv, 2, s2)) != NMZ_OK)
+    if ((s = nmz_tensor_init(&a->Wk, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWk, 2, s2)) != NMZ_OK ||
+        (s = nmz_tensor_init(&a->Wv, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWv, 2, s2)) != NMZ_OK)
         return s;
     s2[0] = HD;
     s2[1] = a->D;
-    if ((s = nmz_tensor_init(&a->Wo, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWo, 2, s2)) != NMZ_OK) return s;
-    if (a->bias && ((s = nmz_tensor_init(&a->bq, 1, &HD)) != NMZ_OK || (s = nmz_tensor_init(&a->dbq, 1, &HD)) != NMZ_OK ||
-                    (s = nmz_tensor_init(&a->bk, 1, &KD)) != NMZ_OK || (s = nmz_tensor_init(&a->dbk, 1, &KD)) != NMZ_OK ||
-                    (s = nmz_tensor_init(&a->bv, 1, &KD)) != NMZ_OK || (s = nmz_tensor_init(&a->dbv, 1, &KD)) != NMZ_OK))
+    if ((s = nmz_tensor_init(&a->Wo, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWo, 2, s2)) != NMZ_OK) return s;
+    if (a->bias && ((s = nmz_tensor_init(&a->bq, 1, &HD)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dbq, 1, &HD)) != NMZ_OK ||
+                    (s = nmz_tensor_init(&a->bk, 1, &KD)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dbk, 1, &KD)) != NMZ_OK ||
+                    (s = nmz_tensor_init(&a->bv, 1, &KD)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dbv, 1, &KD)) != NMZ_OK))
         return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
@@ -911,12 +911,12 @@ static nmz_status glu_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     if (!k->F) k->F = 4 * k->D;
     s2[0] = k->D;
     s2[1] = k->F;
-    if ((s = nmz_tensor_init(&k->Wg, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&k->dWg, 2, s2)) != NMZ_OK ||
-        (s = nmz_tensor_init(&k->Wu, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&k->dWu, 2, s2)) != NMZ_OK)
+    if ((s = nmz_tensor_init(&k->Wg, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&k->dWg, 2, s2)) != NMZ_OK ||
+        (s = nmz_tensor_init(&k->Wu, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&k->dWu, 2, s2)) != NMZ_OK)
         return s;
     s2[0] = k->F;
     s2[1] = k->D;
-    if ((s = nmz_tensor_init(&k->Wd, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&k->dWd, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&k->Wd, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&k->dWd, 2, s2)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = k->D;

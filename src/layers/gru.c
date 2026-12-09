@@ -51,10 +51,10 @@ static nmz_status gru_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     g->D = in_shape[1];
     s2[0] = g->D;
     s2[1] = G;
-    if ((s = nmz_tensor_init(&g->Wx, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&g->dWx, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&g->Wx, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&g->dWx, 2, s2)) != NMZ_OK) return s;
     s2[0] = H;
-    if ((s = nmz_tensor_init(&g->Wh, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&g->dWh, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&g->b, 1, &G)) != NMZ_OK || (s = nmz_tensor_init(&g->db, 1, &G)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&g->Wh, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&g->dWh, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&g->b, 1, &G)) != NMZ_OK || (s = nmz__tensor_shape_only(&g->db, 1, &G)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = H;

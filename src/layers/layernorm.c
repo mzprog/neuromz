@@ -31,7 +31,7 @@ static nmz_status ln_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
     if (in_rank < 1) return nmz__fail(NMZ_ERR_SHAPE, "layernorm needs at least one dimension");
     n->D = in_shape[in_rank - 1];
     if ((s = nmz_tensor_init(&n->g, 1, &n->D)) != NMZ_OK || (s = nmz_tensor_init(&n->b, 1, &n->D)) != NMZ_OK ||
-        (s = nmz_tensor_init(&n->dg, 1, &n->D)) != NMZ_OK || (s = nmz_tensor_init(&n->db, 1, &n->D)) != NMZ_OK)
+        (s = nmz__tensor_shape_only(&n->dg, 1, &n->D)) != NMZ_OK || (s = nmz__tensor_shape_only(&n->db, 1, &n->D)) != NMZ_OK)
         return s;
     *out_rank = in_rank;
     for (i = 0; i < in_rank; i++) out_shape[i] = in_shape[i];

@@ -1332,12 +1332,17 @@ static void test_info_and_oom(void) {
     CHECK_STATUS(s, NMZ_ERR_NOMEM);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("training with a batch of 4096: %s", nmz_last_error());
-    /* what the host holds is checked against the host's memory, not the GPU's: under the same cap the model's file
-     * loads (its weights, their gradients and Adam's moments, 68 MB, are host memory) and predicts on the GPU, where
-     * only its weights go (17 MB) */
+    /* what the host holds is checked against the host's memory, not the GPU's: under a cap below its weights the
+     * model's file loads (its weights, 17 MB, are host memory), and predicting on the GPU, where they go, is refused
+     * until there is room */
+    CHECK_OK(nmz_backend_memory_limit(di.mem_used + ((size_t)4 << 20)));
     s = nmz_net_load(&back, test_path("gpu_cap.nmz"));
-    CHECK_MSG(s == NMZ_OK, "loading a 17 MB model under a 48 MiB GPU cap: %s", nmz_last_error());
+    CHECK_MSG(s == NMZ_OK, "loading a 17 MB model under a 4 MiB GPU cap: %s", nmz_last_error());
     if (back) {
+        CHECK_STATUS(nmz_net_predict(back, x, y1), NMZ_ERR_NOMEM);
+        CHECK(strstr(nmz_last_error(), "the model on the GPU") != NULL);
+        test_note("predicting under a 4 MiB cap: %s", nmz_last_error());
+        CHECK_OK(nmz_backend_memory_limit(0));
         CHECK_OK(nmz_net_predict(back, x, y1));
         for (i = 0; i < 10; i++) sum += y1[i];
         CHECK_MSG(fabs(sum - 1.0) < 1e-4, "the softmax's outputs sum to %g", sum);

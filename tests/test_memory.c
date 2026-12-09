@@ -95,7 +95,10 @@ static void test_out_of_memory_step(void) {
         nmz_net_optimizer_state(net, &opt_t0);
         nmz_memory_limit(nmz_memory_used() + 64); /* nothing more fits */
         CHECK_STATUS(nmz_net_trace_pass(net, &x, &t, &o, 1, 0, -1, &pass), NMZ_ERR_NOMEM);
-        CHECK_MSG(strstr(nmz_last_error(), "out of memory") != NULL, "%s", nmz_last_error());
+        /* a step of this size: refused by its check first; after a pass of this size passed it, by the allocation */
+        CHECK_MSG(where == 0 ? strstr(nmz_last_error(), "a training step (") && strstr(nmz_last_error(), "is available")
+                             : strstr(nmz_last_error(), "out of memory") != NULL,
+                  "%s", nmz_last_error());
         nmz_memory_limit(0);
         nmz_net_optimizer_state(net, &opt_t);
         CHECK(nmz_net_step(net) == t0 && opt_t == opt_t0 && weights(net, after, MAXW) == n &&

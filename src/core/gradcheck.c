@@ -165,6 +165,11 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     if (atol <= 0) atol = 1e-4;
     if (rtol <= 0) rtol = 2e-2;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    /* its memory checked first: a training pass's, and the copy of the gradients it compares against */
+    if ((s = nmz__pass_check(net, x->rank > 0 ? x->shape[0] : 1,
+                             nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, 1, -1,
+                             nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), x->size), sizeof(float)))) != NMZ_OK)
+        return s;
     nmz__reference_begin(); /* gradient checks compare against the reference kernels */
     memset(&r, 0, sizeof r);
     saved_fn = net->trace;

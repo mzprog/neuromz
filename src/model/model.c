@@ -1173,11 +1173,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
         if (!pass) {
             size_t need;
-            nmz__net_finish_build(net); /* (the optimizer's two moments of every parameter: made with the net) */
+            nmz__net_finish_build(net); /* (training's state shaped, not allocated) */
             need = nmz__measure_end();
             nmz_net_free(net);
             net = NULL;
-            if (nmz__host_memory_check(need, "the model (its weights, their gradients and the optimizer's state)") != NMZ_OK) {
+            if (nmz__host_memory_check(need, "the model (its weights)") != NMZ_OK) {
                 lib_fail("new");
                 goto out;
             }

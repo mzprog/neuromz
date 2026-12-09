@@ -24,12 +24,12 @@ static nmz_status ffn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     f->F = f->F_req ? f->F_req : 4 * f->D;
     s2[0] = f->D;
     s2[1] = f->F;
-    if ((s = nmz_tensor_init(&f->W1, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&f->dW1, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&f->W1, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->dW1, 2, s2)) != NMZ_OK) return s;
     s2[0] = f->F;
     s2[1] = f->D;
-    if ((s = nmz_tensor_init(&f->W2, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&f->dW2, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&f->b1, 1, &f->F)) != NMZ_OK || (s = nmz_tensor_init(&f->db1, 1, &f->F)) != NMZ_OK ||
-        (s = nmz_tensor_init(&f->b2, 1, &f->D)) != NMZ_OK || (s = nmz_tensor_init(&f->db2, 1, &f->D)) != NMZ_OK)
+    if ((s = nmz_tensor_init(&f->W2, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->dW2, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&f->b1, 1, &f->F)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->db1, 1, &f->F)) != NMZ_OK ||
+        (s = nmz_tensor_init(&f->b2, 1, &f->D)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->db2, 1, &f->D)) != NMZ_OK)
         return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];

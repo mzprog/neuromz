@@ -292,7 +292,7 @@ size_t nmz__memory_room(int *device);
 /* need bytes against the computation's memory: the device's on a device, else the host's (a pass, training) */
 nmz_status nmz__memory_check(size_t need, const char *what);
 /* need bytes against the host's memory, whichever backend computes: what the library allocates on the host (a
- * model's values, gradients and moments, a dataset, a file read whole) */
+ * model's values, a dataset, a file read whole, and training's gradients and optimizer state when they are stored) */
 nmz_status nmz__host_memory_check(size_t need, const char *what);
 /* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
  * sets of at most max_rows samples like ds (carry: carrying the state, as nmz_train_opts; ds: its targets, class ids
@@ -366,6 +366,14 @@ nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape
  * room to grow (half as much again): no copy per step. The rows of a batch move apart: one copy into spare, which
  * becomes t (spare then holds t's old storage). */
 nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, int C, const nmz_backend *be);
+/* Training state on demand: a parameter's gradient (and the optimizer's state) is shaped when its layer is set up,
+ * with no storage (data NULL, capacity 0: its size is known, so the memory checks count it), and gets its storage,
+ * zero-filled, when training needs it (nmz__tensor_storage; nothing when it has it). nmz__tensor_unstore gives
+ * the storage (the host's and a device's) back and keeps the shape. */
+nmz_status nmz__tensor_shape_only(nmz_tensor *t, int rank, const int *shape);
+nmz_status nmz__tensor_storage(nmz_tensor *t);
+void nmz__tensor_unstore(nmz_tensor *t);
+static inline int nmz__tensor_stored(const nmz_tensor *t) { return t->capacity >= t->size; }
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
 
 /* ----- byte I/O (io/nmz.c) */
@@ -578,9 +586,20 @@ struct nmz_net {
     nmz__param_ref *param_refs;
     /* optimizer state, one pair per parameter tensor:
      * SGD: opt_m = velocity ; Adam: opt_m = first moment, opt_v = second */
-    nmz_tensor *opt_m, *opt_v;
+    nmz_tensor *opt_m, *opt_v; /* shaped with the net, stored when an optimizer step needs them (nmz__net_moments) */
     int opt_kind; /* nmz_optimizer the state belongs to, -1 = none yet */
     long opt_t;   /* Adam step counter */
+    /* the state of a model read from a file stays in the file until an optimizer step needs it: the file, the
+     * section's place and length, and the file's CRC-32 up to the section and through it (read back, its bytes
+     * must give the same CRC: the file is the one read) */
+    char *opt_file;
+    int64_t opt_file_at;
+    uint64_t opt_file_len;
+    uint32_t opt_file_crc0, opt_file_crc1;
+    /* the largest training pass (rows, steps) found to fit on pass_be (nmz__pass_check): a pass no larger needs
+     * nothing more there, so it is not planned again */
+    const nmz_backend *pass_be;
+    int pass_rows, pass_steps;
     nmz_tensor scratch[6]; /* trace-only temporaries */
 
     /* input normalization */
@@ -681,8 +700,28 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
 /* nmz_net_backward with class ids as the targets: one per output row, on the device; the
  * net ends in a softmax trained with cross-entropy and the backend has the ce_ids ops */
 nmz_status nmz__net_backward_ids(nmz_net *net, const nmz_tensor *ids, double *loss);
-/* Allocate optimizer state etc. after layers exist and params are allocated. */
+/* After the layers exist: the parameters' table, the activations' slots and the optimizer's state, shaped (none of
+ * the training state is stored: see nmz__tensor_shape_only). */
 nmz_status nmz__net_finish_build(nmz_net *net);
+/* Training state on demand. The gradients stored, zero-filled (a backward pass, clipping); the state of `optimizer`
+ * stored (SGD: the velocity; Adam, AdamW: both moments), and with `restore` the state the net's model file holds read
+ * back into it (io/nmz.c's nmz__optimizer_read_back) when it is that optimizer's. */
+nmz_status nmz__net_grads(nmz_net *net);
+nmz_status nmz__net_moments(nmz_net *net, int optimizer, int restore);
+int nmz__optimizer_uses_v(int optimizer); /* Adam and AdamW keep a second moment */
+void nmz__net_forget_opt_file(nmz_net *net); /* the state is in memory now, or another optimizer's replaced it */
+nmz_status nmz__optimizer_read_back(nmz_net *net);
+/* A pass's memory, checked before it allocates (memory.c), on the host and on the net's device, refused with
+ * NMZ_ERR_NOMEM saying what it needs and what is available. A training pass (training != 0) of `rows` samples of
+ * `steps` steps: the forward pass with what its backward reads, the backward, the gradients and, for optimizer >= 0,
+ * that optimizer's state; `extra` host bytes of the caller's. Not training: the weights a device does not hold yet
+ * and an inference pass's activations. A training pass no larger than one that fitted on the same backend is not
+ * planned again (net->pass_be). nmz__moments_check: an optimizer step's, what is not stored yet (the gradients, the
+ * state of `optimizer`; on a device, also the weights it does not hold). nmz__trace_check: a traced training pass
+ * (nmz_net_trace_pass), the pass's and what the trace records of it, its values and each weight's update. */
+nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra);
+nmz_status nmz__moments_check(nmz_net *net, int optimizer);
+nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
 

@@ -92,13 +92,13 @@ static nmz_status attn_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     if (a->E > 100000) return nmz__fail(NMZ_ERR_ARG, "attention: heads x head_dim is too large");
     s2[0] = a->D;
     s2[1] = 3 * a->E;
-    if ((s = nmz_tensor_init(&a->Wqkv, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWqkv, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&a->Wqkv, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWqkv, 2, s2)) != NMZ_OK) return s;
     n = 3 * a->E;
-    if ((s = nmz_tensor_init(&a->bqkv, 1, &n)) != NMZ_OK || (s = nmz_tensor_init(&a->dbqkv, 1, &n)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&a->bqkv, 1, &n)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dbqkv, 1, &n)) != NMZ_OK) return s;
     s2[0] = a->E;
     s2[1] = a->D;
-    if ((s = nmz_tensor_init(&a->Wo, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&a->dWo, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&a->bo, 1, &a->D)) != NMZ_OK || (s = nmz_tensor_init(&a->dbo, 1, &a->D)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&a->Wo, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWo, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&a->bo, 1, &a->D)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dbo, 1, &a->D)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = a->D;

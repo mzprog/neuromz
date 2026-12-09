@@ -651,7 +651,7 @@ static void test_release_device(void) {
     CHECK_OK(nmz_net_generate(net, &g, &c, NULL)); /* on the device again: uploaded afresh */
     CHECK(a && b && c && strcmp(a, b) == 0 && strcmp(b, c) == 0);
     CHECK_OK(nmz_net_release_device(net));
-    { /* inference only: the gradients and the optimizer state go, the text stays */
+    { /* inference only (a read model holds no gradients or optimizer state: nothing more goes), the text stays */
         char *d = NULL;
         size_t full = nmz_net_host_bytes(net);
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
@@ -659,7 +659,7 @@ static void test_release_device(void) {
         const nmz_tensor *y;
         CHECK_OK(nmz_backend_select("cpu-generic"));
         CHECK_OK(nmz_net_drop_training_state(net));
-        CHECK_MSG(nmz_net_host_bytes(net) < full, "%zu bytes after the drop, %zu before", nmz_net_host_bytes(net), full);
+        CHECK_MSG(nmz_net_host_bytes(net) <= full, "%zu bytes after the drop, %zu before", nmz_net_host_bytes(net), full);
         CHECK_OK(nmz_net_generate(net, &g, &d, NULL));
         CHECK(a && d && strcmp(a, d) == 0);
         use_fake();

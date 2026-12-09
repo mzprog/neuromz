@@ -383,7 +383,7 @@ static nmz_status tied_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     nmz_status s;
     if ((s = need_rank2(in_rank, "tied output")) != NMZ_OK) return s;
     t->D = in_shape[1];
-    if ((s = nmz_tensor_init(&t->b, 1, &t->V)) != NMZ_OK || (s = nmz_tensor_init(&t->db, 1, &t->V)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&t->b, 1, &t->V)) != NMZ_OK || (s = nmz__tensor_shape_only(&t->db, 1, &t->V)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = t->V;

@@ -71,6 +71,7 @@ nmz_tensor *nmz_layer_param_value(nmz_layer *l, int i) {
 }
 nmz_tensor *nmz_layer_param_grad(nmz_layer *l, int i) {
     nmz_tensor *t = layer_param(l, i).grad;
+    if (!t || !nmz__tensor_stored(t)) return NULL; /* no backward pass yet: no gradient */
     nmz__hu(t);
     return t;
 }
@@ -164,6 +165,36 @@ static void free_buffers(nmz_net *net) {
     net->acts = net->dacts = net->opt_m = net->opt_v = NULL;
     net->param_refs = NULL;
     net->n_params = 0;
+    net->pass_be = NULL;
+    nmz__net_forget_opt_file(net);
+}
+
+void nmz__net_forget_opt_file(nmz_net *net) {
+    free(net->opt_file);
+    net->opt_file = NULL;
+    net->opt_file_at = 0;
+    net->opt_file_len = 0;
+    net->opt_file_crc0 = net->opt_file_crc1 = 0;
+}
+
+nmz_status nmz__net_grads(nmz_net *net) {
+    nmz_status s;
+    int k;
+    for (k = 0; k < net->n_params; k++) {
+        nmz_tensor *g = layer_param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad;
+        if (g && (s = nmz__tensor_storage(g)) != NMZ_OK) return s;
+    }
+    return NMZ_OK;
+}
+
+nmz_status nmz__net_moments(nmz_net *net, int optimizer, int restore) {
+    nmz_status s;
+    int k;
+    for (k = 0; k < net->n_params; k++)
+        if ((s = nmz__tensor_storage(&net->opt_m[k])) != NMZ_OK ||
+            (nmz__optimizer_uses_v(optimizer) && (s = nmz__tensor_storage(&net->opt_v[k])) != NMZ_OK))
+            return s;
+    return restore && net->opt_file && net->opt_kind == optimizer ? nmz__optimizer_read_back(net) : NMZ_OK;
 }
 
 void nmz_net_free(nmz_net *net) {
@@ -289,8 +320,9 @@ nmz_status nmz__net_finish_build(nmz_net *net) {
             nmz_tensor *v = layer_param(net->layers[i], j).value;
             net->param_refs[k].layer = i;
             net->param_refs[k].index = j;
-            if ((s = nmz_tensor_init(&net->opt_m[k], v->rank, v->shape)) != NMZ_OK) return s;
-            if ((s = nmz_tensor_init(&net->opt_v[k], v->rank, v->shape)) != NMZ_OK) return s;
+            if ((s = nmz__tensor_shape_only(&net->opt_m[k], v->rank, v->shape)) != NMZ_OK ||
+                (s = nmz__tensor_shape_only(&net->opt_v[k], v->rank, v->shape)) != NMZ_OK)
+                return s;
         }
     }
     net->built = 1;
@@ -305,12 +337,13 @@ static nmz_status init_all_params(nmz_net *net) {
         nmz_status s = net->layers[i]->ops->init_params(net->layers[i], &net->rng, next);
         if (s != NMZ_OK) return s;
     }
-    for (i = 0; i < net->n_params; i++) {
-        nmz_tensor_zero(&net->opt_m[i]);
-        nmz_tensor_zero(&net->opt_v[i]);
+    for (i = 0; i < net->n_params; i++) { /* a fresh start: no optimizer state (given back when it was stored) */
+        nmz__tensor_unstore(&net->opt_m[i]);
+        nmz__tensor_unstore(&net->opt_v[i]);
     }
     net->opt_kind = -1;
     net->opt_t = 0;
+    nmz__net_forget_opt_file(net);
     return NMZ_OK;
 }
 
@@ -494,6 +527,7 @@ static int input_fits(const nmz_net *net, const nmz_tensor *x) {
  * parameters, gradients and optimizer state (always kept). */
 static void release_device(nmz_net *net, int only_buffers, int keep) {
     int i, j, n;
+    net->pass_be = NULL; /* its passes are planned again */
     for (i = 0; net->acts && i <= net->n_layers; i++) {
         nmz__tensor_drop_device(&net->acts[i], keep);
         nmz__tensor_drop_device(&net->dacts[i], keep);
@@ -536,12 +570,17 @@ nmz_status nmz_net_drop_training_state(nmz_net *net) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
     for (i = 0; i < net->n_layers; i++)
-        for (j = 0; j < nmz_layer_param_count(net->layers[i]); j++) nmz_tensor_free(layer_param(net->layers[i], j).grad);
+        for (j = 0; j < nmz_layer_param_count(net->layers[i]); j++) {
+            nmz_tensor *g = layer_param(net->layers[i], j).grad;
+            if (g) nmz__tensor_unstore(g);
+        }
     for (i = 0; i < net->n_params; i++) {
-        nmz_tensor_free(&net->opt_m[i]);
-        nmz_tensor_free(&net->opt_v[i]);
+        nmz__tensor_unstore(&net->opt_m[i]);
+        nmz__tensor_unstore(&net->opt_v[i]);
     }
     for (i = 0; net->dacts && i <= net->n_layers; i++) nmz_tensor_free(&net->dacts[i]);
+    nmz__net_forget_opt_file(net);
+    net->pass_be = NULL;
     net->have_grads = 0;
     net->inference_only = 1;
     return NMZ_OK;
@@ -586,6 +625,7 @@ const nmz_backend *nmz__net_backend(nmz_net *net) {
     if (net->be != be) {
         if (!net->be->host_memory && be->host_memory) to_host(net);
         net->be = be;
+        net->pass_be = NULL; /* its passes are planned there */
     }
     return be;
 }
@@ -657,7 +697,12 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
         return nmz__fail(NMZ_ERR_SHAPE, "input must have shape [batch, %d] (got %d values per sample)",
                          nmz_net_input_size(net), x->rank >= 1 ? (int)(x->size / (size_t)x->shape[0]) : 0);
     }
-    if (!net->be->host_memory && (s = nmz__device_entry_check(net, x)) != NMZ_OK) return s; /* first on a device */
+    if (training && !net->inference_only) /* a training pass, its step's state too: refused before it allocates */
+        s = nmz__pass_check(net, x->shape[0], nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, 1,
+                            (int)net->train.optimizer, 0);
+    else /* the first pass on a device: the weights and the pass */
+        s = net->be->host_memory ? NMZ_OK : nmz__device_entry_check(net, x);
+    if (s != NMZ_OK) return s;
     net->have_forward = net->have_grads = 0;
     if (!net->be->host_memory && !x->dev && (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
         (s = nmz__check_ids(net->layers[0], x->data, x->size)) != NMZ_OK) /* a device kernel cannot report a bad id */
@@ -847,6 +892,14 @@ static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss,
                                           "cross-entropy after a softmax");
     } else if ((s = check_target(net, t)) != NMZ_OK) {
         return s;
+    }
+    { /* the backward's memory checked before it allocates (passed at once after a training pass's check), then the
+       * gradients stored: the net's first backward pass */
+        const nmz_tensor *x = &net->acts[0];
+        if ((s = nmz__pass_check(net, x->shape[0], nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, 1, -1,
+                                 0)) != NMZ_OK ||
+            (s = nmz__net_grads(net)) != NMZ_OK)
+            return s;
     }
     y = &net->acts[net->n_layers];
     fused = nmz__net_fused_ce(net);
@@ -1096,14 +1149,21 @@ static nmz_status optimize(nmz_net *net, const nmz_train_opts *o, float lr, int 
         return nmz__fail(NMZ_ERR_ARG, "weight decay must be in [0, 10)");
     if (!apply && !net->trace) return NMZ_OK;
     fresh = net->opt_kind != (int)o->optimizer;
+    /* the optimizer's state, checked first and stored at its first step (with the gradients, zero without a backward
+     * pass); a model file's state of this optimizer is read back */
+    if ((s = nmz__moments_check(net, (int)o->optimizer)) != NMZ_OK || (s = nmz__net_grads(net)) != NMZ_OK ||
+        (s = nmz__net_moments(net, (int)o->optimizer, !fresh)) != NMZ_OK)
+        return s;
     if (fresh && apply) {
         /* the stored state belongs to another optimizer (or none): start over */
         for (k = 0; k < net->n_params; k++) {
-            if ((s = nmz__zero_on(net->be, &net->opt_m[k])) != NMZ_OK || (s = nmz__zero_on(net->be, &net->opt_v[k])) != NMZ_OK)
+            if ((s = nmz__zero_on(net->be, &net->opt_m[k])) != NMZ_OK ||
+                (nmz__optimizer_uses_v((int)o->optimizer) && (s = nmz__zero_on(net->be, &net->opt_v[k])) != NMZ_OK))
                 return s;
         }
         net->opt_t = 0;
         net->opt_kind = (int)o->optimizer;
+        nmz__net_forget_opt_file(net); /* (the file's state was another optimizer's) */
         fresh = 0; /* the state is now genuinely zero */
     }
     t = (fresh ? 0 : net->opt_t) + 1;
@@ -1176,6 +1236,7 @@ nmz_status nmz_net_clip_gradients(nmz_net *net, double max_norm, double *norm, d
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
     if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     be = nmz__net_backend(net);
+    if ((s = nmz__net_grads(net)) != NMZ_OK) return s; /* (zero before a backward pass: nothing to clip) */
     if (net->n_params > 64) {
         gp = malloc((size_t)net->n_params * sizeof *gp);
         gn = malloc((size_t)net->n_params * sizeof *gn);

@@ -57,9 +57,9 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     ws[2] = c->kh;
     ws[3] = c->kw;
     if ((s = nmz_tensor_init(&c->Wt, 4, ws)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&c->dW, 4, ws)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&c->dW, 4, ws)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&c->b, 1, &c->filters)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&c->db, 1, &c->filters)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&c->db, 1, &c->filters)) != NMZ_OK) return s;
     free(c->acc);
     c->acc = malloc(c->Wt.size * sizeof *c->acc);
     if (!c->acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");

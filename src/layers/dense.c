@@ -32,9 +32,9 @@ static nmz_status dense_setup(nmz_layer *l, int in_rank, const int *in_shape, in
     wshape[0] = d->n_in;
     wshape[1] = d->units;
     if ((s = nmz_tensor_init(&d->W, 2, wshape)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&d->dW, 2, wshape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&d->dW, 2, wshape)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&d->b, 1, &d->units)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&d->db, 1, &d->units)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&d->db, 1, &d->units)) != NMZ_OK) return s;
     *out_rank = in_rank;
     for (i = 0; i < in_rank - 1; i++) out_shape[i] = in_shape[i];
     out_shape[in_rank - 1] = d->units;

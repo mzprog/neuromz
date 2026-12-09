@@ -44,7 +44,7 @@ static nmz_status embed_setup(nmz_layer *l, int in_rank, const int *in_shape, in
     ws[0] = e->vocab;
     ws[1] = e->dim;
     if ((s = nmz_tensor_init(&e->W, 2, ws)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&e->dW, 2, ws)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&e->dW, 2, ws)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = e->dim;
@@ -250,10 +250,10 @@ static nmz_status rnn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     r->D = in_shape[1];
     s2[0] = r->D;
     s2[1] = r->units;
-    if ((s = nmz_tensor_init(&r->Wxh, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&r->dWxh, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&r->Wxh, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&r->dWxh, 2, s2)) != NMZ_OK) return s;
     s2[0] = r->units;
-    if ((s = nmz_tensor_init(&r->Whh, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&r->dWhh, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&r->b, 1, &r->units)) != NMZ_OK || (s = nmz_tensor_init(&r->db, 1, &r->units)) != NMZ_OK)
+    if ((s = nmz_tensor_init(&r->Whh, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&r->dWhh, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&r->b, 1, &r->units)) != NMZ_OK || (s = nmz__tensor_shape_only(&r->db, 1, &r->units)) != NMZ_OK)
         return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];

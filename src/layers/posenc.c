@@ -34,7 +34,7 @@ static nmz_status pos_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     s2[0] = p->max_len;
     s2[1] = p->D;
     if ((s = nmz_tensor_init(&p->P, 2, s2)) != NMZ_OK) return s;
-    if (p->kind == NMZ_POS_LEARNED && (s = nmz_tensor_init(&p->dP, 2, s2)) != NMZ_OK) return s;
+    if (p->kind == NMZ_POS_LEARNED && (s = nmz__tensor_shape_only(&p->dP, 2, s2)) != NMZ_OK) return s;
     if (p->kind == NMZ_POS_SINUSOIDAL) {
         float *P = nmz__hw(&p->P);
         for (t = 0; P && t < p->max_len; t++) /* (measuring: nothing to write) */

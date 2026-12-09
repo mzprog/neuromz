@@ -1322,6 +1322,11 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if ((s = nmz__train_memory_check(net, &o, parts[0], most, o.patience > 0 && (val || o.val_fraction > 0.0f))) !=
         NMZ_OK)
         return s; /* before anything is made */
+    /* the gradients and the optimizer's state, made before the first batch (a model file's state of this optimizer
+     * read back: training resumes where it stopped) */
+    if ((s = nmz__net_grads(net)) != NMZ_OK ||
+        (s = nmz__net_moments(net, (int)o.optimizer, net->opt_kind == (int)o.optimizer)) != NMZ_OK)
+        return s;
     if (val) { /* a separate validation set: all of every part trains, val_fraction is ignored */
         if ((s = nmz__net_check_dataset(net, val)) != NMZ_OK) return s;
         if (val->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "the validation data set is empty");

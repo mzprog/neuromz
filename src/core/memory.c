@@ -380,8 +380,13 @@ size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const 
 
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
     nmz_device_info d;
+    nmz_train_opts o;
+    if (!net || batch < 1 || nmz_net_build(net) != NMZ_OK) return 0;
     memset(&d, 0, sizeof d);
-    return net ? nmz__train_memory(net, batch, seq_len, net->train.carry_state, NULL, INT_MAX, on_device(&d)) : 0;
+    o = net->train;
+    o.batch_size = batch;
+    o.seq_len = seq_len;
+    return nmz__train_need(net, &o, NULL, INT_MAX, 0, on_device(&d));
 }
 
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs) {
@@ -403,10 +408,23 @@ nmz_status nmz__file_memory_check(const char *path) {
     return nmz__host_memory_check((size_t)n, what);
 }
 
-/* the weights a device does not hold yet (bytes); with training, their gradients and the optimizer's state too */
-static size_t not_on_device(nmz_net *net, int training) {
+int nmz__optimizer_uses_v(int optimizer) { return optimizer == NMZ_OPT_ADAM || optimizer == NMZ_OPT_ADAMW; }
+
+/* the optimizer's state tensors of parameter k that `optimizer` uses (none for -1) */
+static int moments_of(nmz_net *net, int k, int optimizer, const nmz_tensor **out) {
+    int n = 0;
+    if (optimizer < 0 || !net->opt_m) return 0;
+    out[n++] = &net->opt_m[k];
+    if (nmz__optimizer_uses_v(optimizer)) out[n++] = &net->opt_v[k];
+    return n;
+}
+
+/* bytes of what a device does not hold yet (none for the host): the weights; with training, their gradients and the
+ * state of `optimizer` (-1: none) */
+static size_t not_on_device(nmz_net *net, int training, int optimizer) {
     size_t need = 0;
-    int i, p;
+    int i, p, j, n;
+    if (net->be->host_memory) return 0;
     for (i = 0; i < net->n_layers; i++)
         for (p = 0; p < nmz_layer_param_count(net->layers[i]); p++) {
             nmz_param pr = nmz__param(net->layers[i], p);
@@ -416,30 +434,126 @@ static size_t not_on_device(nmz_net *net, int training) {
                 need = nmz__add_sat(need, taken(net->be, pr.grad->size));
         }
     for (i = 0; training && i < net->n_params; i++) {
-        const nmz_tensor *m = net->opt_m ? &net->opt_m[i] : NULL, *v = net->opt_v ? &net->opt_v[i] : NULL;
-        if (m && m->size && !(m->dev && m->dev->ptr)) need = nmz__add_sat(need, taken(net->be, m->size));
-        if (v && v->size && !(v->dev && v->dev->ptr)) need = nmz__add_sat(need, taken(net->be, v->size));
+        const nmz_tensor *m[2];
+        for (j = 0, n = moments_of(net, i, optimizer, m); j < n; j++)
+            if (m[j]->size && !(m[j]->dev && m[j]->dev->ptr)) need = nmz__add_sat(need, taken(net->be, m[j]->size));
     }
     return need;
 }
 
-nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
+/* bytes of the training state the host does not store yet: the gradients (grads) and the state of `optimizer` */
+static size_t not_stored(nmz_net *net, int grads, int optimizer) {
+    size_t need = 0;
+    int k, j, n;
+    for (k = 0; k < net->n_params; k++) {
+        const nmz_tensor *g = nmz__param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad, *m[2];
+        if (grads && g && !nmz__tensor_stored(g)) need = nmz__add_sat(need, nmz__mul_sat(g->size, sizeof(float)));
+        for (j = 0, n = moments_of(net, k, optimizer, m); j < n; j++)
+            if (!nmz__tensor_stored(m[j])) need = nmz__add_sat(need, nmz__mul_sat(m[j]->size, sizeof(float)));
+    }
+    return need;
+}
+
+/* `need` on the net's device (when it computes on one) and `host` on the host, each against its room (not asked
+ * for when nothing more is needed: a recorded step asks the device nothing) */
+static nmz_status both_check(nmz_net *net, size_t need, size_t host, const char *what) {
+    nmz_status s;
+    if (!net->be->host_memory && need && (s = nmz__memory_check(need, what)) != NMZ_OK) return s;
+    return host ? nmz__host_memory_check(host, what) : NMZ_OK;
+}
+
+static const char *pass_what(int training, int optimizer) {
+    if (!training) return "the model on the GPU (its weights and a pass's activations)";
+    if (optimizer < 0)
+        return "a backward pass (the gradients, and a batch's activations, their gradients and the layers' buffers; a "
+               "smaller batch needs less)";
+    return "a training step (the gradients, the optimizer's state, and a batch's activations, their gradients and the "
+           "layers' buffers; a smaller batch needs less)";
+}
+
+static nmz_status pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra,
+                             const char *what) {
     nmz_memory_plan p;
-    size_t need;
-    int B = x->rank > 0 ? x->shape[0] : 1, T = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
-    if (!net->n_layers || !(need = not_on_device(net, 0))) return NMZ_OK; /* its weights are there: it ran there */
+    size_t dev = 0, host = extra, more;
+    nmz_status s;
+    if (!net->n_layers) return NMZ_OK;
+    if (rows < 1) rows = 1;
+    if (steps < 1) steps = 1;
+    if (training && !extra && net->pass_be == net->be && rows <= net->pass_rows && steps <= net->pass_steps)
+        return NMZ_OK; /* a pass this size has fitted here: it holds what the pass needs */
     memset(&p, 0, sizeof p);
     p.be = net->be;
-    plan_pass(net, &p, B > 0 ? B : 1, T > 0 ? T : 1, 0); /* a forward pass's activations and buffers */
-    need = nmz__add_sat(need, p.failed ? SIZE_MAX : plan_more(&p, 1));
+    plan_pass(net, &p, rows, steps, training);
+    more = p.failed ? SIZE_MAX : plan_more(&p, !net->be->host_memory);
     free(p.t);
-    return nmz__memory_check(need, "the model on the GPU (its weights and a pass's activations)");
+    if (!net->be->host_memory) dev = nmz__add_sat(not_on_device(net, training, optimizer), more);
+    else host = nmz__add_sat(host, more);
+    if (training) host = nmz__add_sat(host, not_stored(net, 1, optimizer)); /* the state's host copy, on a device too */
+    if ((s = both_check(net, dev, host, what)) != NMZ_OK) return s;
+    if (training) {
+        net->pass_be = net->be;
+        net->pass_rows = rows > net->pass_rows ? rows : net->pass_rows;
+        net->pass_steps = steps > net->pass_steps ? steps : net->pass_steps;
+    }
+    return NMZ_OK;
+}
+
+nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra) {
+    return pass_check(net, rows, steps, training, optimizer, extra, pass_what(training, optimizer));
+}
+
+/* what a traced training pass records beyond the pass itself, in bytes: the trace's copy of the pass's values (its
+ * activations, their gradients and the layers' buffers, as planned) and of each weight's update (the weight, its
+ * gradient and the optimizer's terms: Adam's m, v, m-hat, v-hat and delta, SGD's two velocities), and the update's
+ * terms computed aside for the largest weight */
+static size_t trace_bytes(nmz_net *net, int rows, int steps, int optimizer) {
+    nmz_memory_plan p;
+    size_t floats = 0, largest = 0;
+    const int adam = nmz__optimizer_uses_v(optimizer), copies = adam ? 7 : 4, aside = adam ? 5 : 1;
+    int i;
+    memset(&p, 0, sizeof p);
+    p.be = net->be;
+    plan_pass(net, &p, rows < 1 ? 1 : rows, steps < 1 ? 1 : steps, 1);
+    for (i = 0; !p.failed && i < p.n; i++) floats = nmz__add_sat(floats, p.t[i].n);
+    free(p.t);
+    if (p.failed) return SIZE_MAX;
+    for (i = 0; i < net->n_params; i++) {
+        const nmz_tensor *w = nmz__param(net->layers[net->param_refs[i].layer], net->param_refs[i].index).value;
+        size_t n = w ? w->size : 0;
+        floats = nmz__add_sat(floats, nmz__mul_sat(n, (size_t)copies));
+        if (n > largest) largest = n;
+    }
+    for (i = 0; i < aside; i++)
+        if (largest > net->scratch[i].capacity) floats = nmz__add_sat(floats, largest - net->scratch[i].capacity);
+    return nmz__mul_sat(floats, sizeof(float));
+}
+
+nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer) {
+    return pass_check(net, rows, steps, 1, optimizer, trace_bytes(net, rows, steps, optimizer),
+                      "a traced training pass (the gradients, the optimizer's state, a batch's activations, their "
+                      "gradients and the layers' buffers, and the trace's copy of each value it records)");
+}
+
+nmz_status nmz__moments_check(nmz_net *net, int optimizer) {
+    return both_check(net, not_on_device(net, 1, optimizer), not_stored(net, 1, optimizer),
+                      nmz__optimizer_uses_v(optimizer) ? "an optimizer step (the gradients and Adam's two moments of "
+                                                         "every weight)"
+                                                       : "an optimizer step (the gradients and SGD's velocity of every "
+                                                         "weight)");
+}
+
+nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
+    int B = x->rank > 0 ? x->shape[0] : 1, T = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+    if (!net->n_layers || !not_on_device(net, 0, -1)) return NMZ_OK; /* its weights are there: it ran there */
+    return nmz__pass_check(net, B, T, 0, -1, 0);
 }
 
 size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
                        int device) {
     size_t need = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, ds, max_rows, device);
-    if (device) need = nmz__add_sat(need, not_on_device(net, 1)); /* the weights, gradients and moments go there */
+    /* the gradients and the optimizer's state: on a device the device's copies (and the weights it does not hold),
+     * on the host what is not stored yet */
+    need = nmz__add_sat(need, device ? not_on_device(net, 1, (int)o->optimizer) : not_stored(net, 1, (int)o->optimizer));
     if (keep_best && !device) /* the best epoch's weights, kept on the host */
         need = nmz__add_sat(need, nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)));
     return need;
@@ -447,9 +561,15 @@ size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset 
 
 nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
                                    int keep_best) {
+    static const char what[] = "training (the gradients, the optimizer's state, and a batch's activations, their "
+                               "gradients and the layers' buffers; a smaller batch needs less)";
     int device = 0;
+    size_t host;
+    nmz_status s;
     nmz__memory_room(&device);
-    return nmz__memory_check(nmz__train_need(net, o, ds, max_rows, keep_best, device),
-                             "training (a batch's activations, their gradients and the layers' buffers; a smaller "
-                             "batch needs less)");
+    if ((s = nmz__memory_check(nmz__train_need(net, o, ds, max_rows, keep_best, device), what)) != NMZ_OK || !device)
+        return s;
+    host = nmz__add_sat(not_stored(net, 1, (int)o->optimizer), /* on a device: the state's host copies, the best */
+                        keep_best ? nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)) : 0);
+    return nmz__host_memory_check(host, what);
 }

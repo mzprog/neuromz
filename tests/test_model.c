@@ -508,7 +508,7 @@ static void test_inspect(void) {
 /* memory: a model is measured before anything is allocated, a file before it is read, training before its
  * first step; each refused with what it needs and what is available. Absurd sizes are refused, not wrapped. */
 static void test_memory_checks(void) {
-    char *big[] = {"2", "600", "600", "1", "--seed", "1"}; /* 361 k weights: 5.5 MiB with their gradients and moments */
+    char *big[] = {"2", "600", "600", "1", "--seed", "1"}; /* 363 k weights: 1.4 MiB (training's state comes later) */
     char *absurd[] = {"2", "100000000", "100000000", "1"};
     float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
     lines l;
@@ -519,8 +519,7 @@ static void test_memory_checks(void) {
     CHECK(nmz_memory_available() > 0); /* MemAvailable, not MemFree */
     nmz_memory_limit((size_t)1 << 20);
     CHECK(build(6, big, &l, &net) == NMZ_ERR_NOMEM && !net &&
-          strstr(nmz_last_error(), "the model (its weights, their gradients and the optimizer's state) needs 5.5 MiB of memory; "
-                 "1.0 MiB is available"));
+          strstr(nmz_last_error(), "the model (its weights) needs 1.4 MiB of memory; 1.0 MiB is available"));
     nmz_memory_limit(0);
     CHECK(build(4, absurd, &l, &net) != NMZ_OK && !net); /* too large to count: refused before any allocation */
     CHECK_OK(build(6, big, &l, &net));
@@ -740,7 +739,111 @@ static void test_file_copy(void) {
     remove(out);
 }
 
-const test_case model_tests[] = {{"model/file_copy", test_file_copy},
+/* training's state on demand: a model holds its weights alone until it trains; the gradients come with its first
+ * backward pass and the optimizer's state with its first step, each checked first. A file's optimizer state stays in
+ * the file until training resumes with that optimizer (then it is read back: training goes on as it would have in
+ * memory), a save copies it from there byte for byte, and a file changed in the meantime is refused. */
+static void test_training_state(void) {
+    char *dense[] = {"2", "64:relu", "64:relu", "1", "--seed", "1", "--optimizer", "adam"};
+    float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
+    int xs[2] = {4, 2}, ts[2] = {4, 1};
+    char path[512], again[512], mem[512], file[512];
+    lines l;
+    nmz_net *net = NULL, *back = NULL, *other = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_tensor xt = NMZ_TENSOR_EMPTY, tt = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result g;
+    nmz_train_opts o;
+    size_t weights;
+    snprintf(path, sizeof path, "%s", test_path("t_state.nmz"));
+    snprintf(again, sizeof again, "%s", test_path("t_state_again.nmz"));
+    snprintf(mem, sizeof mem, "%s", test_path("t_state_mem.nmz"));
+    snprintf(file, sizeof file, "%s", test_path("t_state_file.nmz"));
+    CHECK_OK(build(8, dense, &l, &net));
+    CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, x, y));
+    CHECK_OK(nmz_tensor_init(&xt, 2, xs));
+    CHECK_OK(nmz_tensor_init(&tt, 2, ts));
+    if (!net || !ds || !xt.data || !tt.data) goto out;
+    memcpy(xt.data, x, sizeof x);
+    memcpy(tt.data, y, sizeof y);
+    weights = nmz_net_param_count(net) * sizeof(float);
+    CHECK_MSG(nmz_net_host_bytes(net) == weights && !nmz_layer_param_grad(nmz_net_layer(net, 0), 0),
+              "built: %zu bytes for %zu of weights, and no gradients", nmz_net_host_bytes(net), weights);
+    o = *nmz_net_train_config(net);
+    o.max_epochs = 2;
+    o.batch_size = 2;
+    o.val_fraction = 0;
+    CHECK_OK(nmz_net_train(net, ds, &o, NULL));
+    CHECK_MSG(nmz_net_host_bytes(net) >= 4 * weights && nmz_layer_param_grad(nmz_net_layer(net, 0), 0),
+              "trained: %zu bytes (the weights, their gradients, Adam's two moments: %zu)", nmz_net_host_bytes(net),
+              4 * weights);
+    CHECK_OK(nmz_net_save(net, path));
+    /* read: the weights alone; saved again, the state copied from the file */
+    CHECK_OK(nmz_net_load(&back, path));
+    if (!back) goto out;
+    CHECK_MSG(nmz_net_host_bytes(back) == weights && !nmz_layer_param_grad(nmz_net_layer(back, 0), 0),
+              "read: %zu bytes for %zu of weights", nmz_net_host_bytes(back), weights);
+    CHECK_OK(nmz_net_save(back, again));
+    CHECK(same_file(path, again));
+    CHECK_OK(nmz_net_save(back, path)); /* over the file it is in: copied before the file is replaced */
+    CHECK(same_file(path, again) && nmz_net_host_bytes(back) == weights);
+    /* training resumes as it goes on in memory, bit for bit */
+    CHECK_OK(nmz_net_train(net, ds, &o, NULL));
+    CHECK_OK(nmz_net_train(back, ds, &o, NULL));
+    CHECK_OK(nmz_net_save(net, mem));
+    CHECK_OK(nmz_net_save(back, file));
+    CHECK(same_file(mem, file));
+    nmz_net_free(back);
+    back = NULL;
+    /* the file changed before training needed its state, or is gone: refused, nothing trained */
+    CHECK_OK(nmz_net_load(&back, again));
+    CHECK_OK(nmz_net_save(net, again));
+    CHECK(back && nmz_net_train(back, ds, &o, NULL) == NMZ_ERR_STATE &&
+          strstr(nmz_last_error(), "has changed since the model was read") && nmz_net_step(back) == 4);
+    nmz_net_free(back);
+    back = NULL;
+    CHECK_OK(nmz_net_load(&back, again));
+    remove(again);
+    CHECK(back && nmz_net_save(back, file) == NMZ_ERR_STATE && strstr(nmz_last_error(), "cannot be opened any more"));
+    /* another optimizer starts afresh: the file's state is not needed */
+    o.optimizer = NMZ_OPT_SGD;
+    CHECK(back && nmz_net_train(back, ds, &o, NULL) == NMZ_OK);
+    CHECK(back && nmz_net_save(back, file) == NMZ_OK);
+    /* a backward pass, a step and a gradient check, each checked before it allocates */
+    CHECK_OK(nmz_net_load(&other, path));
+    if (!other) goto out;
+    CHECK_OK(nmz_net_forward_mode(other, &xt, 0, NULL)); /* (its activations made) */
+    nmz_memory_limit(nmz_memory_used() + 1024);
+    CHECK(nmz_net_forward_mode(other, &xt, 1, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "a training step (") &&
+          strstr(nmz_last_error(), "is available"));
+    CHECK(nmz_net_gradcheck(other, &xt, &tt, 0, 0, 0, &g) == NMZ_ERR_NOMEM &&
+          strstr(nmz_last_error(), "a backward pass ("));
+    CHECK(nmz_net_backward(other, &tt, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "a backward pass ("));
+    nmz_memory_limit(nmz_memory_used() + 2 * weights + 16384); /* the gradients and SGD's velocity fit, Adam's not */
+    CHECK(nmz_net_backward(other, &tt, NULL) == NMZ_OK);
+    CHECK(nmz_net_optimizer_step(other, &o, 0.1f) == NMZ_OK);
+    o.optimizer = NMZ_OPT_ADAM;
+    CHECK(nmz_net_optimizer_step(other, &o, 0.1f) == NMZ_ERR_NOMEM &&
+          strstr(nmz_last_error(), "an optimizer step (the gradients and Adam's two moments"));
+    nmz_memory_limit(0);
+    CHECK_OK(nmz_net_drop_training_state(other));
+    CHECK_MSG(nmz_net_host_bytes(other) < 2 * weights, "%zu bytes after the drop", nmz_net_host_bytes(other));
+out:
+    nmz_memory_limit(0);
+    nmz_tensor_free(&xt);
+    nmz_tensor_free(&tt);
+    nmz_dataset_free(ds);
+    nmz_net_free(other);
+    nmz_net_free(back);
+    nmz_net_free(net);
+    remove(path);
+    remove(again);
+    remove(mem);
+    remove(file);
+}
+
+const test_case model_tests[] = {{"model/training_state", test_training_state},
+                                 {"model/file_copy", test_file_copy},
                                  {"model/explain", test_explain},
                                  {"model/memory_available", test_memory_available},
                                  {"model/memory_checks", test_memory_checks},

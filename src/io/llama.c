@@ -312,11 +312,11 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
             goto done;
         if (!pass) {
             size_t need;
-            nmz__net_finish_build(net); /* (the optimizer's two moments of every parameter: made with the net) */
+            nmz__net_finish_build(net); /* (training's state shaped, not allocated) */
             need = nmz__measure_end();
             nmz_net_free(net);
             net = NULL;
-            if ((s = nmz__host_memory_check(need, "the model (its weights, their gradients and the optimizer's state)")) != NMZ_OK) goto done;
+            if ((s = nmz__host_memory_check(need, "the model (its weights)")) != NMZ_OK) goto done;
         }
     }
     if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;

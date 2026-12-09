@@ -54,10 +54,10 @@ static nmz_status lstm_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     m->D = in_shape[1];
     s2[0] = m->D;
     s2[1] = G;
-    if ((s = nmz_tensor_init(&m->Wx, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&m->dWx, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&m->Wx, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&m->dWx, 2, s2)) != NMZ_OK) return s;
     s2[0] = m->units;
-    if ((s = nmz_tensor_init(&m->Wh, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&m->dWh, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&m->b, 1, &G)) != NMZ_OK || (s = nmz_tensor_init(&m->db, 1, &G)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&m->Wh, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&m->dWh, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&m->b, 1, &G)) != NMZ_OK || (s = nmz__tensor_shape_only(&m->db, 1, &G)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = m->units;

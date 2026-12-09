@@ -522,7 +522,9 @@ const char *nmz_layer_type(const nmz_layer *l);
 /* One-line description, e.g. "dense 2→4 (xavier)". */
 void nmz_layer_describe(const nmz_layer *l, char *buf, size_t n);
 int nmz_layer_param_count(const nmz_layer *l);
-/* Parameter i: name ("W", "b"), value and gradient tensors. */
+/* Parameter i: name ("W", "b"), value and gradient tensors. A net holds
+ * gradients once it trains: nmz_layer_param_grad is NULL until the net's
+ * first backward pass (since 2.1.0; before, a zero tensor). */
 const char *nmz_layer_param_name(const nmz_layer *l, int i);
 nmz_tensor *nmz_layer_param_value(nmz_layer *l, int i);
 nmz_tensor *nmz_layer_param_grad(nmz_layer *l, int i);
@@ -851,16 +853,25 @@ nmz_status nmz_net_release_device(nmz_net *net);
  * configured length): each layer's buffers and the values it keeps for the
  * backward pass, the activations and their gradients, the batch, the
  * evaluation's chunks and the backend's work space, as a pass shapes them;
- * on a device, also the weights, gradients and optimizer state it does not
- * hold yet. Saturates at SIZE_MAX. */
+ * and the gradients and the optimizer's state (the net's configured
+ * optimizer) it does not hold yet, with, on a device, the weights it does
+ * not hold there. Saturates at SIZE_MAX. */
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len);
 size_t nmz_net_host_bytes(const nmz_net *net);
-/* Free the gradients and the optimizer state of a net that will only infer
- * (forward, predict, evaluate, generate): a loaded model then holds its
- * parameters alone (GPT-2 small: 475 MiB instead of 1.9 GiB). Its
- * inference is unchanged, bit for bit. Training it (backward, an
- * optimizer step, clipping) fails with NMZ_ERR_STATE, and so does saving
- * it with its optimizer state (NMZ_SAVE_NO_OPTIMIZER saves it). */
+/* Training state on demand (since 2.1.0): a net built, imported or read
+ * from a file holds its parameters alone (GPT-2 small: 475 MiB, where 2.0.0
+ * held 1.9 GiB). Its gradients are allocated at its first backward pass and
+ * the optimizer's state at its first optimizer step (SGD: the velocity;
+ * Adam, AdamW: the two moments), each checked against the memory first. A
+ * model file's optimizer state stays in the file until then, and is read
+ * back from it when training resumes with that optimizer (the file must be
+ * the one read: its bytes are checked against the CRC seen when it was
+ * read); a save in the meantime copies it from there.
+ * nmz_net_drop_training_state gives the gradients and the optimizer state
+ * back and makes the net one that only infers (forward, predict, evaluate,
+ * generate), unchanged bit for bit: training it (backward, an optimizer
+ * step, clipping) fails with NMZ_ERR_STATE, and so does saving it with its
+ * optimizer state (NMZ_SAVE_NO_OPTIMIZER saves it). */
 nmz_status nmz_net_drop_training_state(nmz_net *net);
 /* 1 when the net was loaded from a file saved with NMZ_SAVE_STRUCTURE */
 int nmz_net_is_structure_only(const nmz_net *net);

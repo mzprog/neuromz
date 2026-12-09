@@ -69,7 +69,7 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
                          n->F, F);
     n->rank = in_rank;
     if ((s = nmz_tensor_init(&n->gamma, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->beta, 1, &F)) != NMZ_OK ||
-        (s = nmz_tensor_init(&n->dgamma, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->dbeta, 1, &F)) != NMZ_OK ||
+        (s = nmz__tensor_shape_only(&n->dgamma, 1, &F)) != NMZ_OK || (s = nmz__tensor_shape_only(&n->dbeta, 1, &F)) != NMZ_OK ||
         (s = nmz_tensor_init(&n->mean, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->var, 1, &F)) != NMZ_OK ||
         (s = nmz_tensor_init(&n->rstd, 1, &F)) != NMZ_OK)
         return s;
