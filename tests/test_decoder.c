@@ -826,18 +826,18 @@ static void test_long_generation(void) {
  * row's ∂L/∂weights in double, ∂L/∂s/√d rounded once, heads in order */
 static void former_decoder_loop(const nmz_attn_dims *g, const float *pq, const float *pkv, const float *pP,
                                 const float *pdcv, float *pdq, float *pdkv) {
-    const int B = g->B, H = g->H, G = g->G, T = g->T, Tk = g->Tk, Tp = g->Tp, d = g->d, HD = H * d, KD = H / G * d;
+    const int B = g->B, NH = g->H, G = g->G, T = g->T, Tk = g->Tk, Tp = g->Tp, d = g->d, QD = NH * d, KD = NH / G * d;
     const double scale = 1.0 / sqrt((double)d);
     int bb, h, t, j, e;
     for (bb = 0; bb < B; bb++)
-        for (h = 0; h < H; h++) {
+        for (h = 0; h < NH; h++) {
             const int kh = h / G;
             for (t = 0; t < T; t++) {
                 const int last = Tp + t;
-                const float *q = pq + ((size_t)bb * T + t) * HD + (size_t)h * d;
-                const float *p = pP + (((size_t)bb * H + h) * T + t) * Tk;
-                const float *dc = pdcv + ((size_t)bb * T + t) * HD + (size_t)h * d;
-                float *dq = pdq + ((size_t)bb * T + t) * HD + (size_t)h * d;
+                const float *q = pq + ((size_t)bb * T + t) * QD + (size_t)h * d;
+                const float *p = pP + (((size_t)bb * NH + h) * T + t) * Tk;
+                const float *dc = pdcv + ((size_t)bb * T + t) * QD + (size_t)h * d;
+                float *dq = pdq + ((size_t)bb * T + t) * QD + (size_t)h * d;
                 double dot = 0.0, gr[64];
                 for (j = 0; j <= last; j++) {
                     const float *v = pkv + ((size_t)bb * Tk + j) * 2 * KD + KD + (size_t)kh * d;
@@ -871,10 +871,10 @@ static double worst_rel(const float *a, const float *b, size_t n) {
  * decoder's former loop's bits, with 6 query heads over 2 key | value heads and 4 cached positions. With dP the core
  * gives the same gradients; the fast core gives them within 1e-5 of the largest. */
 static void test_attention_core(void) {
-    enum { B = 2, H = 6, K = 2, T = 5, Tp = 4, d = 8, Tk = Tp + T, HD = H * d, KD = K * d };
-    const nmz_attn_dims g = {B, H, H / K, T, Tk, Tp, d, (size_t)HD, (size_t)2 * KD, (size_t)KD, (size_t)HD};
-    static float q[B * T * HD], kv[B * Tk * 2 * KD], P[B * H * T * Tk], ctx[B * T * HD], dc[B * T * HD],
-        dP[B * H * T * Tk], dq[4][B * T * HD], dkv[4][B * Tk * 2 * KD];
+    enum { B = 2, NH = 6, NK = 2, T = 5, Tp = 4, d = 8, Tk = Tp + T, QD = NH * d, KD = NK * d };
+    const nmz_attn_dims g = {B, NH, NH / NK, T, Tk, Tp, d, (size_t)QD, (size_t)2 * KD, (size_t)KD, (size_t)QD};
+    static float q[B * T * QD], kv[B * Tk * 2 * KD], P[B * NH * T * Tk], ctx[B * T * QD], dc[B * T * QD],
+        dP[B * NH * T * Tk], dq[4][B * T * QD], dkv[4][B * Tk * 2 * KD];
     nmz_rng r;
     size_t i;
     nmz_rng_seed(&r, 5, 0);
@@ -932,7 +932,7 @@ static void test_rope_trace(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, x8 = NMZ_TENSOR_EMPTY;
     const nmz_trace_event *ev = NULL;
     const nmz_tensor *q, *k, *v, *s, *w;
-    double H = 0, K = 0, d = 0, err_s = 0, err_w = 0;
+    double heads = 0, kv_heads = 0, d = 0, err_s = 0, err_w = 0;
     int xs[2] = {1, 7}, x8s[2] = {1, 8}, i, h, t, j, future = 0;
     size_t e;
     nmz_rng r;
@@ -963,8 +963,8 @@ static void test_rope_trace(void) {
         v = nmz_trace_find(ev, "v");
         s = nmz_trace_find(ev, "scores");
         w = nmz_trace_find(ev, "weights");
-        CHECK(nmz_trace_scalar_get(ev, "heads", &H) && nmz_trace_scalar_get(ev, "kv_heads", &K) &&
-              nmz_trace_scalar_get(ev, "head_dim", &d) && H == 4 && K == 2 && d == 4);
+        CHECK(nmz_trace_scalar_get(ev, "heads", &heads) && nmz_trace_scalar_get(ev, "kv_heads", &kv_heads) &&
+              nmz_trace_scalar_get(ev, "head_dim", &d) && heads == 4 && kv_heads == 2 && d == 4);
         CHECK(q && k && v && s && w && k->rank == 3 && k->shape[1] == 7 && k->shape[2] == 8 && v->shape[2] == 8 &&
               s->rank == 4 && s->shape[1] == 4 && s->shape[2] == 7 && s->shape[3] == 7);
         for (h = 0; q && k && s && w && h < 4; h++)

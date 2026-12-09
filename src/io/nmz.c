@@ -326,7 +326,7 @@ static void copy_opt_file(nmz_net *net, nmz_writer *w) {
     unsigned char b[1 << 16];
     uint64_t n = net->opt_file_len;
     if (!w->f) {
-        put_bytes(w, NULL, (size_t)n);
+        if (w->err == NMZ_OK) x->count += (size_t)n;
         return;
     }
     if ((w->err = opt_file_open(net, &src)) != NMZ_OK) return;
