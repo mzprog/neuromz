@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Training's state only for training:** a model loaded, built, created or
+  imported holds its weights only. The gradients are allocated by the first
+  backward pass (training, a step, a gradient check, clipping) and the
+  optimizer's state by the first update that uses it (SGD's velocity, Adam's
+  two moments), each when it is needed. A model file's optimizer state stays
+  in the file until training resumes, then is read back (its CRC checked;
+  a file changed since is refused with what to do); saving such a model
+  copies it from the file. `nmz_layer_param_grad` is NULL until the first
+  backward pass, and `nmz_net_drop_training_state` gives all of it back.
+  Training's results are unchanged, byte for byte. Generating with
+  SmolLM-135M from a file with Adam's state: a peak of 530 MiB instead of
+  2,071 MiB, the model read in 2.5 s instead of 3.0 (GPT-2: 491 MiB instead
+  of 1,916); resuming its training takes about 1 s more, as the state is
+  read when the first step needs it.
+- **Every pass that trains is checked first:** a step, a backward pass, a
+  gradient check and an optimizer step take the memory check of
+  `nmz_net_train` before they allocate, on the CPU and the GPU, and are
+  refused with what they need and what is available ("a training step (the
+  gradients, the optimizer's state, and a batch's activations, …) needs
+  X; Y is available"); a check made once is not asked again for the same
+  shapes, so a recorded GPU step asks the device nothing. A traced pass
+  (`nmz_net_trace_pass`) counts what its trace records as well: each value
+  of the pass and, for each weight, its update's terms (SmolLM-135M: 5.7
+  GiB beyond its weights).
+- **Every view for every text model:** a model that reads BPE tokens (SmolLM,
+  GPT-2) is traced and explained as a character model is, its tokens shown
+  where a character model shows characters (`nmz_net_encode`,
+  `nmz_net_unit_label`, `nmz_net_unit_name`, `nmz_net_unit_count`), and
+  `nmz_net_attention_stats` counts its tokens. A rotary attention layer
+  (`rope_attention`, the Llama family) is seen by the statistics and the
+  trace view, which read its rotated keys, values and scores when traced,
+  each query head with the key/value head it shares.
 - **Training's memory is known before it runs, exactly**
   (`nmz_net_train_memory`): each layer reports what a pass shapes and runs
   (the new optional `memory` op of `nmz_layer_ops`, with `nmz_plan_tensor`
@@ -50,8 +82,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`nmz_net_load_structure`, `nmz_file_copy` with `NMZ_SAVE_NO_OPTIMIZER` or
   `NMZ_SAVE_STRUCTURE`): every byte checked (lengths, CRC), in memory
   independent of the model's size; a copy is the file saving the loaded
-  model would write. A model's measured size now counts the optimizer's
-  moments, made with the model.
+  model would write. A model's measured size is its weights (training's
+  state is allocated when training needs it).
 - **The fast kernels' packing buffers fit the product** (they were 1 MiB
   and more whatever its size), and an op takes all its work space at once;
   a training run gives the pool back at its end.
@@ -145,8 +177,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   gradients are the former loops' bits (tested against them); with the fast
   kernels they are computed in float, as the Transformer's are, within
   1e-5 of them. The core keeps a score row's gradient in double before it
-  is rounded once, as the decoder did: the Transformer's reference
-  gradients rounded it twice, so they change in their last bits.
+  is rounded once, as the decoder did, where 2.0.0's Transformer rounded
+  it twice. **So the Transformer's results with the reference kernels
+  differ from 2.0.0's in the last digits:** its attention gradients, and
+  what follows from them (`trace`, `step`, `gradcheck` and `compare`, which
+  always use the reference kernels, and training on them, the library's
+  default). The more exact form is kept on purpose. The fast CPU kernels
+  and the GPU compute as before.
 - **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
   `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
   `nmz_net_survival`): the views the program printed of a trace or a step

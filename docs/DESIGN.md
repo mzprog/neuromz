@@ -47,7 +47,9 @@ their own design documents.
   against it and `trace`, `step` and `gradcheck` show it; speed comes from explicitly chosen
   second paths (fast CPU kernels, devices). A golden probe (public API only: every layer
   type trained, traced, gradient-checked, generating; fixtures loaded) pins its outputs and
-  model files byte for byte.
+  model files byte for byte. It changes only on purpose, said in the changelog: in 2.1.0 the
+  Transformer's attention gradients round a score row once (§6.6), so its reference results
+  differ from 2.0.0's in the last digits.
 - **OS code lives in `src/platform/platform.c`** (UTF-8 file names on Windows, the registry
   lock, loading shared libraries, seeks past 2 GiB); the rest is C11 with no `#if` on the
   OS, only compiler attributes, strict-C11 feature macros and backends behind the ops table.
@@ -135,6 +137,16 @@ typedef struct nmz_tensor {
 - **Parameters come paired with their gradients**, so optimizer, saver, gradcheck and trace
   iterate one list and never mismatch; **the engine zeroes gradients and layers add**, so
   shared weights (RNN steps, tied output) need no special case.
+- **Training's state is allocated when training needs it**: a gradient has its shape from the
+  start but its values from the first backward pass, and the optimizer's state (SGD's
+  velocity, Adam's two moments) from the first update that uses it, each checked first
+  (`nmz__pass_check`, `nmz__moments_check`). A model loaded, built or imported for
+  generation, prediction or a view holds its weights only (SmolLM-135M generating: a peak of
+  532 MiB, where the gradients and moments made with the model took it to 2,071 MiB). A file's
+  optimizer state stays in the file (its offset and CRC kept) until an update needs it, and
+  is copied from the file when the model is saved before then; the load still reads every
+  byte for the CRC, so resuming reads the state twice (about 1 s for SmolLM-135M).
+  `nmz_net_drop_training_state` gives all of it back.
 - **The top level is a sequential stack**; residual wiring is a composite layer (`block`,
   `res`) owning its parts, calling them through their tables with its own buffers and
   exposing their parameters under prefixed names. A graph engine would exceed the models'
@@ -345,6 +357,13 @@ typedef struct nmz_tensor {
   each key and weigh each value of the cache in one read, in place in `[B, T, 2·K·d]`. Each
   query's arithmetic and order are a single head's, so a cached pass equals the whole pass
   at any thread count.
+- **Its gradients round a score row once** (the reference kernels): ∂L/∂weights of a row is
+  kept in double and rounded once into ∂L/∂scores, the decoder's form, for the Transformer's
+  attention too. 2.0.0's Transformer rounded the row to float and ∂L/∂scores again, so its
+  reference gradients, and `trace`, `step`, `gradcheck` and `compare` of a Transformer, differ
+  from 2.0.0's in the last digits since 2.1.0. One rounding is the more exact form and one
+  core serves both layers; the fast kernels compute in float and the GPU in its own kernels,
+  as before.
 
 ## 7. Losses, links and metrics
 
@@ -575,6 +594,14 @@ with one-line reasons, so every program gets the same.
   trained tokenizers keep the default.
 - **A net has a vocabulary or a tokenizer**; with one, datasets are token ids and `generate`
   counts tokens, stopping at `<|endoftext|>` with `stop_at_end`; `--tokenizer DIR|FILE.nmz`.
+- **The views take either unit** (`nmz__units`: a vocabulary or a tokenizer;
+  `nmz_net_encode`, `nmz_net_unit_label`, `nmz_net_unit_name`): a token is shown as its
+  text, a space as `␣`, a line break as `⏎`, a byte that is no whole character as `\xNN`,
+  in cells of 10 columns where a character takes 5; a heatmap's column is headed by its
+  token's first character after a leading space. A rotary attention layer traces its
+  rotated keys, values and scores (traced passes run on the host), so the statistics and
+  the trace view read the Llama family as the GPT family, each query head with its
+  key/value head.
 
 ### 11.3 The grammars of `nmz_model_new`
 
@@ -701,6 +728,11 @@ The callback and event struct are in [FORMATS.md, Trace events](FORMATS.md#trace
   event pointing at existing tensors and call back synchronously (pointers valid only then).
 - **One number per pass**: forward events carry `step + 1`, backward increments it.
   `nmz_net_backward_view` is a backward for views that leaves the counter alone.
+- **A recorded pass is checked first** (`nmz_net_trace_pass`, `nmz__trace_check`): the pass's
+  memory and what the recorder will copy of it, as planned (the pass's tensors, and per
+  weight its value, gradient and the update's terms: 7 copies with Adam, 4 with SGD, and the
+  terms computed aside for the largest weight). SmolLM-135M's trace of a 9-token text: 5.7 GiB
+  beyond its weights, refused with that number under a smaller limit.
 - **Output**: `nmz_trace_recorder` deep-copies events; `nmz_trace_event_write_json` writes
   one line per event with every field (`time_step: -1`, `detail: ""`; `layer_type` as
   `"type"`), the streaming form; `nmz_trace_event_write_json_obj` writes an object for a
