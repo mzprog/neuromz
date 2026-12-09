@@ -41,6 +41,45 @@ static void test_estimate(void) {
     CHECK_OK(nmz_cpu_kernels_set_thread(-1));
 }
 
+/* the passes behind the views (show attention, show gates, compare, trace, step, gradcheck), each on a model that
+ * has run nothing yet: what the pass's check estimates against the most the library's allocator held while it ran,
+ * within 5% for every family of the training cases and SmolLM's and GPT-2's shapes, with both CPU kernels */
+static void test_passes(void) {
+    const int kernels[2] = {NMZ_CPU_REFERENCE, NMZ_CPU_FAST};
+    const int table = getenv("NMZ_MEMORY_TABLE") != NULL;
+    int k, i, p;
+    for (k = 0; k < 2; k++) {
+        CHECK_OK(nmz_cpu_kernels_set_thread(kernels[k]));
+        for (i = 0; i < mem_pass_case_count(); i++)
+            for (p = 0; p < MEM_PASSES; p++) {
+                mem_case c;
+                size_t est[2], real[2];
+                double off;
+                if (mem_pass_case_make(i, &c)) {
+                    CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+                    mem_case_free(&c);
+                    break;
+                }
+                if (!mem_case_has_pass(&c, (mem_pass)p)) {
+                    mem_case_free(&c);
+                    continue;
+                }
+                CHECK_MSG(mem_case_pass(&c, (mem_pass)p, 0, est, real) == NMZ_OK, "%s %s: %s", c.label,
+                          mem_pass_name((mem_pass)p), nmz_last_error());
+                off = real[0] ? 100.0 * ((double)est[0] - (double)real[0]) / (double)real[0] : 0.0;
+                if (table)
+                    printf("  %-9s %-18s %-9s real %10.3f MiB  estimate %10.3f MiB  %+7.2f%%\n",
+                           nmz_cpu_kernels_name((nmz_cpu_kernels)kernels[k]), c.label, mem_pass_name((mem_pass)p),
+                           (double)real[0] / 1048576.0, (double)est[0] / 1048576.0, off);
+                CHECK_MSG(real[0] > 0 && off <= 5.0 && off >= -5.0, "%s %s (%s kernels): real %zu bytes, estimate %zu "
+                          "(%+.2f%%)", c.label, mem_pass_name((mem_pass)p),
+                          nmz_cpu_kernels_name((nmz_cpu_kernels)kernels[k]), real[0], est[0], off);
+                mem_case_free(&c);
+            }
+    }
+    CHECK_OK(nmz_cpu_kernels_set_thread(-1));
+}
+
 /* the weights of every parameter, in order, into w (n at most); returns how many */
 static size_t weights(nmz_net *net, float *w, size_t n) {
     size_t k = 0, j;
@@ -116,5 +155,7 @@ static void test_out_of_memory_step(void) {
     nmz_tensor_free(&t1);
 }
 
-const test_case memory_tests[] = {{"memory/estimate", test_estimate}, {"memory/out_of_memory_step", test_out_of_memory_step},
+const test_case memory_tests[] = {{"memory/estimate", test_estimate},
+                                  {"memory/passes", test_passes},
+                                  {"memory/out_of_memory_step", test_out_of_memory_step},
                                   {NULL, NULL}};

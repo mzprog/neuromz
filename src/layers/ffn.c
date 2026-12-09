@@ -194,12 +194,31 @@ static void ffn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
     nmz_plan_tensor(p, &f->a, 3, shape);
     nmz_plan_gemm(p, 0, r, F, D, D, F, F);
     nmz_plan_gemm(p, 0, r, D, F, F, D, D);
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W1", &f->W1);
+        it[2] = nmz__plan_it("z", &f->z, (size_t)r * F);
+        it[3] = nmz__plan_it("a", &f->a, (size_t)r * F);
+        it[4] = nmz__plan_param("W2", &f->W2);
+        it[5] = nmz__plan_io(p, "y", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "ffn", "", 0, 6, it);
+    }
     if (!training) return;
     nmz__plan_transient(p, &f->dz, 3, shape, NMZ__WS_FFN_DZ);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, F, D, r, F, D, D);
     nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, F, D, D, D, F);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, r, D, F, F);
     nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, D, F, F, F, D);
+    if (nmz__plan_traced(p)) { /* ∂L/∂a, then ∂L/∂z in the same buffer */
+        nmz__plan_item it[2];
+        it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+        it[1] = nmz__plan_it("dL/da", &f->dz, (size_t)r * F);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "ffn", "", 0, 2, it);
+        it[0] = nmz__plan_it("dL/dz", &f->dz, (size_t)r * F);
+        it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "ffn", "", 0, nmz__plan_has_dx(p) ? 2 : 1, it);
+    }
 }
 
 const nmz_layer_ops nmz__ffn_ops = {"ffn",           ffn_setup, ffn_init, ffn_forward, ffn_backward,

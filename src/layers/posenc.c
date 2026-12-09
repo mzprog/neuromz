@@ -210,13 +210,27 @@ static int pos_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
-static void pos_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* carried: the offsets */
-    int shape[2];
-    (void)T;
-    (void)training;
+/* carried: the offsets; traced, the positions' rows of the table (on the host, read there) and the events */
+static void pos_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    pos_layer *q = l->self;
+    const char *name = nmz_posenc_name(q->kind);
+    nmz__plan_item it[3];
+    int shape[2], n = 0;
     shape[0] = rows;
     shape[1] = 1;
-    if (nmz__plan_carry(p)) nmz_plan_tensor(p, &((pos_layer *)l->self)->state, 2, shape);
+    if (nmz__plan_carry(p)) nmz_plan_tensor(p, &q->state, 2, shape);
+    if (!nmz__plan_traced(p)) return;
+    nmz__plan_host(p, &q->P, q->P.size);
+    nmz__plan_host(p, &q->tmp, (size_t)T * q->D);
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("P", &q->tmp, (size_t)T * q->D);
+    it[2] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "posenc", name, 0, 3, it);
+    if (!training) return;
+    it[n++] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    if (q->kind == NMZ_POS_LEARNED) it[n++] = nmz__plan_it("dL/dP", &q->dP, q->P.size);
+    if (nmz__plan_has_dx(p)) it[n++] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "posenc", name, 0, n, it);
 }
 
 const nmz_layer_ops nmz__posenc_ops = {"posenc",        pos_setup, pos_init,     pos_forward, pos_backward,

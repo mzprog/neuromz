@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **Every view's pass checked by its own plan:** `show attention`,
+  `show gates`, `trace`, `step`, `compare` (gradient survival) and
+  `gradcheck` are checked before they allocate against a plan built from
+  the same per-layer memory reports as training's: the passes in the order
+  they run (the forward, the loss, the backward layer by layer), each op's
+  work space on what is live when it runs, the copies a trace keeps of the
+  values its view shows, where each tensor lives on a GPU (a traced
+  decoder computes its blocks' parts on the host; an optimizer's update,
+  applied or previewed by Adam or AdamW, reads every weight on the device
+  after the backward), and the kernels a traced pass runs on (the
+  reference CPU kernels; a gradient check is checked under them). The
+  check had used a backward pass's estimate with its own extras: under a
+  GPU cap of 791 MiB, `compare` on SmolLM-135M (43 tokens) was refused for
+  1.2 GiB, and runs now (788.6 MiB). In the memory test (the 14 models of
+  training's test and the decoders of SmolLM-135M's and GPT-2's shapes;
+  with `NMZ_MEMORY_MODELS`, the real SmolLM-135M and GPT-2 small files)
+  every pass's estimate is within −2.3 … +3.7 % of the measured peak on
+  the CPU (the real files within 0.51 %) and within 0.3 % of the GPU's
+  memory; on a GPU the host side stays an upper bound (up to +64 % for a
+  traced training pass), and a gradient check's host side is under by up
+  to 0.3 MiB (the copies it reads back).
 - **Batch prediction gives every row of a sample's output:** for a model
   whose output has several rows (a dense layer on `[H, W]` inputs gives
   `[H, units]`), `nmz_net_predict_batch` and `nmz_net_predict_dataset` (on

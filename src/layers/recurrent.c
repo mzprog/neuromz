@@ -198,10 +198,27 @@ static void embed_destroy(nmz_layer *l) {
     free(e);
 }
 
+/* nothing of its own; traced, the events */
+static void embed_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    embed_layer *e = l->self;
+    nmz__plan_item it[3];
+    (void)rows, (void)T;
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "ids", NMZ__IO_X);
+    it[1] = nmz__plan_param("W", &e->W);
+    it[2] = nmz__plan_io(p, "e", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "embedding", "", 0, 3, it);
+    if (!training) return;
+    it[0] = nmz__plan_io(p, "dL/de", NMZ__IO_DY);
+    it[1] = nmz__plan_io(p, "ids", NMZ__IO_X);
+    it[2] = nmz__plan_it("dL/dW", &e->dW, e->W.size);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "embedding", "", 0, 3, it);
+}
+
 const nmz_layer_ops nmz__embedding_ops = {"embedding",  embed_setup,       embed_init,   embed_forward,
                                           embed_backward, embed_param_count, embed_param, embed_save,
                                           embed_load,   embed_describe,    embed_destroy, NULL,
-                                          NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_BACKEND, NULL, NULL, NULL};
+                                          NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_BACKEND, NULL, NULL, embed_memory};
 
 nmz_layer *nmz_layer_embedding(int vocab, int dim, nmz_init init) {
     embed_layer *e;
@@ -741,6 +758,53 @@ static int rnn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* a traced pass (rnn_forward, rnn_backward): the pre-activations, and the steps' copies on the host (each step's
+ * input and states); the backward's records where it computes, read on the host; the events */
+static void rnn_trace_memory(rnn_layer *r, int B, int T, int backward, nmz_memory_plan *p) {
+    const size_t bh = (size_t)B * r->units, all = bh * T;
+    nmz__plan_item it[6];
+    int i;
+    if (!backward) {
+        nmz__plan_floats_of(p, &r->z, all);
+        nmz__plan_host(p, &r->z, all);
+        nmz__plan_host(p, &r->h0, bh);
+        nmz__plan_host(p, &r->tmp[0], (size_t)B * r->D);
+        for (i = 1; i < 4; i++) nmz__plan_host(p, &r->tmp[i], bh);
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_it("h0", &r->h0, bh);
+        it[2] = nmz__plan_param("W_xh", &r->Wxh);
+        it[3] = nmz__plan_param("W_hh", &r->Whh);
+        it[4] = nmz__plan_param("b", &r->b);
+        it[5] = nmz__plan_io(p, "h", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "rnn", "tanh", 0, 6, it);
+        it[0] = nmz__plan_it("x_t", &r->tmp[0], (size_t)B * r->D);
+        it[1] = nmz__plan_it("h_prev", &r->tmp[1], bh);
+        it[2] = nmz__plan_it("z_t", &r->tmp[2], bh);
+        it[3] = nmz__plan_it("h_t", &r->tmp[3], bh);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "rnn", "tanh", T, 4, it);
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        nmz__plan_floats_of(p, &r->rec[i], all);
+        nmz__plan_host(p, &r->rec[i], all);
+    }
+    it[0] = nmz__plan_io(p, "", NMZ__IO_DY); /* its steps read on the host */
+    nmz__plan_host(p, it[0].t, it[0].n);
+    for (i = 0; i < 5; i++) nmz__plan_host(p, &r->tmp[i], bh);
+    it[0] = nmz__plan_it("dL/dh_out", &r->tmp[0], bh);
+    it[1] = nmz__plan_it("dL/dh_next", &r->tmp[1], bh);
+    it[2] = nmz__plan_it("dL/dh", &r->tmp[2], bh);
+    it[3] = nmz__plan_it("dL/dz", &r->tmp[3], bh);
+    it[4] = nmz__plan_it("dL/dh_prev", &r->tmp[4], bh);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "rnn", "tanh", T, 5, it);
+    it[0] = nmz__plan_it("dL/dW_xh", &r->dWxh, r->Wxh.size);
+    it[1] = nmz__plan_it("dL/dW_hh", &r->dWhh, r->Whh.size);
+    it[2] = nmz__plan_it("dL/db", &r->db, r->b.size);
+    it[3] = nmz__plan_param("W_hh", &r->Whh);
+    it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "rnn", "tanh", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
+}
+
 /* the initial state (with the backward's gradient of the next state), and the fused kernels' work space, or the
  * generic steps' buffers and products when no fused kernel computes them */
 static void rnn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
@@ -761,8 +825,10 @@ static void rnn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, H, T * H); /* each step's (the first reads h0) */
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, T * H, H, T * H);
     }
+    if (nmz__plan_traced(p)) rnn_trace_memory(r, B, T, 0, p);
     if (!training) return;
     nmz_plan_tensor(p, &r->dnext, 2, s2);
+    if (nmz__plan_traced(p)) rnn_trace_memory(r, B, T, 1, p);
     if (NMZ_FUSED(be, rnn_backward) && nmz__plan_scratch(p, NMZ_SCRATCH_RNN_BACKWARD, a)) return;
     nmz_plan_tensor(p, &r->gdz, 3, s3);
     nmz_plan_tensor(p, &r->gprev, 3, s3);

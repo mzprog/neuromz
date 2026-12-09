@@ -341,9 +341,31 @@ static int bn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
-static void bn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* x̂ */
-    (void)training;
-    nmz__plan_batch(p, &((bn_layer *)l->self)->xhat, rows, l->in_rank, l->in_shape, T);
+/* x̂; traced, ∂L/∂x̂ and the events */
+static void bn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    bn_layer *n = l->self;
+    const size_t nx = nmz__plan_floats(rows, l->in_rank, l->in_shape, T), F = (size_t)n->F;
+    nmz__plan_item it[9];
+    nmz__plan_batch(p, &n->xhat, rows, l->in_rank, l->in_shape, T);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("mean", &n->mean, F);
+    it[2] = nmz__plan_it("var", &n->var, F);
+    it[3] = nmz__plan_it("x_hat", &n->xhat, nx);
+    it[4] = nmz__plan_param("gamma", &n->gamma);
+    it[5] = nmz__plan_param("beta", &n->beta);
+    it[6] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    it[7] = nmz__plan_it("running_mean", &n->rmean, F);
+    it[8] = nmz__plan_it("running_var", &n->rvar, F);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "batchnorm", "", 0, 9, it);
+    if (!training) return;
+    nmz__plan_floats_of(p, &n->dxhat, nx);
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("dL/dx_hat", &n->dxhat, nx);
+    it[2] = nmz__plan_it("dL/dgamma", &n->dgamma, F);
+    it[3] = nmz__plan_it("dL/dbeta", &n->dbeta, F);
+    it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "batchnorm", "", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
 }
 
 const nmz_layer_ops nmz__batchnorm_ops = {"batchnorm",    bn_setup, bn_init, bn_forward, bn_backward,

@@ -202,6 +202,22 @@ static void restore_trace(nmz_net *net, const saved_trace *s) {
     nmz_net_set_carry(net, s->carry);
 }
 
+/* a statistics view's passes, checked before the first: forward passes of `steps` positions of one stream, traced
+ * (the view reads its events as they come), its input on the host; the state carried from pass to pass (carry) */
+static nmz_status view_check(nmz_net *net, int steps, int carry) {
+    nmz__pass ps;
+    nmz_status s;
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    memset(&ps, 0, sizeof ps);
+    ps.rows = 1;
+    ps.steps = steps;
+    ps.optimizer = -1;
+    ps.carry = carry;
+    ps.traced = 1;
+    ps.host = (size_t)steps * sizeof(float);
+    return nmz__view_check(net, &ps, 1, "a view's passes (the model's activations and the layers' buffers)");
+}
+
 /* ------------------------------------------------------------------ gates */
 
 #define GATE_CHUNK 256 /* positions per forward pass; the state runs through the chunks */
@@ -277,6 +293,10 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
         }
     }
     ctx.s = out;
+    if ((s = view_check(net, n < GATE_CHUNK ? n : GATE_CHUNK, 1)) != NMZ_OK) {
+        nmz_gate_stats_free(out);
+        return s;
+    }
     save_trace(net, &sv);
     nmz_net_reset_state(net);
     nmz_net_set_carry(net, 1); /* one stream: the state runs through the chunks */
@@ -290,6 +310,7 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
         s = nmz_net_forward_mode(net, &x, 0, NULL);
     }
     restore_trace(net, &sv);
+    nmz__view_done(net);
     nmz_net_reset_state(net);
     nmz_tensor_free(&x);
     if (s != NMZ_OK) nmz_gate_stats_free(out);
@@ -456,6 +477,10 @@ nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int laye
     c.want_head = head;
     ctx = nmz_net_context_length(net);
     out->window = ctx > 0 ? ctx : 256;
+    if ((s = view_check(net, n < out->window ? n : out->window, 0)) != NMZ_OK) {
+        nmz_attn_stats_free(out);
+        return s;
+    }
     save_trace(net, &sv);
     nmz_net_set_carry(net, 0);
     nmz_net_set_trace(net, attn_trace, &c);
@@ -470,6 +495,7 @@ nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int laye
         s = nmz_net_forward(net, &x, NULL);
     }
     restore_trace(net, &sv);
+    nmz__view_done(net);
     nmz_tensor_free(&x);
     if (s == NMZ_OK && c.err != NMZ_OK) s = nmz__fail(c.err, "out of memory");
     if (s != NMZ_OK) nmz_attn_stats_free(out);

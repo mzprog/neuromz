@@ -324,16 +324,47 @@ static int res_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return n;
 }
 
-/* the parts' outputs (and their gradients), then what the parts need themselves */
+/* the parts' outputs (and their gradients), then what the parts need themselves, each part's input, output and their
+ * gradients its buffers (as res_forward and res_backward pass them); traced, its own events */
 static void res_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
     res_layer *r = l->self;
-    int i;
+    const nmz_tensor *io[4];
+    size_t n[4], prev = 0;
+    nmz__plan_item it[3];
+    int i, dev[RES_MAX_PARTS];
+    nmz__plan_get_io(p, io, n);
     for (i = 0; i < r->n; i++) {
         nmz_layer *sub = r->sub[i];
-        nmz__plan_batch(p, &r->buf[i], rows, sub->out_rank, sub->out_shape, T);
-        if (training) nmz__plan_batch(p, &r->dbuf[i], rows, sub->in_rank, sub->in_shape, T);
+        const size_t out = nmz__plan_floats(rows, sub->out_rank, sub->out_shape, T),
+                     in = i ? prev : n[NMZ__IO_X];
+        nmz__plan_set_io(p, i ? &r->buf[i - 1] : io[NMZ__IO_X], in, &r->buf[i], out,
+                         !training ? NULL : i == r->n - 1 ? io[NMZ__IO_DY] : &r->dbuf[i + 1],
+                         training ? &r->dbuf[i] : NULL);
+        nmz__plan_hosted(p);
         if (sub->ops->memory) sub->ops->memory(sub, rows, T, training, p);
+        dev[i] = !nmz__plan_hosted(p);
+        prev = out;
     }
+    /* the parts' outputs and their inputs' gradients where they are written and read: a part computing on the host
+     * of a device's net (a traced decoder's) keeps them there; the sum's own on the net's backend */
+    for (i = 0; i < r->n; i++) {
+        const nmz_layer *sub = r->sub[i];
+        if (dev[i] || i + 1 == r->n || dev[i + 1])
+            nmz__plan_batch(p, &r->buf[i], rows, sub->out_rank, sub->out_shape, T);
+        if (training && (dev[i] || i == 0 || dev[i - 1]))
+            nmz__plan_batch(p, &r->dbuf[i], rows, sub->in_rank, sub->in_shape, T);
+    }
+    nmz__plan_put_io(p, io, n);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("f(x)", &r->buf[r->n - 1], n[NMZ__IO_X]);
+    it[2] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "residual", "", 0, 3, it);
+    if (!training) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("dL/dx_f", &r->dbuf[0], n[NMZ__IO_X]);
+    it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "residual", "", 0, nmz__plan_has_dx(p) ? 3 : 2, it);
 }
 
 const nmz_layer_ops nmz__residual_ops = {"residual",      res_setup, res_init, res_forward,  res_backward,

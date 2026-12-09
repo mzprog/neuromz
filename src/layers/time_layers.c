@@ -168,12 +168,35 @@ static void t_describe(const nmz_layer *l, char *buf, size_t n) {
 
 static void t_destroy(nmz_layer *l) { free(l->self); }
 
+/* a device without the steps' kernels: the host path (its input, output and their gradients there); traced, the
+ * events */
+static void t_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    const time_layer *t = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    nmz__plan_item it[2];
+    int k;
+    (void)rows, (void)T;
+    if (be && !be->host_memory && !(NMZ_FUSED(be, steps_forward) && (!training || NMZ_FUSED(be, steps_backward))))
+        for (k = 0; k < 4; k++) {
+            it[0] = nmz__plan_io(p, "", k);
+            nmz__plan_host(p, it[0].t, it[0].n);
+        }
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, t_type(t), "", 0, 2, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, t_type(t), "", 0, 2, it);
+}
+
 const nmz_layer_ops nmz__last_step_ops = {"last_step", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  last_load, t_describe, t_destroy,  NULL,
-                                          NMZ_LAYER_BACKEND, NULL, NULL, NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL, t_memory};
 const nmz_layer_ops nmz__time_mean_ops = {"time_mean", t_setup, no_init,   t_forward,  t_backward, no_params,
                                           no_param,    t_save,  mean_load, t_describe, t_destroy,  NULL,
-                                          NMZ_LAYER_BACKEND, NULL, NULL, NULL};
+                                          NMZ_LAYER_BACKEND, NULL, NULL, t_memory};
 
 static nmz_layer *make(int mean) {
     time_layer *t = calloc(1, sizeof *t);

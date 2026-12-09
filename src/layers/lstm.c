@@ -496,6 +496,52 @@ static int lstm_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* a traced pass (lstm_forward, lstm_backward): the steps' copies on the host (each step's input, states and gates);
+ * the backward's records where it computes, read on the host; the events */
+static void lstm_trace_memory(lstm_layer *m, int B, int T, int backward, nmz_memory_plan *p) {
+    static const char *const fwd[9] = {"x_t", "h_prev", "c_prev", "i", "f", "g", "o", "c_t", "h_t"},
+                             *const bwd[8] = {"dL/dh_out", "dL/dh_next", "dL/dh",      "dL/dc_next",
+                                              "dL/dc",     "dL/da",      "dL/dh_prev", "dL/dc_prev"};
+    const size_t bh = (size_t)B * m->units, bg = 4 * bh;
+    nmz__plan_item it[9];
+    int i;
+    if (!backward) {
+        nmz__plan_host(p, &m->gates, bg * T);
+        nmz__plan_host(p, &m->c, bh * T);
+        nmz__plan_host(p, &m->h0, bh);
+        nmz__plan_host(p, &m->c0, bh);
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_it("h0", &m->h0, bh);
+        it[2] = nmz__plan_it("c0", &m->c0, bh);
+        it[3] = nmz__plan_param("W_x", &m->Wx);
+        it[4] = nmz__plan_param("W_h", &m->Wh);
+        it[5] = nmz__plan_param("b", &m->b);
+        it[6] = nmz__plan_it("gates", &m->gates, bg * T);
+        it[7] = nmz__plan_it("c", &m->c, bh * T);
+        it[8] = nmz__plan_io(p, "h", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "lstm", "i f g o", 0, 9, it);
+        for (i = 0; i < 9; i++) it[i] = nmz__plan_it(fwd[i], &m->tmp[i], i ? bh : (size_t)B * m->D);
+        for (i = 0; i < 9; i++) nmz__plan_host(p, it[i].t, it[i].n);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "lstm", "i f g o", T, 9, it);
+        return;
+    }
+    for (i = 0; i < 7; i++) { /* dh_next dh dc_next dc da dh_prev dc_prev */
+        nmz__plan_floats_of(p, &m->rec[i], (i == 4 ? bg : bh) * T);
+        nmz__plan_host(p, &m->rec[i], (i == 4 ? bg : bh) * T);
+    }
+    it[0] = nmz__plan_io(p, "", NMZ__IO_DY); /* its steps read on the host */
+    nmz__plan_host(p, it[0].t, it[0].n);
+    for (i = 0; i < 8; i++) it[i] = nmz__plan_it(bwd[i], &m->tmp[i], i == 5 ? bg : bh);
+    for (i = 0; i < 8; i++) nmz__plan_host(p, it[i].t, it[i].n);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "lstm", "i f g o", T, 8, it);
+    it[0] = nmz__plan_it("dL/dW_x", &m->dWx, m->Wx.size);
+    it[1] = nmz__plan_it("dL/dW_h", &m->dWh, m->Wh.size);
+    it[2] = nmz__plan_it("dL/db", &m->db, m->b.size);
+    it[3] = nmz__plan_param("W_h", &m->Wh);
+    it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "lstm", "i f g o", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
+}
+
 /* the initial state, the gates and cells (with the backward's gradients of the next state), and the fused
  * kernels' work space or the generic steps' buffers and products */
 static void lstm_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
@@ -524,9 +570,11 @@ static void lstm_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, H, G, T * G); /* each step's (the first reads h0) */
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, G, H, T * H, G, T * G);
     }
+    if (nmz__plan_traced(p)) lstm_trace_memory(m, B, T, 0, p);
     if (!training) return;
     nmz_plan_tensor(p, &m->dh_next, 2, s2);
     nmz_plan_tensor(p, &m->dc_next, 2, s2);
+    if (nmz__plan_traced(p)) lstm_trace_memory(m, B, T, 1, p);
     if (NMZ_FUSED(be, lstm_backward) && nmz__plan_scratch(p, NMZ_SCRATCH_LSTM_BACKWARD, a)) return;
     nmz_plan_tensor(p, &m->gprev, 3, s3);
     s3[2] = G;

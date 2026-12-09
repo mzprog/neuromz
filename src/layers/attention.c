@@ -487,12 +487,14 @@ static void attn_destroy(nmz_layer *l) {
     free(a);
 }
 
-/* as attn_forward and attn_backward shape them (an untraced pass, no carried state: training carries none) */
+/* as attn_forward and attn_backward shape them (no carried state: training carries none); traced, the scores, the
+ * queries', keys' and values' copies on the host (and their gradients'), and the events */
 static void attn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
     attn_layer *a = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
     const int B = rows, D = a->D, E = a->E, H = a->heads, BT = B * T, carry = nmz__plan_carry(p);
-    const int inplace = !carry, fast = inplace && be == &nmz__cpu_fast_backend; /* (a plan's pass is untraced) */
+    const int traced = nmz__plan_traced(p), inplace = !carry && !traced, fast = inplace && be == &nmz__cpu_fast_backend;
+    const size_t n3 = (size_t)BT * E, nP = (size_t)B * H * T * T;
     int qkv[3], kv[3], P[4], cv[3];
     qkv[0] = kv[0] = cv[0] = P[0] = B;
     qkv[1] = kv[1] = cv[1] = P[2] = P[3] = T;
@@ -515,14 +517,48 @@ static void attn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
         nmz_plan_gemm(p, 0, BT, 3 * E, D, D, 3 * E, 3 * E);
         nmz_plan_gemm(p, 0, BT, D, E, E, D, D);
     }
+    if (traced) {
+        nmz__plan_item it[10];
+        int i;
+        nmz_plan_tensor(p, &a->S, 4, P);
+        nmz__plan_host(p, &a->qkv, 3 * n3); /* q, k, v copied out of qkv and kv on the host */
+        nmz__plan_host(p, &a->kv, 2 * n3);
+        for (i = 0; i < 3; i++) nmz__plan_host(p, &a->tmp[i], n3);
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W_qkv", &a->Wqkv);
+        it[2] = nmz__plan_it("q", &a->tmp[0], n3);
+        it[3] = nmz__plan_it("k", &a->tmp[1], n3);
+        it[4] = nmz__plan_it("v", &a->tmp[2], n3);
+        it[5] = nmz__plan_it("scores", &a->S, nP);
+        it[6] = nmz__plan_it("weights", &a->P, nP);
+        it[7] = nmz__plan_it("context", &a->cv, n3);
+        it[8] = nmz__plan_param("W_o", &a->Wo);
+        it[9] = nmz__plan_io(p, "y", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "attention", "", 0, 10, it);
+    }
     if (!training) return;
     nmz__plan_transient(p, &a->dcv, 3, cv, NMZ__WS_ATTN_DCV);
     if (!inplace) nmz__plan_transient(p, &a->dkv, 3, kv, NMZ__WS_ATTN_DKV);
     nmz__plan_transient(p, &a->dqkv, 3, qkv, NMZ__WS_ATTN_DQKV);
-    if (!be->host_memory && be->workspace) /* the scores' gradients in the device backend's one buffer */
-        nmz__plan_device_buffer(p, (size_t)B * H * T * T);
+    if (!be->host_memory && be->workspace && !traced) /* the scores' gradients in the device backend's one buffer */
+        nmz__plan_device_buffer(p, nP);
     else
         nmz_plan_tensor(p, &a->dP, 4, P);
+    if (traced) {
+        nmz__plan_item it[7];
+        int i;
+        nmz__plan_host(p, &a->dqkv, 3 * n3);
+        nmz__plan_host(p, &a->dkv, 2 * n3);
+        for (i = 3; i < 6; i++) nmz__plan_host(p, &a->tmp[i], n3);
+        it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+        it[1] = nmz__plan_it("dL/dcontext", &a->dcv, n3);
+        it[2] = nmz__plan_it("dL/dscores", &a->dP, nP);
+        it[3] = nmz__plan_it("dL/dq", &a->tmp[3], n3);
+        it[4] = nmz__plan_it("dL/dk", &a->tmp[4], n3);
+        it[5] = nmz__plan_it("dL/dv", &a->tmp[5], n3);
+        it[6] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "attention", "", 0, nmz__plan_has_dx(p) ? 7 : 6, it);
+    }
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, E, D, BT, E, D, D);
     nmz_plan_gemm(p, NMZ_MM_TRANS_B, BT, E, D, D, D, E);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, 3 * E, BT, D, 3 * E, 3 * E);

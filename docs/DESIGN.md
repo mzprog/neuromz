@@ -453,6 +453,18 @@ typedef struct nmz_tensor {
   are its workspace slots, the plan takes the largest need of each buffer over the passes, less
   what the thread holds already; a fused op the backend declines is planned as the layer's
   generic ops. Before: three times each layer's output, 40–90 % off.
+- **A view's passes are planned the same way** (`nmz__view_need`, `nmz__view_check`): attention
+  and gate statistics, a trace, a step, a comparison's survival pass and a gradient check give
+  their passes (`nmz__pass`: rows, steps, backward, optimizer, applied or previewed, traced,
+  recorded with the view's filter), planned in the order they run: the forward (a layer's
+  training report repeats its forward ops: they count once), the loss, the backward from the
+  last layer; an op's freed work space on what is live at that op; a trace's events replayed
+  through the recorder's filter for the copies it keeps; on a device, where each tensor lives (the
+  weights only host-computed layers read stay on the host, a residual block's buffers live where
+  its parts use them). An optimizer's update reads every weight on the device after the
+  backward (applied, or previewed by Adam's family: SGD's preview reads the gradients and the
+  velocity only), so it is its own point of the timeline: the tensors that stay between ops and
+  every weight. Traced passes plan the kernels they run on (the reference ones on the CPU).
 - **A step that runs out of memory is no step**: the forward and backward allocate before they
   change anything, a failed backward leaves the step count as it was, and the update brings
   every tensor it touches to where it computes before it changes a weight; the error says what

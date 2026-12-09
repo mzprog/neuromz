@@ -2918,6 +2918,42 @@ static void test_train_memory_gpu(void) {
     nmz_backend_select("cpu");
 }
 
+/* the passes behind the views on the device, each on a model that has run nothing yet (its weights go to the
+ * device in the pass): what the pass's check estimates against the device memory it held at most, within 5%; the
+ * host's share (a trace's copies) as on the CPU */
+static void test_pass_memory_gpu(void) {
+    int i, p;
+    if (!backends()) return;
+    CHECK_OK(nmz_backend_select("cuda"));
+    for (i = 0; i < mem_pass_case_count(); i++)
+        for (p = 0; p < MEM_PASSES; p++) {
+            mem_case c;
+            size_t est[2], real[2];
+            double off, off_host;
+            if (mem_pass_case_make(i, &c)) {
+                CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+                mem_case_free(&c);
+                break;
+            }
+            if (!mem_case_has_pass(&c, (mem_pass)p)) {
+                mem_case_free(&c);
+                continue;
+            }
+            CHECK_MSG(mem_case_pass(&c, (mem_pass)p, 1, est, real) == NMZ_OK, "%s %s: %s", c.label,
+                      mem_pass_name((mem_pass)p), nmz_last_error());
+            off = real[1] ? 100.0 * ((double)est[1] - (double)real[1]) / (double)real[1] : 0.0;
+            off_host = real[0] ? 100.0 * ((double)est[0] - (double)real[0]) / (double)real[0] : 0.0;
+            test_note("%-18s %-9s on the GPU: real %10.3f MiB, estimate %10.3f MiB, %+7.2f%%; host real %9.3f MiB, "
+                      "estimate %9.3f MiB, %+7.2f%%",
+                      c.label, mem_pass_name((mem_pass)p), (double)real[1] / 1048576.0, (double)est[1] / 1048576.0,
+                      off, (double)real[0] / 1048576.0, (double)est[0] / 1048576.0, off_host);
+            CHECK_MSG(real[1] > 0 && off <= 5.0 && off >= -5.0, "%s %s: real %zu bytes, estimate %zu (%+.2f%%)",
+                      c.label, mem_pass_name((mem_pass)p), real[1], est[1], off);
+            mem_case_free(&c);
+        }
+    nmz_backend_select("cpu");
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
@@ -2934,6 +2970,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/kv_cache", test_kv_cache_gpu},
                                {"gpu/info_and_out_of_memory", test_info_and_oom},
                                {"gpu/train_memory", test_train_memory_gpu},
+                               {"gpu/pass_memory", test_pass_memory_gpu},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},

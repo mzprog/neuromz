@@ -227,10 +227,21 @@ static int p2_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* max: the argmax; traced, the events */
 static void p2_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
-    (void)training;
-    if (((pool2d_layer *)l->self)->kind == NMZ_POOL_MAX)
-        nmz__plan_batch(p, &((pool2d_layer *)l->self)->argmax, rows, l->out_rank, l->out_shape, T);
+    pool2d_layer *q = l->self;
+    const int max = q->kind == NMZ_POOL_MAX;
+    nmz__plan_item it[3];
+    if (max) nmz__plan_batch(p, &q->argmax, rows, l->out_rank, l->out_shape, T);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    it[2] = nmz__plan_it("argmax", &q->argmax, it[1].n);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "pool2d", nmz_pool_name(q->kind), 0, max ? 3 : 2, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "pool2d", nmz_pool_name(q->kind), 0, max ? 3 : 2, it);
 }
 
 const nmz_layer_ops nmz__pool2d_ops = {"pool2d",   p2_setup, no_init,     p2_forward, p2_backward, no_params,

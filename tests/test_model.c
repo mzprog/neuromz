@@ -817,7 +817,7 @@ static void test_training_state(void) {
     CHECK(nmz_net_forward_mode(other, &xt, 1, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "a training step (") &&
           strstr(nmz_last_error(), "is available"));
     CHECK(nmz_net_gradcheck(other, &xt, &tt, 0, 0, 0, &g) == NMZ_ERR_NOMEM &&
-          strstr(nmz_last_error(), "a backward pass ("));
+          strstr(nmz_last_error(), "a gradient check ("));
     CHECK(nmz_net_backward(other, &tt, NULL) == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "a backward pass ("));
     nmz_memory_limit(nmz_memory_used() + 2 * weights + 16384); /* the gradients and SGD's velocity fit, Adam's not */
     CHECK(nmz_net_backward(other, &tt, NULL) == NMZ_OK);

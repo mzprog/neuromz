@@ -193,9 +193,21 @@ static int pool_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the argmax; traced, the events */
 static void pool_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
-    (void)training;
-    nmz__plan_batch(p, &((pool_layer *)l->self)->argmax, rows, l->out_rank, l->out_shape, T);
+    pool_layer *q = l->self;
+    nmz__plan_item it[3];
+    nmz__plan_batch(p, &q->argmax, rows, l->out_rank, l->out_shape, T);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    it[2] = nmz__plan_it("argmax", &q->argmax, it[1].n);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "maxpool2d", "", 0, 3, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("argmax", &q->argmax, it[2].n);
+    it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "maxpool2d", "", 0, 3, it);
 }
 
 const nmz_layer_ops nmz__maxpool2d_ops = {"maxpool2d", pool_setup, no_init,   pool_forward,  pool_backward, no_params,
@@ -296,9 +308,27 @@ static void flat_describe(const nmz_layer *l, char *buf, size_t n) {
 
 static void flat_destroy(nmz_layer *l) { free(l->self); }
 
+/* a layer that only passes its input on: its events when traced */
+static void pass_memory(const char *type, int training, nmz_memory_plan *p) {
+    nmz__plan_item it[2];
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, type, "", 0, 2, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, type, "", 0, 2, it);
+}
+
+static void flat_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    (void)l, (void)rows, (void)T;
+    pass_memory("flatten", training, p);
+}
+
 const nmz_layer_ops nmz__flatten_ops = {"flatten", flat_setup, no_init,   flat_forward,  flat_backward, no_params,
                                         no_param,  flat_save,  flat_load, flat_describe, flat_destroy, NULL,
-                                        NMZ_LAYER_BACKEND, NULL, NULL, NULL};
+                                        NMZ_LAYER_BACKEND, NULL, NULL, flat_memory};
 
 nmz_layer *nmz_layer_flatten(void) {
     flatten_layer *f = calloc(1, sizeof *f);
@@ -407,9 +437,21 @@ static int drop_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* training: the mask; traced, the events */
 static void drop_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
     dropout_layer *d = l->self;
-    if (training && d->rate > 0.0f) nmz__plan_batch(p, &d->mask, rows, l->in_rank, l->in_shape, T); /* the mask */
+    const int masked = training && d->rate > 0.0f;
+    nmz__plan_item it[3];
+    if (masked) nmz__plan_batch(p, &d->mask, rows, l->in_rank, l->in_shape, T);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    it[2] = nmz__plan_it("mask", &d->mask, it[0].n);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "dropout", "", 0, masked ? 3 : 2, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "dropout", "", 0, masked ? 3 : 2, it);
 }
 
 const nmz_layer_ops nmz__dropout_ops = {"dropout", drop_setup, no_init,   drop_forward,  drop_backward, no_params,

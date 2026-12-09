@@ -34,6 +34,13 @@ static const spec k_cases[] = {
 
 int mem_case_count(void) { return (int)(sizeof k_cases / sizeof k_cases[0]); }
 
+/* a pass's steps: a sequence's fixed length, else the training's (32 when it has none); 1 without steps */
+static int case_steps(const nmz_net *net, int seq_len) {
+    if (!nmz_net_is_sequence(net)) return 1;
+    if (net->in_shape[0] != NMZ_ANY_LENGTH) return net->in_shape[0];
+    return seq_len > 0 ? seq_len : 32;
+}
+
 static void quiet(const char *line, void *user) {
     (void)line;
     (void)user;
@@ -122,6 +129,7 @@ int mem_case_make(int i, mem_case *c) {
     c->o.batch_size = k->batch;
     c->o.val_fraction = 0;
     c->o.patience = 0;
+    c->steps = case_steps(c->net, c->o.seq_len);
     return 0;
 }
 
@@ -164,5 +172,210 @@ nmz_status mem_case_train(mem_case *c, int device, size_t *est, size_t *real) {
     } else {
         *real = nmz_memory_peak() - before;
     }
+    return s;
+}
+
+/* ------------------------------------------------------------ the views' passes */
+
+static const char *const k_pass_names[MEM_PASSES] = {"attention", "gates", "compare", "trace", "step", "gradcheck"};
+
+const char *mem_pass_name(mem_pass k) { return k >= 0 && k < MEM_PASSES ? k_pass_names[k] : "?"; }
+
+#define PASS_DECODERS 2
+#define PASS_STEPS 256 /* a decoder's text */
+
+/* the models NMZ_MEMORY_MODELS names: their count, or the i-th path into buf */
+static int named_models(int i, char *buf, size_t n) {
+    const char *e = getenv("NMZ_MEMORY_MODELS"), *p = e;
+    int k = 0;
+    while (p && *p) {
+        const char *q = strchr(p, ';');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        if (len && k++ == i && buf) {
+            snprintf(buf, n, "%.*s", (int)len, p);
+            return 1;
+        }
+        p = q ? q + 1 : NULL;
+    }
+    return buf ? 0 : k;
+}
+
+int mem_pass_case_count(void) { return mem_case_count() + PASS_DECODERS + named_models(0, NULL, 0); }
+
+/* SmolLM-135M's shape (gpt2 0) or GPT-2's (1), as llama.c and gpt2.c build them, with two of their blocks; a
+ * vocabulary of their size */
+static nmz_status decoder(int gpt2, nmz_net **out) {
+    const int V = gpt2 ? 50257 : 49152, D = gpt2 ? 768 : 576, blocks = 2;
+    int shape[1] = {NMZ_ANY_LENGTH}, b;
+    uint32_t *cps = malloc(sizeof *cps * (size_t)V);
+    nmz_vocab *v = NULL;
+    nmz_net *net = NULL;
+    nmz_status s = cps ? nmz_net_create(&net, 1, shape, 7) : NMZ_ERR_NOMEM;
+    if (s == NMZ_OK) s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO));
+    if (s == NMZ_OK && gpt2) s = nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, 1024));
+    for (b = 0; b < blocks && s == NMZ_OK; b++) {
+        if (gpt2) {
+            s = nmz_net_add(net, nmz_layer_block(12, 64, 4 * D, NMZ_ACT_GELU, 0.0f));
+        } else {
+            nmz_layer *a[2], *f[2];
+            a[0] = nmz_layer_rmsnorm(1e-5);
+            a[1] = nmz_layer_rope_attention(9, 3, 64, 10000.0, 2048, 0);
+            f[0] = nmz_layer_rmsnorm(1e-5);
+            f[1] = nmz_layer_glu_ffn(1536, 0);
+            if ((s = nmz_net_add(net, nmz_layer_residual(2, a))) == NMZ_OK)
+                s = nmz_net_add(net, nmz_layer_residual(2, f));
+        }
+    }
+    if (s == NMZ_OK) s = nmz_net_add(net, gpt2 ? nmz_layer_layernorm() : nmz_layer_rmsnorm(1e-5));
+    if (s == NMZ_OK) s = nmz_net_add(net, nmz_layer_tied_output_nobias(V));
+    if (s == NMZ_OK) s = nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+    if (s == NMZ_OK) s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY);
+    if (s == NMZ_OK) s = nmz_net_build(net);
+    if (s == NMZ_OK) { /* V characters of the supplementary planes: one unit per output */
+        for (b = 0; b < V; b++) cps[b] = 0x10000u + (uint32_t)b;
+        if ((s = nmz_vocab_build(&v, cps, (size_t)V)) == NMZ_OK) s = nmz_net_set_vocab(net, v);
+    }
+    nmz_vocab_free(v);
+    free(cps);
+    if (s != NMZ_OK) {
+        nmz_net_free(net);
+        return s;
+    }
+    *out = net;
+    return NMZ_OK;
+}
+
+int mem_pass_case_make(int i, mem_case *c) {
+    char path[1024];
+    if (i < mem_case_count()) /* its input normalization fitted, as training fits it */
+        return mem_case_make(i, c) ||
+                       (c->net->norm != NMZ_NORM_NONE && nmz_net_fit_normalization(c->net, c->ds) != NMZ_OK)
+                   ? -1
+                   : 0;
+    memset(c, 0, sizeof *c);
+    i -= mem_case_count();
+    if (i < PASS_DECODERS) {
+        snprintf(c->label, sizeof c->label, "%s (2 blocks)", i ? "gpt2" : "smollm");
+        if (decoder(i, &c->net) != NMZ_OK) return -1;
+    } else {
+        const char *base;
+        if (!named_models(i - PASS_DECODERS, path, sizeof path) || nmz_net_load(&c->net, path) != NMZ_OK) return -1;
+        base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+        if (strrchr(base, '\\')) base = strrchr(base, '\\') + 1;
+        snprintf(c->label, sizeof c->label, "%s", base);
+    }
+    c->o = *nmz_net_train_config(c->net);
+    c->steps = PASS_STEPS;
+    return 0;
+}
+
+/* a text model: its units are its outputs */
+static int is_text(const nmz_net *net) {
+    return nmz_net_is_sequence(net) && nmz_net_unit_count(net) > 0 &&
+           nmz_net_unit_count(net) == nmz_net_output_size(net);
+}
+
+static int has_layer(const nmz_net *net, int attention, int gated) {
+    int i;
+    for (i = 0; i < nmz_net_layer_count(net); i++) {
+        nmz_layer *l = nmz_net_layer((nmz_net *)net, i);
+        const char *ty = nmz_layer_type(l);
+        if (attention && nmz_layer_has_attention(l)) return i;
+        if (gated && (!strcmp(ty, "lstm") || !strcmp(ty, "gru"))) return i;
+        if (!attention && !gated && nmz_layer_is_recurrent(l)) return i;
+    }
+    return -1;
+}
+
+int mem_case_has_pass(const mem_case *c, mem_pass k) {
+    switch (k) {
+    case MEM_ATTENTION: return is_text(c->net) && has_layer(c->net, 1, 0) >= 0;
+    case MEM_GATES: return is_text(c->net) && has_layer(c->net, 0, 1) >= 0;
+    case MEM_COMPARE: return is_text(c->net) && (has_layer(c->net, 1, 0) >= 0 || has_layer(c->net, 0, 0) >= 0);
+    case MEM_GRADCHECK: return nmz_net_param_count(c->net) <= 100000;
+    default: return 1;
+    }
+}
+
+/* the pass's input and targets: a text of T + 1 units (ids), the first T as input and the next as targets; else a
+ * sample of the input's shape and one target row */
+static nmz_status pass_data(const mem_case *c, int **ids, nmz_tensor *x, nmz_tensor *t) {
+    const nmz_net *net = c->net;
+    const int T = c->steps;
+    int shape[NMZ_MAX_RANK + 1], k;
+    nmz_status s;
+    if (is_text(net)) {
+        const int V = nmz_net_output_size(net);
+        if (!(*ids = malloc(sizeof **ids * (size_t)(T + 1)))) return NMZ_ERR_NOMEM;
+        for (k = 0; k <= T; k++) (*ids)[k] = (int)(((long long)k * 7919 + 13) % V);
+        shape[0] = 1;
+        shape[1] = T;
+        shape[2] = V;
+        if ((s = nmz_tensor_init(x, 2, shape)) != NMZ_OK || (s = nmz_tensor_init(t, 3, shape)) != NMZ_OK) return s;
+        for (k = 0; k < T; k++) {
+            x->data[k] = (float)(*ids)[k];
+            t->data[(size_t)k * V + (size_t)(*ids)[k + 1]] = 1.0f;
+        }
+        return NMZ_OK;
+    }
+    shape[0] = 1;
+    for (k = 0; k < net->in_rank; k++) shape[k + 1] = net->in_shape[k] == NMZ_ANY_LENGTH ? T : net->in_shape[k];
+    if ((s = nmz_tensor_init(x, net->in_rank + 1, shape)) != NMZ_OK) return s;
+    for (k = 0; k < (int)x->size; k++) x->data[k] = (float)((k * 7919) % 100) / 100.0f;
+    shape[1] = nmz_net_output_size(net);
+    if ((s = nmz_tensor_init(t, 2, shape)) != NMZ_OK) return s;
+    t->data[0] = 1.0f;
+    return NMZ_OK;
+}
+
+nmz_status mem_case_pass(mem_case *c, mem_pass k, int device, size_t est[2], size_t real[2]) {
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_explain_opts eo = nmz_explain_defaults();
+    nmz_attn_stats as;
+    nmz_gate_stats gs;
+    nmz_survival sv;
+    nmz_trace_pass tp;
+    nmz_gradcheck_result gr;
+    int *ids = NULL;
+    size_t host0, dev0 = 0, ws0 = 0, ws1 = 0;
+    double loss = 0;
+    nmz_status s;
+    est[0] = est[1] = real[0] = real[1] = 0;
+    if ((s = pass_data(c, &ids, &x, &t)) != NMZ_OK) goto out;
+    nmz__fast_pool_release(); /* the pass's work space from nothing, as the estimate counts it */
+    host0 = nmz_memory_used();
+    nmz_memory_peak_reset();
+    if (device) {
+        dev0 = device_now(&ws0);
+        nmz_backend_thread_peak_reset();
+    }
+    switch (k) {
+    case MEM_ATTENTION:
+        if ((s = nmz_net_attention_stats(c->net, ids, c->steps, has_layer(c->net, 1, 0), 0, &as)) == NMZ_OK)
+            nmz_attn_stats_free(&as);
+        break;
+    case MEM_GATES:
+        if ((s = nmz_net_gate_stats(c->net, ids, c->steps, &gs)) == NMZ_OK) nmz_gate_stats_free(&gs);
+        break;
+    case MEM_COMPARE:
+        if ((s = nmz_net_survival(c->net, ids, c->steps, 1, &sv, &loss)) == NMZ_OK) nmz_survival_free(&sv);
+        break;
+    case MEM_TRACE:
+    case MEM_STEP:
+        if ((s = nmz_net_trace_view(c->net, &x, &t, &c->o, k == MEM_STEP, &eo, NULL, &tp)) == NMZ_OK)
+            nmz_trace_pass_free(&tp);
+        break;
+    default: s = nmz_net_gradcheck_mode(c->net, &x, &t, 1e-3, 0, 0, 0, &gr); break;
+    }
+    real[0] = nmz_memory_peak() - host0;
+    if (device) {
+        device_now(&ws1);
+        real[1] = nmz_backend_thread_peak() - dev0 + (ws1 > ws0 ? ws1 - ws0 : 0);
+    }
+    nmz__view_last_need(&est[0], &est[1]); /* what the view's check worked out */
+out:
+    free(ids);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
     return s;
 }

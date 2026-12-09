@@ -276,9 +276,32 @@ static int act_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* nothing of its own untraced; traced, its derivative and the events */
+static void act_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    act_layer *a = l->self;
+    const char *name = nmz_act_name(a->act);
+    nmz__plan_item it[3];
+    (void)rows, (void)T;
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "z", NMZ__IO_X);
+    it[1] = nmz__plan_io(p, "a", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "activation", name, 0, 2, it);
+    if (!training || !nmz__plan_has_dx(p)) return;
+    it[0] = nmz__plan_io(p, "dL/da", NMZ__IO_DY);
+    if (a->act == NMZ_ACT_SOFTMAX) {
+        it[1] = nmz__plan_io(p, "dL/dz", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "activation", name, 0, 2, it);
+        return;
+    }
+    it[1] = nmz__plan_it("f'(z)", &a->fprime, nmz__plan_io(p, "", NMZ__IO_X).n); /* shaped as z */
+    it[2] = nmz__plan_io(p, "dL/dz", NMZ__IO_DX);
+    nmz__plan_floats_of(p, &a->fprime, it[1].n);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "activation", name, 0, 3, it);
+}
+
 const nmz_layer_ops nmz__activation_ops = {
     "activation", act_setup, act_init, act_forward, act_backward, act_param_count, act_param,
-    act_save, act_load, act_describe, act_destroy, NULL, NMZ_LAYER_BACKEND, NULL, act_buffers, NULL};
+    act_save, act_load, act_describe, act_destroy, NULL, NMZ_LAYER_BACKEND, NULL, act_buffers, act_memory};
 
 nmz_layer *nmz_layer_activation(nmz_act act, float alpha) {
     act_layer *a;

@@ -318,6 +318,39 @@ int nmz__plan_carry(const nmz_memory_plan *p); /* the passes carry the recurrent
 int nmz__plan_rows(const nmz_layer *l, int rows, int T); /* its input's rows: all but the last dimension */
 /* t shaped [rows, shape] (a sequence's any-length dimension as T): like a layer's input or output */
 void nmz__plan_batch(nmz_memory_plan *p, const nmz_tensor *t, int rows, int rank, const int *shape, int T);
+size_t nmz__plan_floats(int rows, int rank, const int *shape, int T); /* the floats of such a tensor */
+void nmz__plan_floats_of(nmz_memory_plan *p, const nmz_tensor *t, size_t floats); /* t at floats, where it computes */
+/* where the layer computes from here on (its tensors' memory). nmz__plan_on_host: a layer computing on the host in
+ * a device's pass (a decoder's part when traced): its input, output, their gradients and its parameters copied to the
+ * host (its weights not on the device for it), the CPU's backend planned until the one returned is put back
+ * (nmz__plan_compute_on). nmz__plan_hosted: whether a layer planned since the last call computed on the host */
+void nmz__plan_compute_on(nmz_memory_plan *p, const nmz_backend *be);
+const nmz_backend *nmz__plan_on_host(nmz_memory_plan *p, const nmz_layer *l, int training);
+int nmz__plan_hosted(nmz_memory_plan *p);
+/* t at n floats on the host: a device tensor's host copy (its numbers read there), or a tensor of the host's */
+void nmz__plan_host(nmz_memory_plan *p, const nmz_tensor *t, size_t floats);
+/* A traced pass (nmz__plan_traced: the layers' traced paths planned, their events reported): a layer's trace events
+ * as it emits them, one (steps 0) or one per time step (steps), each item a tensor (NULL: none) of n floats. The
+ * items: the layer's input, output and their gradients as the net or a composite layer passes them (nmz__plan_io:
+ * NMZ__IO_X …; the input's gradient NULL when the layer gets none), a parameter, any tensor at n floats. A composite
+ * layer sets its parts' (nmz__plan_set_io), its own kept and put back around them. */
+typedef struct nmz__plan_item {
+    const char *name;
+    const nmz_tensor *t;
+    size_t n;
+} nmz__plan_item;
+int nmz__plan_traced(const nmz_memory_plan *p);
+void nmz__plan_event(nmz_memory_plan *p, nmz_trace_phase phase, const char *type, const char *detail, int steps, int n,
+                     const nmz__plan_item *items);
+enum { NMZ__IO_X, NMZ__IO_Y, NMZ__IO_DY, NMZ__IO_DX };
+nmz__plan_item nmz__plan_io(const nmz_memory_plan *p, const char *name, int which);
+nmz__plan_item nmz__plan_it(const char *name, const nmz_tensor *t, size_t n);
+nmz__plan_item nmz__plan_param(const char *name, const nmz_tensor *t); /* at its size */
+int nmz__plan_has_dx(const nmz_memory_plan *p);
+void nmz__plan_set_io(nmz_memory_plan *p, const nmz_tensor *x, size_t xn, const nmz_tensor *y, size_t yn,
+                      const nmz_tensor *dy, const nmz_tensor *dx);
+void nmz__plan_get_io(const nmz_memory_plan *p, const nmz_tensor **io, size_t *n);
+void nmz__plan_put_io(nmz_memory_plan *p, const nmz_tensor *const *io, const size_t *n);
 nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x); /* a net's first pass on a device */
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs); /* before its arrays */
 nmz_status nmz__file_memory_check(const char *path);                                 /* a file read whole */
@@ -383,6 +416,27 @@ void nmz__trace_rows_free(nmz__trace_rows *r);
  * NMZ__UPDATE_ROWS), else the NMZ__UPDATE_ROWS largest |delta| (equal ones by index) */
 #define NMZ__UPDATE_ROWS 8
 nmz_status nmz__update_rows_select(const nmz_tensor *w, const nmz_tensor *delta, int all, nmz__trace_rows *out);
+/* A view's passes (memory.c), planned together before the first: one forward over rows samples of steps steps,
+ * with its backward (the activations' and the weights' gradients) and an update's terms (optimizer >= 0, previewed,
+ * or applied: the optimizer's step on the net's backend), its state carried (carry), its trace events emitted
+ * (traced) and copied by a recorder (record: every item, or what the filter keep keeps of the layers' events, its
+ * state as the recorder starts it; of each weight's update update_rows values of each item, SIZE_MAX all), and the
+ * pass's own extras (host, device: bytes).
+ * nmz__view_need: the bytes beyond what the net holds, on its device and on the host; nmz__view_check: refused with
+ * NMZ_ERR_NOMEM, saying `what`, when either does not fit; else the view runs its passes until nmz__view_done
+ * (net->view_checked), their own checks covered by its check. nmz__view_last_need: what the last view check on this
+ * thread worked out (the memory test compares it with the passes' real peak). */
+typedef struct nmz__pass {
+    int rows, steps, backward, optimizer, apply, carry, traced, record;
+    nmz__trace_keep_fn keep;
+    const void *keep_state;
+    size_t keep_size, update_rows;
+    size_t host, device;
+} nmz__pass;
+void nmz__view_need(nmz_net *net, const nmz__pass *ps, int n, size_t *dev, size_t *host);
+nmz_status nmz__view_check(nmz_net *net, const nmz__pass *ps, int n, const char *what);
+void nmz__view_done(nmz_net *net);
+void nmz__view_last_need(size_t *host, size_t *dev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
@@ -650,6 +704,7 @@ struct nmz_net {
      * nothing more there, so it is not planned again */
     const nmz_backend *pass_be;
     int pass_rows, pass_steps;
+    int view_checked; /* a view runs the passes its check covered (nmz__view_check): theirs are not checked again */
     nmz_tensor scratch[6]; /* trace-only temporaries */
 
     /* input normalization */
@@ -704,6 +759,8 @@ void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n);
 
 /* The backend the net computes on now (follows nmz_backend_select). */
 const nmz_backend *nmz__net_backend(nmz_net *net);
+/* the backend a traced pass computes on where the net computes on be: the reference kernels for the fast ones */
+const nmz_backend *nmz__traced_backend(const nmz_backend *be);
 /* After running out of device memory: free the activations and layer
  * caches on the device (they are rebuilt at the size the next call needs) */
 void nmz__net_drop_buffers(nmz_net *net);
@@ -767,12 +824,10 @@ nmz_status nmz__optimizer_read_back(nmz_net *net);
  * that optimizer's state; `extra` host bytes of the caller's. Not training: the weights a device does not hold yet
  * and an inference pass's activations. A training pass no larger than one that fitted on the same backend is not
  * planned again (net->pass_be). nmz__moments_check: an optimizer step's, what is not stored yet (the gradients, the
- * state of `optimizer`; on a device, also the weights it does not hold). nmz__trace_check: a traced training pass
- * (nmz_net_trace_pass, nmz_net_trace_view), the pass's and what the trace records of it, its values and of each
- * weight's update `per_weight` values at most (SIZE_MAX: all of them). */
+ * state of `optimizer`; on a device, also the weights it does not hold). A traced pass's or a view's passes:
+ * nmz__view_check, before the first. */
 nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra);
 nmz_status nmz__moments_check(nmz_net *net, int optimizer);
-nmz_status nmz__trace_check(nmz_net *net, int rows, int steps, int optimizer, size_t per_weight);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
 

@@ -480,6 +480,47 @@ static int gru_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* a traced pass (gru_forward, gru_backward): the steps' copies on the host (each step's input, state and gates);
+ * the backward's records where it computes, read on the host; the events */
+static void gru_trace_memory(gru_layer *g, int B, int T, int backward, nmz_memory_plan *p) {
+    static const char *const fwd[6] = {"x_t", "h_prev", "z", "r", "h~", "h_t"};
+    static const char *const bwd[6] = {"dL/dh_out", "dL/dh_next", "dL/dh", "dL/da", "dL/dh_direct", "dL/dh_prev"};
+    const size_t bh = (size_t)B * g->units, bg = 3 * bh;
+    nmz__plan_item it[7];
+    int i;
+    if (!backward) {
+        nmz__plan_host(p, &g->gates, bg * T);
+        nmz__plan_host(p, &g->h0, bh);
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_it("h0", &g->h0, bh);
+        it[2] = nmz__plan_param("W_x", &g->Wx);
+        it[3] = nmz__plan_param("W_h", &g->Wh);
+        it[4] = nmz__plan_param("b", &g->b);
+        it[5] = nmz__plan_it("gates", &g->gates, bg * T);
+        it[6] = nmz__plan_io(p, "h", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "gru", "z r h~", 0, 7, it);
+        for (i = 0; i < 6; i++) it[i] = nmz__plan_it(fwd[i], &g->tmp[i], i ? bh : (size_t)B * g->D);
+        for (i = 0; i < 6; i++) nmz__plan_host(p, it[i].t, it[i].n);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "gru", "z r h~", T, 6, it);
+        return;
+    }
+    for (i = 0; i < 5; i++) { /* dh_next dh da dh_direct dh_prev */
+        nmz__plan_floats_of(p, &g->rec[i], (i == 2 ? bg : bh) * T);
+        nmz__plan_host(p, &g->rec[i], (i == 2 ? bg : bh) * T);
+    }
+    it[0] = nmz__plan_io(p, "", NMZ__IO_DY); /* its steps read on the host */
+    nmz__plan_host(p, it[0].t, it[0].n);
+    for (i = 0; i < 6; i++) it[i] = nmz__plan_it(bwd[i], &g->tmp[i], i == 3 ? bg : bh);
+    for (i = 0; i < 6; i++) nmz__plan_host(p, it[i].t, it[i].n);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "gru", "z r h~", T, 6, it);
+    it[0] = nmz__plan_it("dL/dW_x", &g->dWx, g->Wx.size);
+    it[1] = nmz__plan_it("dL/dW_h", &g->dWh, g->Wh.size);
+    it[2] = nmz__plan_it("dL/db", &g->db, g->b.size);
+    it[3] = nmz__plan_param("W_h", &g->Wh);
+    it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "gru", "z r h~", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
+}
+
 /* the initial state and the gates (with the backward's gradient of the next state), and the fused kernels' work
  * space, or the generic steps' buffers and products when no fused kernel computes them */
 static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
@@ -503,8 +544,10 @@ static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, T * H, G, T * G);
         nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, G, T * G);
     }
+    if (nmz__plan_traced(p)) gru_trace_memory(g, B, T, 0, p);
     if (!training) return;
     nmz_plan_tensor(p, &g->dh_next, 2, s2);
+    if (nmz__plan_traced(p)) gru_trace_memory(g, B, T, 1, p);
     if (NMZ_FUSED(be, gru_backward) && nmz__plan_scratch(p, NMZ_SCRATCH_GRU_BACKWARD, a)) return;
     nmz_plan_tensor(p, &g->gda, 3, s3);
     s3[2] = H;

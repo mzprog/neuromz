@@ -256,6 +256,22 @@ static void dense_memory(nmz_layer *l, int rows, int T, int training, nmz_memory
         nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, n, u, r, n, u, u);
         nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, n, u, u, u, n);
     }
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W", &d->W);
+        it[2] = nmz__plan_param("b", &d->b);
+        it[3] = nmz__plan_io(p, "z", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "dense", "", 0, 4, it);
+        if (!training) return;
+        it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
+        it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[2] = nmz__plan_param("W", &d->W);
+        it[3] = nmz__plan_it("dL/dW", &d->dW, d->W.size);
+        it[4] = nmz__plan_it("dL/db", &d->db, d->b.size);
+        it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "dense", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
+    }
 }
 
 const nmz_layer_ops nmz__dense_ops = {

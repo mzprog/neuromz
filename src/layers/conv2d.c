@@ -536,6 +536,22 @@ static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
             nmz_plan_gemm(p, NMZ_MM_TRANS_A, K, N, c->filters, K, N, N);
         }
     }
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W", &c->Wt);
+        it[2] = nmz__plan_param("b", &c->b);
+        it[3] = nmz__plan_io(p, "z", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "conv2d", "", 0, 4, it);
+        if (!training) return;
+        it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
+        it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[2] = nmz__plan_param("W", &c->Wt);
+        it[3] = nmz__plan_it("dL/dW", &c->dW, c->Wt.size);
+        it[4] = nmz__plan_it("dL/db", &c->db, c->b.size);
+        it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "conv2d", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
+    }
 }
 
 const nmz_layer_ops nmz__conv2d_ops = {"conv2d",        conv_setup,   conv_init,     conv_forward,
