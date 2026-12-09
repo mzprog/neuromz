@@ -331,7 +331,9 @@ if(NMZ_BUILD_EXAMPLES)
     add_test(NAME example_xor COMMAND api_xor WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     # MNIST regression: only when `--target data` has been run (exit 77 = skipped)
     add_test(NAME example_mnist COMMAND api_mnist data WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(example_xor example_mnist PROPERTIES FIXTURES_REQUIRED built)
+    # what they save goes to the build's folder, as the tests' does (run by hand, api_xor saves to the current one)
+    set_tests_properties(example_xor example_mnist PROPERTIES FIXTURES_REQUIRED built
+                                                              ENVIRONMENT "NMZ_TEST_DIR=${CMAKE_BINARY_DIR}")
     set_tests_properties(example_mnist PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   add_custom_target(bench

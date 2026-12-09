@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   OpenMP, `matmul.c` keeps no thread count it never reads. The library,
   server and program build with clang-cl and `-Wshadow -Wpedantic
   -Wstrict-prototypes -Wmissing-prototypes -Wvla` as errors.
+- **The examples' tests write into the build folder:** `example_xor` saved
+  `api_xor.nmz` into the source folder; it and `example_mnist` get
+  `NMZ_TEST_DIR` as the other tests do.
 - **Training's state only for training:** a model loaded, built, created or
   imported holds its weights only. The gradients are allocated by the first
   backward pass (training, a step, a gradient check, clipping) and the
