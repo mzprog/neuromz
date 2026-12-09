@@ -412,6 +412,9 @@ struct nmz_reader {
     nmz_status err;
 };
 uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
+/* the CRC-32 of a message A moved past n more bytes: crc(A ‖ B) = nmz__crc32_shift(crc(A), |B|) ^ crc(B), so two
+ * CRCs combine, and crc(B) = crc(A ‖ B) ^ nmz__crc32_shift(crc(A), |B|) (zlib's crc32_combine) */
+uint32_t nmz__crc32_shift(uint32_t crc, uint64_t n);
 /* batchnorm.c: running statistics kept outside the parameters (early stopping) */
 int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
 
@@ -613,13 +616,14 @@ struct nmz_net {
     nmz_tensor *opt_m, *opt_v; /* shaped with the net, stored when an optimizer step needs them (nmz__net_moments) */
     int opt_kind; /* nmz_optimizer the state belongs to, -1 = none yet */
     long opt_t;   /* Adam step counter */
-    /* the state of a model read from a file stays in the file until an optimizer step needs it: the file, the
-     * section's place and length, and the file's CRC-32 up to the section and through it (read back, its bytes
-     * must give the same CRC: the file is the one read) */
+    /* the state of a model read from a file stays in the file, its values not read or checked, until an optimizer
+     * step needs it: the file, the section's place and length, and the CRC-32 of its values (the bytes after the
+     * section's head: the file's "opt_crc" section, or for a file from before it, computed when the model was read).
+     * Read back, its head must be the one read with the model, and its values must give that CRC. */
     char *opt_file;
     int64_t opt_file_at;
     uint64_t opt_file_len;
-    uint32_t opt_file_crc0, opt_file_crc1;
+    uint32_t opt_file_crc;
     /* the largest training pass (rows, steps) found to fit on pass_be (nmz__pass_check): a pass no larger needs
      * nothing more there, so it is not planned again */
     const nmz_backend *pass_be;

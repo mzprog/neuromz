@@ -174,7 +174,7 @@ void nmz__net_forget_opt_file(nmz_net *net) {
     net->opt_file = NULL;
     net->opt_file_at = 0;
     net->opt_file_len = 0;
-    net->opt_file_crc0 = net->opt_file_crc1 = 0;
+    net->opt_file_crc = 0;
 }
 
 nmz_status nmz__net_grads(nmz_net *net) {

@@ -863,10 +863,14 @@ size_t nmz_net_host_bytes(const nmz_net *net);
  * held 1.9 GiB). Its gradients are allocated at its first backward pass and
  * the optimizer's state at its first optimizer step (SGD: the velocity;
  * Adam, AdamW: the two moments), each checked against the memory first. A
- * model file's optimizer state stays in the file until then, and is read
- * back from it when training resumes with that optimizer (the file must be
- * the one read: its bytes are checked against the CRC seen when it was
- * read); a save in the meantime copies it from there.
+ * model file's optimizer state stays in the file until then: reading the
+ * model reads which optimizer it is and its step, and passes over its values
+ * (their CRC-32 is in the file's "opt_crc" section, so the rest of the file
+ * is still checked whole). They are read back, and checked against that CRC,
+ * when training resumes with that optimizer; a save in the meantime copies
+ * them from there, checked the same way. A file changed or damaged since is
+ * refused then (NMZ_ERR_STATE). A file written before 2.1.0 has no "opt_crc":
+ * its values are read once, for the file's checksum, when it is read.
  * nmz_net_drop_training_state gives the gradients and the optimizer state
  * back and makes the net one that only infers (forward, predict, evaluate,
  * generate), unchanged bit for bit: training it (backward, an optimizer

@@ -11,15 +11,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   backward pass (training, a step, a gradient check, clipping) and the
   optimizer's state by the first update that uses it (SGD's velocity, Adam's
   two moments), each when it is needed. A model file's optimizer state stays
-  in the file until training resumes, then is read back (its CRC checked;
-  a file changed since is refused with what to do); saving such a model
-  copies it from the file. `nmz_layer_param_grad` is NULL until the first
+  in the file until training resumes, then is read back (checked: a file
+  changed since is refused with what to do); saving such a model copies it
+  from the file. `nmz_layer_param_grad` is NULL until the first
   backward pass, and `nmz_net_drop_training_state` gives all of it back.
   Training's results are unchanged, byte for byte. Generating with
   SmolLM-135M from a file with Adam's state: a peak of 530 MiB instead of
-  2,071 MiB, the model read in 2.5 s instead of 3.0 (GPT-2: 491 MiB instead
-  of 1,916); resuming its training takes about 1 s more, as the state is
-  read when the first step needs it.
+  2,071 MiB (GPT-2: 491 MiB instead of 1,916).
+- **The optimizer state checked when it is read:** reading a model reads
+  its optimizer state's head (which optimizer, its step) and passes over
+  its values. Their CRC-32 is in a new section of the file, `opt_crc` (19
+  bytes, right after `optimizer`), so the rest of the file is still checked
+  whole when it is read, and the values when training reads them back or a
+  save copies them: a file changed or damaged since is refused then. A file
+  from before has no `opt_crc`: its values are read once when it is read,
+  as before, and saving it adds the section. Reading SmolLM-135M with
+  Adam's state: 1.37 s instead of 2.53 (GPT-2: 1.29 s instead of 2.30;
+  the medians of 12 reads, CPU and GPU). Resuming its training, to the end
+  of a 4-sample epoch: 6.1 s instead of 6.7 on the CPU, 3.9 s instead of
+  5.1 on the GPU (GPT-2: 4.8 instead of 5.7, 3.7 instead of 4.7). The files
+  are the same bytes but for the new section and the footer; the generated
+  text and the trainings' results are unchanged.
 - **Every pass that trains is checked first:** a step, a backward pass, a
   gradient check and an optimizer step take the memory check of
   `nmz_net_train` before they allocate, on the CPU and the GPU, and are

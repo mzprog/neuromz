@@ -139,7 +139,8 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 |---|---|---|
 | `norm_groups` | u32 1 (`NMZ_NORM_GROUPS_FEATURE`) | unfitted net with per-value groups; before `normalize` |
 | `normalize` | u32 kind, u32 fitted, u32 G, G × f32 offset, G × f32 scale | with normalization |
-| `optimizer` | u32 kind, u64 t, u32 n_params, per param u32 count, count × f32 (velocity or m), and for Adam(W) count × f32 v | unless `NMZ_SAVE_NO_OPTIMIZER` or structure only |
+| `optimizer` | u32 kind, u64 t, u32 n_params (the 16-byte head), then per param u32 count, count × f32 (velocity or m), and for Adam(W) count × f32 v | unless `NMZ_SAVE_NO_OPTIMIZER` or structure only |
+| `opt_crc` | u32 CRC-32 of the `optimizer` section's bytes after its head (since 2.1.0): a reader passes over them and still checks the footer (`nmz__crc32_shift` combines the CRCs before, of and after them); they are checked when training reads them back | right after `optimizer` |
 | `opt_state` | u32 kind, u64 t (what the full file's state is) | structure files only |
 | `vocab` | u32 size V, u32 items, V × (u32 code point, u64 count), ascending | character models |
 | `text_norm` | u32 `NMZ_TEXT_*` flags | when non-zero, after `vocab` |

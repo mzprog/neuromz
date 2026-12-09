@@ -143,9 +143,12 @@ typedef struct nmz_tensor {
   (`nmz__pass_check`, `nmz__moments_check`). A model loaded, built or imported for
   generation, prediction or a view holds its weights only (SmolLM-135M generating: a peak of
   532 MiB, where the gradients and moments made with the model took it to 2,071 MiB). A file's
-  optimizer state stays in the file (its offset and CRC kept) until an update needs it, and
-  is copied from the file when the model is saved before then; the load still reads every
-  byte for the CRC, so resuming reads the state twice (about 1 s for SmolLM-135M).
+  optimizer state stays in the file until an update needs it, and is copied from the file
+  when the model is saved before then. The load reads the state's head (the optimizer, its
+  step) and passes over its values: their CRC-32 is the file's `opt_crc` section, combined
+  with the CRCs before and after them into the footer's (`nmz__crc32_shift`), so the rest of
+  the file is checked whole and the values when they are read back or copied (a file changed
+  since is refused then). Reading SmolLM-135M with Adam's state takes 1.4 s, not 2.5.
   `nmz_net_drop_training_state` gives all of it back.
 - **The top level is a sequential stack**; residual wiring is a composite layer (`block`,
   `res`) owning its parts, calling them through their tables with its own buffers and

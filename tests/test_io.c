@@ -361,6 +361,7 @@ static void test_missing_cells(void) {
 }
 
 uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n); /* io/nmz.c (internal) */
+uint32_t nmz__crc32_shift(uint32_t crc, uint64_t n);
 
 static uint32_t crc_bytewise(uint32_t crc, const unsigned char *p, size_t n) {
     size_t i;
@@ -373,7 +374,8 @@ static uint32_t crc_bytewise(uint32_t crc, const unsigned char *p, size_t n) {
     return ~crc;
 }
 
-/* the file footer's CRC-32, eight bytes a step: what a byte at a time gives, for every start, length and split */
+/* the file footer's CRC-32, eight bytes a step: what a byte at a time gives, for every start, length and split; and
+ * a CRC moved past n bytes, crc(A ‖ B) = shift(crc(A), |B|) ^ crc(B), for every split, none and a long run */
 static void test_crc32(void) {
     enum { N = 70001 };
     unsigned char *buf = malloc(N);
@@ -396,6 +398,24 @@ static void test_crc32(void) {
     for (i = 1; i < 20; i++) /* in two calls, split anywhere */
         ok &= nmz__crc32(nmz__crc32(0, buf, i * 3001), buf + i * 3001, N - i * 3001) == crc_bytewise(0, buf, N);
     CHECK(ok);
+    for (i = 0; i <= 20; i++) {
+        size_t a = i * 3500;
+        ok &= (nmz__crc32_shift(nmz__crc32(0, buf, a), N - a) ^ nmz__crc32(0, buf + a, N - a)) == nmz__crc32(0, buf, N);
+    }
+    CHECK(ok);
+    CHECK(nmz__crc32_shift(0x12345678u, 0) == 0x12345678u);
+    { /* past 3 MiB and 7 bytes of zeros */
+        unsigned char *z = calloc(1u << 20, 1);
+        uint32_t whole = nmz__crc32(0, buf, 100), zeros = 0;
+        for (i = 0; z && i < 3; i++) {
+            whole = nmz__crc32(whole, z, 1u << 20);
+            zeros = nmz__crc32(zeros, z, 1u << 20);
+        }
+        whole = nmz__crc32(whole, z, 7);
+        zeros = nmz__crc32(zeros, z, 7);
+        CHECK(z && (nmz__crc32_shift(nmz__crc32(0, buf, 100), (3u << 20) + 7) ^ zeros) == whole);
+        free(z);
+    }
     free(buf);
 }
 
@@ -461,8 +481,32 @@ done:
     nmz_dataset_free(ds);
 }
 
-/* the checked-in version-3 files that carry every section this version writes: loading and saving them again
- * gives their bytes (the encoding of the numbers did not change) */
+/* where pattern first is in b, or -1 */
+static long find_bytes(const unsigned char *b, long n, const unsigned char *pattern, long k) {
+    long i;
+    for (i = 0; i + k <= n; i++)
+        if (memcmp(b + i, pattern, (size_t)k) == 0) return i;
+    return -1;
+}
+
+static const unsigned char k_optimizer_tag[13] = {9, 0, 0, 0, 'o', 'p', 't', 'i', 'm', 'i', 'z', 'e', 'r'};
+static const unsigned char k_opt_crc_tag[15] = {7, 0, 0, 0, 'o', 'p', 't', '_', 'c', 'r', 'c', 4, 0, 0, 0};
+
+/* r is o saved again by this version: o's bytes, with one more section counted and the "opt_crc" section (19 bytes)
+ * after the optimizer's, and its own checksum (o: a file from before the section) */
+static int resaved_with_opt_crc(const unsigned char *o, long n1, const unsigned char *r, long n2) {
+    long i = 0, j;
+    if (n2 != n1 + 19) return 0;
+    while (i < n1 - 4 && o[i] == r[i]) i++; /* the section count */
+    if (i >= n1 - 4 || r[i] != o[i] + 1) return 0;
+    for (j = i + 1; j < n1 - 4 && o[j] == r[j]; j++) continue; /* the new section */
+    return memcmp(r + j, k_opt_crc_tag, sizeof k_opt_crc_tag) == 0 &&
+           memcmp(o + j, r + j + 19, (size_t)(n1 - 4 - j)) == 0;
+}
+
+/* the checked-in version-3 files that carry every section this version writes but "opt_crc" (they are from before
+ * it): loading and saving them again gives their bytes and that section (the encoding of the numbers did not
+ * change), and the saved file, read and saved again, gives its own bytes */
 static void test_resave_same_bytes(void) {
     static const char *const files[] = {"tests/data/v3_phase3_names_ar.nmz", "tests/data/v3_phase4_names_en.nmz"};
     int k;
@@ -473,19 +517,132 @@ static void test_resave_same_bytes(void) {
         CHECK_OK(nmz_net_load(&net, files[k]));
         if (!net) continue;
         CHECK_OK(nmz_net_save(net, test_path("t_resave.nmz")));
+        nmz_net_free(net);
+        net = NULL;
         b1 = slurp(files[k], &n1);
         b2 = slurp(test_path("t_resave.nmz"), &n2);
-        CHECK_MSG(b1 && b2 && n1 == n2 && memcmp(b1, b2, (size_t)n1) == 0, "%s: %ld and %ld bytes", files[k], n1, n2);
+        CHECK_MSG(b1 && b2 && resaved_with_opt_crc(b1, n1, b2, n2), "%s: %ld and %ld bytes", files[k], n1, n2);
+        free(b1);
+        CHECK_OK(nmz_net_load(&net, test_path("t_resave.nmz")));
+        CHECK_OK(net ? nmz_net_save(net, test_path("t_resave2.nmz")) : NMZ_ERR_STATE);
+        b1 = slurp(test_path("t_resave2.nmz"), &n1);
+        CHECK_MSG(b1 && b2 && n1 == n2 && memcmp(b1, b2, (size_t)n1) == 0, "%s saved twice: %ld and %ld bytes",
+                  files[k], n2, n1);
         free(b1);
         free(b2);
         nmz_net_free(net);
     }
 }
 
+static void put_le32(unsigned char *b, uint32_t v) {
+    b[0] = (unsigned char)v;
+    b[1] = (unsigned char)(v >> 8);
+    b[2] = (unsigned char)(v >> 16);
+    b[3] = (unsigned char)(v >> 24);
+}
+
+/* The optimizer's state is read and checked when training needs it, not when the model is read: a byte of its values
+ * changed, the model still reads, and resuming training or a save that copies the state refuses the file (nothing
+ * trained); nmz_net_load_structure, which reads every byte, finds it. A byte of the state's head (the optimizer, its
+ * step) or of its CRC is found when the model is read. A file from before the "opt_crc" section is checked whole when
+ * it is read, as before, and saved again it gets the section: the file this version writes. */
+static void test_optimizer_checked_when_read(void) {
+    static const float X[8] = {0, 0, 0, 1, 1, 0, 1, 1}, Y[4] = {0, 1, 1, 0};
+    const char *p = test_path("t_optcheck.nmz"), *q = test_path("t_optcheck_bad.nmz");
+    const char *c = test_path("t_optcheck_copy.nmz");
+    nmz_net *a = NULL, *b = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_train_opts o;
+    unsigned char *buf = NULL, *old = NULL;
+    long n = 0, at, crc_at, values, len, n_old;
+    int in = 2;
+    CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
+    CHECK_OK(nmz_net_create(&a, 1, &in, 5));
+    if (!a || !ds) goto done;
+    nmz_net_add_dense(a, 8, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+    nmz_net_add_dense(a, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    nmz_net_set_loss(a, NMZ_LOSS_MSE);
+    CHECK_OK(nmz_net_build(a));
+    o = *nmz_net_train_config(a);
+    o.optimizer = NMZ_OPT_ADAM;
+    o.batch_size = 2;
+    o.max_epochs = 2;
+    o.target_loss = 0;
+    o.val_fraction = 0;
+    CHECK_OK(nmz_net_train(a, ds, &o, NULL));
+    CHECK_OK(nmz_net_save(a, p));
+    buf = slurp(p, &n);
+    at = buf ? find_bytes(buf, n, k_optimizer_tag, sizeof k_optimizer_tag) : -1;
+    CHECK(at > 4);
+    if (at <= 4) goto done;
+    len = (long)buf[at + 13] | (long)buf[at + 14] << 8 | (long)buf[at + 15] << 16;
+    crc_at = at + 17 + len; /* the "opt_crc" section right after */
+    values = at + 17 + 16 + 4 + 1;
+    CHECK(crc_at + 19 < n && memcmp(buf + crc_at, k_opt_crc_tag, sizeof k_opt_crc_tag) == 0);
+    /* a value changed: read, and refused when training or a copy needs the state */
+    buf[values] ^= 0x10;
+    spit(q, buf, n);
+    CHECK_OK(nmz_net_load(&b, q));
+    CHECK(b && nmz_net_train(b, ds, &o, NULL) == NMZ_ERR_STATE &&
+          strstr(nmz_last_error(), "do not match their checksum") && nmz_net_step(b) == nmz_net_step(a));
+    CHECK(b && nmz_net_save(b, c) == NMZ_ERR_STATE && strstr(nmz_last_error(), "do not match their checksum"));
+    nmz_net_free(b);
+    b = NULL;
+    CHECK_STATUS(nmz_net_load_structure(&b, q), NMZ_ERR_FORMAT);
+    CHECK(b == NULL && strstr(nmz_last_error(), "checksum"));
+    buf[values] ^= 0x10;
+    /* the head or the CRC changed: refused when read */
+    buf[at + 17 + 4] ^= 0x01; /* the step */
+    spit(q, buf, n);
+    CHECK_STATUS(nmz_net_load(&b, q), NMZ_ERR_FORMAT);
+    CHECK(b == NULL && strstr(nmz_last_error(), "checksum"));
+    buf[at + 17 + 4] ^= 0x01;
+    buf[crc_at + 15] ^= 0x01;
+    spit(q, buf, n);
+    CHECK_STATUS(nmz_net_load(&b, q), NMZ_ERR_FORMAT);
+    CHECK(b == NULL && strstr(nmz_last_error(), "checksum"));
+    CHECK_STATUS(nmz_net_load_structure(&b, q), NMZ_ERR_FORMAT);
+    buf[crc_at + 15] ^= 0x01;
+    /* from before the section (the optimizer's is the first: the count before it): checked whole when read */
+    n_old = n - 19;
+    old = malloc((size_t)n);
+    if (!old) goto done;
+    memcpy(old, buf, (size_t)crc_at);
+    memcpy(old + crc_at, buf + crc_at + 19, (size_t)(n - crc_at - 19));
+    old[at - 4]--;
+    put_le32(old + n_old - 4, nmz__crc32(0, old, (size_t)(n_old - 4)));
+    spit(q, old, n_old);
+    CHECK_OK(nmz_net_load(&b, q));
+    CHECK_OK(b ? nmz_net_save(b, c) : NMZ_ERR_STATE);
+    nmz_net_free(b);
+    b = NULL;
+    {
+        long nc = 0;
+        unsigned char *bc = slurp(c, &nc);
+        CHECK(bc && nc == n && memcmp(bc, buf, (size_t)n) == 0);
+        free(bc);
+    }
+    CHECK_OK(nmz_net_load(&b, q));
+    CHECK(b && nmz_net_train(b, ds, &o, NULL) == NMZ_OK && nmz_net_step(b) > nmz_net_step(a));
+    nmz_net_free(b);
+    b = NULL;
+    old[values] ^= 0x10;
+    spit(q, old, n_old);
+    CHECK_STATUS(nmz_net_load(&b, q), NMZ_ERR_FORMAT);
+    CHECK(b == NULL && strstr(nmz_last_error(), "checksum"));
+done:
+    free(buf);
+    free(old);
+    nmz_net_free(a);
+    nmz_net_free(b);
+    nmz_dataset_free(ds);
+}
+
 const test_case io_tests[] = {
     {"io/crc32", test_crc32},
     {"io/large_tensors_with_adam", test_large_tensors},
     {"io/resave_same_bytes", test_resave_same_bytes},
+    {"io/optimizer_state_checked_when_read", test_optimizer_checked_when_read},
     {"io/data_source_roundtrip", test_data_source},
     {"io/missing_cells_are_nan", test_missing_cells},
     {"io/save_load_roundtrip", test_roundtrip},

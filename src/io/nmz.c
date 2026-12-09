@@ -20,8 +20,14 @@ typedef char nmz_static_assert_double[(sizeof(double) == 8 && DBL_MANT_DIG == 53
 #define NMZ_MAX_STRING 4096u
 #define NMZ_MAX_LAYERS 100000u
 #define NMZ_MAX_CLASSES 100000u
+/* the "optimizer" section's head: the optimizer (u32), Adam's t (u64), the parameters' count (u32) */
+#define OPT_HEAD 16u
 
 static const unsigned char k_magic[8] = {0x89, 'N', 'M', 'Z', '\r', '\n', 0x1a, '\n'};
+
+static uint32_t le_u32(const unsigned char *b) {
+    return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
 
 /* ------------------------------------------------------------------ CRC-32 */
 
@@ -66,16 +72,36 @@ uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n) {
     return ~crc;
 }
 
+/* a·b modulo the CRC's polynomial, both reflected (bit 31 is x^0) */
+static uint32_t crc_mulmod(uint32_t a, uint32_t b) {
+    uint32_t m = (uint32_t)1 << 31, p = 0;
+    for (; m; m >>= 1) {
+        if (a & m) p ^= b;
+        b = (b & 1u) ? (b >> 1) ^ 0xEDB88320u : b >> 1;
+    }
+    return p;
+}
+
+/* crc · x^(8n): x^8 (one byte) squared for each bit of n, the factors of n's set bits multiplied in */
+uint32_t nmz__crc32_shift(uint32_t crc, uint64_t n) {
+    uint32_t p = (uint32_t)1 << 31, t = (uint32_t)1 << 23; /* x^0; x^8 */
+    for (; n; n >>= 1, t = crc_mulmod(t, t))
+        if (n & 1u) p = crc_mulmod(t, p);
+    return crc_mulmod(p, crc);
+}
+
 /* ------------------------------------------------------------ byte writer */
 
 /* A writer with f == NULL only counts bytes (used to size layer configs). */
 typedef struct writer_ext {
     struct nmz_writer w;
     size_t count;
-    /* the optimizer's state copied from the net's model file: where it went in this one (the CRC before and after) */
+    /* the optimizer section in this file: where it begins, where its values begin and the CRC there, and their
+     * CRC-32 (the "opt_crc" section's); copied from the net's model file, the net keeps them there once the file is
+     * in place */
+    size_t opt_at, opt_values_at;
+    uint32_t opt_crc0, opt_crc;
     int opt_copied;
-    size_t opt_at;
-    uint32_t opt_crc0, opt_crc1;
 } writer_ext;
 
 static nmz_status put_bytes(nmz_writer *w, const void *p, size_t n) {
@@ -150,7 +176,14 @@ static nmz_status write_str(nmz_writer *w, const char *s) {
 typedef struct reader_ext {
     struct nmz_reader r;
     size_t count;
-    const char *path; /* the file a model is read from (its optimizer's state stays there) */
+    const char *path; /* the file a model is read from (its optimizer's state stays there, passed over) */
+    /* the "optimizer" section (one at most): where its bytes begin and their length. Its values passed over: the
+     * file's CRC through its head (file_crc combines it with the values' and the CRC after them); read through: the
+     * values' CRC. "opt_crc": the values' CRC as it was written. */
+    int opt_seen, opt_skipped, opt_crc_known;
+    size_t opt_at;
+    uint32_t opt_len;
+    uint32_t opt_crc_before, opt_crc_read, opt_crc;
 } reader_ext;
 
 static nmz_status get_bytes(nmz_reader *r, void *p, size_t n) {
@@ -315,23 +348,34 @@ static void sec_opt_state(nmz_net *net, nmz_writer *w) {
     write_u64(w, (uint64_t)net->opt_t);
 }
 
-static nmz_status opt_file_open(nmz_net *net, reader_ext *x);
-static nmz_status opt_file_changed(const nmz_net *net, const char *why);
+static nmz_status opt_file_open(nmz_net *net, reader_ext *x, unsigned char *head);
+static nmz_status opt_file_fail(const nmz_net *net, const char *why);
+/* why a state read back or copied from its file is refused when its bytes are not the ones written */
+static const char k_opt_mismatch[] = "its bytes do not match their checksum: the file has changed since the model was "
+                                     "read, or it is damaged";
 
-/* the state still in the net's model file: its bytes copied as they are, checked against the CRC seen when the model
- * was read (a counting writer only counts them); where they went is kept for the net once the file is in place */
+/* where the optimizer's values begin in the file written (after the section's head): their CRC for the "opt_crc"
+ * section is the writer's from there (sec_optimizer) */
+static void opt_values_begin(nmz_writer *w) {
+    writer_ext *x = (writer_ext *)w;
+    x->opt_values_at = x->count;
+    x->opt_crc0 = w->crc;
+}
+
+/* the state still in the net's model file: its bytes copied as they are, checked against their CRC (a counting writer
+ * only counts them); where they went is kept for the net once the file is in place */
 static void copy_opt_file(nmz_net *net, nmz_writer *w) {
     writer_ext *x = (writer_ext *)w;
     reader_ext src;
     unsigned char b[1 << 16];
-    uint64_t n = net->opt_file_len;
+    uint64_t n = net->opt_file_len - OPT_HEAD;
     if (!w->f) {
-        if (w->err == NMZ_OK) x->count += (size_t)n;
+        if (w->err == NMZ_OK) x->count += (size_t)net->opt_file_len;
         return;
     }
-    if ((w->err = opt_file_open(net, &src)) != NMZ_OK) return;
-    x->opt_at = x->count;
-    x->opt_crc0 = w->crc;
+    if ((w->err = opt_file_open(net, &src, b)) != NMZ_OK) return;
+    put_bytes(w, b, OPT_HEAD);
+    opt_values_begin(w);
     while (n && w->err == NMZ_OK) {
         size_t k = n < sizeof b ? (size_t)n : sizeof b;
         if (get_bytes(&src.r, b, k) != NMZ_OK) break;
@@ -339,18 +383,13 @@ static void copy_opt_file(nmz_net *net, nmz_writer *w) {
         n -= k;
     }
     fclose(src.r.f);
-    if (w->err == NMZ_OK && (n || src.r.crc != net->opt_file_crc1))
-        w->err = opt_file_changed(net, "it has changed since the model was read");
-    x->opt_crc1 = w->crc;
+    if (w->err == NMZ_OK && (n || src.r.crc != net->opt_file_crc)) w->err = opt_file_fail(net, k_opt_mismatch);
     x->opt_copied = w->err == NMZ_OK;
 }
 
-static void sec_optimizer(nmz_net *net, nmz_writer *w) {
+/* the state the net holds: the head, then per parameter its size and its values */
+static void write_opt_state(nmz_net *net, nmz_writer *w) {
     int k;
-    if (net->opt_file) {
-        copy_opt_file(net, w);
-        return;
-    }
     for (k = 0; k < net->n_params; k++)
         if (!nmz__tensor_stored(&net->opt_m[k]) ||
             (nmz__optimizer_uses_v(net->opt_kind) && !nmz__tensor_stored(&net->opt_v[k]))) {
@@ -360,11 +399,29 @@ static void sec_optimizer(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->opt_kind);
     write_u64(w, (uint64_t)net->opt_t);
     nmz_write_u32(w, (uint32_t)net->n_params);
+    opt_values_begin(w);
     for (k = 0; k < net->n_params; k++) {
         nmz_write_u32(w, (uint32_t)net->opt_m[k].size);
         write_f32s(w, nmz__hr(&net->opt_m[k]), net->opt_m[k].size);
         if (nmz__optimizer_uses_v(net->opt_kind)) write_f32s(w, nmz__hr(&net->opt_v[k]), net->opt_v[k].size);
     }
+}
+
+/* the optimizer's state, from the net or from its model file; the CRC of its values for the "opt_crc" section */
+static void sec_optimizer(nmz_net *net, nmz_writer *w) {
+    writer_ext *x = (writer_ext *)w;
+    x->opt_at = x->count;
+    if (net->opt_file)
+        copy_opt_file(net, w);
+    else
+        write_opt_state(net, w);
+    x->opt_crc = w->crc ^ nmz__crc32_shift(x->opt_crc0, x->count - x->opt_values_at);
+}
+
+/* after "optimizer": the CRC-32 of its values, so that a reader can pass over them and still check the rest */
+static void sec_opt_crc(nmz_net *net, nmz_writer *w) {
+    (void)net;
+    nmz_write_u32(w, ((writer_ext *)w)->opt_crc);
 }
 
 /* text models: the vocabulary (code point + count per id) */
@@ -521,11 +578,15 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's */
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
-        nmz_write_u32(w, (uint32_t)(with_norm + with_opt + with_opt_state + with_vocab + with_tnorm + 1 + with_ext2 +
-                                    with_src + with_bpe + with_groups + with_steps + with_loss + with_gen + with_chat));
+        nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
+                                    with_ext2 + with_src + with_bpe + with_groups + with_steps + with_loss + with_gen +
+                                    with_chat));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
-        if (with_opt) write_section(net, w, "optimizer", sec_optimizer);
+        if (with_opt) {
+            write_section(net, w, "optimizer", sec_optimizer);
+            write_section(net, w, "opt_crc", sec_opt_crc);
+        }
         if (with_opt_state) write_section(net, w, "opt_state", sec_opt_state);
         if (with_vocab) write_section(net, w, "vocab", sec_vocab);
         if (with_tnorm) write_section(net, w, "text_norm", sec_text_norm);
@@ -580,8 +641,7 @@ nmz_status nmz_net_save_ex(nmz_net *net, const char *path, unsigned flags) {
         free(net->opt_file);
         net->opt_file = p;
         net->opt_file_at = (int64_t)x.opt_at;
-        net->opt_file_crc0 = x.opt_crc0;
-        net->opt_file_crc1 = x.opt_crc1;
+        net->opt_file_crc = x.opt_crc;
     }
     return s;
 }
@@ -611,77 +671,146 @@ static nmz_status read_normalize(nmz_reader *r, nmz_net *net) {
     return r->err;
 }
 
-/* The "optimizer" section's bytes: the optimizer, Adam's t, the parameters' count, then per parameter its size and
- * its values (SGD's velocity or Adam's first moment, then Adam's second). into 0: checked and passed over (a model
- * read: the state stays in its file); 1: read into the net's stored state (read back when training resumes) */
-static nmz_status optimizer_payload(nmz_reader *r, nmz_net *net, int into, uint32_t *kind_out, uint64_t *t_out) {
-    uint32_t kind = 0, n = 0, count = 0;
-    uint64_t t = 0;
-    int k;
-    nmz_read_u32(r, &kind);
-    read_u64(r, &t);
-    if (nmz_read_u32(r, &n) != NMZ_OK) return r->err;
-    if (kind >= NMZ_OPT_COUNT || (int)n != net->n_params || t > 0x7fffffffu)
+/* The "optimizer" section: its head, then per parameter its size and its values (SGD's velocity or Adam's first
+ * moment, then Adam's second). The head, checked against the net: */
+static nmz_status optimizer_head(nmz_reader *r, const nmz_net *net, const unsigned char *b, uint32_t *kind,
+                                 uint64_t *t) {
+    *kind = le_u32(b);
+    *t = (uint64_t)le_u32(b + 8) << 32 | le_u32(b + 4);
+    if (*kind >= NMZ_OPT_COUNT || le_u32(b + 12) != (uint32_t)net->n_params || *t > 0x7fffffffu)
         return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt optimizer section");
-    for (k = 0; k < net->n_params; k++) {
-        if (nmz_read_u32(r, &count) != NMZ_OK) return r->err;
-        if (count != net->opt_m[k].size) return r->err = nmz__fail(NMZ_ERR_FORMAT, "optimizer state does not match the layers");
-        read_f32s(r, into ? nmz__hw(&net->opt_m[k]) : NULL, count);
-        if (nmz__optimizer_uses_v((int)kind)) read_f32s(r, into ? nmz__hw(&net->opt_v[k]) : NULL, count);
-    }
-    *kind_out = kind;
-    *t_out = t;
-    return r->err;
-}
-
-static nmz_status read_optimizer(nmz_reader *r, nmz_net *net) {
-    reader_ext *x = (reader_ext *)r;
-    const size_t at = x->count;
-    const uint32_t crc0 = r->crc;
-    uint32_t kind = 0;
-    uint64_t t = 0;
-    if (optimizer_payload(r, net, 0, &kind, &t) != NMZ_OK) return r->err;
-    net->opt_kind = (int)kind;
-    net->opt_t = (long)t;
-    if (x->path) { /* the state stays in the file until training needs it: where it is, and the CRC around it */
-        nmz__net_forget_opt_file(net);
-        if (!(net->opt_file = nmz__strdup(x->path))) return r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-        net->opt_file_at = (int64_t)at;
-        net->opt_file_len = (uint64_t)(x->count - at);
-        net->opt_file_crc0 = crc0;
-        net->opt_file_crc1 = r->crc;
-    }
     return NMZ_OK;
 }
 
-static nmz_status opt_file_changed(const nmz_net *net, const char *why) {
+/* the section's length with the state of kind: the head, then per parameter its size and one or two sets of values */
+static uint64_t optimizer_len(const nmz_net *net, uint32_t kind) {
+    const uint64_t sets = nmz__optimizer_uses_v((int)kind) ? 2u : 1u;
+    uint64_t n = OPT_HEAD;
+    int k;
+    for (k = 0; k < net->n_params; k++) n += 4u + 4u * sets * (uint64_t)net->opt_m[k].size;
+    return n;
+}
+
+/* the values after the head: passed over (into 0) or read into the net's stored state (into 1) */
+static nmz_status optimizer_values(nmz_reader *r, nmz_net *net, uint32_t kind, int into) {
+    uint32_t count = 0;
+    int k;
+    for (k = 0; k < net->n_params && r->err == NMZ_OK; k++) {
+        if (nmz_read_u32(r, &count) != NMZ_OK) break;
+        if (count != net->opt_m[k].size)
+            return r->err = nmz__fail(NMZ_ERR_FORMAT, "optimizer state does not match the layers");
+        read_f32s(r, into ? nmz__hw(&net->opt_m[k]) : NULL, count);
+        if (nmz__optimizer_uses_v((int)kind)) read_f32s(r, into ? nmz__hw(&net->opt_v[k]) : NULL, count);
+    }
+    return r->err;
+}
+
+/* A model read from its file (x->path): the head is read and checked with the file, the values are passed over and
+ * the file's CRC restarts after them (file_crc combines the parts); the state stays in the file, not read or checked,
+ * until training needs it. Any other reader reads the values through, and keeps the section's CRC to compare with the
+ * "opt_crc" section's. */
+static nmz_status read_optimizer(nmz_reader *r, nmz_net *net, uint32_t len) {
+    reader_ext *x = (reader_ext *)r;
+    unsigned char head[OPT_HEAD];
+    uint32_t kind = 0;
+    uint64_t t = 0;
+    if (x->opt_seen) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt file: two optimizer sections");
+    x->opt_seen = 1;
+    x->opt_at = x->count;
+    x->opt_len = len;
+    if (len < OPT_HEAD) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt optimizer section");
+    if (get_bytes(r, head, OPT_HEAD) != NMZ_OK || optimizer_head(r, net, head, &kind, &t) != NMZ_OK) return r->err;
+    if (len != optimizer_len(net, kind))
+        return r->err = nmz__fail(NMZ_ERR_FORMAT, "optimizer state does not match the layers");
+    net->opt_kind = (int)kind;
+    net->opt_t = (long)t;
+    x->opt_crc_before = r->crc;
+    if (!x->path) {
+        if (optimizer_values(r, net, kind, 0) == NMZ_OK)
+            x->opt_crc_read = r->crc ^ nmz__crc32_shift(x->opt_crc_before, len - OPT_HEAD);
+        return r->err;
+    }
+    if (nmz__fseek64(r->f, (int64_t)(len - OPT_HEAD), SEEK_CUR) != 0)
+        return r->err = nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file");
+    x->count += len - OPT_HEAD;
+    r->crc = 0;
+    x->opt_skipped = 1;
+    nmz__net_forget_opt_file(net);
+    if (!(net->opt_file = nmz__strdup(x->path))) return r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    net->opt_file_at = (int64_t)x->opt_at;
+    net->opt_file_len = len;
+    return NMZ_OK; /* (its CRC: file_crc) */
+}
+
+/* the CRC-32 of n bytes of f from at; f left where it was */
+static nmz_status crc_range(FILE *f, uint64_t at, uint64_t n, uint32_t *out) {
+    unsigned char b[1 << 16];
+    const int64_t here = nmz__ftell64(f);
+    uint32_t c = 0;
+    if (here < 0 || nmz__fseek64(f, (int64_t)at, SEEK_SET) != 0) return NMZ_ERR_FORMAT;
+    while (n) {
+        size_t k = n < sizeof b ? (size_t)n : sizeof b;
+        if (fread(b, 1, k, f) != k) return NMZ_ERR_FORMAT;
+        c = nmz__crc32(c, b, k);
+        n -= k;
+    }
+    *out = c;
+    return nmz__fseek64(f, here, SEEK_SET) != 0 ? NMZ_ERR_FORMAT : NMZ_OK;
+}
+
+/* The CRC-32 of the file so far, for its footer. The optimizer's values passed over, it combines the CRC through their
+ * head, theirs (from the "opt_crc" section, or, a file written before it, read once now) and the CRC after them; the
+ * net keeps theirs for when the state is read back. Read through, their CRC must be the one "opt_crc" gives. */
+static nmz_status file_crc(nmz_reader *r, nmz_net *net, uint32_t *out) {
+    reader_ext *x = (reader_ext *)r;
+    const uint64_t n = x->opt_len - (uint64_t)OPT_HEAD, after = x->count - x->opt_at - x->opt_len;
+    uint32_t values = 0;
+    *out = r->crc;
+    if (!x->opt_skipped) {
+        if (x->opt_seen && x->opt_crc_known && x->opt_crc != x->opt_crc_read)
+            return r->err = nmz__fail(NMZ_ERR_FORMAT, "checksum mismatch: the file is corrupted");
+        return NMZ_OK;
+    }
+    if (x->opt_crc_known)
+        values = x->opt_crc;
+    else if (crc_range(r->f, x->opt_at + OPT_HEAD, n, &values) != NMZ_OK)
+        return r->err = nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file");
+    net->opt_file_crc = values;
+    *out = nmz__crc32_shift(nmz__crc32_shift(x->opt_crc_before, n) ^ values, after) ^ r->crc;
+    return NMZ_OK;
+}
+
+static nmz_status opt_file_fail(const nmz_net *net, const char *why) {
     return nmz__fail(NMZ_ERR_STATE, "the optimizer's state of this model stays in '%s' until training needs it, and %s: "
                                     "read the model again", net->opt_file, why);
 }
 
-/* the net's model file, at its optimizer's state, its CRC so far as it was then */
-static nmz_status opt_file_open(nmz_net *net, reader_ext *x) {
+/* the net's model file at its optimizer's state, the head read (it must be the one read with the model: the
+ * optimizer, its step and the parameters' count), the reader at the values, their CRC from 0 */
+static nmz_status opt_file_open(nmz_net *net, reader_ext *x, unsigned char *head) {
     memset(x, 0, sizeof *x);
-    if (!(x->r.f = nmz__fopen(net->opt_file, "rb"))) return opt_file_changed(net, "it cannot be opened any more");
-    if (nmz__fseek64(x->r.f, net->opt_file_at, SEEK_SET) != 0) {
-        fclose(x->r.f);
-        return opt_file_changed(net, "it is shorter now");
+    if (!(x->r.f = nmz__fopen(net->opt_file, "rb"))) return opt_file_fail(net, "it cannot be opened any more");
+    if (nmz__fseek64(x->r.f, net->opt_file_at, SEEK_SET) == 0 && get_bytes(&x->r, head, OPT_HEAD) == NMZ_OK &&
+        le_u32(head) == (uint32_t)net->opt_kind &&
+        ((uint64_t)le_u32(head + 8) << 32 | le_u32(head + 4)) == (uint64_t)net->opt_t &&
+        le_u32(head + 12) == (uint32_t)net->n_params) {
+        x->r.crc = 0;
+        return NMZ_OK;
     }
-    x->r.crc = net->opt_file_crc0;
-    return NMZ_OK;
+    fclose(x->r.f);
+    return opt_file_fail(net, k_opt_mismatch);
 }
 
+/* the state read into the net (its tensors stored), its values checked against their CRC: the first time they are */
 nmz_status nmz__optimizer_read_back(nmz_net *net) {
     reader_ext x;
-    uint32_t kind = 0;
-    uint64_t t = 0;
+    unsigned char head[OPT_HEAD];
     nmz_status s;
-    if ((s = opt_file_open(net, &x)) != NMZ_OK) return s;
-    s = optimizer_payload(&x.r, net, 1, &kind, &t);
+    if ((s = opt_file_open(net, &x, head)) != NMZ_OK) return s;
+    s = optimizer_values(&x.r, net, (uint32_t)net->opt_kind, 1);
     fclose(x.r.f);
-    if (s != NMZ_OK || x.count != net->opt_file_len || x.r.crc != net->opt_file_crc1 || (int)kind != net->opt_kind ||
-        (long)t != net->opt_t)
-        return opt_file_changed(net, "it has changed since the model was read");
+    if (s != NMZ_OK || x.count != net->opt_file_len || x.r.crc != net->opt_file_crc)
+        return opt_file_fail(net, k_opt_mismatch);
     nmz__net_forget_opt_file(net); /* the state is the stored one now */
     return NMZ_OK;
 }
@@ -785,7 +914,14 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
         if (!strcmp(tag, "normalize"))
             read_normalize(r, net);
         else if (!strcmp(tag, "optimizer"))
-            read_optimizer(r, net);
+            read_optimizer(r, net, len);
+        else if (!strcmp(tag, "opt_crc")) { /* the CRC-32 of the optimizer section's bytes (file_crc) */
+            reader_ext *x = (reader_ext *)r;
+            if (len != 4 || x->opt_crc_known)
+                r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt opt_crc section");
+            else if (nmz_read_u32(r, &x->opt_crc) == NMZ_OK)
+                x->opt_crc_known = 1;
+        }
         else if (!strcmp(tag, "opt_state")) { /* a structure file's: what nmz_net_optimizer_state reports */
             uint32_t k = 0;
             uint64_t t = 0;
@@ -1096,8 +1232,9 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         goto fail;
     }
     {
-        uint32_t expect = r->crc, stored = 0;
+        uint32_t expect = 0, stored = 0;
         unsigned char b[4];
+        if (file_crc(r, net, &expect) != NMZ_OK) goto fail;
         if (fread(b, 1, 4, r->f) != 4) {
             nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file (missing checksum)");
             goto fail;
@@ -1205,25 +1342,24 @@ static nmz_status copy_str(nmz_reader *r, nmz_writer *w, char **out) {
     return w->err;
 }
 
-/* the sections after this point: whether one is "optimizer" (read ahead, the reader put back where it was) */
-static int has_optimizer_section(FILE *f, uint32_t n) {
+/* the sections after this point: how many have tag (read ahead, the reader put back where it was) */
+static uint32_t count_sections(FILE *f, uint32_t n, const char *tag) {
     int64_t at = nmz__ftell64(f);
-    uint32_t i;
-    int found = 0;
-    for (i = 0; i < n && !found; i++) {
+    uint32_t i, found = 0;
+    for (i = 0; i < n; i++) {
         unsigned char b[4];
-        char tag[16] = "";
+        char t[16] = "";
         uint32_t tl, len;
         if (fread(b, 1, 4, f) != 4) break;
-        tl = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
-        if (tl < sizeof tag) {
-            if (fread(tag, 1, tl, f) != tl) break;
+        tl = le_u32(b);
+        if (tl < sizeof t) {
+            if (fread(t, 1, tl, f) != tl) break;
         } else if (nmz__fseek64(f, (int64_t)tl, SEEK_CUR)) {
             break;
         }
         if (fread(b, 1, 4, f) != 4) break;
-        len = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
-        found = !strcmp(tag, "optimizer");
+        len = le_u32(b);
+        found += !strcmp(t, tag);
         if (nmz__fseek64(f, (int64_t)len, SEEK_CUR)) break;
     }
     nmz__fseek64(f, at, SEEK_SET);
@@ -1276,12 +1412,14 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
                 return r->err != NMZ_OK ? r->err : w->err;
         }
     }
-    if (version >= 3) { /* the sections: the optimizer's state left out (a structure keeps its kind and step) */
-        int drop;
+    if (version >= 3) { /* the sections: the optimizer's state and its CRC left out (a structure keeps its kind and
+                          * step) */
+        uint32_t drop = 0;
         if (nmz_read_u32(r, &n_sec) != NMZ_OK) return r->err;
         if (n_sec > NMZ_MAX_SECTIONS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt section count %u", n_sec);
-        drop = slim && !structure && has_optimizer_section(r->f, n_sec);
-        nmz_write_u32(w, n_sec - (drop ? 1u : 0u));
+        if (slim)
+            drop = count_sections(r->f, n_sec, "opt_crc") + (structure ? 0u : count_sections(r->f, n_sec, "optimizer"));
+        nmz_write_u32(w, n_sec - drop);
         for (i = 0; i < n_sec; i++) {
             char *tag = NULL;
             uint32_t len = 0;
@@ -1301,6 +1439,8 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
                     put_bytes(w, head, sizeof head);
                     len -= (uint32_t)sizeof head;
                 }
+                pass_bytes(r, w, len, 0);
+            } else if (slim && !strcmp(tag, "opt_crc")) { /* the left-out state's CRC */
                 pass_bytes(r, w, len, 0);
             } else {
                 write_str(w, tag);
