@@ -568,6 +568,30 @@ cu_claim::~cu_claim() {
  * on its next op), and the context too when no tensor holds device memory
  * (cudaDeviceReset; the next op starts it again). The states are torn down
  * without g_tmu held, so a thread ending meanwhile never waits on CUDA. */
+/* the states no thread holds go, while other threads compute: each is held by this thread while it is torn down
+ * (as pool_take tears down the states beyond KEEP_IDLE), so no thread takes it meanwhile */
+static int cu_trim_unheld(const nmz_backend *be) {
+    cu_thread **idle = NULL;
+    int i, n = 0;
+    (void)be;
+    {
+        std::lock_guard<std::mutex> lock(tmu());
+        if (g_n_states && (idle = (cu_thread **)malloc((size_t)g_n_states * sizeof *idle)) != NULL)
+            for (i = 0; i < g_n_states; i++)
+                if (!g_states[i]->busy && g_states[i]->started) {
+                    g_states[i]->busy = 1;
+                    idle[n++] = g_states[i];
+                }
+    }
+    for (i = 0; i < n; i++) teardown(idle[i]);
+    {
+        std::lock_guard<std::mutex> lock(tmu());
+        for (i = 0; i < n; i++) idle[i]->busy = 0;
+    }
+    free(idle);
+    return n;
+}
+
 static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
     size_t before, after;
     cu_thread **all = NULL;
@@ -4074,6 +4098,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->download = cu_download;
     b->sync = cu_sync;
     b->trim = cu_trim;
+    b->trim_unheld = cu_trim_unheld; /* ABI 12 */
     b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 */
     b->pool2d_backward = cu_pool2d_bwd;
     b->batchnorm_forward = cu_bn_fwd;

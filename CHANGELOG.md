@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **What nothing uses is given back before a refusal for memory:** a check
+  that would refuse a pass for the GPU's memory first tears down the
+  per-thread GPU states of threads that ended (their streams, cuBLAS
+  handles and buffers, which the next threads would take again: a server's
+  requests leave theirs), then calls the program's reclaim, set with
+  `nmz_memory_set_reclaim` (for the host's memory too), which gives back
+  what the program keeps idle (a server's cached models), and looks again.
+  A state that a thread holds is never touched. Backend ABI 12:
+  `trim_unheld`, the states no thread holds, while other threads compute.
 - **Every view's pass checked by its own plan:** `show attention`,
   `show gates`, `trace`, `step`, `compare` (gradient survival) and
   `gradcheck` are checked before they allocate against a plan built from

@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 11 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes) */
+#define NMZ_BACKEND_ABI 12 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -441,6 +441,11 @@ struct nmz_backend {
      * one to a small allocation), which is what the library counts and plans for each tensor and buffer; NULL:
      * bytes. scratch's blocks are one allocation each. */
     size_t (*allocated)(const nmz_backend *be, size_t bytes);
+
+    /* ---- ABI 12: give back the per-thread states no thread holds (their threads ended; the next threads would
+     * take them again): their streams, library handles and buffers. Other threads may compute meanwhile; a state
+     * is not taken while it goes. Returns how many went. NULL: the backend keeps none. */
+    int (*trim_unheld)(const nmz_backend *be);
 };
 #define NMZ_WORKSPACE_SLOTS 8
 /* scratch's ops and their arguments */

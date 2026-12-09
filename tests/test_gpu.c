@@ -1681,6 +1681,74 @@ static void test_thread_state_released(void) {
     CHECK_MSG(grew < 64.0, "%.1f MiB of device memory were not given back by %d threads", grew, WAVE * WAVES);
 }
 
+/* before a check refuses for the GPU's memory, what nothing uses goes and it looks again: the per-thread states of
+ * threads that ended (a server's requests leave theirs, with their buffers), then what the program keeps idle there
+ * (nmz_memory_set_reclaim: a server's cached models). A state that a thread holds stays. */
+typedef struct gpu_cache {
+    int device, calls;
+    size_t need, available;
+    void *p;
+} gpu_cache;
+
+static void gpu_cache_free(int device, size_t need, size_t available, void *user) {
+    gpu_cache *c = (gpu_cache *)user;
+    c->device = device;
+    c->calls++;
+    c->need = need;
+    c->available = available;
+    if (c->p) gpu->release(gpu, c->p);
+    c->p = NULL;
+}
+
+static void test_reclaim_gpu(void) {
+    const size_t MiB = (size_t)1 << 20;
+    short_thread t;
+    void *args[1];
+    gpu_cache c;
+    nmz_device_info d1, d2, d3;
+    if (!backends()) return;
+    memset(&c, 0, sizeof c);
+    args[0] = &t;
+    /* this thread holds a state; another one computes and ends: its state (cuBLAS's workspace of 4 MiB with the
+     * rest) stays for the next thread, held by none */
+    memset(&t, 0, sizeof t);
+    t.seed = 3;
+    short_thread_run(&t);
+    CHECK_MSG(t.status == NMZ_OK, "%s", t.err);
+    memset(&t, 0, sizeof t);
+    t.seed = 5;
+    CHECK(test_run_threads(1, short_thread_run, args));
+    CHECK_MSG(t.status == NMZ_OK, "%s", t.err);
+    CHECK_OK(nmz_backend_select("cuda"));
+    CHECK_OK(nmz_backend_query("cuda", &d1));
+    CHECK_MSG(d1.thread_states > d1.thread_states_busy && d1.thread_states_busy >= 1, "%d states, %d held",
+              d1.thread_states, d1.thread_states_busy);
+    /* 8 MiB available under the cap: a pass of 10 MiB fits once the idle states went */
+    CHECK_OK(nmz_backend_memory_limit(d1.mem_used + 8 * MiB));
+    CHECK_MSG(nmz__memory_check(10 * MiB, "a test's pass") == NMZ_OK, "%s", nmz_last_error());
+    CHECK_OK(nmz_backend_query("cuda", &d2));
+    test_note("the idle states gave back %.1f MiB (%d of %d states)", (d1.mem_used - d2.mem_used) / (double)MiB,
+              d1.thread_states - d2.thread_states, d1.thread_states);
+    CHECK(d2.thread_states == d2.thread_states_busy && d2.thread_states_busy == d1.thread_states_busy);
+    CHECK(d2.mem_used + 2 * MiB <= d1.mem_used);
+    /* the program's cache: given back only when a pass would be refused without it */
+    CHECK_OK(nmz_backend_memory_limit(0));
+    CHECK((c.p = gpu->alloc(gpu, 16 * MiB)) != NULL);
+    CHECK_OK(nmz_backend_query("cuda", &d3));
+    CHECK_OK(nmz_backend_memory_limit(d3.mem_used + 8 * MiB));
+    nmz_memory_set_reclaim(gpu_cache_free, &c);
+    CHECK_OK(nmz__memory_check(4 * MiB, "a test's pass"));
+    CHECK(c.calls == 0 && c.p);
+    CHECK_MSG(nmz__memory_check(16 * MiB, "a test's pass") == NMZ_OK, "%s", nmz_last_error());
+    CHECK(c.calls == 1 && c.device == 1 && c.need == 16 * MiB && c.available < c.need && !c.p);
+    CHECK_STATUS(nmz__memory_check(d3.mem_total, "a test's pass"), NMZ_ERR_NOMEM); /* nothing more to give back */
+    CHECK(c.calls == 2 && strstr(nmz_last_error(), "the GPU's memory") != NULL);
+    nmz_memory_set_reclaim(NULL, NULL);
+    if (c.p) gpu->release(gpu, c.p);
+    CHECK_OK(nmz_backend_memory_limit(0));
+    nmz_backend_select("cpu");
+}
+
 /* ------------------------------------------------- cuDNN */
 
 /* convolution shapes for the cuDNN driver: kernels 1, 2×3, 3, 5; strides 1, 2; padding 0, 1, 2, "same";
@@ -2973,6 +3041,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/pass_memory", test_pass_memory_gpu},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
+                               {"gpu/reclaim_before_refusal", test_reclaim_gpu},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},
                                {"gpu/cudnn_convs_match_cpu", test_cudnn_convs},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},

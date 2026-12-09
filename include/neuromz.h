@@ -241,6 +241,14 @@ size_t nmz_memory_available(void);
  * For a program that shares the machine, and for tests. The device's is
  * nmz_backend_memory_limit. */
 void nmz_memory_limit(size_t bytes);
+/* Before a check refuses for memory (NMZ_ERR_NOMEM), what nothing uses goes and the check looks again: on a
+ * device, the per-thread states of threads that ended (their streams, library handles and buffers); then, when
+ * `fn` is set, what the program keeps while idle in that memory (device 1: the device's, 0: the host's), told
+ * what the check needs and what is available: its caches, such as models kept loaded for later requests, never
+ * what a computation, a session or a job uses now. Set it before threads compute; NULL removes it. `user` is
+ * passed back. Since 2.1.0. */
+typedef void (*nmz_reclaim_fn)(int device, size_t need, size_t available, void *user);
+void nmz_memory_set_reclaim(nmz_reclaim_fn fn, void *user);
 /* The host memory the library holds now for tensors and its workspaces,
  * and the most since nmz_memory_peak_reset (which sets it to the bytes held
  * now): on the CPU, a training run's peak less what it held before is what

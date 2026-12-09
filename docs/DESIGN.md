@@ -465,6 +465,10 @@ typedef struct nmz_tensor {
   backward (applied, or previewed by Adam's family: SGD's preview reads the gradients and the
   velocity only), so it is its own point of the timeline: the tensors that stay between ops and
   every weight. Traced passes plan the kernels they run on (the reference ones on the CPU).
+- **Before a refusal, what nothing uses goes**: a check short of the device's memory tears down
+  the per-thread states no thread holds (`trim_unheld`, ABI 12), then calls the program's
+  reclaim (`nmz_memory_set_reclaim`, also for the host's memory: a server's cached models) and
+  looks again; a reclaim's own checks do not reclaim (thread-local).
 - **A step that runs out of memory is no step**: the forward and backward allocate before they
   change anything, a failed backward leaves the step count as it was, and the update brings
   every tensor it touches to where it computes before it changes a weight; the error says what
@@ -1062,7 +1066,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   freed by a `thread_local` destructor under Windows' loader lock leaked 8.5 MiB per thread.
   A thread takes an idle or new state on its first op and returns it at its end (a mutex, two
   flags); the next holder queues after the old work, whose pending scalars are dropped; over
-  4 idle states are torn down by the next taker; `trim` (via `nmz_backend_release_idle`)
+  4 idle states are torn down by the next taker, and every idle one by a check short of device
+  memory (`trim_unheld`); `trim` (via `nmz_backend_release_idle`)
   tears all down without holding the pool lock and resets the device when no tensor holds
   memory — only the caller knows nothing computes. `nmz_device_info`: `thread_states`,
   `thread_states_busy`, `mem_thread_states`.

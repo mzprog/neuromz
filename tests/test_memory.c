@@ -155,7 +155,60 @@ static void test_out_of_memory_step(void) {
     nmz_tensor_free(&t1);
 }
 
+/* before a check refuses for memory, the program's reclaim (nmz_memory_set_reclaim) gives back what it keeps idle
+ * (a server's cached models) and the check looks again: the pass runs. With nothing left to give back, a pass is
+ * refused as before; a pass that fits does not call it */
+typedef struct idle_cache {
+    int device, calls;
+    nmz_tensor t;
+} idle_cache;
+
+static void idle_cache_free(int device, size_t need, size_t available, void *user) {
+    idle_cache *c = (idle_cache *)user;
+    c->device = device;
+    c->calls++;
+    CHECK_MSG(need > available, "called for %zu bytes with %zu available", need, available);
+    nmz_tensor_free(&c->t);
+}
+
+static void test_reclaim(void) {
+    enum { B = 64, B2 = 256, IN = 32, CACHE = 16 << 20 }; /* the cache: 64 MiB */
+    int xs[2] = {B, IN}, xs2[2] = {B2, IN}, cs[1] = {CACHE}, shape[1] = {IN}, k;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, x2 = NMZ_TENSOR_EMPTY;
+    nmz_net *net = NULL;
+    idle_cache c = {0, 0, NMZ_TENSOR_EMPTY};
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&x2, 2, xs2));
+    CHECK_OK(nmz_net_create(&net, 1, shape, 5));
+    if (net && x.data && x2.data) {
+        for (k = 0; k < B * IN; k++) x.data[k] = (float)(k % 13) / 13.0f;
+        for (k = 0; k < B2 * IN; k++) x2.data[k] = (float)(k % 11) / 11.0f;
+        CHECK_OK(nmz_net_add_dense(net, 48, NMZ_ACT_RELU, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_add_dense(net, 4, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO));
+        CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY));
+        CHECK_OK(nmz_net_build(net));
+        CHECK_OK(nmz_tensor_init(&c.t, 1, cs)); /* what the program keeps idle */
+        nmz_memory_set_reclaim(idle_cache_free, &c);
+        nmz_memory_limit(nmz_memory_used() + 64); /* nothing fits but what the program gives back */
+        CHECK_MSG(nmz_net_forward_mode(net, &x, 1, NULL) == NMZ_OK, "%s", nmz_last_error());
+        CHECK(c.calls == 1 && c.device == 0 && !c.t.data);
+        nmz_memory_limit(nmz_memory_used() + 64); /* nothing left to give back: refused as before */
+        CHECK_STATUS(nmz_net_forward_mode(net, &x2, 1, NULL), NMZ_ERR_NOMEM);
+        CHECK(c.calls == 2 && strstr(nmz_last_error(), "a training step (") && strstr(nmz_last_error(), "is available"));
+        nmz_memory_limit(0);
+        CHECK_OK(nmz_net_forward_mode(net, &x2, 1, NULL)); /* it fits: no call */
+        CHECK(c.calls == 2);
+    }
+    nmz_memory_set_reclaim(NULL, NULL);
+    nmz_memory_limit(0);
+    nmz_tensor_free(&c.t);
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&x2);
+}
+
 const test_case memory_tests[] = {{"memory/estimate", test_estimate},
                                   {"memory/passes", test_passes},
                                   {"memory/out_of_memory_step", test_out_of_memory_step},
+                                  {"memory/reclaim_before_refusal", test_reclaim},
                                   {NULL, NULL}};

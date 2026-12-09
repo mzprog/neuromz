@@ -107,10 +107,36 @@ size_t nmz__memory_room(int *device) {
     return room;
 }
 
+static nmz_reclaim_fn g_reclaim;
+static void *g_reclaim_user;
+static NMZ_THREAD_LOCAL int t_reclaiming; /* a reclaim's own checks do not reclaim */
+
+void nmz_memory_set_reclaim(nmz_reclaim_fn fn, void *user) {
+    g_reclaim = fn;
+    g_reclaim_user = user;
+}
+
+/* the room once what nothing uses now went, each only while the room is short: on a device the per-thread states
+ * no thread holds, then what the program keeps idle there (nmz_memory_set_reclaim) */
+static size_t reclaimed_room(int device, size_t need, size_t room) {
+    const nmz_backend *be = nmz_backend_current();
+    int on = device;
+    if (t_reclaiming) return room;
+    t_reclaiming = 1;
+    if (device && be->trim_unheld && be->trim_unheld(be) > 0) room = nmz__memory_room(&on);
+    if (need > room && g_reclaim) {
+        g_reclaim(device, need, room, g_reclaim_user);
+        room = device ? nmz__memory_room(&on) : host_room();
+    }
+    t_reclaiming = 0;
+    return room;
+}
+
 static nmz_status room_check(size_t need, size_t room, int device, const char *what) {
     char a[48], b[48];
     if (need <= room || (!device && !g_limit && room == 0 && need != SIZE_MAX))
         return NMZ_OK; /* (0 on the CPU without a limit: not known) */
+    if (need <= (room = reclaimed_room(device, need, room))) return NMZ_OK;
     return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of %s; %s is available", what, size_text(need, a, sizeof a),
                      device ? "the GPU's memory" : "memory", size_text(room, b, sizeof b));
 }
