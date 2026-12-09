@@ -60,12 +60,18 @@ if(MSVC)
 else()
   target_compile_options(nmz_warnings INTERFACE $<${NMZ_C}:-Wall -Wextra -pedantic -Wshadow -Wstrict-prototypes
                                                 -Wmissing-prototypes -Wvla $<$<BOOL:${NMZ_WERROR}>:-Werror>>)
-  # no fused multiply-add contraction: a·b + c rounds twice everywhere, so
-  # the blocked matmul stays bit-identical to the naive loops (and the KV
-  # cache to recomputation) on CPUs with FMA too. GCC already does this in
-  # ISO C mode; Clang (Apple's in particular, on arm64) contracts by
-  # default. MSVC does not contract under /fp:precise.
+endif()
+# no fused multiply-add contraction: a·b + c rounds twice everywhere, so
+# the blocked matmul stays bit-identical to the naive loops (the KV cache
+# to recomputation, the AVX2 kernels to the portable ones) on CPUs with
+# FMA too. GCC already does this in ISO C mode; Clang (Apple's in
+# particular, on arm64) contracts by default, and so does clang-cl, which
+# takes Clang's option through /clang:. MSVC's cl does not contract under
+# /fp:precise.
+if(NOT MSVC)
   target_compile_options(nmz_warnings INTERFACE $<${NMZ_C}:-ffp-contract=off>)
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+  target_compile_options(nmz_warnings INTERFACE $<${NMZ_C}:/clang:-ffp-contract=off>)
 endif()
 if(NMZ_SANITIZE)
   if(MSVC)

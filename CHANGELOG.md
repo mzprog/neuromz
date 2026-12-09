@@ -17,9 +17,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `__cpuid` wherever the MSVC runtime is used. clang-cl defines `__clang__`
   too, and took `__builtin_cpu_supports`, which needs compiler-rt (absent
   with that runtime): the server and the program did not link. Without
-  OpenMP, `matmul.c` keeps no thread count it never reads. The library,
-  server and program build with clang-cl and `-Wshadow -Wpedantic
-  -Wstrict-prototypes -Wmissing-prototypes -Wvla` as errors.
+  OpenMP, `matmul.c` keeps no thread count it never reads. clang-cl fuses
+  `a·b + c` into one multiply-add where it can, as Clang does (MSVC's cl
+  does not): the AVX2 kernels then differed from the portable ones in the
+  last bits. It gets `-ffp-contract=off` (through `/clang:`) as GCC and
+  Clang do. The library, server and program build with clang-cl and
+  `-Wshadow -Wpedantic -Wstrict-prototypes -Wmissing-prototypes -Wvla` as
+  errors, and pass their tests.
 - **The examples' tests write into the build folder:** `example_xor` saved
   `api_xor.nmz` into the source folder; it and `example_mnist` get
   `NMZ_TEST_DIR` as the other tests do.
