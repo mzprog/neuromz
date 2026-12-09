@@ -337,6 +337,30 @@ void *nmz__cuda_lib_open(const char *file); /* the CUDA module's folder first, t
 void *nmz__cuda_lib_open_in(const char *dir, const char *file); /* in dir (cuDNN), or by the system's search */
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
 const char *nmz__env_utf8(const char *name, char *buf, size_t n);
+/* the code point that s[0..n) starts with, and its length in bytes; 0 when s does not start with a whole UTF-8
+ * character (text.c) */
+size_t nmz__utf8_one(const unsigned char *s, size_t n, uint32_t *cp);
+/* A text model's units, as its views show them (inspect.c): the characters of its vocabulary, or its byte-level BPE
+ * tokens. nmz__units_count: 0 when the net is not a text model. nmz__char_label: a character itself, or a visible
+ * stand-in (a space, a line break, a tab, a control character; in ASCII also any non-ASCII one). nmz__unit_label:
+ * a character's label, or a token's text with its spaces and line breaks made visible (ASCII: '_' and "\n"), its
+ * other control bytes and the bytes that are no whole character as \xNN. A separator: white space or punctuation
+ * (a token: nothing else); a token that starts a word: its text begins with white space, a word follows. */
+typedef struct nmz__units {
+    const nmz_vocab *v;
+    const nmz_bpe *bpe;
+} nmz__units;
+nmz__units nmz__net_units(const nmz_net *net);
+int nmz__units_count(const nmz__units *u);
+const char *nmz__units_noun(const nmz__units *u, int plural);
+const char *nmz__char_label(uint32_t cp, int ascii, char *buf, size_t n);
+const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, size_t n);
+int nmz__unit_is_sep(const nmz__units *u, int id);
+int nmz__unit_starts_word(const nmz__units *u, int id);
+nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u);
+/* a forward event of an attention layer: "attention", or "rope_attention" (rotary positions, shared key | value
+ * heads: its "kv_heads" says how many) */
+int nmz__is_attention_event(const nmz_trace_event *ev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */

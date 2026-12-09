@@ -923,7 +923,67 @@ static void test_long_prompt(void) {
     nmz_net_free(net);
 }
 
+/* a traced pass of rotary attention with shared key | value heads (4 query heads, 2 key | value heads) records what
+ * the views read: its keys and values apart, its scores, head_dim and kv_heads; each score is the rotated query's
+ * dot product with its group's rotated key over sqrt(d), and the weights are the scores' softmax */
+static void test_rope_trace(void) {
+    nmz_net *net = tiny_decoder(20, 5);
+    nmz_trace_recorder *rec = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    const nmz_trace_event *ev = NULL;
+    const nmz_tensor *q, *k, *v, *s, *w;
+    double H = 0, K = 0, d = 0, err_s = 0, err_w = 0;
+    int xs[2] = {1, 7}, i, h, t, j;
+    size_t e;
+    nmz_rng r;
+    CHECK(net != NULL);
+    if (!net) return;
+    nmz_rng_seed(&r, 9, 1);
+    randomize_params(net, &r, 0.2);
+    CHECK_OK(nmz_trace_recorder_create(&rec));
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    for (i = 0; i < 7; i++) x.data[i] = (float)((i * 7 + 3) % 20);
+    nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
+    CHECK_OK(nmz_net_forward(net, &x, NULL));
+    nmz_net_set_trace(net, NULL, NULL);
+    for (e = 0; e < nmz_trace_recorder_count(rec) && !ev; e++)
+        if (!strcmp(nmz_trace_recorder_get(rec, e)->layer_type, "rope_attention") &&
+            nmz_trace_recorder_get(rec, e)->phase == NMZ_TRACE_FORWARD)
+            ev = nmz_trace_recorder_get(rec, e);
+    CHECK(ev != NULL);
+    if (ev) {
+        q = nmz_trace_find(ev, "q");
+        k = nmz_trace_find(ev, "k");
+        v = nmz_trace_find(ev, "v");
+        s = nmz_trace_find(ev, "scores");
+        w = nmz_trace_find(ev, "weights");
+        CHECK(nmz_trace_scalar_get(ev, "heads", &H) && nmz_trace_scalar_get(ev, "kv_heads", &K) &&
+              nmz_trace_scalar_get(ev, "head_dim", &d) && H == 4 && K == 2 && d == 4);
+        CHECK(q && k && v && s && w && k->rank == 3 && k->shape[1] == 7 && k->shape[2] == 8 && v->shape[2] == 8 &&
+              s->rank == 4 && s->shape[1] == 4 && s->shape[2] == 7 && s->shape[3] == 7);
+        for (h = 0; q && k && s && w && h < 4; h++)
+            for (t = 0; t < 7; t++) {
+                const float *sr = s->data + ((size_t)h * 7 + t) * 7, *wr = w->data + ((size_t)h * 7 + t) * 7;
+                double mx = -HUGE_VAL, sum = 0;
+                for (j = 0; j <= t; j++) {
+                    double dot = 0;
+                    int c;
+                    for (c = 0; c < 4; c++) dot += (double)q->data[(size_t)t * 16 + h * 4 + c] * k->data[(size_t)j * 8 + (h / 2) * 4 + c];
+                    err_s = fmax(err_s, fabs(dot / 2.0 - sr[j]));
+                    mx = fmax(mx, sr[j]);
+                }
+                for (j = 0; j <= t; j++) sum += exp(sr[j] - mx);
+                for (j = 0; j <= t; j++) err_w = fmax(err_w, fabs(exp(sr[j] - mx) / sum - wr[j]));
+            }
+        CHECK(err_s < 1e-5 && err_w < 1e-6);
+    }
+    nmz_tensor_free(&x);
+    nmz_trace_recorder_free(rec);
+    nmz_net_free(net);
+}
+
 const test_case decoder_tests[] = {
+    {"decoder/rope_trace", test_rope_trace},
     {"decoder/gradients", test_gradients},
     {"decoder/rmsnorm_by_hand", test_rmsnorm_by_hand},
     {"decoder/cache_and_file", test_cache_and_file},

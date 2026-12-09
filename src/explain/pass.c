@@ -71,7 +71,13 @@ nmz_status nmz_net_trace_pass(nmz_net *net, const nmz_tensor *x, const nmz_tenso
     if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_trace_pass: bad arguments");
     memset(out, 0, sizeof *out);
     if (!net || !x || !t || !o) return nmz__fail(NMZ_ERR_ARG, "nmz_net_trace_pass: bad arguments");
-    seq = nmz_net_is_sequence(net) && nmz_net_vocab(net) && x->rank == 2 && t->rank == 3;
+    seq = nmz_net_is_sequence(net) && nmz_net_unit_name(net, 0)[0] && x->rank == 2 && t->rank == 3;
+    /* a recorded pass: its memory and the trace's, checked before either allocates */
+    if ((flags & (NMZ_PASS_RECORD | NMZ_PASS_VIEWS)) &&
+        ((s = nmz_net_build(net)) != NMZ_OK ||
+         (s = nmz__trace_check(net, x->rank > 0 ? x->shape[0] : 1,
+                               nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, (int)o->optimizer)) != NMZ_OK))
+        return s;
     if ((s = nmz_trace_recorder_create(&out->rec)) != NMZ_OK) return s;
     if (seq) out->T = x->shape[1];
     if (seq && (flags & NMZ_PASS_VIEWS) && (s = view_pass(net, x, t, layer, out)) != NMZ_OK) goto fail;
@@ -92,26 +98,27 @@ fail:
 }
 
 nmz_status nmz_net_survival(nmz_net *net, const int *ids, int T, int layer_n, nmz_survival *sv, double *loss) {
-    const nmz_vocab *v = nmz_net_vocab(net);
+    const nmz__units u = nmz__net_units(net);
+    const int V = nmz__units_count(&u);
     nmz_trace_recorder *rec = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     int xs[2], ts[3], k, layer, ctx;
     nmz_status s;
     if (sv) memset(sv, 0, sizeof *sv);
-    if (!net || !ids || !sv || !loss || T < 2 || !v || !nmz_net_is_sequence(net))
-        return nmz__fail(NMZ_ERR_ARG, "a comparison needs a text model and a text of at least 3 characters");
+    if (!net || !ids || !sv || !loss || T < 2 || !V || !nmz_net_is_sequence(net))
+        return nmz__fail(NMZ_ERR_ARG, "a comparison needs a text model and a text of at least 3 %s", nmz__units_noun(&u, 1));
     layer = recurrent_layer(net, layer_n);
     ctx = nmz_net_context_length(net);
     if (layer < 0 && !has_attention(net)) return nmz__fail(NMZ_ERR_ARG, "the model has no recurrent layer number %d", layer_n);
     if (ctx > 0 && T > ctx) return nmz__fail(NMZ_ERR_ARG, "the text has %d steps but the model sees at most %d positions", T, ctx);
     xs[0] = ts[0] = 1;
     xs[1] = ts[1] = T;
-    ts[2] = v->size;
+    ts[2] = V;
     if ((s = nmz_tensor_init(&x, 2, xs)) != NMZ_OK || (s = nmz_tensor_init(&t, 3, ts)) != NMZ_OK ||
         (s = nmz_trace_recorder_create(&rec)) != NMZ_OK)
         goto out;
     for (k = 0; k < T; k++) x.data[k] = (float)ids[k];
-    t.data[(size_t)(T - 1) * v->size + ids[T]] = 1.0f; /* the loss of the LAST prediction only */
+    t.data[(size_t)(T - 1) * V + ids[T]] = 1.0f; /* the loss of the LAST prediction only */
     nmz_net_reset_state(net);
     nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
     s = nmz_net_forward_mode(net, &x, 0, NULL);

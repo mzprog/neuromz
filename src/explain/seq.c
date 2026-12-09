@@ -1,4 +1,5 @@
-/* seq.c — a character model unrolled through time (rnn, lstm, gru).
+/* seq.c — a text model unrolled through time (rnn, lstm, gru). Its units are characters, or BPE tokens: where a
+ * character is named below, a token model shows its tokens' text.
  *
  *   1. the sequence, and each character's embedding
  *   2. the unrolled recurrent layer: for every time step the input character
@@ -42,20 +43,15 @@ static const char *n3(double v) {
     return b;
 }
 
-static const char *ch(const nmz_vocab *v, int id) {
-    static NMZ_THREAD_LOCAL char pool[16][24];
+static const char *ch(const nmz__units *u, int id) {
+    static NMZ_THREAD_LOCAL char pool[16][64];
     static NMZ_THREAD_LOCAL int k = 0;
-    char *b = pool[k++ % 16];
-    if (!v || id < 0 || id >= v->size) {
-        snprintf(b, sizeof pool[0], "#%d", id);
-        return b;
-    }
-    return cli_char_label(v->codepoints[id], b, sizeof pool[0]);
+    return unit_label(u, id, pool[k++ % 16], sizeof pool[0]);
 }
 
 /* label padded to `w` characters (not bytes) */
-static const char *chp(const nmz_vocab *v, int id, int w) {
-    static NMZ_THREAD_LOCAL char pool[16][48];
+static const char *chp(const nmz__units *v, int id, int w) {
+    static NMZ_THREAD_LOCAL char pool[16][80];
     static NMZ_THREAD_LOCAL int k = 0;
     char *b = pool[k++ % 16];
     const char *c = ch(v, id);
@@ -66,12 +62,11 @@ static const char *chp(const nmz_vocab *v, int id, int w) {
     return b;
 }
 
-/* one glyph per column (heatmap headers): the character, or '.' */
-static void put_col_char(const nmz_vocab *v, int id) {
+/* one glyph per column (heatmap headers): the character, or '.'; a token's first character */
+static void put_col_char(const nmz__units *v, int id) {
     const char *c = ch(v, id);
-    int w = 0, q;
-    for (q = 0; c[q]; q++) w += ((unsigned char)c[q] & 0xC0) != 0x80;
-    ex_fputs(w == 1 ? c : ".");
+    if (v->bpe) attn_put_char(v, id);
+    else ex_fputs(ex_cols(c) == 1 ? c : ".");
 }
 
 static double norm_row(const float *v, int n) {
@@ -175,7 +170,7 @@ static int busiest_unit(const nmz_tensor *h) {
 
 typedef struct seq_ctx {
     const nmz_trace_recorder *rec;
-    const nmz_vocab *v;
+    const nmz__units *v;
     const print_opts *o;
     const nmz_tensor *ids, *p, *tg;
     int T, V, D, H, unit, layer, rows;
@@ -504,8 +499,10 @@ int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int T, nmz_su
     int t;
     memset(sv, 0, sizeof *sv);
     if (!fw && T >= 1) { /* a Transformer: |dL/dx_t| at the embedding output (attention's direct paths) */
-        const nmz_trace_event *at = find(rec, NMZ_TRACE_FORWARD, "attention", -1, -1, 0);
+        const nmz_trace_event *at = NULL;
         const nmz_tensor *de;
+        for (k = 0; k < nmz_trace_recorder_count(rec) && !at; k++)
+            if (nmz__is_attention_event(nmz_trace_recorder_get(rec, k))) at = nmz_trace_recorder_get(rec, k);
         emb = find(rec, NMZ_TRACE_BACKWARD, "embedding", -1, -1, 0);
         de = emb ? nmz_trace_find(emb, "dL/de") : NULL;
         if (!at || !de || de->rank != 3 || de->shape[1] != T) return 1;
@@ -582,8 +579,18 @@ static void log_bar_pad(double v, double lo, double hi, int width) {
 static void vanishing(const seq_ctx *s, const nmz_survival *sv) {
     int t, T = sv->T, lstm = sv->c != NULL, gru = !strcmp(sv->kind, "gru"), w = lstm ? 18 : 30;
     double mx = 0, mn = HUGE_VAL, lo, decades, per_h, per_c = NAN, left_h, left_c = NAN;
-    section(lstm ? "VANISHING GRADIENTS?   the loss of the LAST character only, followed back along h and along c"
-                 : "VANISHING / EXPLODING GRADIENTS   the loss of the LAST character only, followed back in time");
+    {
+        char title[140];
+        if (lstm)
+            snprintf(title, sizeof title,
+                     "VANISHING GRADIENTS?   the loss of the LAST %s only, followed back along h and along c",
+                     nmz__units_noun(s->v, 0));
+        else
+            snprintf(title, sizeof title,
+                     "VANISHING / EXPLODING GRADIENTS   the loss of the LAST %s only, followed back in time",
+                     nmz__units_noun(s->v, 0));
+        section(title);
+    }
     ex_printf("  |dL_last/dh_t|: how strongly the last prediction can still teach step t%s\n\n",
            lstm ? "; |dL_last/dc_t|: the same along the cell state" : "");
     for (t = 0; t < T; t++) {
@@ -659,7 +666,7 @@ static void vanishing(const seq_ctx *s, const nmz_survival *sv) {
 
 /* ------------------------------------------------------------------ main */
 
-void print_seq_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const print_opts *o, int applied, int unit,
+void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *v, const print_opts *o, int applied, int unit,
                      int layer, const nmz_survival *sv) {
     const nmz_trace_event *emb = find(rec, NMZ_TRACE_FORWARD, "embedding", -1, -1, 0);
     const nmz_trace_event *rl = find_recurrent(rec, layer);
@@ -676,7 +683,7 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const pr
     s.rec = rec;
     s.v = v;
     s.o = o;
-    s.V = v ? v->size : 0;
+    s.V = nmz__units_count(v);
     s.layer = rl->layer;
     s.ids = nmz_trace_find(emb, "ids");
     e = nmz_trace_find(emb, "e");
@@ -700,13 +707,18 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const pr
         ex_printf("\ntarget:");
         for (t = 0; t < s.T; t++) ex_printf(" %s", ch(v, target_at(&s, t)));
     }
-    ex_printf("\n(the target is the input shifted by one character: at every step the net predicts the next one)\n");
+    ex_printf("\n(the target is the input shifted by one %s: at every step the net predicts the next one)\n",
+              nmz__units_noun(v, 0));
     if (find_recurrent(rec, -1) != rl || layer >= 0)
         ex_printf("(showing layer %d (%s) of a stacked model; --layer N picks the N-th recurrent layer)\n", rl->layer,
                rl->layer_type);
 
-    section("EMBEDDING   each character id selects one row of W (a learned vector)");
-    ex_printf("  e_t = W[id_t]        W is %d characters x %d numbers\n", s.V, s.D);
+    {
+        char title[120];
+        snprintf(title, sizeof title, "EMBEDDING   each %s id selects one row of W (a learned vector)", nmz__units_noun(v, 0));
+        section(title);
+    }
+    ex_printf("  e_t = W[id_t]        W is %d %s x %d numbers\n", s.V, nmz__units_noun(v, 1), s.D);
     for (t = 0; t < s.rows; t++) {
         ex_printf("  t=%-3d %s id %-4d e = [", t, chp(v, (int)s.ids->data[t], 4), (int)s.ids->data[t]);
         for (k = 0; k < s.D && k < 6; k++) ex_printf("%s%s", k ? ", " : "", nm(e->data[(size_t)t * s.D + k]));
@@ -722,8 +734,8 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const pr
         unrolled_rnn(&s, rl);
     if (!isnan(L))
         ex_printf("\n  L = mean over the %d steps of -log p(target) = %s   (perplexity e^L = %s: as unsure as a choice "
-               "among %.1f characters)\n",
-               s.T, nm(L), nm(exp(L)), exp(L));
+               "among %.1f %s)\n",
+               s.T, nm(L), nm(exp(L)), exp(L), nmz__units_noun(v, 1));
     heatmaps(&s, rl);
     bptt_table(&s, rl->layer_type);
     if (sv && sv->T > 1) vanishing(&s, sv);

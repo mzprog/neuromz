@@ -45,6 +45,12 @@ void nmz__ex_fputs(const char *s);
 #define cli_explain() (nmz__ex()->o.legend)
 const char *nmz__ex_char_label(uint32_t cp, char *buf, size_t n);
 #define cli_char_label nmz__ex_char_label
+/* a text model's unit as the view shows it (nmz__unit_label in the view's ASCII mode), and the display columns of
+ * a label (one per character) */
+const char *nmz__ex_unit_label(const nmz__units *u, int id, char *buf, size_t n);
+int nmz__ex_cols(const char *s);
+#define unit_label nmz__ex_unit_label
+#define ex_cols nmz__ex_cols
 
 /* the views' functions across the explain files (prefixed: none is the program's) */
 #define sym nmz__ex_sym
@@ -105,14 +111,16 @@ void fmt_index(char *buf, size_t n, const nmz_tensor *t, size_t e);
 void pr_adam_header(const nmz_trace_event *ev);
 void pr_adam_update(const nmz_trace_event *ev, const print_opts *o);
 int seq_is_recurrent_type(const char *type);
-void print_seq_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const print_opts *o, int applied, int unit,
+void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int applied, int unit,
                      int layer, const nmz_survival *sv);
 void print_update_section(const nmz_trace_recorder *rec, const print_opts *o, int applied);
-void attn_put_char(const nmz_vocab *v, int id);
+/* a unit in one display column (a character; a token's first character), whole (a token's text), and in a cell of
+ * attn_cell(u) columns (a token cut to it) */
+void attn_put_char(const nmz__units *u, int id);
 void attn_line_start(void);
 void attn_stats_print(const nmz_attn_stats *ap, const nmz_net *net);
-void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz_vocab *v, int from, int to);
-void print_attn_trace(const nmz_trace_recorder *rec, const nmz_vocab *v, const print_opts *o, int pos, int attn_n,
+void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__units *u, int from, int to);
+void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int pos, int attn_n,
                       int head, const double *grad_e, const nmz_net *net);
 
 #endif

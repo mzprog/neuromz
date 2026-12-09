@@ -302,6 +302,7 @@ typedef struct rope_layer {
     int cached; /* the last forward read its keys | values from the cache (state) itself, not kv */
     nmz_tensor cst; /* the device path's cos | sin table in the device's memory */
     nmz_tensor dP;  /* ∂L/∂scores [B, H, T, Tk], for a backend without its own buffer for them (no workspace op) */
+    nmz_tensor tk, tv, ts; /* a traced pass's keys and values [B, Tk, K·d] and scores [B, H, T, Tk] (its views') */
     int dev;       /* the last forward ran on the device */
 } rope_layer;
 
@@ -630,16 +631,41 @@ static nmz_status rope_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
             memcpy(dst + KD, pv + ((size_t)b * T + t) * KD, (size_t)KD * sizeof(float));
         }
     }
+    if (NMZ_TRACING(ctx)) { /* the scores too, for the views */
+        shape[0] = B;
+        shape[1] = H;
+        shape[2] = T;
+        shape[3] = Tk;
+        if ((s = nmz_tensor_reshape(&a->ts, 4, shape)) != NMZ_OK) return s;
+    }
     {
         const nmz_attn_dims g = rope_dims(a, B, T, Tp);
         const nmz_backend *hb = host_be(ctx);
-        if ((s = hb->attention_forward(hb, &g, pq, pkv, pP, NULL, pcv)) != NMZ_OK) return s;
+        if ((s = hb->attention_forward(hb, &g, pq, pkv, pP, NMZ_TRACING(ctx) ? nmz__hw(&a->ts) : NULL, pcv)) != NMZ_OK)
+            return s;
     }
     if ((s = mm(ctx, 0, B * T, D, HD, pcv, HD, nmz__hr(&a->Wo), D, nmz__hw(y), D)) != NMZ_OK) return s;
-    if (NMZ_TRACING(ctx)) {
-        nmz_trace_scalar sc[3] = {{"heads", H}, {"kv_heads", K}, {"past", Tp}};
-        nmz_trace_item it[5] = {{"x", x}, {"q", &a->q}, {"weights", &a->P}, {"context", &a->cv}, {"y", y}};
-        nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "rope_attention", NULL, 3, sc, 5, it);
+    if (NMZ_TRACING(ctx)) { /* the rotated keys and the values apart, as the views read them */
+        float *tk, *tv;
+        int j;
+        shape[0] = B;
+        shape[1] = Tk;
+        shape[2] = KD;
+        if ((s = nmz_tensor_reshape(&a->tk, 3, shape)) != NMZ_OK || (s = nmz_tensor_reshape(&a->tv, 3, shape)) != NMZ_OK)
+            return s;
+        tk = nmz__hw(&a->tk);
+        tv = nmz__hw(&a->tv);
+        for (b = 0; b < B; b++)
+            for (j = 0; j < Tk; j++) {
+                memcpy(tk + ((size_t)b * Tk + j) * KD, pkv + ((size_t)b * Tk + j) * 2 * KD, (size_t)KD * sizeof(float));
+                memcpy(tv + ((size_t)b * Tk + j) * KD, pkv + ((size_t)b * Tk + j) * 2 * KD + KD, (size_t)KD * sizeof(float));
+            }
+        {
+            nmz_trace_scalar sc[4] = {{"heads", H}, {"kv_heads", K}, {"head_dim", d}, {"past", Tp}};
+            nmz_trace_item it[8] = {{"x", x},           {"q", &a->q},       {"k", &a->tk},       {"v", &a->tv},
+                                    {"scores", &a->ts}, {"weights", &a->P}, {"context", &a->cv}, {"y", y}};
+            nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "rope_attention", NULL, 4, sc, 8, it);
+        }
     }
     return NMZ_OK;
 }
@@ -783,7 +809,7 @@ static void rope_destroy(nmz_layer *l) {
     rope_layer *a = l->self;
     nmz_tensor *all[] = {&a->Wq,  &a->Wk,  &a->Wv,  &a->Wo,    &a->bq, &a->bk, &a->bv, &a->dWq, &a->dWk, &a->dWv,
                          &a->dWo, &a->dbq, &a->dbk, &a->dbv,   &a->q,  &a->kv, &a->P,  &a->cv,  &a->state, &a->kn,
-                         &a->vn,  &a->dq,  &a->dkv, &a->dcv, &a->cst, &a->dP};
+                         &a->vn,  &a->dq,  &a->dkv, &a->dcv, &a->cst, &a->dP, &a->tk, &a->tv, &a->ts};
     size_t i;
     if (!a) return;
     for (i = 0; i < sizeof all / sizeof all[0]; i++) nmz_tensor_free(all[i]);
@@ -794,7 +820,7 @@ static void rope_destroy(nmz_layer *l) {
 static int rope_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     rope_layer *a = l->self;
     nmz_tensor *all[] = {&a->q,  &a->kv, &a->P,   &a->cv,  &a->state, &a->kn,  &a->vn,
-                         &a->dq, &a->dkv, &a->dcv, &a->cst, &a->dP};
+                         &a->dq, &a->dkv, &a->dcv, &a->cst, &a->dP,    &a->tk,  &a->tv, &a->ts};
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 

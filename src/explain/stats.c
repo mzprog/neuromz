@@ -85,6 +85,7 @@ nmz_status nmz_explain_attention(const nmz_attn_stats *as, const int *ids, int l
                                  const nmz_explain_opts *o, nmz_line_fn print, void *user) {
     nmz__ex_view v;
     nmz_tensor w = NMZ_TENSOR_EMPTY;
+    nmz__units u = nmz__net_units(net);
     int shape[4], T;
     if (!as || !ids || !net || !as->weights || as->T < 1)
         return nmz__fail(NMZ_ERR_ARG, "nmz_explain_attention: bad arguments (no weights for the heatmap?)");
@@ -95,7 +96,7 @@ nmz_status nmz_explain_attention(const nmz_attn_stats *as, const int *ids, int l
     memcpy(w.data, as->weights, (size_t)T * (size_t)T * sizeof *w.data);
     nmz__ex_begin(&v, o, print, user);
     ex_printf("\nHEATMAP   layer %d, head %d, the first window\n", layer_n, head_n);
-    attn_heatmap(&w, 0, 0, ids, nmz_net_vocab(net), 0, !v.o.full && T > 64 ? 64 : T);
+    attn_heatmap(&w, 0, 0, ids, &u, 0, !v.o.full && T > 64 ? 64 : T);
     if (!v.o.full && T > 64) ex_printf("  (the first 64 of %d positions; --full shows all)\n", T);
     ex_printf("\nWHAT EACH HEAD ATTENDS TO   measured over the whole text\n");
     attn_stats_print(as, net);

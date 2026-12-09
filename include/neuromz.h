@@ -1638,10 +1638,32 @@ const nmz_trace_event *nmz_trace_recorder_get(const nmz_trace_recorder *rec, siz
 /* NMZ_ERR_NOMEM if a copy failed while recording (events were dropped). */
 nmz_status nmz_trace_recorder_status(const nmz_trace_recorder *rec);
 
-/* ------------------------------------ what a character model does over a text
+/* ----------------------------------------- what a text model does over a text
  * Computed where the model is (a program's own model, a server's model) so
  * that every program reports the same numbers. Each call puts back the net's
- * trace callback and its carry setting. Since 2.1.0. */
+ * trace callback and its carry setting. A text model reads characters (a
+ * vocabulary) or byte-level BPE tokens (a tokenizer): its units. Since
+ * 2.1.0. */
+
+/* A text in the model's units: nmz_vocab_encode with its vocabulary, or
+ * its tokenizer's ids (special tokens' text read as plain text). Not a
+ * text model: NMZ_ERR_ARG. *ids is malloc'd. */
+nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **ids, int *n_ids, uint32_t *bad);
+/* How the views show unit `id` (UTF-8 in buf, which is returned): a
+ * character itself, a space as "␣", a line break as "⏎", a tab as "\t",
+ * other control characters as U+XXXX; a token's text, its spaces, line
+ * breaks and tabs shown the same way, its other control bytes and the bytes
+ * that are no whole character as \xNN (cut when buf is full). ascii: in
+ * ASCII ("' '", "\n" for a character's space and line break; '_' and "\n"
+ * in a token; '.' or U+XXXX for any other non-ASCII character). An id out
+ * of range: "#id". */
+const char *nmz_net_unit_label(const nmz_net *net, int id, int ascii, char *buf, size_t n);
+/* "character" or "token" (plural: "characters", "tokens"); "" when the net
+ * is not a text model. */
+const char *nmz_net_unit_name(const nmz_net *net, int plural);
+/* The number of units (the vocabulary's characters, the tokenizer's
+ * tokens); 0 when the net is not a text model. */
+int nmz_net_unit_count(const nmz_net *net);
 
 /* The ids of a text under a character vocabulary, read as the text loader
  * reads a file (a leading BOM dropped, CRLF and a lone CR as LF) and
@@ -1676,12 +1698,12 @@ void nmz_gate_stats_free(nmz_gate_stats *s);
  * window, for a heatmap. */
 enum {
     NMZ_ATTN_SELF,   /* the query's own position */
-    NMZ_ATTN_PREV,   /* the previous character */
-    NMZ_ATTN_PREV2,  /* the character two back */
-    NMZ_ATTN_SAME,   /* earlier copies of the same character */
-    NMZ_ATTN_AFTER,  /* the character after an earlier copy */
-    NMZ_ATTN_WORD,   /* the start of the current word */
-    NMZ_ATTN_SEP,    /* the last space or punctuation */
+    NMZ_ATTN_PREV,   /* the previous character (token) */
+    NMZ_ATTN_PREV2,  /* the character (token) two back */
+    NMZ_ATTN_SAME,   /* earlier copies of the same character (token) */
+    NMZ_ATTN_AFTER,  /* the character (token) after an earlier copy */
+    NMZ_ATTN_WORD,   /* the start of the current word (a token: also one that begins with a space) */
+    NMZ_ATTN_SEP,    /* the last space or punctuation (a token of them alone) */
     NMZ_ATTN_FIRST,  /* the window's first position */
     NMZ_ATTN_FAR,    /* more than 16 positions back */
     NMZ_ATTN_PATTERNS
@@ -1702,8 +1724,9 @@ typedef struct nmz_attn_stats {
 } nmz_attn_stats;
 nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int layer, int head, nmz_attn_stats *out);
 /* The same per-head numbers from one forward attention event over ids
- * (positions from 0), e.g. one recorded by a trace: added to s (zeroed
- * before the first). Other events are skipped. */
+ * (positions from 0) of a character vocabulary, e.g. one recorded by a
+ * trace: added to s (zeroed before the first). Other events are skipped.
+ * (nmz_net_attention_stats counts a BPE model's tokens.) */
 nmz_status nmz_attn_stats_add(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz_vocab *v);
 void nmz_attn_stats_free(nmz_attn_stats *s);
 

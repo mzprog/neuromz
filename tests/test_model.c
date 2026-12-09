@@ -842,7 +842,115 @@ out:
     remove(file);
 }
 
-const test_case model_tests[] = {{"model/training_state", test_training_state},
+typedef struct find_text {
+    const char *want;
+    int found;
+} find_text;
+
+static void find_line(const char *line, void *user) {
+    find_text *f = user;
+    f->found |= strstr(line, f->want) != NULL;
+}
+
+/* a text model's units: a BPE model's tokens, a character model's characters; encoded, labelled and named alike;
+ * the attention statistics and the trace view over tokens */
+static void test_units(void) {
+    char *bp[11] = {"text", "32", "16:embed", "16:heads=2", "300:out", "--vocab", "examples/names_en.txt", "--bpe", "300",
+                    "--seed", "4"};
+    char *chars[] = {"text", "32", "16:embed", "16:heads=2", "53:out", "--vocab", "examples/names_en.txt", "--seed", "4"};
+    char *xor_args[] = {"2", "4", "1", "--seed", "1"};
+    const char *text = "Emma Olivia\nAva <|endoftext|> Mia Sophia Isabella";
+    lines l;
+    nmz_net *net = NULL;
+    int *ids = NULL, n = 0, *b = NULL, k, *u = NULL, nu = 0;
+    size_t m = 0;
+    uint32_t bad = 0;
+    char buf[64];
+    nmz_attn_stats as;
+    CHECK_OK(build(11, bp, &l, &net));
+    if (!net) return;
+    CHECK(nmz_net_unit_count(net) == 300 && !strcmp(nmz_net_unit_name(net, 0), "token") &&
+          !strcmp(nmz_net_unit_name(net, 1), "tokens"));
+    /* the tokenizer's ids, a special token's text read as plain text */
+    CHECK_OK(nmz_net_encode(net, text, strlen(text), &ids, &n, &bad));
+    CHECK_OK(nmz_bpe_encode(nmz_net_tokenizer(net), text, strlen(text), 0, &b, &m));
+    CHECK(ids && b && (size_t)n == m && !memcmp(ids, b, m * sizeof *b) && bad == 0);
+    for (k = 0; k < n; k++) CHECK(ids[k] != nmz_bpe_find(nmz_net_tokenizer(net), "<|endoftext|>"));
+    free(b);
+    /* labels: a leading space as ␣ (ASCII: _), a byte that is no whole character as \xNN, an id out of range */
+    CHECK_OK(nmz_net_encode(net, " Ava", 4, &u, &nu, NULL));
+    CHECK(nu >= 1 && !strncmp(nmz_net_unit_label(net, u[0], 0, buf, sizeof buf), "\xE2\x90\xA3", 3));
+    CHECK(nu >= 1 && nmz_net_unit_label(net, u[0], 1, buf, sizeof buf)[0] == '_');
+    free(u);
+    k = nmz_bpe_find(nmz_net_tokenizer(net), "\xC3");
+    CHECK(k >= 0 && !strcmp(nmz_net_unit_label(net, k, 0, buf, sizeof buf), "\\xC3"));
+    CHECK(!strcmp(nmz_net_unit_label(net, 300, 0, buf, sizeof buf), "#300"));
+    /* attention over tokens: the statistics, and the first window's weights a distribution per query */
+    for (k = 0; k < nmz_net_layer_count(net) && !nmz_layer_has_attention(nmz_net_layer(net, k)); k++) {
+    }
+    CHECK_OK(nmz_net_attention_stats(net, ids, n, k, 0, &as));
+    CHECK(as.n == 1 && as.heads == 2 && as.T == (n < 32 ? n : 32) && as.weights && as.layers[0].queries > 0);
+    nmz_attn_stats_free(&as);
+    CHECK_OK(nmz_net_encode(net, "Emma Ava Mia", 12, &u, &nu, NULL));
+    if (u && nu >= 3 && nu <= 32) { /* the trace view of a pass over tokens names them */
+        nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+        int xs[2] = {1, 0}, ts[3] = {1, 0, 300};
+        nmz_trace_pass p;
+        nmz_explain_opts o = nmz_explain_defaults();
+        find_text f = {"the next token", 0};
+        xs[1] = ts[1] = nu - 1;
+        CHECK_OK(nmz_tensor_init(&x, 2, xs));
+        CHECK_OK(nmz_tensor_init(&t, 3, ts));
+        for (k = 0; k + 1 < nu; k++) {
+            x.data[k] = (float)u[k];
+            t.data[(size_t)k * 300 + u[k + 1]] = 1.0f;
+        }
+        CHECK_OK(nmz_net_trace_pass(net, &x, &t, nmz_net_train_config(net), 0, NMZ_PASS_RECORD, -1, &p));
+        CHECK_OK(nmz_explain_trace(p.rec, net, &o, 0, NULL, find_line, &f));
+        CHECK(f.found);
+        f.want = nmz_net_unit_label(net, u[1], 0, buf, sizeof buf); /* a token's text, as the view shows it */
+        f.found = 0;
+        CHECK_OK(nmz_explain_trace(p.rec, net, &o, 0, NULL, find_line, &f));
+        CHECK(f.found);
+        nmz_trace_pass_free(&p);
+        nmz_tensor_free(&x);
+        nmz_tensor_free(&t);
+    } else {
+        CHECK(!"\"Emma Ava Mia\": 3 to 32 tokens");
+    }
+    free(u);
+    u = NULL;
+    free(ids);
+    ids = NULL;
+    nmz_net_free(net);
+    net = NULL;
+    /* a character model: its vocabulary's ids and characters */
+    CHECK_OK(build(9, chars, &l, &net));
+    if (net) {
+        int *v = NULL, nv = 0, nl = nmz_vocab_index(nmz_net_vocab(net), '\n');
+        CHECK(nmz_net_unit_count(net) == 53 && !strcmp(nmz_net_unit_name(net, 1), "characters"));
+        CHECK_OK(nmz_net_encode(net, "Emma\nAva\n", 9, &ids, &n, NULL));
+        CHECK_OK(nmz_vocab_encode(nmz_net_vocab(net), "Emma\nAva\n", 9, &v, &nv, NULL));
+        CHECK(n == 9 && nv == 9 && !memcmp(ids, v, 9 * sizeof *v));
+        CHECK(nmz_net_encode(net, "Emma~", 5, &u, &nu, &bad) == NMZ_ERR_ARG && bad == '~');
+        CHECK(nl >= 0 && !strcmp(nmz_net_unit_label(net, nl, 0, buf, sizeof buf), "\xE2\x8F\x8E") &&
+              !strcmp(nmz_net_unit_label(net, nl, 1, buf, sizeof buf), "\\n"));
+        free(v);
+        free(ids);
+        nmz_net_free(net);
+        net = NULL;
+    }
+    /* not a text model: no units */
+    CHECK_OK(build(5, xor_args, &l, &net));
+    if (net) {
+        CHECK(nmz_net_unit_count(net) == 0 && !strcmp(nmz_net_unit_name(net, 0), ""));
+        CHECK(nmz_net_encode(net, "a", 1, &u, &nu, NULL) == NMZ_ERR_ARG);
+        nmz_net_free(net);
+    }
+}
+
+const test_case model_tests[] = {{"model/units", test_units},
+                                 {"model/training_state", test_training_state},
                                  {"model/file_copy", test_file_copy},
                                  {"model/explain", test_explain},
                                  {"model/memory_available", test_memory_available},

@@ -11,6 +11,27 @@
 
 /* ------------------------------------------------------------------ UTF-8 */
 
+size_t nmz__utf8_one(const unsigned char *s, size_t n, uint32_t *out) {
+    uint32_t cp, min;
+    size_t len, j;
+    if (!n) return 0;
+    if (s[0] < 0x80) {
+        *out = s[0];
+        return 1;
+    }
+    if ((s[0] & 0xE0) == 0xC0) len = 2, cp = s[0] & 0x1Fu, min = 0x80;
+    else if ((s[0] & 0xF0) == 0xE0) len = 3, cp = s[0] & 0x0Fu, min = 0x800;
+    else if ((s[0] & 0xF8) == 0xF0) len = 4, cp = s[0] & 0x07u, min = 0x10000;
+    else return 0; /* a stray continuation byte, or 0xF8..0xFF */
+    for (j = 1; j < len; j++) {
+        if (j >= n || (s[j] & 0xC0) != 0x80) return 0; /* truncated */
+        cp = (cp << 6) | (s[j] & 0x3Fu);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0; /* overlong, or a surrogate */
+    *out = cp;
+    return len;
+}
+
 nmz_status nmz_utf8_decode(const char *str, size_t n, uint32_t **out, size_t *out_n, size_t *invalid) {
     const unsigned char *s = (const unsigned char *)str;
     uint32_t *cps;
@@ -19,39 +40,10 @@ nmz_status nmz_utf8_decode(const char *str, size_t n, uint32_t **out, size_t *ou
     cps = malloc((n ? n : 1) * sizeof *cps); /* at most one code point per byte */
     if (!cps) return nmz__fail(NMZ_ERR_NOMEM, "out of memory decoding %zu bytes", n);
     while (i < n) {
-        unsigned char c = s[i];
-        uint32_t cp, min;
-        int len, j, ok = 1;
-        if (c < 0x80) {
-            cps[k++] = c;
-            i++;
-            continue;
-        } else if ((c & 0xE0) == 0xC0) {
-            len = 2;
-            cp = c & 0x1F;
-            min = 0x80;
-        } else if ((c & 0xF0) == 0xE0) {
-            len = 3;
-            cp = c & 0x0F;
-            min = 0x800;
-        } else if ((c & 0xF8) == 0xF0) {
-            len = 4;
-            cp = c & 0x07;
-            min = 0x10000;
-        } else {
-            len = 0; /* stray continuation byte or 0xF8..0xFF */
-            cp = 0;
-            min = 0;
-            ok = 0;
-        }
-        for (j = 1; ok && j < len; j++) {
-            if (i + (size_t)j >= n || (s[i + j] & 0xC0) != 0x80) ok = 0; /* truncated */
-            else cp = (cp << 6) | (s[i + j] & 0x3F);
-        }
-        if (ok && (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))) ok = 0; /* overlong/surrogate */
-        if (ok) {
-            cps[k++] = cp;
-            i += (size_t)len;
+        size_t len = nmz__utf8_one(s + i, n - i, &cps[k]);
+        if (len) {
+            k++;
+            i += len;
         } else {
             cps[k++] = NMZ_REPLACEMENT_CHAR; /* replace one byte and resynchronise */
             bad++;

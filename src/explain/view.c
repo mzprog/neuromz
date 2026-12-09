@@ -99,21 +99,17 @@ void nmz__ex_puts(const char *s) {
 }
 
 /* a character as people read it in a view: the newline and the space shown, control characters by number */
-const char *nmz__ex_char_label(uint32_t cp, char *buf, size_t n) {
-    if (cp == '\n')
-        snprintf(buf, n, "%s", print_is_ascii() ? "\\n" : "⏎");
-    else if (cp == ' ')
-        snprintf(buf, n, "%s", print_is_ascii() ? "' '" : "␣");
-    else if (cp == '\t')
-        snprintf(buf, n, "\\t");
-    else if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && print_is_ascii()))
-        snprintf(buf, n, "U+%04X", (unsigned)cp);
-    else {
-        char u[5] = {0};
-        nmz_utf8_encode(cp, u);
-        snprintf(buf, n, "%s", u);
-    }
-    return buf;
+const char *nmz__ex_char_label(uint32_t cp, char *buf, size_t n) { return nmz__char_label(cp, print_is_ascii(), buf, n); }
+
+/* a unit of a text model as a view shows it (a character's label, a token's text) */
+const char *nmz__ex_unit_label(const nmz__units *u, int id, char *buf, size_t n) {
+    return nmz__unit_label(u, id, print_is_ascii(), buf, n);
+}
+
+int nmz__ex_cols(const char *s) {
+    int w = 0;
+    for (; *s; s++) w += ((unsigned char)*s & 0xC0) != 0x80;
+    return w;
 }
 
 /* ------------------------------------------------------------------ the views */
@@ -129,7 +125,7 @@ nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, 
                              const nmz_explain_seq *seq, nmz_line_fn print, void *user) {
     nmz__ex_view v;
     nmz_explain_seq none;
-    const nmz_vocab *vocab;
+    nmz__units u;
     if (!rec || !net) return nmz__fail(NMZ_ERR_ARG, "nmz_explain_trace: bad arguments");
     if (!seq) {
         memset(&none, 0, sizeof none);
@@ -137,13 +133,13 @@ nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, 
         none.attn_n = 1;
         seq = &none;
     }
-    vocab = nmz_net_vocab(net);
+    u = nmz__net_units(net);
     nmz__ex_begin(&v, o, print, user);
-    if (nmz_net_is_sequence(net) && vocab && has_attention(net)) {
-        print_attn_trace(rec, vocab, &v.o, seq->pos, seq->attn_n, seq->head, seq->grad_e, net);
+    if (nmz_net_is_sequence(net) && nmz__units_count(&u) && has_attention(net)) {
+        print_attn_trace(rec, &u, &v.o, seq->pos, seq->attn_n, seq->head, seq->grad_e, net);
         print_update_section(rec, &v.o, applied);
-    } else if (nmz_net_is_sequence(net) && vocab) {
-        print_seq_trace(rec, vocab, &v.o, applied, seq->unit, seq->layer, seq->sv);
+    } else if (nmz_net_is_sequence(net) && nmz__units_count(&u)) {
+        print_seq_trace(rec, &u, &v.o, applied, seq->unit, seq->layer, seq->sv);
     } else {
         print_trace_all(rec, &v.o, applied);
     }

@@ -1,5 +1,5 @@
-/* inspect.c — what a character model does over a text: the ids of a text under the model's vocabulary, the
- * activity of its gates (LSTM, GRU) and the patterns of its attention heads. A program computes them where
+/* inspect.c — what a text model does over a text: the ids of a text in the model's units (characters or BPE tokens)
+ * and how its views show them, the activity of its gates (LSTM, GRU) and the patterns of its attention heads. A program computes them where
  * the model is (the command-line program for its own models, a server for its models) and prints the numbers;
  * the same code on both sides gives the same numbers. */
 #include <math.h>
@@ -52,6 +52,136 @@ nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int 
     free(cp);
     *n_ids = (int)m;
     return NMZ_OK;
+}
+
+/* ------------------------------------------------------------------ units */
+
+nmz__units nmz__net_units(const nmz_net *net) {
+    nmz__units u;
+    u.v = net ? nmz_net_vocab(net) : NULL;
+    u.bpe = net && !u.v ? nmz_net_tokenizer(net) : NULL;
+    return u;
+}
+
+int nmz__units_count(const nmz__units *u) { return u->v ? u->v->size : u->bpe ? nmz_bpe_size(u->bpe) : 0; }
+
+const char *nmz__units_noun(const nmz__units *u, int plural) {
+    return u->bpe ? (plural ? "tokens" : "token") : (plural ? "characters" : "character");
+}
+
+const char *nmz__char_label(uint32_t cp, int ascii, char *buf, size_t n) {
+    if (cp == '\n')
+        snprintf(buf, n, "%s", ascii ? "\\n" : "\xe2\x8f\x8e"); /* ⏎ */
+    else if (cp == ' ')
+        snprintf(buf, n, "%s", ascii ? "' '" : "\xe2\x90\xa3"); /* ␣ */
+    else if (cp == '\t')
+        snprintf(buf, n, "\\t");
+    else if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && ascii))
+        snprintf(buf, n, "U+%04X", (unsigned)cp);
+    else {
+        char u[5] = {0};
+        nmz_utf8_encode(cp, u);
+        snprintf(buf, n, "%s", u);
+    }
+    return buf;
+}
+
+const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, size_t n) {
+    const unsigned char *b = NULL;
+    size_t len = 0, i = 0, w = 0;
+    if (!n) return buf;
+    buf[0] = '\0';
+    if (u->v && id >= 0 && id < u->v->size) return nmz__char_label(u->v->codepoints[id], ascii, buf, n);
+    if (u->bpe) b = nmz_bpe_token(u->bpe, id, &len);
+    if (!b) {
+        snprintf(buf, n, "#%d", id);
+        return buf;
+    }
+    while (i < len) {
+        char piece[8];
+        uint32_t cp = 0;
+        size_t k = nmz__utf8_one(b + i, len - i, &cp), m;
+        if (!k) snprintf(piece, sizeof piece, "\\x%02X", (unsigned)b[i]), k = 1;
+        else if (cp == ' ') snprintf(piece, sizeof piece, "%s", ascii ? "_" : "\xe2\x90\xa3");
+        else if (cp == '\n') snprintf(piece, sizeof piece, "%s", ascii ? "\\n" : "\xe2\x8f\x8e");
+        else if (cp == '\t') snprintf(piece, sizeof piece, "\\t");
+        else if (cp < 0x20 || cp == 0x7f) snprintf(piece, sizeof piece, "\\x%02X", (unsigned)cp);
+        else if (cp >= 0x80 && ascii) snprintf(piece, sizeof piece, ".");
+        else memcpy(piece, b + i, k), piece[k] = '\0';
+        i += k;
+        if (w + (m = strlen(piece)) >= n) break; /* the buffer is full: cut there */
+        memcpy(buf + w, piece, m + 1);
+        w += m;
+    }
+    return buf;
+}
+
+/* a separator: white space, ASCII punctuation (an apostrophe is part of a word), Arabic punctuation, guillemets */
+static int is_sep(uint32_t cp) {
+    return cp == ' ' || cp == '\n' || cp == '\t' ||
+           (cp < 0x80 && cp > 0x20 &&
+            !((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '\'')) ||
+           cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x06D4 || cp == 0xAB || cp == 0xBB;
+}
+
+/* each code point of token id (a byte that is no whole character: 0xFFFFFFFF) until fn says stop */
+static int token_all(const nmz__units *u, int id, int (*fn)(uint32_t cp)) {
+    size_t len = 0, i = 0;
+    const unsigned char *b = nmz_bpe_token(u->bpe, id, &len);
+    if (!b || !len) return 0;
+    while (i < len) {
+        uint32_t cp = 0xFFFFFFFFu;
+        size_t k = nmz__utf8_one(b + i, len - i, &cp);
+        if (!fn(cp)) return 0;
+        i += k ? k : 1;
+    }
+    return 1;
+}
+
+int nmz__unit_is_sep(const nmz__units *u, int id) {
+    if (u->v) return id >= 0 && id < u->v->size && is_sep(u->v->codepoints[id]);
+    return u->bpe && token_all(u, id, is_sep);
+}
+
+int nmz__unit_starts_word(const nmz__units *u, int id) {
+    size_t len = 0;
+    const unsigned char *b = u->bpe ? nmz_bpe_token(u->bpe, id, &len) : NULL;
+    return b && len > 1 && (b[0] == ' ' || b[0] == '\n' || b[0] == '\t') && !nmz__unit_is_sep(u, id);
+}
+
+nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **ids, int *n_ids, uint32_t *bad) {
+    nmz__units u = nmz__net_units(net);
+    size_t m = 0;
+    nmz_status s;
+    if (ids) *ids = NULL;
+    if (n_ids) *n_ids = 0;
+    if (bad) *bad = 0;
+    if (u.v) return nmz_vocab_encode(u.v, text, n, ids, n_ids, bad);
+    if (!u.bpe || (!text && n) || !ids || !n_ids)
+        return nmz__fail(NMZ_ERR_ARG, "nmz_net_encode: a text model and a text are needed");
+    if ((s = nmz_bpe_encode(u.bpe, text ? text : "", n, 0, ids, &m)) != NMZ_OK) return s;
+    if (m > 0x7fffffff) {
+        free(*ids);
+        *ids = NULL;
+        return nmz__fail(NMZ_ERR_ARG, "the text is too long");
+    }
+    *n_ids = (int)m;
+    return NMZ_OK;
+}
+
+const char *nmz_net_unit_label(const nmz_net *net, int id, int ascii, char *buf, size_t n) {
+    nmz__units u = nmz__net_units(net);
+    return buf && n ? nmz__unit_label(&u, id, ascii, buf, n) : buf;
+}
+
+const char *nmz_net_unit_name(const nmz_net *net, int plural) {
+    nmz__units u = nmz__net_units(net);
+    return nmz__units_count(&u) ? nmz__units_noun(&u, plural) : "";
+}
+
+int nmz_net_unit_count(const nmz_net *net) {
+    nmz__units u = nmz__net_units(net);
+    return nmz__units_count(&u);
 }
 
 /* the trace callback in force before a computation here, put back after it */
@@ -125,7 +255,7 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
     if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_gate_stats: bad arguments");
     memset(out, 0, sizeof *out);
     if (!net || !ids || n < 1) return nmz__fail(NMZ_ERR_ARG, "nmz_net_gate_stats: bad arguments (an empty text?)");
-    if (!nmz_net_vocab(net) || !nmz_net_is_sequence(net))
+    if (!nmz_net_unit_name(net, 0)[0] || !nmz_net_is_sequence(net))
         return nmz__fail(NMZ_ERR_ARG, "gate statistics need a text model with LSTM or GRU layers");
     for (i = 0; i < net->n_layers; i++) {
         const char *ty = nmz_layer_type(net->layers[i]);
@@ -168,16 +298,6 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
 
 /* -------------------------------------------------------------- attention */
 
-static uint32_t cp_of(const nmz_vocab *v, int id) { return v && id >= 0 && id < v->size ? v->codepoints[id] : '?'; }
-
-/* a separator: white space, ASCII punctuation (an apostrophe is part of a word), Arabic punctuation, guillemets */
-static int is_sep(uint32_t cp) {
-    return cp == ' ' || cp == '\n' || cp == '\t' ||
-           (cp < 0x80 && cp > 0x20 &&
-            !((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '\'')) ||
-           cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x06D4 || cp == 0xAB || cp == 0xBB;
-}
-
 /* key position j belongs to pattern p of query t */
 static int in_pattern(int p, const int *ids, int t, int j, int word, int sep) {
     switch (p) {
@@ -196,7 +316,7 @@ static int in_pattern(int p, const int *ids, int t, int j, int word, int sep) {
 
 typedef struct attn_ctx {
     nmz_attn_stats *s;
-    const nmz_vocab *v;
+    nmz__units u;
     const int *ids; /* the current window */
     int want_layer, want_head, grabbed;
     nmz_status err;
@@ -221,11 +341,26 @@ static nmz_attn_layer *attn_layer(nmz_attn_stats *s, int layer, int heads) {
 }
 
 nmz_status nmz_attn_stats_add(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz_vocab *v) {
+    nmz__units u;
+    u.v = v;
+    u.bpe = NULL;
+    if (!v) return nmz__fail(NMZ_ERR_ARG, "nmz_attn_stats_add: bad arguments");
+    return nmz__attn_stats_add_units(s, ev, ids, &u);
+}
+
+/* a word starts at a unit that is no separator after a separator (or at the start), or at a token that begins with
+ * white space; the last separator before the query, and the current word's start, are patterns of their own */
+int nmz__is_attention_event(const nmz_trace_event *ev) {
+    return ev && ev->phase == NMZ_TRACE_FORWARD &&
+           (!strcmp(ev->layer_type, "attention") || !strcmp(ev->layer_type, "rope_attention"));
+}
+
+nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u) {
     const nmz_tensor *w;
     nmz_attn_layer *a;
     int H, T, Tk, b, h, t, j, p;
-    if (!s || !ev || !ids || !v) return nmz__fail(NMZ_ERR_ARG, "nmz_attn_stats_add: bad arguments");
-    if (ev->phase != NMZ_TRACE_FORWARD || strcmp(ev->layer_type, "attention")) return NMZ_OK;
+    if (!s || !ev || !ids || !nmz__units_count(u)) return nmz__fail(NMZ_ERR_ARG, "nmz_attn_stats_add: bad arguments");
+    if (!nmz__is_attention_event(ev)) return NMZ_OK;
     w = nmz_trace_find(ev, "weights");
     if (!w || w->rank != 4) return NMZ_OK;
     H = w->shape[1];
@@ -237,10 +372,10 @@ nmz_status nmz_attn_stats_add(nmz_attn_stats *s, const nmz_trace_event *ev, cons
         const int *id = ids + (size_t)b * T;
         int word = -1, sep = -1;
         for (t = 0; t < T; t++) {
-            uint32_t ch = cp_of(v, id[t]);
-            if (t > 0 && is_sep(cp_of(v, id[t - 1]))) sep = t - 1;
-            if (is_sep(ch)) word = -1;                                /* a separator is not part of a word */
-            else if (t == 0 || is_sep(cp_of(v, id[t - 1]))) word = t; /* a new word starts here */
+            const int prev_sep = t > 0 && nmz__unit_is_sep(u, id[t - 1]);
+            if (prev_sep) sep = t - 1;
+            if (nmz__unit_is_sep(u, id[t])) word = -1; /* a separator is not part of a word */
+            else if (t == 0 || prev_sep || nmz__unit_starts_word(u, id[t])) word = t; /* a new word starts here */
             if (t < 2) continue; /* positions 0 and 1 have almost no choice: not counted */
             for (h = 0; h < H; h++) {
                 const float *row = w->data + (((size_t)b * H + h) * T + t) * Tk;
@@ -268,7 +403,7 @@ static void attn_trace(const nmz_trace_event *ev, void *user) {
     attn_ctx *c = user;
     const nmz_tensor *w;
     int H, T;
-    if (c->err != NMZ_OK || ev->phase != NMZ_TRACE_FORWARD || strcmp(ev->layer_type, "attention")) return;
+    if (c->err != NMZ_OK || !nmz__is_attention_event(ev)) return;
     w = nmz_trace_find(ev, "weights");
     if (!w || w->rank != 4 || w->shape[3] != w->shape[2]) return;
     H = w->shape[1];
@@ -285,7 +420,7 @@ static void attn_trace(const nmz_trace_event *ev, void *user) {
             memcpy(c->s->weights, w->data + (size_t)c->want_head * T * T, (size_t)T * (size_t)T * sizeof(float));
         }
     }
-    if (nmz_attn_stats_add(c->s, ev, c->ids, c->v) != NMZ_OK) c->err = NMZ_ERR_NOMEM;
+    if (nmz__attn_stats_add_units(c->s, ev, c->ids, &c->u) != NMZ_OK) c->err = NMZ_ERR_NOMEM;
 }
 
 void nmz_attn_stats_free(nmz_attn_stats *s) {
@@ -310,13 +445,13 @@ nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int laye
     int s0, ctx;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_attention_stats: bad arguments");
     memset(out, 0, sizeof *out);
-    if (!net || !ids || n < 3) return nmz__fail(NMZ_ERR_ARG, "the text needs at least 3 characters");
-    if (!nmz_net_vocab(net) || layer < 0 || layer >= net->n_layers || !nmz_layer_has_attention(net->layers[layer]) ||
-        head < 0)
-        return nmz__fail(NMZ_ERR_ARG, "attention statistics need a text model and one of its attention layers");
     memset(&c, 0, sizeof c);
+    c.u = nmz__net_units(net);
+    if (!net || !nmz__units_count(&c.u) || layer < 0 || layer >= net->n_layers ||
+        !nmz_layer_has_attention(net->layers[layer]) || head < 0)
+        return nmz__fail(NMZ_ERR_ARG, "attention statistics need a text model and one of its attention layers");
+    if (!ids || n < 3) return nmz__fail(NMZ_ERR_ARG, "the text needs at least 3 %s", nmz__units_noun(&c.u, 1));
     c.s = out;
-    c.v = nmz_net_vocab(net);
     c.want_layer = layer;
     c.want_head = head;
     ctx = nmz_net_context_length(net);
