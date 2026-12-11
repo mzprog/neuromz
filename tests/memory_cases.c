@@ -262,7 +262,7 @@ int mem_pass_case_make(int i, mem_case *c) {
         if (!named_models(i - PASS_DECODERS, path, sizeof path) || nmz_net_load(&c->net, path) != NMZ_OK) return -1;
         base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
         if (strrchr(base, '\\')) base = strrchr(base, '\\') + 1;
-        snprintf(c->label, sizeof c->label, "%s", base);
+        snprintf(c->label, sizeof c->label, "%.*s", (int)sizeof c->label - 1, base);
     }
     c->o = *nmz_net_train_config(c->net);
     c->steps = PASS_STEPS;
