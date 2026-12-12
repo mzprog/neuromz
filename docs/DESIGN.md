@@ -289,8 +289,8 @@ typedef struct nmz_tensor {
   32:heads=4 32:last 1:linear`. With a series layer (`N:proj`, `N:rnn|lstm|gru`, `N:last`,
   `N:mean`), `STEPSxFEATURES` is `[T, F]`, else `1×H×W`. `N:proj` (first, optional) maps each
   step's features to the width and adds the positions (`pos=learned`, the default with blocks,
-  `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (one head unless
-  `:heads=H`) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
+  `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (one head per 64
+  of width unless `:heads=H`, as in text models) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
   the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
   receives) turns the steps into one vector, and dense layers follow; `W:res(...)` takes blocks
   and recurrent layers in the sequence part. The old words (`proj:D`, `pos:`, `block`, `attn`,

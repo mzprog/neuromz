@@ -78,6 +78,7 @@ typedef struct lspec {
     nmz_init init;
     int init_set;
     int heads, head_dim, ff, tied; /* transformer: block/attn/ffn sizes; vocab:tied */
+    int heads_set;                 /* a block's heads= or head_dim= written (else the width's heads) */
     nmz_posenc posk;
     /* pool2d, batchnorm, res(...) */
     int pool_avg, sh, sw; /* average pooling; strides (0 = the window) */

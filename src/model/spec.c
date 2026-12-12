@@ -9,7 +9,7 @@
  *   dropout: W:dropout:rate=R
  *   res:     W:res(LAYER,LAYER,...)        y = x + f(x), f = the layers in order; W = the width it keeps
  *   text:    new text LEN D:embed[:pos=learned|sin][:INIT] LAYER... V:out[:untied|:nobias]
- *            (nmz__model_parse_text): LAYER = W[:heads=H][:ff=F][:head_dim=K][:gelu|gelu_tanh|relu]
+ *            (nmz__model_parse_text): LAYER = W[:heads=H (default_heads)][:ff=F][:head_dim=K][:gelu|gelu_tanh|relu]
  *            [:dropout=R] (a block), W:rnn|lstm|gru[:INIT][:forget_bias=F], W:dropout:rate=R
  *   series:  new STEPSxFEATURES [D:proj[:pos=learned|sin|none][:ACT][:INIT]] LAYER... W:last|W:mean HEAD...
  *            (nmz__model_parse_series): LAYER as in text models, and W:res(...) of them; HEAD = dense layers,
@@ -420,14 +420,25 @@ static int parse_recurrent(char **tok, int nt, long n, const char *a, lspec *sp)
     return parse_options(tok, nt, 2, sp, a);
 }
 
-/* a pre-LN Transformer block W[:heads=H][:ff=F][:head_dim=K][:dropout=R][:gelu|gelu_tanh|relu], one head by
- * default; it keeps the width it receives (nmz__model_check_widths). 1 parsed, 0 error */
+/* a block's heads without heads=H: one per 64 of its width W, the most up to W/64 that split W evenly (each head
+ * then has W/heads numbers, 64 or more): 256 -> 4, 384 -> 6, 160 -> 2 of 80, 100 -> 1; below 128 one head */
+static int default_heads(int width) {
+    int h = width / 64;
+    if (h < 1) return 1;
+    while (width % h) h--;
+    return h;
+}
+
+/* a pre-LN Transformer block W[:heads=H][:ff=F][:head_dim=K][:dropout=R][:gelu|gelu_tanh|relu], default_heads(W)
+ * heads unless heads=H; it keeps the width it receives (nmz__model_check_widths). 1 parsed, 0 error */
 static int parse_block(char **tok, int nt, long n, const char *a, lspec *sp) {
     sp->kind = LS_BLOCK;
     sp->n = (int)n;
-    sp->heads = 1;
+    sp->heads = 0; /* heads=H, else the width's */
     sp->act = NMZ_ACT_GELU;
     if (!parse_options(tok, nt, 1, sp, a)) return 0;
+    sp->heads_set = sp->heads || sp->head_dim;
+    if (!sp->heads) sp->heads = default_heads(sp->n);
     if (!sp->head_dim && sp->n % sp->heads) {
         nmz__fail(NMZ_ERR_ARG, "'%s': %d heads do not split the width %d evenly (heads must divide it)", a, sp->heads,
                   sp->n);

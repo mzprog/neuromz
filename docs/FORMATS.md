@@ -39,8 +39,10 @@ Text models (`new text`):
 new text 320 64:embed 64 64 96:out --length 120 --end "<end>"
   320       the maximum length: a Transformer's context, a recurrent model's training sequence
   64:embed  width and positions: [:pos=learned (default) | :pos=sin] [:INIT]; pos= refused for recurrent
-  64        a pre-LN block of that width: one head unless :heads=H; :ff=F (default 4 × width),
-            gelu; :relu :gelu_tanh :head_dim=K :dropout=R; it must keep the width it receives
+  64        a pre-LN block of that width: :heads=H, by default one head per 64 of width (the
+            most up to W/64 that divide W: 256 → 4, 384 → 6, 160 → 2 of 80, 100 → 1; below
+            128 one head); :ff=F (default 4 × width), gelu; :relu :gelu_tanh :head_dim=K
+            :dropout=R; it must keep the width it receives
   64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; W:dropout:rate=R between
   96:out    final LayerNorm, then one score per vocabulary entry; must equal the vocabulary size
             (else refused naming it); embed's table unless :untied or the width differs; :nobias

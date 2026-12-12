@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+- **A Transformer block's heads: one per 64 of its width by default.**
+  A block written without `:heads=H` (in a text or time-series model, and
+  inside `res(...)`) gets the most heads up to width/64 that divide the
+  width, so each head has 64 numbers or more: 256 → 4, 384 → 6, 64 → 1,
+  160 → 2 of 80, 100 → 1, below 128 one head. Before, one head. The
+  parameters are the same (the attention's width stays the block's);
+  `:heads=H` still chooses, and `:head_dim=K` sets each head's size
+  beside the default heads. Round G's 2.5M chat model (`new text 512
+  256:embed 256 256 256 96:out`, lr 0.001, 5 epochs on the GPU) reaches
+  loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
+  51.5 % with `:heads=1`. The API's constructors still take heads.
 - **What nothing uses is given back before a refusal for memory:** a check
   that would refuse a pass for the GPU's memory first tears down the
   per-thread GPU states of threads that ended (their streams, cuBLAS

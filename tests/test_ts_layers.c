@@ -777,14 +777,33 @@ static void test_grammar(void) {
         CHECK(strstr(d, "2 heads") != NULL);
     }
     nmz_net_free(net);
-    net = model("64x4 32:proj:pos=none 32 32 32:mean 1", &lines); /* no positions; one head by default */
+    net = model("64x4 32:proj:pos=none 32 32 32:mean 1", &lines); /* no positions; one head below 128 */
     CHECK(net && nmz_net_layer_count(net) == 5 && !strcmp(type_at(net, 1), "block") &&
           !strcmp(type_at(net, 3), "time_mean"));
     if (net) {
         nmz_layer_describe(nmz_net_layer(net, 1), d, sizeof d);
-        CHECK(strstr(d, "1 heads") != NULL || strstr(d, "1 head ") != NULL);
+        CHECK(strstr(d, "(1 heads x 32") != NULL);
     }
     nmz_net_free(net);
+    { /* without heads=: one head per 64 of the width, the most that split it evenly; heads=H overrides */
+        static const struct {
+            const char *spec, *heads;
+        } hc[] = {{"64x4 64:proj 64 64:last 1", "(1 heads x 64"},
+                  {"64x4 100:proj 100 100:last 1", "(1 heads x 100"},
+                  {"64x4 160:proj 160 160:last 1", "(2 heads x 80"},
+                  {"64x4 256:proj 256 256:last 1", "(4 heads x 64"},
+                  {"64x4 384:proj 384 384:last 1", "(6 heads x 64"},
+                  {"64x4 256:proj 256:heads=1 256:last 1", "(1 heads x 256"},
+                  {"64x4 256:proj 256:head_dim=32 256:last 1", "(4 heads x 32"}};
+        size_t c;
+        for (c = 0; c < sizeof hc / sizeof hc[0]; c++) {
+            net = model(hc[c].spec, &lines);
+            d[0] = '\0';
+            if (net) nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+            CHECK_MSG(strstr(d, hc[c].heads) != NULL, "%s: %s, not %s", hc[c].spec, d, hc[c].heads);
+            nmz_net_free(net);
+        }
+    }
     net = model("64x4 32:proj:pos=sin:tanh 32 32:last 1", &lines);
     CHECK(net && !strcmp(type_at(net, 1), "activation") && !strcmp(type_at(net, 2), "posenc"));
     nmz_net_free(net);

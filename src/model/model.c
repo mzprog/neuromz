@@ -1145,7 +1145,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     break;
                 default: explain_ext(sp, l, in, outs, what, sizeof what, val, sizeof val, &why); break;
                 }
-                explain(ev, what, val, tag_of(sp->act_set), why);
+                explain(ev, what, val, tag_of(sp->kind == LS_BLOCK ? sp->heads_set : sp->act_set), why);
                 if (sp->kind == LS_RES) explain_res_parts(ev, l, 1);
                 if (sp->kind == LS_BLOCK) {
                     char fwhy[200];
