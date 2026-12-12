@@ -785,7 +785,8 @@ static void test_grammar(void) {
         CHECK(strstr(d, "(1 heads x 32") != NULL);
     }
     nmz_net_free(net);
-    { /* without heads=: one head per 64 of the width, the most that split it evenly; heads=H overrides */
+    { /* neither heads= nor head_dim=: one head per 64 of the width, the most that split it evenly; heads=H alone: H of
+       * width/H; head_dim=K alone: width/K of K; both: as written */
         static const struct {
             const char *spec, *heads;
         } hc[] = {{"64x4 64:proj 64 64:last 1", "(1 heads x 64"},
@@ -794,7 +795,9 @@ static void test_grammar(void) {
                   {"64x4 256:proj 256 256:last 1", "(4 heads x 64"},
                   {"64x4 384:proj 384 384:last 1", "(6 heads x 64"},
                   {"64x4 256:proj 256:heads=1 256:last 1", "(1 heads x 256"},
-                  {"64x4 256:proj 256:head_dim=32 256:last 1", "(4 heads x 32"}};
+                  {"64x4 256:proj 256:head_dim=32 256:last 1", "(8 heads x 32"},
+                  {"64x4 256:proj 256:head_dim=256 256:last 1", "(1 heads x 256"},
+                  {"64x4 256:proj 256:heads=2:head_dim=32 256:last 1", "(2 heads x 32"}};
         size_t c;
         for (c = 0; c < sizeof hc / sizeof hc[0]; c++) {
             net = model(hc[c].spec, &lines);
@@ -816,6 +819,11 @@ static void test_grammar(void) {
     nmz_net_free(net);
     net = model("16x3 8:proj 8 8:res(8:heads=2) 8:last 1", &lines);
     CHECK(net && !strcmp(type_at(net, 3), "residual"));
+    nmz_net_free(net);
+    net = model("64x4 256:proj 256:res(256:head_dim=16) 256:last 1", &lines); /* a block in res(...): the same rule */
+    d[0] = '\0';
+    if (net) nmz_layer_describe(nmz_layer_residual_part(nmz_net_layer(net, 2), 0), d, sizeof d);
+    CHECK_MSG(strstr(d, "(16 heads x 16") != NULL, "res(256:head_dim=16): %s", d);
     nmz_net_free(net);
     /* HxW without a sequence layer is still a one-channel image */
     net = model("8x8 2:conv:k=3 4", &lines);
@@ -852,6 +860,10 @@ static void test_grammar_errors(void) {
         {"16 16:res() 3", "needs its layers between the parentheses"},
         {"16 16:res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
         {"16 16:res(4:embed) 3", "in res(4:embed): 'embed' in '4:embed' is not an activation or init"},
+        {"64x4 256:proj 256:head_dim=48 256:last 1", "'256:head_dim=48': head_dim=48 does not divide the width 256"},
+        {"64x4 256:proj 256:res(256:head_dim=48) 256:last 1", "in res(256:head_dim=48): '256:head_dim=48': head_dim=48"},
+        {"64x4 4096:proj 4096:head_dim=2 4096:last 1", "'4096:head_dim=2': width / head_dim = 2048 heads, more than 1024"},
+        {"64x4 256:proj 256:heads=3 256:last 1", "3 heads do not split the width 256 evenly"},
         /* older forms: the whole command in the current form */
         {"1x28x28 conv:8:3:relu pool:2 flatten dropout:0.25 dense:10:softmax",
          "\n       new 1x28x28 8:conv:k=3:relu 8:pool:k=2 8:dropout:rate=0.25 10:softmax\n"},

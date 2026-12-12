@@ -7,15 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## 2.1.0 — unreleased
 
 - **A Transformer block's heads: one per 64 of its width by default.**
-  A block written without `:heads=H` (in a text or time-series model, and
-  inside `res(...)`) gets the most heads up to width/64 that divide the
+  A block written with neither `:heads=` nor `:head_dim=` (in a text or
+  time-series model, and inside `res(...)`) gets the most heads up to width/64 that divide the
   width, so each head has 64 numbers or more: 256 → 4, 384 → 6, 64 → 1,
   160 → 2 of 80, 100 → 1, below 128 one head. Before, one head. The
-  parameters are the same, as the attention keeps the block's width,
-  except in a block that writes `:head_dim=K` without `:heads=`: its
-  attention is now the default heads × K wide (before, one head of K).
-  `:heads=H` still chooses. Round G's 2.5M chat model (`new text 512
-  256:embed 256 256 256 96:out`, lr 0.001, 5 epochs on the GPU) reaches
+  parameters are the same, as the attention keeps the block's width.
+  `:heads=H` alone gives H heads of width/H, as before. `:head_dim=K`
+  alone now gives width/K heads of K, so the attention keeps the width
+  too (`256:head_dim=32`: 8 heads of 32; before, one head of K, an
+  attention K wide); a width that K does not divide is refused, naming
+  both numbers. Both given are used as written (`256:heads=2:head_dim=32`:
+  an attention 64 wide). `new --explain` says which rule chose a block's
+  heads. Round G's 2.5M chat model (`new text 512 256:embed 256 256 256
+  96:out`, lr 0.001, 5 epochs on the GPU) reaches
   loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
   51.5 % with `:heads=1`. The API's constructors still take heads.
 - **The schedule follows the run's rate and length:** a Transformer text

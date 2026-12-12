@@ -1049,7 +1049,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 nmz_net_add(net, nmz_layer_activation(sp->act, sp->alpha)) != NMZ_OK)
                 goto libfail;
             {
-                char in[48], outs[48], val[64];
+                char in[48], outs[48], val[64], bwhy[256];
                 const char *why = NULL;
                 shape_str(in, sizeof in, l, 0);
                 shape_str(outs, sizeof outs, l, 1);
@@ -1138,7 +1138,17 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     sscanf(d, "block %*d (%d heads x %d", &heads, &hd);
                     snprintf(what, sizeof what, "block %s->%s", in, outs);
                     snprintf(val, sizeof val, "%d heads x %d", heads, hd);
-                    if (!why) why = "h = x + attn(LN(x)), y = h + ffn(LN(h)): pre-LayerNorm with residual connections";
+                    if (sp->heads_set == (NMZ__HEADS_SET | NMZ__HEAD_DIM_SET))
+                        snprintf(d, sizeof d, "heads and head_dim as written: attention %d wide, projected back to %d",
+                                 heads * hd, l->in_shape[1]);
+                    else if (sp->heads_set == NMZ__HEADS_SET)
+                        snprintf(d, sizeof d, "heads=%d: width / heads = %d numbers each", heads, hd);
+                    else if (sp->heads_set == NMZ__HEAD_DIM_SET)
+                        snprintf(d, sizeof d, "head_dim=%d: width / head_dim = %d heads", hd, heads);
+                    else
+                        snprintf(d, sizeof d, "one head per 64 of the width (heads=H or head_dim=K chooses)");
+                    snprintf(bwhy, sizeof bwhy, "%s; pre-LN with residuals: h = x + attn(LN(x)), y = h + ffn(LN(h))", d);
+                    if (!why) why = bwhy;
                     break;
                 }
                 case LS_LN:
