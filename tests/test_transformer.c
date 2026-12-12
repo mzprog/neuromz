@@ -871,6 +871,39 @@ static void test_schedule_of_the_run(void) {
         nmz_dataset_free(ds);
         nmz_net_free(net);
     }
+    { /* a file written before the shares were stored (2.0.0's text Transformer: warm-up 10, end rate 0.0001) takes
+       * a new model's shares; saving writes them */
+        nmz_net *old = NULL, *back = NULL;
+        CHECK_OK(nmz_net_load(&old, "tests/data/v3_2.0.0_text_transformer.nmz"));
+        if (old) {
+            const nmz_train_opts *t = nmz_net_train_config(old);
+            CHECK(t->schedule == NMZ_SCHED_WARMUP_COSINE && t->min_lr_fraction == 0.1f && t->warmup_fraction == 0.05f);
+            CHECK_OK(nmz_net_save(old, test_path("rel_old.nmz")));
+            CHECK_OK(nmz_net_load(&back, test_path("rel_old.nmz")));
+            if (back) {
+                t = nmz_net_train_config(back);
+                CHECK(t->min_lr_fraction == 0.1f && t->warmup_fraction == 0.05f);
+                nmz_net_free(back);
+            }
+            /* absolute values chosen: the section keeps 0 and 0, so a new model's shares are not taken again */
+            CHECK_OK(nmz_net_set_train_setting(old, "warmup", "10"));
+            CHECK_OK(nmz_net_set_train_setting(old, "min-lr", "0.0001"));
+            CHECK_OK(nmz_net_save(old, test_path("rel_old.nmz")));
+            CHECK_OK(nmz_net_load(&back, test_path("rel_old.nmz")));
+            if (back) {
+                t = nmz_net_train_config(back);
+                CHECK(t->min_lr_fraction == 0.0f && t->warmup_fraction == 0.0f && t->warmup_steps == 10);
+                nmz_net_free(back);
+            }
+            nmz_net_free(old);
+        }
+        CHECK_OK(nmz_net_load(&old, "tests/data/v3_phase4_names_en.nmz")); /* a recurrent text model: none */
+        if (old) {
+            const nmz_train_opts *t = nmz_net_train_config(old);
+            CHECK(t->min_lr_fraction == 0.0f && t->warmup_fraction == 0.0f);
+            nmz_net_free(old);
+        }
+    }
 }
 
 /* --------------------------------------------------------- save/load */

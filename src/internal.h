@@ -830,6 +830,12 @@ nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int 
 nmz_status nmz__moments_check(nmz_net *net, int optimizer);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
+/* the shares of the run a new model of its kind takes for its schedule (0: none): warm-up and cosine end at a tenth
+ * of the run's rate in a model with Transformer blocks and warm up over 5% of the run's updates in a text model.
+ * `new` gives them; a file without the train_rel section (written before they were stored) takes them on load. */
+void nmz__schedule_shares(nmz_schedule schedule, int is_text, int has_blocks, float *min_lr_fraction,
+                          float *warmup_fraction);
+int nmz__net_has_blocks(const nmz_net *net); /* a Transformer block among its layers (or inside a res(...)) */
 
 /* generate.c: temperature + top-k sampling from logits z[0..V); probs is
  * scratch for V doubles and receives the final distribution. */

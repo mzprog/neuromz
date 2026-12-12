@@ -1301,6 +1301,13 @@ long nmz_train_batches(const nmz_train_opts *o, const nmz_dataset *const *parts,
     return total;
 }
 
+void nmz__schedule_shares(nmz_schedule schedule, int is_text, int has_blocks, float *min_lr_fraction,
+                          float *warmup_fraction) {
+    int wc = schedule == NMZ_SCHED_WARMUP_COSINE;
+    *min_lr_fraction = wc && has_blocks ? 0.1f : 0.0f;
+    *warmup_fraction = wc && is_text ? 0.05f : 0.0f;
+}
+
 void nmz_train_resolve(nmz_train_opts *o, long updates) {
     if (!o) return;
     if (o->min_lr_fraction > 0.0f) o->min_lr = o->learning_rate * o->min_lr_fraction;

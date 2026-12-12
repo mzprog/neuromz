@@ -605,6 +605,21 @@ int nmz__attention_heads(const nmz_layer *l) {
     return heads;
 }
 
+static int has_block(const nmz_layer *l) {
+    int i;
+    if (l->ops == &nmz__block_ops) return 1;
+    for (i = 0; i < nmz_layer_residual_count(l); i++)
+        if (has_block(nmz_layer_residual_part(l, i))) return 1;
+    return 0;
+}
+
+int nmz__net_has_blocks(const nmz_net *net) {
+    int i;
+    for (i = 0; net && i < net->n_layers; i++)
+        if (has_block(net->layers[i])) return 1;
+    return 0;
+}
+
 int nmz_net_context_length(const nmz_net *net) {
     int i, best = 0;
     if (!net) return 0;

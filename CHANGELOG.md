@@ -37,7 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   works out a run's schedule, so a program (and a server's job) can say
   exactly what the run will do. The model file's `train_rel` section
   holds the shares; `new` still stores the absolute values for older
-  readers, and models made before keep theirs.
+  readers.
 - **What nothing uses is given back before a refusal for memory:** a check
   that would refuse a pass for the GPU's memory first tears down the
   per-thread GPU states of threads that ended (their streams, cuBLAS

@@ -460,10 +460,16 @@ static void sec_train_ext2(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->train.warmup_steps);
 }
 
-/* the schedule relative to the run (since 2.1.0; only when used): the end rate as a fraction of the run's rate,
- * the warm-up as a fraction of its updates. train_ext2 keeps absolute values for older readers. */
+/* the schedule relative to the run (since 2.1.0): the end rate as a fraction of the run's rate, the warm-up as a
+ * fraction of its updates (0: none). train_ext2 keeps absolute values for older readers. A file without it takes
+ * the shares a new model of its kind gets (nmz__schedule_shares), so it is written unless both are 0 and the
+ * model's kind gets none. */
 static int has_train_rel(const nmz_net *net) {
-    return net->train.min_lr_fraction > 0.0f || net->train.warmup_fraction > 0.0f;
+    float min_share, warm_share;
+    nmz__schedule_shares(net->train.schedule, net->vocab || net->bpe, nmz__net_has_blocks(net), &min_share,
+                         &warm_share);
+    return net->train.min_lr_fraction > 0.0f || net->train.warmup_fraction > 0.0f || min_share > 0.0f ||
+           warm_share > 0.0f;
 }
 static void sec_train_rel(nmz_net *net, nmz_writer *w) {
     nmz_write_f32(w, net->train.min_lr_fraction);
@@ -910,7 +916,7 @@ static void read_data_source(nmz_reader *r, nmz_net *net, uint32_t len) {
     nmz__net_set_item_hashes(net, h, (int)n);
 }
 
-static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
+static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
     uint32_t n = 0, i, len = 0;
     if (nmz_read_u32(r, &n) != NMZ_OK) return r->err;
     if (n > NMZ_MAX_SECTIONS) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt section count %u", n);
@@ -963,6 +969,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
         }
         else if (!strcmp(tag, "train_rel")) {
             float mf = 0, wf = 0;
+            *rel_seen = 1;
             nmz_read_f32(r, &mf);
             if (nmz_read_f32(r, &wf) == NMZ_OK) {
                 if (!(mf >= 0.0f && mf <= 1.0f) || !(wf >= 0.0f && wf <= 1.0f))
@@ -1073,6 +1080,7 @@ enum { LOAD_FULL, LOAD_MEASURE, LOAD_STRUCTURE };
 static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     unsigned char magic[8] = {0};
     uint32_t version = 0, flags = 0, in_rank = 0, loss = 0, n_classes = 0, n_layers = 0, u = 0;
+    int rel_seen = 0; /* a train_rel section was read */
     uint64_t st = 0, inc = 0, step = 0;
     int in_shape[NMZ_MAX_RANK];
     nmz_train_opts o;
@@ -1244,7 +1252,10 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         nmz_net_free(net);
         return r->err;
     }
-    if (version >= 3 && read_sections(r, net) != NMZ_OK) goto fail;
+    if (version >= 3 && read_sections(r, net, &rel_seen) != NMZ_OK) goto fail;
+    if (!rel_seen) /* written before the shares were stored: a new model's of its kind */
+        nmz__schedule_shares(net->train.schedule, net->vocab || net->bpe, nmz__net_has_blocks(net),
+                             &net->train.min_lr_fraction, &net->train.warmup_fraction);
     if (net->train.schedule == NMZ_SCHED_STEPS && nmz__train_opts_validate(&net->train) != NMZ_OK) {
         nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: the steps schedule without its lr_steps section");
         goto fail;

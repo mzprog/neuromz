@@ -544,6 +544,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     int is_text = 0, items = -1, items_set = 0, has_rnn = 0, V = 0, items_used = 0, has_tf = 0, ctx_len = 0, n_blocks = 0;
     int vocab_ascii = 0; /* --vocab ascii: printable ASCII and newline, fixed */
     int has_attn = 0, tied = 0;
+    float min_share = 0.0f, warm_share = 0.0f; /* the schedule's shares of the run (nmz__schedule_shares) */
     int is_seq = 0, seq_linear = 0; /* a numeric sequence STEPSxFEATURES; its linear output */
     const char *data = NULL;
     nmz_vocab *vocab = NULL;
@@ -964,9 +965,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.weight_decay = user.weight_decay;
         o.decay_all = user.decay_all;
     }
-    if (has_tf && o.schedule == NMZ_SCHED_WARMUP_COSINE && !(mask & NMZ_SET_SCHEDULE)) {
-        o.min_lr_fraction = 0.1f; /* a tenth of the rate each run uses */
-        o.min_lr = o.learning_rate / 10; /* the same for a reader before 2.1.0, which takes min_lr */
+    nmz__schedule_shares(o.schedule, is_text, has_tf, &min_share, &warm_share);
+    if (min_share > 0.0f && !(mask & NMZ_SET_SCHEDULE)) { /* a share of the rate each run uses */
+        o.min_lr_fraction = min_share;
+        o.min_lr = o.learning_rate * min_share; /* the same for a reader before 2.1.0, which takes min_lr */
     }
     if (ctx_len && o.seq_len > ctx_len) {
         nmz__fail(NMZ_ERR_ARG, "sequence length %d is longer than the model's text length %d (the number after `text`)",
@@ -976,15 +978,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (mask & NMZ_SET_WARMUP) {
         o.warmup_steps = user.warmup_steps;
         o.warmup_fraction = user.warmup_fraction;
-    } else if (o.schedule == NMZ_SCHED_WARMUP_COSINE && is_text) {
-        /* 5% of each run's updates (at least 10); for a reader before 2.1.0, which takes warmup_steps, the same
-         * estimated from the text's size (items are one sequence each) */
-        o.warmup_fraction = 0.05f;
+    } else if (warm_share > 0.0f) {
+        /* a share of each run's updates (at least 10); for a reader before 2.1.0, which takes warmup_steps, the
+         * same estimated from the text's size (items are one sequence each) */
+        o.warmup_fraction = warm_share;
         int nl = vocab && items_used ? nmz_vocab_index(vocab, '\n') : -1;
         double seqs = (nl >= 0 ? (double)vocab->counts[nl] : (double)n_chars / (o.seq_len > 0 ? o.seq_len : 64)) *
                       (1.0 - o.val_fraction);
         double total = ceil(seqs / o.batch_size) * o.max_epochs;
-        o.warmup_steps = (int)(total / 20 > 10 ? total / 20 : 10);
+        o.warmup_steps = (int)(total * warm_share > 10 ? total * warm_share : 10);
     }
 
     /* build, explaining as we go */
