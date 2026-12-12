@@ -2,6 +2,7 @@
 #include "memory_cases.h"
 
 #include "internal.h"
+#include "test.h"
 #include "neuromz_layer.h"
 
 #include <stdio.h>
@@ -13,26 +14,39 @@ typedef struct spec {
     int batch;
     const char *argv[12]; /* a model spec (nmz_model_new), or NULL: a Llama-family decoder of width `llama` */
     int llama;
+    int large; /* left out under the sanitizers (TEST_SANITIZED) */
 } spec;
 
 static const spec k_cases[] = {
-    {"dense small", 32, {"64", "128:relu", "10:softmax"}, 0},
-    {"dense large", 64, {"784", "1024:relu", "1024:relu", "10:softmax"}, 0},
-    {"conv small", 32, {"1x28x28", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax"}, 0},
-    {"conv large", 32, {"3x32x32", "64:conv:k=3:pad=same:relu", "64:pool:k=2", "128:conv:k=3:pad=same:relu", "128:pool:k=2", "256:relu", "10:softmax"}, 0},
-    {"lstm small", 32, {"text", "32", "16:embed", "32:lstm", "53:out"}, 0},
-    {"lstm large", 32, {"text", "64", "64:embed", "256:lstm", "256:lstm", "53:out"}, 0},
-    {"gru small", 32, {"text", "32", "16:embed", "32:gru", "53:out"}, 0},
-    {"gru large", 32, {"text", "64", "64:embed", "256:gru", "256:gru", "53:out"}, 0},
-    {"attention small", 16, {"text", "32", "32:embed", "32:heads=2", "53:out"}, 0},
-    {"attention large", 16, {"text", "128", "128:embed", "128:heads=4", "128:heads=4", "128:heads=4", "53:out"}, 0},
-    {"llama small", 16, {NULL}, 16},
-    {"llama large", 16, {NULL}, 128},
-    {"series small", 32, {"12x3", "32:lstm", "32:last", "1"}, 0},
-    {"series large", 32, {"48x8", "128:lstm", "128:lstm", "128:last", "4"}, 0},
+    {"dense small", 32, {"64", "128:relu", "10:softmax"}, 0, 0},
+    {"dense large", 64, {"784", "1024:relu", "1024:relu", "10:softmax"}, 0, 1},
+    {"conv small", 32, {"1x28x28", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax"}, 0, 0},
+    {"conv large", 32, {"3x32x32", "64:conv:k=3:pad=same:relu", "64:pool:k=2", "128:conv:k=3:pad=same:relu", "128:pool:k=2", "256:relu", "10:softmax"}, 0, 1},
+    {"lstm small", 32, {"text", "32", "16:embed", "32:lstm", "53:out"}, 0, 0},
+    {"lstm large", 32, {"text", "64", "64:embed", "256:lstm", "256:lstm", "53:out"}, 0, 1},
+    {"gru small", 32, {"text", "32", "16:embed", "32:gru", "53:out"}, 0, 0},
+    {"gru large", 32, {"text", "64", "64:embed", "256:gru", "256:gru", "53:out"}, 0, 1},
+    {"attention small", 16, {"text", "32", "32:embed", "32:heads=2", "53:out"}, 0, 0},
+    {"attention large", 16, {"text", "128", "128:embed", "128:heads=4", "128:heads=4", "128:heads=4", "53:out"}, 0, 1},
+    {"llama small", 16, {NULL}, 16, 0},
+    {"llama large", 16, {NULL}, 128, 1},
+    {"series small", 32, {"12x3", "32:lstm", "32:last", "1"}, 0, 0},
+    {"series large", 32, {"48x8", "128:lstm", "128:lstm", "128:last", "4"}, 0, 1},
 };
 
-int mem_case_count(void) { return (int)(sizeof k_cases / sizeof k_cases[0]); }
+/* the i-th case a build runs: every one, or the small ones under the sanitizers (NULL past the last) */
+static const spec *case_at(int i) {
+    int j;
+    for (j = 0; j < (int)(sizeof k_cases / sizeof k_cases[0]); j++)
+        if ((!TEST_SANITIZED || !k_cases[j].large) && i-- == 0) return &k_cases[j];
+    return NULL;
+}
+
+int mem_case_count(void) {
+    int n = 0;
+    while (case_at(n)) n++;
+    return n;
+}
 
 /* a pass's steps: a sequence's fixed length, else the training's (32 when it has none); 1 without steps */
 static int case_steps(const nmz_net *net, int seq_len) {
@@ -75,7 +89,7 @@ static nmz_status llama(int V, int D, int T, nmz_net **out) {
 }
 
 int mem_case_make(int i, mem_case *c) {
-    const spec *k = &k_cases[i];
+    const spec *k = case_at(i);
     int argc = 0, T = k->llama ? 32 : 0;
     char *argv[16];
     memset(c, 0, sizeof *c);
@@ -181,7 +195,7 @@ static const char *const k_pass_names[MEM_PASSES] = {"attention", "gates", "comp
 
 const char *mem_pass_name(mem_pass k) { return k >= 0 && k < MEM_PASSES ? k_pass_names[k] : "?"; }
 
-#define PASS_DECODERS 2
+#define PASS_DECODERS (TEST_SANITIZED ? 0 : 2) /* SmolLM's and GPT-2's shapes, left out under the sanitizers */
 #define PASS_STEPS 256 /* a decoder's text */
 
 /* the models NMZ_MEMORY_MODELS names: their count, or the i-th path into buf */

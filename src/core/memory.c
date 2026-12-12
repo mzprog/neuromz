@@ -831,7 +831,7 @@ static size_t plan_replay(nmz_net *net, nmz_memory_plan *p, const nmz__pass *ps)
         return 0;
     }
     if (state) memcpy(state, ps->keep_state, ps->keep_size); /* the filter's state as the recorder starts it */
-    qsort(p->ev, (size_t)p->n_ev, sizeof *p->ev, event_cmp);
+    if (p->n_ev > 1) qsort(p->ev, (size_t)p->n_ev, sizeof *p->ev, event_cmp);
     for (i = 0; i < p->n_ev; i++) {
         const plan_event *e = &p->ev[i];
         if (fused && e->backward && e->layer == last && !strcmp(e->type, "activation"))

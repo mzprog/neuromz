@@ -58,6 +58,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Every change
 
+- **The sanitizer builds at `-O1`, the heavy tests on their small
+  models there:** `NMZ_SANITIZE` compiles with `-O1 -g` and the frame
+  pointers (it was the Debug build's no optimisation). Under
+  AddressSanitizer the memory tests run their small models alone (SmolLM's
+  and GPT-2's shapes and the large cases are left out there), and
+  `decoder/long_generation` compares the cached text with the whole pass's
+  over 48 characters instead of 200; the other builds run all of them. The
+  unit suite under the sanitizers (Clang) took more than 2 h 15 min, almost
+  all of it the memory tests on the two decoders; it now takes 5 min.
+- **Faults the sanitizers found:** a character not in a model's
+  vocabulary was named from the text after it was freed
+  (`nmz_vocab_encode`), a pass with no events sorted a NULL array, and a
+  test lost a model it had made.
 - **A Transformer block's heads: one per 64 of its width by default.**
   A block written with neither `:heads=` nor `:head_dim=` (in a text or
   time-series model, and inside `res(...)`) gets the most heads up to width/64 that divide the

@@ -40,12 +40,13 @@ nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int 
         int id = nmz_vocab_index(v, cp[i]);
         if (id < 0) {
             char u[5] = {0};
-            if (bad) *bad = cp[i];
-            nmz_utf8_encode(cp[i], u);
+            const uint32_t c = cp[i];
+            if (bad) *bad = c;
+            nmz_utf8_encode(c, u);
             free(cp);
             free(*ids);
             *ids = NULL;
-            return nmz__fail(NMZ_ERR_ARG, "'%s' (U+%04X) is not in the model's vocabulary", u, (unsigned)cp[i]);
+            return nmz__fail(NMZ_ERR_ARG, "'%s' (U+%04X) is not in the model's vocabulary", u, (unsigned)c);
         }
         (*ids)[i] = id;
     }

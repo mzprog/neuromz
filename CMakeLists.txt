@@ -77,8 +77,10 @@ if(NMZ_SANITIZE)
   if(MSVC)
     message(FATAL_ERROR "NMZ_SANITIZE is for GCC/Clang (MSVC's /fsanitize=address has no UBSan)")
   endif()
+  # -O1, with the debug information and the frame pointers kept: the sanitizers' usual level, several times faster
+  # than none, with whole stacks
   set(NMZ_SAN_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
-  target_compile_options(nmz_warnings INTERFACE $<${NMZ_C}:${NMZ_SAN_FLAGS}>)
+  target_compile_options(nmz_warnings INTERFACE $<${NMZ_C}:${NMZ_SAN_FLAGS}> $<${NMZ_C}:-O1> $<${NMZ_C}:-g>)
   target_link_options(nmz_warnings INTERFACE ${NMZ_SAN_FLAGS})
 endif()
 

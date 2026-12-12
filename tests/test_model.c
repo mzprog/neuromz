@@ -361,8 +361,10 @@ static void test_chat_format(void) {
         CHECK_OK(nmz_net_set_chat_agent(back, NULL));
         CHECK(nmz_net_chat_user(back) == NULL && nmz_net_chat_agent(back) == NULL);
     }
-    CHECK(build(5, num, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "--chat-user"));
     nmz_net_free(back);
+    nmz_net_free(net);
+    net = NULL;
+    CHECK(build(5, num, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "--chat-user"));
     nmz_net_free(net);
     remove(path);
 }

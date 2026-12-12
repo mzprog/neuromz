@@ -55,6 +55,19 @@ extern int g_checks, g_failures;
     CHECK_MSG(fabs((double)(a) - (double)(b)) <= (tol), "%.9g vs %.9g (tol %g)",          \
               (double)(a), (double)(b), (double)(tol))
 
+/* 1 in a build with AddressSanitizer (NMZ_SANITIZE): the heaviest tests run their small models only there, every
+ * model in the other builds */
+#if defined(__SANITIZE_ADDRESS__)
+#define TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_SANITIZED 1
+#endif
+#endif
+#ifndef TEST_SANITIZED
+#define TEST_SANITIZED 0
+#endif
+
 typedef void (*test_fn)(void);
 
 /* Each test file exposes a table of tests. */

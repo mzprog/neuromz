@@ -774,30 +774,30 @@ static void test_dequant(void) {
 /* ------------------------------------- a long generation on the CPU */
 
 /* The decoder of test_long_decoder (6 query heads over 2 key | value heads) generates 200 characters after its prime,
- * its cache growing to 208 positions. The text equals the whole pass's (no_cache) with the reference kernels, and a
- * batch row's (where the cache's rows move apart) with the fast kernels. The cache is extended in place and the
- * core reads each key and value once per key | value head, so what grows with the text is that read alone. The
- * shortest step of the last 32 tokens may take 1.6 times the shortest of the first 32 (a busy machine only adds
- * time), and of up to three runs the least slowed counts (a busy moment slows one run, the code every run). On the
- * development machine: 1.19 to 1.41 times in 30 runs, and 1.70 to 2.22 times in 10 runs (all failing) with the
- * earlier 2.1.0 development code, which copied the cache at every token. */
+ * its cache growing to 208 positions. The text equals the whole pass's (no_cache) with the reference kernels (over 48
+ * characters under the sanitizers, where the whole pass at every token takes minutes), and a batch row's (where the
+ * cache's rows move apart) with the fast kernels. The cache is extended in place and the core reads each key and value
+ * once per key | value head, so what grows with the text is that read alone. The shortest step of the last 32 tokens
+ * may take 1.6 times the shortest of the first 32 (a busy machine only adds time), and of up to three runs the least
+ * slowed counts (a busy moment slows one run, the code every run). On the development machine: 1.19 to 1.41 times in 30
+ * runs, and 1.70 to 2.22 times in 10 runs (all failing) with the earlier 2.1.0 development code, which copied the cache
+ * at every token. */
 static void test_long_generation(void) {
     const double limit = 1.6;
     nmz_net *net = test_long_decoder();
     CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
     if (net) {
-        nmz_gen_opts g = test_long_opts(TEST_LONG_LEN);
+        nmz_gen_opts g = test_long_opts(TEST_LONG_LEN), w = test_long_opts(TEST_SANITIZED ? 48 : TEST_LONG_LEN);
         char *cached = NULL, *whole = NULL, *rows[2] = {NULL, NULL}, *fast = NULL;
         double start = 0.0, end = 0.0, ratio;
         int runs = 0;
         /* the reference kernels: the cache gives the whole pass's text */
         nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE);
-        CHECK_OK(nmz_net_generate(net, &g, &cached, NULL));
-        g.no_cache = 1;
-        CHECK_OK(nmz_net_generate(net, &g, &whole, NULL));
-        g.no_cache = 0;
-        CHECK_MSG(cached && whole && strlen(cached) == TEST_LONG_LEN && !strcmp(cached, whole),
-                  "%d positions: the cache's text is the whole pass's", TEST_LONG_LEN + 8);
+        CHECK_OK(nmz_net_generate(net, &w, &cached, NULL));
+        w.no_cache = 1;
+        CHECK_OK(nmz_net_generate(net, &w, &whole, NULL));
+        CHECK_MSG(cached && whole && strlen(cached) == (size_t)w.length && !strcmp(cached, whole),
+                  "%d positions: the cache's text is the whole pass's", w.length + 8);
         /* the fast kernels, timed: one row, then a batch of two (rows that move apart) gives it again */
         nmz_cpu_kernels_set_thread(NMZ_CPU_FAST);
         ratio = test_long_timing(net, TEST_LONG_LEN, limit, &fast, &start, &end, &runs);

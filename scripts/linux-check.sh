@@ -2,12 +2,13 @@
 # linux-check.sh — the local Linux check of the four NeuroMZ repositories:
 # neuromz-protocol, neuromz (the library),
 # neuromz-server and neuromz-cli, checked out side by side, each built with
-# GCC and with Clang, in Release and with ASan + UBSan (Debug), warnings as
+# GCC and with Clang, in Release and with ASan + UBSan (Debug at -O1), warnings as
 # errors everywhere (the library's and the protocol's too when they are
 # subprojects), and every test suite run:
 #   protocol  unit, the vectors (checked and written afresh), the fuzzer
 #             (a longer run under the sanitizers)
-#   library   the unit tests and examples, plain and with OpenMP
+#   library   the unit tests and examples, plain and with OpenMP (the memory
+#             tests on their small models under the sanitizers)
 #   server    unit, integration (with the conformance suite), the example
 #             configuration; the GPU test skips without a GPU
 #   program   the smoke test, its remote section against the server just built

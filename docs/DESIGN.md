@@ -68,7 +68,7 @@ their own design documents.
   | biased init, no `srand` | Glorot/He uniform from a seeded PCG32 |
   | no epoch limit, stop on the last sample | whole-set loss per epoch, `max_epochs` |
   | raw struct dump | portable little-endian format, magic, version, CRC |
-  | overflows, use-after-free, NULL dereferences | every test under ASan + UBSan |
+  | overflows, use-after-free, NULL dereferences | every test under ASan + UBSan (`-O1`; the memory tests on their small models) |
   | a fixed 32-byte token buffer | a dynamic line reader |
 
 ## 2. Source layout
@@ -1222,7 +1222,7 @@ backend is the CPU; the program's default is `--device auto`).
   none.
 - **Testing is local; CI stays for the badge**: Windows MSVC (plain, OpenMP, CUDA) and
   `scripts/linux-check.sh` (the four repositories side by side; GCC and Clang, Release and
-  ASan + UBSan, warnings as errors; every suite, the program's smoke test against the fresh
+  ASan + UBSan at `-O1`, warnings as errors; every suite, the program's smoke test against the fresh
   server included) must pass before anything is pushed; a skipped GPU test is no failure;
   the script never reads the user's `client.conf`. CI builds the CUDA backend on Linux and
   Windows (Ninja) from CUDA 13.5 redistributable archives and runs everything without a GPU

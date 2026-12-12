@@ -1,7 +1,7 @@
 /* memory_cases.h — the models whose training memory the tests compare with
  * nmz_net_train_memory: every family (dense, convolutional, LSTM, GRU,
- * attention, a Llama-family decoder, a series model), small and large, with
- * two batches of data each. Shared by the CPU test (test_memory.c) and the
+ * attention, a Llama-family decoder, a series model), small and large (the
+ * small ones alone under the sanitizers), with two batches of data each. Shared by the CPU test (test_memory.c) and the
  * GPU test (test_gpu.c). */
 #ifndef NMZ_MEMORY_CASES_H
 #define NMZ_MEMORY_CASES_H

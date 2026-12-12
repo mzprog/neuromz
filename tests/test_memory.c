@@ -1,9 +1,9 @@
 /* test_memory.c — what training needs in memory, worked out before it runs
  * (nmz_net_train_memory: every layer's buffers and products, the engine's
  * activations, the backend's work space), against the most the library's
- * allocator held while it ran: within 5% for every family, small and large,
- * with the reference and the fast CPU kernels. NMZ_MEMORY_TABLE=1 prints
- * the table. */
+ * allocator held while it ran: within 5% for every family, small and large
+ * (the small ones alone under the sanitizers), with the reference and the
+ * fast CPU kernels. NMZ_MEMORY_TABLE=1 prints the table. */
 #include "test.h"
 
 #include "memory_cases.h"
@@ -43,7 +43,8 @@ static void test_estimate(void) {
 
 /* the passes behind the views (show attention, show gates, compare, trace, step, gradcheck), each on a model that
  * has run nothing yet: what the pass's check estimates against the most the library's allocator held while it ran,
- * within 5% for every family of the training cases and SmolLM's and GPT-2's shapes, with both CPU kernels */
+ * within 5% for every family of the training cases and SmolLM's and GPT-2's shapes (the small cases alone under the
+ * sanitizers), with both CPU kernels */
 static void test_passes(void) {
     const int kernels[2] = {NMZ_CPU_REFERENCE, NMZ_CPU_FAST};
     const int table = getenv("NMZ_MEMORY_TABLE") != NULL;
