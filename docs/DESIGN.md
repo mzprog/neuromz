@@ -875,8 +875,8 @@ struct, so padding, `sizeof(long)` and endianness do not matter.
   it is the same bytes.
 - **Training settings and class names are saved**, so `train -m iris.nmz` reuses `new`'s
   choices and `predict` answers "setosa".
-- **Fixtures** written by earlier builds (`tests/data/v2_xor.nmz`, `v3_phase2_iris.nmz`,
-  `v3_phase3_names_ar.nmz`, `v3_phase4_names_en.nmz` — the last an embed → lstm → dropout →
+- **Fixtures** written by earlier builds (`tests/data/v2_xor.nmz`, `v3_iris.nmz`,
+  `v3_names_ar.nmz`, `v3_names_en.nmz` — the last an embed → lstm → dropout →
   gru → dense model with Adam state) must load, keep optimizer state and generate the
   recorded text.
 

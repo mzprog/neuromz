@@ -3,7 +3,7 @@
  * by hand, numerical gradient checks of every building block and of a whole
  * multi-block model, the causal mask, weight tying, the KV cache against
  * full recomputation, AdamW and warm-up against hand-computed steps,
- * save/load, an older library's model file (v3_phase4_names_en.nmz). */
+ * save/load, an older library's model file (v3_names_en.nmz). */
 #include "test.h"
 #include "neuromz_layer.h"
 
@@ -784,7 +784,7 @@ static void test_schedule_of_the_run(void) {
     {
         nmz_train_opts r = o;
         r.learning_rate = 0.003f;
-        nmz_train_resolve(&r, 7220); /* round G: 361 batches x 20 epochs */
+        nmz_train_resolve(&r, 7220); /* 361 batches x 20 epochs */
         CHECK_NEAR(r.min_lr, 0.0003, 1e-9);
         CHECK(r.warmup_steps == 361 && r.min_lr_fraction == 0.0f && r.warmup_fraction == 0.0f);
         nmz_train_describe(&r, d, sizeof d);
@@ -897,7 +897,7 @@ static void test_schedule_of_the_run(void) {
             }
             nmz_net_free(old);
         }
-        CHECK_OK(nmz_net_load(&old, "tests/data/v3_phase4_names_en.nmz")); /* a recurrent text model: none */
+        CHECK_OK(nmz_net_load(&old, "tests/data/v3_names_en.nmz")); /* a recurrent text model: none */
         if (old) {
             const nmz_train_opts *t = nmz_net_train_config(old);
             CHECK(t->min_lr_fraction == 0.0f && t->warmup_fraction == 0.0f);
@@ -954,12 +954,12 @@ static void test_gpt_save_load(void) {
 
 /* a model written by an older library (commit 348bcaf): embed, lstm,
  * dropout, gru, dense — Adam state included */
-static void test_phase4_file_loads(void) {
+static void test_format3_text_file_loads(void) {
     static const char *const want[4] = {"tgLalret\n", "rCcMlaaashdlJade\n", "WLasrSmd\n", "eFkiHbni\n"};
     nmz_net *net = NULL;
     nmz_gen_opts g = nmz_gen_defaults();
     int s;
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     CHECK(nmz_net_layer_count(net) == 6);
     CHECK(!strcmp(nmz_layer_type(nmz_net_layer(net, 1)), "lstm") && !strcmp(nmz_layer_type(nmz_net_layer(net, 3)), "gru"));
@@ -1272,7 +1272,7 @@ const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/warmup_cosine", test_warmup_cosine},
                                        {"tf/schedule_of_the_run", test_schedule_of_the_run},
                                        {"tf/save_load", test_gpt_save_load},
-                                       {"tf/phase4_file_loads", test_phase4_file_loads},
+                                       {"tf/format3_text_file_loads", test_format3_text_file_loads},
                                        {"tf/attention_trace", test_attention_trace},
                                        {"tf/gen_sampler_by_hand", test_gen_sampler_by_hand},
                                        {"tf/gen_stops_stream", test_gen_stops_stream},

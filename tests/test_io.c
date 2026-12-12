@@ -228,7 +228,7 @@ static void test_data_source(void) {
     CHECK(nmz_net_data_path(net) == NULL);
     CHECK_STATUS(nmz_net_set_data_source(net, NULL, NULL, -1), NMZ_ERR_ARG);
     /* an older format-3 file has no data_source section */
-    CHECK_OK(nmz_net_load(&old, "tests/data/v3_phase2_iris.nmz"));
+    CHECK_OK(nmz_net_load(&old, "tests/data/v3_iris.nmz"));
     if (old) CHECK(nmz_net_data_path(old) == NULL && nmz_net_knows_item(old, "x") == -1);
     nmz_net_free(net);
     nmz_net_free(back);
@@ -508,7 +508,7 @@ static int resaved_with_opt_crc(const unsigned char *o, long n1, const unsigned 
  * it): loading and saving them again gives their bytes and that section (the encoding of the numbers did not
  * change), and the saved file, read and saved again, gives its own bytes */
 static void test_resave_same_bytes(void) {
-    static const char *const files[] = {"tests/data/v3_phase3_names_ar.nmz", "tests/data/v3_phase4_names_en.nmz"};
+    static const char *const files[] = {"tests/data/v3_names_ar.nmz", "tests/data/v3_names_en.nmz"};
     int k;
     for (k = 0; k < 2; k++) {
         nmz_net *net = NULL;

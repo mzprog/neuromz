@@ -95,7 +95,13 @@ static void test_errors_are_messages(void) {
     CHECK_STATUS(build(2, bad2, &l, &net), NMZ_ERR_ARG);
     CHECK(strstr(nmz_last_error(), "unknown option '--preset'") != NULL && l.n == 0); /* presets are the program's */
     CHECK(build(5, bad3, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "older way of writing layers") != NULL &&
-          strstr(nmz_last_error(), "new text 64 4:lstm SIZE:out") != NULL);
+          strstr(nmz_last_error(), "new text 64 4:lstm SIZE:out") != NULL &&
+          strstr(nmz_last_error(), "see `help new text`") != NULL); /* the type's page */
+    {
+        char *bad5[] = {"2", "dense:4", "1"};
+        CHECK(build(3, bad5, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "older way of writing layers") != NULL &&
+              strstr(nmz_last_error(), "see `help new numbers`") != NULL);
+    }
     {
         char *bad4[] = {"text", "8", "4:embed", "4:rnn", "96:out", "--data", "x.txt"};
         CHECK(build(7, bad4, &l, &net) != NMZ_OK && strstr(nmz_last_error(), "--data is not needed") != NULL);

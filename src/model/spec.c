@@ -559,7 +559,7 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                                               !strcmp(tok[1], "proj") || !strcmp(tok[1], "last") ||
                                               !strcmp(tok[1], "mean") || !strncmp(tok[1], "res(", 4)))) {
             fail1("'%s' is not a layer of a text model: WIDTH (a Transformer block), WIDTH:rnn|lstm|gru, "
-                  "WIDTH:dropout:rate=R, N:out (see `help new`)",
+                  "WIDTH:dropout:rate=R, N:out (see `help new text`)",
                   a);
             goto out;
         } else {
@@ -746,7 +746,7 @@ int nmz__model_parse_series(char *const *args, int na, int steps, int features, 
                                 !strcmp(tok[1], "embed") || !strcmp(tok[1], "out"))) {
                     fail1("'%s' is not a layer of a time-series model: N:proj, N (a Transformer block), "
                           "N:lstm|gru|rnn, N:dropout, N:res(...), then N:last or N:mean and the dense head "
-                          "(see `help new`)",
+                          "(see `help new series`)",
                           a);
                     goto out;
                 }

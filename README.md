@@ -9,8 +9,8 @@ be *watched*: each layer reports the numbers it computes — `z`, `a`, the
 loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
-This is NeuroMZ 2.0.0, released on 2026-12-02 (development continues on
-the `2.1.0-dev` branch). The `v1.0` release of 2017 is the old NeuroMZ 1
+This is NeuroMZ 2.1.0-dev, the development of 2.1.0 (2.0.0 was released
+on 2026-12-02), on the `2.1.0-dev` branch. The `v1.0` release of 2017 is the old NeuroMZ 1
 ([`legacy/`](legacy/)).
 
 * Dense, Conv2D (naive and im2col), MaxPool2D, Flatten, Dropout; SGD with
@@ -80,9 +80,9 @@ NeuroMZ started in 2017 as a beginner's project. That code is preserved in
 every decision behind it are in [`docs/DESIGN.md`](docs/DESIGN.md); changes
 in [`CHANGELOG.md`](CHANGELOG.md). The comparison with PyTorch (CPU and GPU,
 time, memory, agreement) is [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). For the
-program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/QUICKSTART.md), a
-[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/TRACE.md) and
-[running the server](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/SERVER.md).
+program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/QUICKSTART.md), a
+[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/TRACE.md) and
+[running the server](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/SERVER.md).
 
 ---
 
@@ -309,9 +309,8 @@ An Intel Core i5-8500 (6 cores) and an NVIDIA GeForce GTX 1660 Ti (6 GB,
 Turing, no tensor cores), Windows 11, MSVC, CUDA 13.5; `bench_device`
 ([`examples/bench_device.c`](examples/bench_device.c)): the second epoch of
 each model, including the evaluation of the training and validation sets
-the CLI reports after every epoch. *Measured on the Windows machine with the
-earlier code; waiting for its measurement with the current code (the tables
-of this section).*
+the CLI reports after every epoch. *Measured on the Windows machine with earlier
+2.1.0 development code (the tables of this section).*
 
 | model | weights | CPU, 1 thread | CPU, 6 threads (OpenMP) | GPU | GPU vs 1 / 6 threads | GPU memory, peak |
 |---|---|---|---|---|---|---|
@@ -347,8 +346,8 @@ grow: 10× at
 per epoch.
 
 Training reaches the same quality on both devices (`ctest -L gpu`; the
-same seeds; times are whole runs; the Windows machine, earlier code: waiting
-for its measurement with the current code):
+same seeds; times are whole runs; the Windows machine, earlier 2.1.0
+development code):
 
 | run | CPU | GPU |
 |---|---|---|

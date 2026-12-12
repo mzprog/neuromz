@@ -205,7 +205,7 @@ int nmz__model_old_form(const char *input, char *const *args, int na) {
             }
             nmz__fail(NMZ_ERR_ARG, "'%s' is an older form of a sequence layer: a time-series model takes "
                                    "STEPSxFEATURES and writes every layer as a number, e.g. new 64x4 32:lstm 32:last "
-                                   "1 (see `help new`)",
+                                   "1 (see `help new series`)",
                       i < na ? args[i] : args[0]);
             return 1;
         }
@@ -225,10 +225,11 @@ int nmz__model_old_form(const char *input, char *const *args, int na) {
     nmz__fail(NMZ_ERR_ARG,
               "this is an older way of writing layers; every layer is now NUMBER:type:option=value:\n"
               "       %s\n"
-              "       (%ssee `help new`)",
+              "       (%ssee `help new %s`)",
               out,
               strstr(out, "SIZE:out") ? "SIZE: the vocabulary's size, 96 for --vocab ascii, the default; "
                                         "--data FILE is now --vocab FILE; "
-                                      : "");
+                                      : "",
+              text ? "text" : series ? "series" : input && strchr(input, 'x') ? "image" : "numbers");
     return 1;
 }

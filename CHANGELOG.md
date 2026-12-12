@@ -6,6 +6,58 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.1.0 — unreleased
 
+### Release notes
+
+**New**
+
+- Imports of GGUF (float and quantised), PyTorch `.bin` and ONNX weights
+  besides safetensors, and decoders with RMSNorm, rotary attention and a
+  gated feed-forward (SmolLM, for example), on the CPU and the GPU.
+- Memory is known before it is used: a model, a training run or a view that
+  does not fit is refused before anything is allocated, saying what it
+  needs and what is available.
+- Text models store how they generate (length, temperature, end text) and
+  their chat turn format.
+- Every view (trace, step, gradient check, attention, compare) works for
+  every text model, BPE tokenizers included; passes are explained in words.
+- `nmz_net_predict_dataset`, `nmz_table_create`, missing values in CSV
+  files, importance, AUC per bce output and `nmz_net_health`.
+
+**Changed**
+
+- Every layer is written `NUMBER:type:option=value`, and text and
+  time-series models layer by layer; an older form is refused with the
+  same command written the new way.
+- A Transformer block has one head per 64 of its width by default;
+  `head_dim=K` alone gives width/K heads of K.
+- A run's warm-up and end rate are shares of the run: a Transformer text
+  model made by `new` warms up over 5% of its updates and ends at 10% of
+  its rate.
+- Every new model starts from random weights unless a seed is given.
+- Presets are the program's files: `nmz_preset_*` is gone.
+- Faster: generation no longer slows down as the text grows (CPU and GPU),
+  model files read and write five times faster, and GPU training waits
+  less for the device.
+
+**Fixed**
+
+- The last piece of a text was left out of training; masked text sets
+  stayed off the GPU; the dead-unit count counted non-relu units; with the
+  GPU selected, what lives in host memory was checked against the GPU's.
+
+**Upgrading**
+
+- Transformer blocks of width 128 or more written without `heads=` now
+  get more heads, one per 64 of the width (256 → 4); the parameter count
+  is the same, and stored models keep the heads they were saved with.
+- 2.0 programs and servers can still stall on uploads to a busy disk:
+  the fix needs both sides at 2.1.
+- The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
+  each other, and what 2.1 adds is announced as capabilities.
+- A CUDA module of 2.0 does not load: the backend ABI is 12.
+
+### Every change
+
 - **A Transformer block's heads: one per 64 of its width by default.**
   A block written with neither `:heads=` nor `:head_dim=` (in a text or
   time-series model, and inside `res(...)`) gets the most heads up to width/64 that divide the
@@ -18,7 +70,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   attention K wide); a width that K does not divide is refused, naming
   both numbers. Both given are used as written (`256:heads=2:head_dim=32`:
   an attention 64 wide). `new --explain` says which rule chose a block's
-  heads. Round G's 2.5M chat model (`new text 512 256:embed 256 256 256
+  heads. A 2.5M chat model (`new text 512 256:embed 256 256 256
   96:out`, lr 0.001, 5 epochs on the GPU) reaches
   loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
   51.5 % with `:heads=1`. The API's constructors still take heads.

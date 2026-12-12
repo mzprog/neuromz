@@ -572,7 +572,7 @@ static void test_fake_device_generate(void) {
     int i;
     if (!use_fake()) return;
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     g.length = 30;
     g.seed = 3;
@@ -629,7 +629,7 @@ static void test_release_device(void) {
     size_t before, held;
     if (!use_fake()) return;
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     before = nmz_net_host_bytes(net);
     CHECK_MSG(before >= nmz_net_param_count(net) * sizeof(float), "%zu bytes for %zu parameters", before,
@@ -785,7 +785,7 @@ static void test_thread_peak(void) {
     nmz_backend_thread_peak_reset();
     CHECK(nmz_backend_thread_peak() == base);
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     use_fake();
     g.length = 20;

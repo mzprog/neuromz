@@ -30,8 +30,8 @@ two places, and each table says which:
 NeuroMZ 2.1.0-dev (library commit e363f76), the laptop running nothing else:
 the CPU training table, the text models, the CPU kernels and the lazy
 windows. **The Windows machine's numbers — its CPU tables (MSVC, vectorised
-kernels), every GPU table and the experiments — are from the earlier code
-and wait for measurements on that machine with the current code.** Where
+kernels), every GPU table and the experiments — are from earlier 2.1.0
+development code.** Where
 neither source gives the hardware, a version or a method, this page says
 "not recorded".
 
@@ -62,8 +62,8 @@ faster.
 | GPU, GPT-2 124M | generation: NeuroMZ 91.1 tokens/s against transformers' 67.1; fine-tuning: 2844 against PyTorch's 3045 tokens/s | the experiments |
 
 The rows whose source is MSVC, the vectorised kernels, cuDNN, graphs, GPT or the
-experiments were measured on the Windows machine with the earlier code: they
-wait for its measurements with the current code.
+experiments were measured on the Windows machine with earlier 2.1.0
+development code.
 | accuracy against PyTorch | the same within the spread of seeds: CIFAR-10 test accuracy 64.76 against 64.40 % (CNN) and 81.78 against 82.02 % (VGG); the GPT's validation loss 2.1478 against 2.1492; GPT-2's logits within 1.2e-3 of transformers', its greedy continuations identical | the experiments |
 
 ## Hardware and software
@@ -173,7 +173,7 @@ vectors per gate); the other models have the same counts on both sides.
 
 ### The Windows machine, MSVC, before the vectorised kernels (MSVC)
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 Seconds of the updates of one epoch at 1 thread; fast ÷ PyTorch at 1 / 2 /
 4 / 6 threads; peak working set in MiB.
@@ -193,7 +193,7 @@ recurrent step ran on one thread.
 
 ### The Windows machine, MSVC, with the vectorised kernels
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 The same machine and script as the table above; 3 epochs; seconds of
 updates per epoch; fast ÷ PyTorch at 1 / 2 / 4 / 6 threads.
@@ -214,7 +214,7 @@ PyTorch is still faster for the Transformer at 6 threads (1.02×).
 
 ### Whole models on the Windows machine (the experiments)
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 Before the vectorised kernels (library 2799762: the fast kernels of the
 fast-kernels and MSVC benchmarks), 1 and 6 threads; the CNN's test accuracy
@@ -240,7 +240,7 @@ threads. These runs were not repeated after it.
 
 ## CPU generation (MSVC)
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 GPT-2 124M, 100 new tokens, tokens per second, on the Windows machine:
 the MSVC benchmark's own run, and the experiments' run (NeuroMZ's generation
@@ -260,7 +260,7 @@ reference is slightly faster than its fast kernels (24.6).
 
 ## GPU
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 All on the GTX 1660 Ti (see ¹ under the hardware table).
 
@@ -420,8 +420,8 @@ float rounding in the loss.
 
 ## Where NeuroMZ is slower, and where it is faster
 
-Slower than PyTorch (the Windows and GPU items are from the earlier code and wait
-for its measurements):
+Slower than PyTorch (the Windows and GPU items are from earlier 2.1.0
+development code):
 
 - CPU training on the laptop (GCC, 2026-12-08): only the Transformer at 1
   thread (1.02×; equal at 2 threads, faster at 4) (fast kernels).
@@ -555,9 +555,9 @@ names-lstm 25 029; char-gpt 32 043, the 64-cell character LSTM 32 107):
 | im2col against the naive convolution, MNIST CNN (`bench_conv`, one epoch on 10 000 images; 2026-12-08) | 4.31 s against 9.35 s: 2.17× faster at -O3, the losses within 4.7e-4 |
 | four partial sums in the recurrent backward dot products | the LSTM backward about a third faster (gprof, Alice) |
 | OpenMP, laptop (2 cores, 4 threads; 2026-12-08) | the fast kernels' products (`bench_cpu gemm`) 45–78 GFLOP/s on one thread, 70–161 on two, 51–139 on four; training (the table above) 1.3–1.4× faster on two threads, slower again on four |
-| convolution threads, 6 cores (the Windows machine, earlier code: waiting for its measurement) | the VGG-style CIFAR-10 net 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
-| GPT-2 generation, reference, products of a few rows (the Windows machine, earlier code: waiting for its measurement) | reading Bᵀ in place and sharing by columns: 5.2 → 15.0 tokens/s on one thread, 5.1 → 24.2 on six (copying Bᵀ cost 154 MB per token); PyTorch 24.4 |
-| fast GEMM, 1024³ (the Windows machine, earlier code: waiting for its measurement) | 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, 4.2 at the default; ~80 GFLOP/s at 512³ on one core |
+| convolution threads, 6 cores (the Windows machine, earlier 2.1.0 development code) | the VGG-style CIFAR-10 net 43.3 samples/s against 10.2 single-threaded (4.3×); cifar10-cnn 26.3 s per epoch against 32.2 |
+| GPT-2 generation, reference, products of a few rows (the Windows machine, earlier 2.1.0 development code) | reading Bᵀ in place and sharing by columns: 5.2 → 15.0 tokens/s on one thread, 5.1 → 24.2 on six (copying Bᵀ cost 154 MB per token); PyTorch 24.4 |
+| fast GEMM, 1024³ (the Windows machine, earlier 2.1.0 development code) | 22.6 ms at `nmz_threads_set(1)`, 7.9 at 3, 4.3 at 6, 4.2 at the default; ~80 GFLOP/s at 512³ on one core |
 | fast GEMM packing (earlier code, not measured again) | 8 allocations per epoch (all in the run's setup) against 1 608 per-product transposes for the reference Transformer |
 
 Lazy windows on the CPU (`bench/bench_windows`, laptop, 2 threads; 200-bar windows of 72
@@ -576,7 +576,7 @@ against 16.5 s).
 
 ### GPU against the CPU (the Windows machine)
 
-*Measured on the Windows machine with the earlier code; waiting for its measurement with the current code.*
+*Measured on the Windows machine with earlier 2.1.0 development code.*
 
 `bench_device`, time per epoch (updates and evaluation of the training and validation
 sets):

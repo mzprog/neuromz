@@ -1327,7 +1327,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             : is_text && !(mask & NMZ_SET_TARGET) ? "0 = no loss target; the validation loss decides (patience)"
                                                   : qt.why_target_loss);
     explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE),
-            "visit samples in a new random order every epoch");
+            o.shuffle ? "visit samples in a new random order every epoch"
+                      : "visit samples in their order every epoch");
     if (is_seq) explain_seq_settings(env, &o, mask);
     if (is_text) {
         if (bpe) {
@@ -1377,7 +1378,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                 : "every sequence starts from a zero state; sequences are shuffled");
         snprintf(buf, sizeof buf, "%g%%", 100.0 * o.val_fraction);
         explain(env, "validation", buf, tag_of(mask & NMZ_SET_VAL),
-                "the last part of the text is held out: train and validation loss are reported every epoch");
+                items_used ? "that share of the lines, taken at random, is held out: train and validation loss are "
+                             "reported every epoch"
+                           : "the last part of the text is held out: train and validation loss are reported every epoch");
         snprintf(buf, sizeof buf, "%g", (double)o.clip_norm);
         explain(env, "clip norm", buf, tag_of(mask & NMZ_SET_CLIP),
                 o.clip_norm > 0 ? "if the gradient's global L2 norm exceeds this, scale it down (exploding gradients)"

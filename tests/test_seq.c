@@ -585,7 +585,7 @@ static void test_patience(void) {
     nmz_dataset_free(ds);
 }
 
-static void test_phase2_file_loads(void) {
+static void test_format3_iris_file_loads(void) {
     /* format 3 written by an older library: no vocab / train_ext sections */
     static const float want[3][3] = {{0x1.f78916p-1f, 0x1.dab4dp-7f, 0x1.0c16f6p-9f},
                                      {0x1.a7cb68p-3f, 0x1.c26f5ap-2f, 0x1.69aaf2p-2f},
@@ -594,7 +594,7 @@ static void test_phase2_file_loads(void) {
     nmz_dataset *ds = NULL;
     nmz_csv_opts co = nmz_csv_defaults();
     int i, k;
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase2_iris.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_iris.nmz"));
     CHECK_OK(nmz_dataset_load_csv(&ds, "examples/iris_train.csv", &co));
     if (net && ds) {
         for (i = 0; i < 3; i++) {
@@ -728,7 +728,7 @@ static void test_backward_view(void) {
 const test_case seq_tests[] = {
     {"gen/deterministic_topk_items_saveload", test_generate},
     {"gen/arabic_model_valid_utf8", test_generate_arabic},
-    {"io/phase2_format3_file_loads", test_phase2_file_loads},
+    {"io/format3_iris_file_loads", test_format3_iris_file_loads},
     {"train/early_stopping_restores_best", test_patience},
     {"seq/gradcheck_rnn_multistep", test_gradcheck_rnn},
     {"seq/gradcheck_char_rnn_head", test_gradcheck_char_rnn},

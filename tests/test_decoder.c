@@ -780,7 +780,7 @@ static void test_dequant(void) {
  * shortest step of the last 32 tokens may take 1.6 times the shortest of the first 32 (a busy machine only adds
  * time), and of up to three runs the least slowed counts (a busy moment slows one run, the code every run). On the
  * development machine: 1.19 to 1.41 times in 30 runs, and 1.70 to 2.22 times in 10 runs (all failing) with the
- * 2.1.0 fix round's code, which copied the cache at every token. */
+ * earlier 2.1.0 development code, which copied the cache at every token. */
 static void test_long_generation(void) {
     const double limit = 1.6;
     nmz_net *net = test_long_decoder();
