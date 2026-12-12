@@ -761,6 +761,118 @@ static void test_warmup_cosine(void) {
     }
 }
 
+/* the end rate and the warm-up as shares of the run: parsed (a percentage; a plain number is absolute and clears
+ * it), worked out from the run's updates, followed by training, saved with the model and shown as settings */
+static void test_schedule_of_the_run(void) {
+    nmz_train_opts o = nmz_train_defaults();
+    unsigned mask = 0;
+    int i = 0;
+    char d[600], v[32];
+    char *a1[] = {"--warmup", "5%"}, *a2[] = {"--min-lr", "10%"}, *a3[] = {"--warmup", "40"},
+         *a4[] = {"--min-lr", "0.0002"}, *bad[][2] = {{"--warmup", "0%"}, {"--warmup", "150%"}, {"--min-lr", "x%"}};
+    CHECK(nmz_train_option(2, a1, &i, &o, &mask) == 1 && o.warmup_fraction == 0.05f && (mask & NMZ_SET_WARMUP));
+    i = 0;
+    CHECK(nmz_train_option(2, a2, &i, &o, &mask) == 1 && o.min_lr_fraction == 0.1f && (mask & NMZ_SET_SCHEDULE));
+    o.schedule = NMZ_SCHED_WARMUP_COSINE;
+    nmz_train_describe(&o, d, sizeof d);
+    CHECK_MSG(strstr(d, "warm-up 5% of the updates then cosine to 10% of the rate (per batch)") != NULL, "%s", d);
+    for (i = 0; i < 3; i++) {
+        int at = 0;
+        nmz_train_opts b = o;
+        CHECK_MSG(nmz_train_option(2, bad[i], &at, &b, &mask) == -1, "%s %s", bad[i][0], bad[i][1]);
+    }
+    {
+        nmz_train_opts r = o;
+        r.learning_rate = 0.003f;
+        nmz_train_resolve(&r, 7220); /* round G: 361 batches x 20 epochs */
+        CHECK_NEAR(r.min_lr, 0.0003, 1e-9);
+        CHECK(r.warmup_steps == 361 && r.min_lr_fraction == 0.0f && r.warmup_fraction == 0.0f);
+        nmz_train_describe(&r, d, sizeof d);
+        CHECK_MSG(strstr(d, "warm-up 361 batches then cosine to 0.0003 (per batch)") != NULL, "%s", d);
+        r = o;
+        nmz_train_resolve(&r, 100);
+        CHECK(r.warmup_steps == 10); /* at least 10 */
+        r = o;
+        nmz_train_resolve(&r, 6);
+        CHECK(r.warmup_steps == 6); /* at most the run */
+    }
+    i = 0;
+    CHECK(nmz_train_option(2, a3, &i, &o, &mask) == 1 && o.warmup_steps == 40 && o.warmup_fraction == 0.0f);
+    i = 0;
+    CHECK(nmz_train_option(2, a4, &i, &o, &mask) == 1 && o.min_lr == 0.0002f && o.min_lr_fraction == 0.0f);
+    { /* the batches of an epoch as training counts them */
+        nmz_dataset *ds = NULL;
+        const nmz_dataset *parts[2];
+        float x[16] = {0}, y[8] = {0};
+        CHECK_OK(nmz_dataset_create(&ds, 8, 2, 1, x, y));
+        parts[0] = parts[1] = ds;
+        o = nmz_train_defaults();
+        o.batch_size = 3;
+        CHECK(nmz_train_batches(&o, parts, 1, NULL) == 3);
+        CHECK(nmz_train_batches(&o, parts, 2, NULL) == 6);
+        o.val_fraction = 0.25f; /* 6 of 8 train */
+        CHECK(nmz_train_batches(&o, parts, 1, NULL) == 2);
+        CHECK(nmz_train_batches(&o, parts, 1, ds) == 3); /* a separate validation set: all of them train */
+        o.val_fraction = 0.0f;
+        o.carry_state = 1; /* 6 of 8: what fills a batch */
+        CHECK(nmz_train_batches(&o, parts, 1, NULL) == 2);
+        nmz_dataset_free(ds);
+    }
+    { /* in training: 20 batches x 2 epochs, the warm-up half of them, the end a half of the rate */
+        nmz_net *net = NULL, *back = NULL;
+        nmz_dataset *ds = NULL;
+        int in = 2, b;
+        float x[80], y[40], lrs[40];
+        nmz_train_result res;
+        nmz_train_opts r;
+        for (b = 0; b < 40; b++) x[2 * b] = (float)(b % 8), x[2 * b + 1] = 1.0f, y[b] = 0.1f * (float)(b % 8);
+        CHECK_OK(nmz_net_create(&net, 1, &in, 5));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_dataset_create(&ds, 40, 2, 1, x, y));
+        o = nmz_train_defaults();
+        o.optimizer = NMZ_OPT_ADAMW;
+        o.schedule = NMZ_SCHED_WARMUP_COSINE;
+        o.learning_rate = 0.01f;
+        o.min_lr = 0.009f;       /* stale absolute values: the fractions win */
+        o.warmup_steps = 3;
+        o.min_lr_fraction = 0.5f;
+        o.warmup_fraction = 0.5f;
+        o.batch_size = 2;
+        o.max_epochs = 2;
+        o.target_loss = 0;
+        o.on_batch = collect_lr;
+        o.user = lrs;
+        CHECK_OK(nmz_net_train(net, ds, &o, &res));
+        r = o;
+        nmz_train_resolve(&r, 40);
+        CHECK(r.warmup_steps == 20 && r.min_lr == 0.005f);
+        for (b = 0; b < 40; b++) CHECK_NEAR(lrs[b], nmz_schedule_lr_step(&r, b + 1, 40, 20), 1e-9);
+        CHECK_NEAR(lrs[0], 0.01 / 20, 1e-9);
+        CHECK_NEAR(lrs[19], 0.01, 1e-9);
+        CHECK(lrs[39] > 0.005 && lrs[39] < 0.0051);
+        /* saved with the model (section train_rel), shown and set as percentages */
+        o.on_batch = NULL;
+        o.user = NULL;
+        *nmz_net_train_config(net) = o;
+        CHECK_OK(nmz_net_save(net, test_path("rel.nmz")));
+        CHECK_OK(nmz_net_load(&back, test_path("rel.nmz")));
+        if (back) {
+            const nmz_train_opts *bo = nmz_net_train_config(back);
+            CHECK(bo->min_lr_fraction == 0.5f && bo->warmup_fraction == 0.5f && bo->warmup_steps == 3);
+            CHECK_OK(nmz_net_train_setting(back, nmz_train_setting_index("warmup"), v, sizeof v));
+            CHECK_MSG(!strcmp(v, "50%"), "warmup %s", v);
+            CHECK_OK(nmz_net_train_setting(back, nmz_train_setting_index("min-lr"), v, sizeof v));
+            CHECK_MSG(!strcmp(v, "50%"), "min-lr %s", v);
+            CHECK_OK(nmz_net_set_train_setting(back, "warmup", "200"));
+            CHECK_OK(nmz_net_set_train_setting(back, "min-lr", "5%"));
+            CHECK(bo->warmup_steps == 200 && bo->warmup_fraction == 0.0f && bo->min_lr_fraction == 0.05f);
+            nmz_net_free(back);
+        }
+        nmz_dataset_free(ds);
+        nmz_net_free(net);
+    }
+}
+
 /* --------------------------------------------------------- save/load */
 
 static void test_gpt_save_load(void) {
@@ -1125,6 +1237,7 @@ const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/kv_cache_equals_recompute", test_kv_cache},
                                        {"tf/adamw_by_hand", test_adamw_by_hand},
                                        {"tf/warmup_cosine", test_warmup_cosine},
+                                       {"tf/schedule_of_the_run", test_schedule_of_the_run},
                                        {"tf/save_load", test_gpt_save_load},
                                        {"tf/phase4_file_loads", test_phase4_file_loads},
                                        {"tf/attention_trace", test_attention_trace},

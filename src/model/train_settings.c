@@ -73,9 +73,13 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     else if (!strcmp(name, "eps")) snprintf(buf, n, "%g", (double)o->epsilon);
     else if (!strcmp(name, "weight-decay")) snprintf(buf, n, "%g", (double)o->weight_decay);
     else if (!strcmp(name, "decay-all")) snprintf(buf, n, "%s", o->decay_all ? "on" : "off");
+    else if (!strcmp(name, "warmup") && o->warmup_fraction > 0.0f) /* a share of the run's updates */
+        snprintf(buf, n, "%g%%", 100.0 * o->warmup_fraction);
     else if (!strcmp(name, "warmup")) snprintf(buf, n, "%d", o->warmup_steps);
     else if (!strcmp(name, "step-size")) snprintf(buf, n, "%d", o->step_size);
     else if (!strcmp(name, "gamma")) snprintf(buf, n, "%g", (double)o->gamma);
+    else if (!strcmp(name, "min-lr") && o->min_lr_fraction > 0.0f) /* a share of the run's rate */
+        snprintf(buf, n, "%g%%", 100.0 * o->min_lr_fraction);
     else if (!strcmp(name, "min-lr")) snprintf(buf, n, "%g", (double)o->min_lr);
     else if (!strcmp(name, "lr-steps")) lr_steps_text(o, buf, n);
     else if (!strcmp(name, "target-loss")) snprintf(buf, n, "%g", o->target_loss);

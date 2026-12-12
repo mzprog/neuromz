@@ -638,7 +638,7 @@ typedef struct nmz_train_opts {
     nmz_schedule schedule;
     int step_size;       /* NMZ_SCHED_STEP: epochs between decays       */
     float gamma;         /* NMZ_SCHED_STEP: decay factor                */
-    float min_lr;        /* NMZ_SCHED_COSINE: final learning rate       */
+    float min_lr;        /* the cosine schedules: final learning rate (see min_lr_fraction) */
     float val_fraction;  /* hold out the LAST fraction of the samples for
                             validation (0 = none); reported every epoch   */
     float clip_norm;     /* > 0: scale all gradients down so their global
@@ -657,7 +657,8 @@ typedef struct nmz_train_opts {
                             only weight matrices — not biases, LayerNorm
                             gains/biases, embeddings or position tables  */
     int warmup_steps;    /* NMZ_SCHED_WARMUP_COSINE: batches of linear
-                            warm-up from 0 to the learning rate          */
+                            warm-up from 0 to the learning rate (see
+                            warmup_fraction)                              */
     int n_lr_steps;      /* NMZ_SCHED_STEPS: the rates and how many epochs
                             each lasts (1..NMZ_MAX_LR_STEPS of them)     */
     float lr_steps[NMZ_MAX_LR_STEPS];
@@ -667,6 +668,13 @@ typedef struct nmz_train_opts {
     void *user;          /* passed to both callbacks                    */
     int output_metrics;  /* 1: each epoch's nmz_epoch_info.val_auc (one more pass over the
                             validation split); 0 (default): none */
+    /* Since 2.1.0: the schedule relative to the run (0, the default: min_lr and warmup_steps as they are).
+     * min_lr_fraction in (0, 1]: the cosine schedules end at this fraction of the run's learning_rate.
+     * warmup_fraction in (0, 1]: NMZ_SCHED_WARMUP_COSINE warms up over this fraction of the run's updates
+     * (max_epochs times the batches of an epoch), at least 10 batches and at most all of them.
+     * Training sets min_lr and warmup_steps from them when it starts (nmz_train_resolve). */
+    float min_lr_fraction;
+    float warmup_fraction;
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -697,6 +705,15 @@ float nmz_schedule_lr(const nmz_train_opts *o, int epoch);
  * run: NMZ_SCHED_WARMUP_COSINE per batch; other schedules give
  * nmz_schedule_lr of the epoch that batch falls in (`per_epoch` batches). */
 float nmz_schedule_lr_step(const nmz_train_opts *o, long step, long total, long per_epoch);
+/* The batches of an epoch for these options over these parts, as nmz_net_train_val and nmz_net_train_parts count
+ * them (val: a separate validation set, so every sample trains; else val_fraction of each part validates;
+ * carry_state leaves out what does not fill a batch). Since 2.1.0. */
+long nmz_train_batches(const nmz_train_opts *o, const nmz_dataset *const *parts, int n_parts,
+                       const nmz_dataset *val);
+/* What a run of `updates` batches in all (max_epochs times nmz_train_batches) will do: min_lr_fraction and
+ * warmup_fraction turned into min_lr and warmup_steps, the fractions then 0. Training does this when it starts;
+ * a program calls it to say exactly what the run will do (nmz_train_describe of the result). Since 2.1.0. */
+void nmz_train_resolve(nmz_train_opts *o, long updates);
 const char *nmz_optimizer_name(nmz_optimizer o);
 const char *nmz_schedule_name(nmz_schedule s);
 nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out);
@@ -1992,7 +2009,9 @@ int nmz_import_architectures(const char **names, int max);
 #define NMZ_SET_DECAY 16384u
 #define NMZ_SET_WARMUP 32768u
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask);
-/* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."). */
+/* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."); a fraction of the run's rate
+ * or updates (min_lr_fraction, warmup_fraction) is written as such ("warm-up 5% of the updates"). --warmup and
+ * --min-lr take one as a percentage ("5%", "10%"); a plain number is absolute and clears it. */
 void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n);
 
 /* A net's training settings by name, as a program's `set NAME VALUE` and `show` write them: the stored

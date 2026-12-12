@@ -17,6 +17,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   256:embed 256 256 256 96:out`, lr 0.001, 5 epochs on the GPU) reaches
   loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
   51.5 % with `:heads=1`. The API's constructors still take heads.
+- **The schedule follows the run's rate and length:** a Transformer text
+  model made by `new` ends its cosine at a tenth of the rate each run
+  uses and warms up over 5% of each run's updates (at least 10 batches,
+  at most all), worked out when training starts. Before, `new` stored
+  absolute values: `train --lr 0.003` still ended at 0.0001, and the
+  warm-up was estimated from the text `new` saw (10 batches without
+  data), while `new --explain` described a tenth of the rate and 5% of
+  the updates. `nmz_train_opts` has `min_lr_fraction` and
+  `warmup_fraction` (0: `min_lr` and `warmup_steps` as they are);
+  `--min-lr 10%` and `--warmup 5%` (and the settings `min-lr` and
+  `warmup`) take them, a plain number is absolute. `nmz_train_batches`
+  counts an epoch's batches as training does and `nmz_train_resolve`
+  works out a run's schedule, so a program (and a server's job) can say
+  exactly what the run will do. The model file's `train_rel` section
+  holds the shares; `new` still stores the absolute values for older
+  readers, and models made before keep theirs.
 - **What nothing uses is given back before a refusal for memory:** a check
   that would refuse a pass for the GPU's memory first tears down the
   per-thread GPU states of threads that ended (their streams, cuBLAS

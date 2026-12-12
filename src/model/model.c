@@ -958,12 +958,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.step_size = user.step_size;
         o.gamma = user.gamma;
         o.min_lr = user.min_lr;
+        o.min_lr_fraction = user.min_lr_fraction;
     }
     if (mask & NMZ_SET_DECAY) {
         o.weight_decay = user.weight_decay;
         o.decay_all = user.decay_all;
     }
-    if (has_tf && o.schedule == NMZ_SCHED_WARMUP_COSINE && !(mask & NMZ_SET_SCHEDULE)) o.min_lr = o.learning_rate / 10;
+    if (has_tf && o.schedule == NMZ_SCHED_WARMUP_COSINE && !(mask & NMZ_SET_SCHEDULE)) {
+        o.min_lr_fraction = 0.1f; /* a tenth of the rate each run uses */
+        o.min_lr = o.learning_rate / 10; /* the same for a reader before 2.1.0, which takes min_lr */
+    }
     if (ctx_len && o.seq_len > ctx_len) {
         nmz__fail(NMZ_ERR_ARG, "sequence length %d is longer than the model's text length %d (the number after `text`)",
                   o.seq_len, ctx_len);
@@ -971,9 +975,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     if (mask & NMZ_SET_WARMUP) {
         o.warmup_steps = user.warmup_steps;
+        o.warmup_fraction = user.warmup_fraction;
     } else if (o.schedule == NMZ_SCHED_WARMUP_COSINE && is_text) {
-        /* about 5% of all updates (at least 10): batches per epoch from the text's size; items are one
-         * sequence each */
+        /* 5% of each run's updates (at least 10); for a reader before 2.1.0, which takes warmup_steps, the same
+         * estimated from the text's size (items are one sequence each) */
+        o.warmup_fraction = 0.05f;
         int nl = vocab && items_used ? nmz_vocab_index(vocab, '\n') : -1;
         double seqs = (nl >= 0 ? (double)vocab->counts[nl] : (double)n_chars / (o.seq_len > 0 ? o.seq_len : 64)) *
                       (1.0 - o.val_fraction);
@@ -1264,13 +1270,26 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     explain(env, "schedule", buf, tag_of(mask & NMZ_SET_SCHEDULE),
             o.schedule == NMZ_SCHED_COSINE ? "cosine decay of the learning rate over the epochs"
             : o.schedule == NMZ_SCHED_WARMUP_COSINE
-                ? "per batch: rise linearly to the rate, then a cosine down to rate/10 (Transformers need the warm-up)"
+                ? "per batch: rise linearly to the rate, then a cosine down to the end rate (Transformers need the "
+                  "warm-up)"
             : o.schedule == NMZ_SCHED_STEP   ? "multiply the learning rate by gamma every step-size epochs"
                                              : "the same learning rate in every epoch");
+    if (o.schedule == NMZ_SCHED_COSINE || o.schedule == NMZ_SCHED_WARMUP_COSINE) {
+        if (o.min_lr_fraction > 0.0f) snprintf(buf, sizeof buf, "%g%% of rate", 100.0 * o.min_lr_fraction);
+        else snprintf(buf, sizeof buf, "%g", (double)o.min_lr);
+        explain(env, "  end rate", buf, tag_of(mask & NMZ_SET_SCHEDULE),
+                o.min_lr_fraction > 0.0f ? "of the rate each run uses: train --lr X ends at that share of X"
+                                         : "the rate the cosine ends at, whatever the run's rate (--min-lr 10% follows it)");
+    }
     if (o.schedule == NMZ_SCHED_WARMUP_COSINE) {
-        snprintf(buf, sizeof buf, "%d", o.warmup_steps);
-        explain(env, "  warm-up batches", buf, tag_of(mask & NMZ_SET_WARMUP),
-                "about 5% of all updates: early Adam steps are noisy, and big early updates can stall attention");
+        if (o.warmup_fraction > 0.0f) snprintf(buf, sizeof buf, "%g%% of updates", 100.0 * o.warmup_fraction);
+        else snprintf(buf, sizeof buf, "%d batches", o.warmup_steps);
+        explain(env, "  warm-up", buf, tag_of(mask & NMZ_SET_WARMUP),
+                o.warmup_fraction > 0.0f
+                    ? "of each run's updates (epochs x batches; at least 10): early Adam steps are noisy, and big "
+                      "early updates can stall attention"
+                    : "early Adam steps are noisy, and big early updates can stall attention (--warmup 5% follows the "
+                      "run's length)");
     }
     snprintf(buf, sizeof buf, "%d", o.batch_size);
     snprintf(what, sizeof what, "mini-batches of %d (the whole set when it is smaller): one update per batch", o.batch_size);

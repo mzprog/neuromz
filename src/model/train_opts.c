@@ -9,11 +9,25 @@
 
 /* ---------------------------------------------------- training options */
 
+/* "P%" (0 < P <= 100) as a fraction: 1, 0 when v is not a percentage, -1 when it is a bad one */
+static int percent(const char *v, float *frac) {
+    size_t n = strlen(v);
+    char num[64];
+    double d;
+    if (!n || v[n - 1] != '%') return 0;
+    if (n - 1 >= sizeof num) return -1;
+    memcpy(num, v, n - 1);
+    num[n - 1] = '\0';
+    if (!parse_double(num, &d) || !(d > 0.0 && d <= 100.0)) return -1;
+    *frac = (float)(d / 100.0);
+    return 1;
+}
+
 /* returns 1 if consumed, 0 if not a training option, -1 on a bad value */
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask) {
     const char *a = argv[*i], *v;
-    double d;
-    long n;
+    double d = 0.0;
+    long n = 0;
     static const char *const valued[] = {"--lr",    "--momentum",  "--batch", "--epochs", "--target-loss",
                                          "--optimizer", "--beta1", "--beta2", "--eps",    "--schedule",
                                          "--step-size", "--gamma", "--min-lr", NULL};
@@ -35,9 +49,17 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
                 return -fail1("--weight-decay needs a number in [0, 10) (AdamW's lambda), got '%s'", v);
             o->weight_decay = (float)d;
             *mask |= NMZ_SET_DECAY;
-        } else {
-            if (!parse_int(v, 0, 100000000L, &n)) return -fail1("--warmup needs a number of batches >= 0, got '%s'", v);
-            o->warmup_steps = (int)n;
+        } else { /* batches, or a share of the run's updates */
+            float f = 0.0f;
+            int pc = percent(v, &f);
+            if (pc < 0 || (!pc && !parse_int(v, 0, 100000000L, &n)))
+                return -fail1("--warmup needs a number of batches >= 0 or a share of the run's updates (5%%), got "
+                              "'%s'", v);
+            if (pc) o->warmup_fraction = f;
+            else {
+                o->warmup_steps = (int)n;
+                o->warmup_fraction = 0.0f;
+            }
             *mask |= NMZ_SET_WARMUP;
         }
         return 1;
@@ -134,11 +156,19 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         o->gamma = (float)d;
         *mask |= NMZ_SET_SCHEDULE;
         break;
-    default:
-        if (!parse_double(v, &d) || d < 0) return -fail1("--min-lr needs a number >= 0, got '%s'", v);
-        o->min_lr = (float)d;
+    default: { /* a rate, or a share of the run's rate */
+        float f = 0.0f;
+        int pc = percent(v, &f);
+        if (pc < 0 || (!pc && (!parse_double(v, &d) || d < 0)))
+            return -fail1("--min-lr needs a rate >= 0 or a share of the run's rate (10%%), got '%s'", v);
+        if (pc) o->min_lr_fraction = f;
+        else {
+            o->min_lr = (float)d;
+            o->min_lr_fraction = 0.0f;
+        }
         *mask |= NMZ_SET_SCHEDULE;
         break;
+    }
     }
     return 1;
 }
@@ -174,6 +204,8 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
         put(buf, n, &w, ", weight decay %g (%s)", (double)o->weight_decay, o->decay_all ? "all parameters" : "weight matrices");
     if (o->schedule == NMZ_SCHED_STEP)
         put(buf, n, &w, ", step schedule (x%g every %d epochs)", (double)o->gamma, o->step_size);
+    else if (o->schedule == NMZ_SCHED_COSINE && o->min_lr_fraction > 0.0f)
+        put(buf, n, &w, ", cosine schedule to %g%% of the rate", 100.0 * o->min_lr_fraction);
     else if (o->schedule == NMZ_SCHED_COSINE)
         put(buf, n, &w, ", cosine schedule to %g", (double)o->min_lr);
     else if (o->schedule == NMZ_SCHED_STEPS) {
@@ -183,8 +215,13 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
             if (o->lr_step_epochs[k2] > 0) put(buf, n, &w, "%s%g x%d", k2 ? ", " : " ", (double)o->lr_steps[k2], o->lr_step_epochs[k2]);
             else put(buf, n, &w, "%s%g", k2 ? ", " : " ", (double)o->lr_steps[k2]);
     }
-    else if (o->schedule == NMZ_SCHED_WARMUP_COSINE)
-        put(buf, n, &w, ", warm-up %d batches then cosine to %g (per batch)", o->warmup_steps, (double)o->min_lr);
+    else if (o->schedule == NMZ_SCHED_WARMUP_COSINE) {
+        if (o->warmup_fraction > 0.0f) put(buf, n, &w, ", warm-up %g%% of the updates", 100.0 * o->warmup_fraction);
+        else put(buf, n, &w, ", warm-up %d batches", o->warmup_steps);
+        if (o->min_lr_fraction > 0.0f)
+            put(buf, n, &w, " then cosine to %g%% of the rate (per batch)", 100.0 * o->min_lr_fraction);
+        else put(buf, n, &w, " then cosine to %g (per batch)", (double)o->min_lr);
+    }
     put(buf, n, &w, ", batch %d, max epochs %d, target loss %g, shuffle %s", o->batch_size, o->max_epochs, o->target_loss,
            o->shuffle ? "on" : "off");
     if (o->val_fraction > 0) put(buf, n, &w, ", validation %g%%", 100.0 * o->val_fraction);

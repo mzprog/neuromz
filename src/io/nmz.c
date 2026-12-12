@@ -460,6 +460,16 @@ static void sec_train_ext2(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->train.warmup_steps);
 }
 
+/* the schedule relative to the run (since 2.1.0; only when used): the end rate as a fraction of the run's rate,
+ * the warm-up as a fraction of its updates. train_ext2 keeps absolute values for older readers. */
+static int has_train_rel(const nmz_net *net) {
+    return net->train.min_lr_fraction > 0.0f || net->train.warmup_fraction > 0.0f;
+}
+static void sec_train_rel(nmz_net *net, nmz_writer *w) {
+    nmz_write_f32(w, net->train.min_lr_fraction);
+    nmz_write_f32(w, net->train.warmup_fraction);
+}
+
 /* where the model was trained from: the path and
  * the sorted hashes of line-per-item training data */
 static void sec_data_source(nmz_net *net, nmz_writer *w) {
@@ -570,6 +580,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_vocab = net->vocab != NULL;
         int with_tnorm = with_vocab && net->vocab->normalize != 0;
         int with_ext2 = has_train_ext2(net);
+        int with_rel = has_train_rel(net);
         int with_src = net->data_path != NULL || net->n_item_hash > 0;
         int with_bpe = net->bpe != NULL;
         int with_groups = with_norm && net->norm_per_element;
@@ -579,8 +590,8 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
         nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
-                                    with_ext2 + with_src + with_bpe + with_groups + with_steps + with_loss + with_gen +
-                                    with_chat));
+                                    with_ext2 + with_rel + with_src + with_bpe + with_groups + with_steps + with_loss +
+                                    with_gen + with_chat));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) {
@@ -592,6 +603,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_tnorm) write_section(net, w, "text_norm", sec_text_norm);
         write_section(net, w, "train_ext", sec_train_ext);
         if (with_ext2) write_section(net, w, "train_ext2", sec_train_ext2);
+        if (with_rel) write_section(net, w, "train_rel", sec_train_rel);
         if (with_src) write_section(net, w, "data_source", sec_data_source);
         if (with_bpe) write_section(net, w, "bpe", sec_bpe);
         if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
@@ -947,6 +959,16 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net) {
                 net->train.weight_decay = wd;
                 net->train.decay_all = (int)all;
                 net->train.warmup_steps = (int)warm;
+            }
+        }
+        else if (!strcmp(tag, "train_rel")) {
+            float mf = 0, wf = 0;
+            nmz_read_f32(r, &mf);
+            if (nmz_read_f32(r, &wf) == NMZ_OK) {
+                if (!(mf >= 0.0f && mf <= 1.0f) || !(wf >= 0.0f && wf <= 1.0f))
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt train_rel section");
+                net->train.min_lr_fraction = mf;
+                net->train.warmup_fraction = wf;
             }
         }
         else if (!strcmp(tag, "data_source"))

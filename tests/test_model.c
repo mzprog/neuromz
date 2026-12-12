@@ -209,6 +209,13 @@ static void test_text_syntax(void) {
     CHECK(net && nmz_net_text_line(net, line, sizeof line) > 0 &&
           !strcmp(line, "text 320 -> embed 64 -> block 64 -> block 64 -> out 96"));
     CHECK(net && !strcmp(nmz_layer_type(nmz_net_layer(net, nmz_net_layer_count(net) - 2)), "tied_output"));
+    if (net) { /* a Transformer's schedule follows each run: a tenth of its rate, 5% of its updates (the absolute
+                  values for a reader before 2.1.0) */
+        const nmz_train_opts *o = nmz_net_train_config(net);
+        CHECK(o->schedule == NMZ_SCHED_WARMUP_COSINE && o->min_lr_fraction == 0.1f && o->warmup_fraction == 0.05f);
+        CHECK_NEAR(o->min_lr, 0.0001, 1e-9);
+        CHECK_MSG(o->warmup_steps > 0, "warm-up %d", o->warmup_steps);
+    }
     nmz_net_free(net);
     net = NULL;
     { /* recurrent: no positions, the length is the training sequence, an output of its own at another width */

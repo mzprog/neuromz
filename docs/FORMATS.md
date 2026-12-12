@@ -148,6 +148,7 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `text_norm` | u32 `NMZ_TEXT_*` flags | when non-zero, after `vocab` |
 | `train_ext` | f32 val_fraction, f32 clip_norm, u32 carry_state, u32 seq_len, u32 patience | always |
 | `train_ext2` | f32 weight_decay, u32 decay_all, u32 warmup_steps | when one is non-zero |
+| `train_rel` | f32 min_lr_fraction, f32 warmup_fraction (since 2.1.0): the end rate as a fraction of the run's rate and the warm-up as a fraction of its updates, each 0 (absolute) or in (0, 1]; an older reader skips it and uses `min_lr` and `warmup_steps`, which `new` still sets | when one is non-zero |
 | `data_source` | string path ("" = none), u32 n, n × u64 item hashes ascending | when known |
 | `bpe` | u32 version (1; 2 = digit rule follows), u32 n tokens (≥ 256), n × (u32 len, bytes), u32 merges, each 3 × u32 (left, right, result), u32 specials, that many × u32 id, [v2: u32 digit rule] | with a tokenizer |
 | `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |

@@ -42,7 +42,10 @@ nmz_status nmz__train_opts_validate(const nmz_train_opts *o) {
     if ((int)o->schedule < 0 || o->schedule >= NMZ_SCHED_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid schedule");
     if (o->schedule == NMZ_SCHED_STEP && (o->step_size < 1 || !(o->gamma > 0.0f && o->gamma <= 1.0f)))
         return nmz__fail(NMZ_ERR_ARG, "step schedule needs step size >= 1 and 0 < gamma <= 1");
-    if ((o->schedule == NMZ_SCHED_COSINE || o->schedule == NMZ_SCHED_WARMUP_COSINE) &&
+    if (!(o->min_lr_fraction >= 0.0f && o->min_lr_fraction <= 1.0f) ||
+        !(o->warmup_fraction >= 0.0f && o->warmup_fraction <= 1.0f))
+        return nmz__fail(NMZ_ERR_ARG, "the end rate and the warm-up as fractions of the run are in [0, 1]");
+    if ((o->schedule == NMZ_SCHED_COSINE || o->schedule == NMZ_SCHED_WARMUP_COSINE) && !(o->min_lr_fraction > 0.0f) &&
         !(o->min_lr >= 0.0f && o->min_lr <= o->learning_rate))
         return nmz__fail(NMZ_ERR_ARG, "cosine schedule needs 0 <= min lr <= lr");
     if (o->warmup_steps < 0 || o->warmup_steps > 100000000) return nmz__fail(NMZ_ERR_ARG, "warm-up steps must be >= 0");
@@ -1275,6 +1278,41 @@ static nmz_status missing_values(const nmz_dataset *ds, int which, int n_parts) 
                      where, count, first / w + 1, in_x ? "input" : "target", first % w + 1);
 }
 
+/* the batches of an epoch over n training samples: batches of *bs (the whole set when it is smaller); with a
+ * carried state batch j, row r is sample r·nb + j (B parallel streams) and a remainder that does not fill a batch
+ * is left out of the epoch (*used: the samples an epoch sees) */
+static int part_batches(const nmz_train_opts *o, int n, int *bs, int *used) {
+    *bs = o->batch_size < n ? o->batch_size : n;
+    if (*bs < 1) *bs = 1;
+    *used = o->carry_state ? (n / *bs) * *bs : n;
+    return (*used + *bs - 1) / *bs;
+}
+
+long nmz_train_batches(const nmz_train_opts *o, const nmz_dataset *const *parts, int n_parts,
+                       const nmz_dataset *val) {
+    long total = 0;
+    int k, bs, used;
+    if (!o || !parts) return 0;
+    for (k = 0; k < n_parts; k++) {
+        int n = parts[k] ? parts[k]->n_samples : 0;
+        if (!val && o->val_fraction > 0.0f) n -= (int)((double)n * o->val_fraction); /* as the run holds out */
+        if (n > 0) total += part_batches(o, n, &bs, &used);
+    }
+    return total;
+}
+
+void nmz_train_resolve(nmz_train_opts *o, long updates) {
+    if (!o) return;
+    if (o->min_lr_fraction > 0.0f) o->min_lr = o->learning_rate * o->min_lr_fraction;
+    if (o->warmup_fraction > 0.0f) {
+        long w = (long)floor((double)o->warmup_fraction * (double)updates + 0.5);
+        if (w < 10) w = 10;
+        if (w > updates) w = updates;
+        o->warmup_steps = (int)(w > 0 ? w : 0);
+    }
+    o->min_lr_fraction = o->warmup_fraction = 0.0f;
+}
+
 /* "part K of N: " before a message about one of several parts */
 static nmz_status part_fail(nmz_status s, int k, int np) {
     char why[600];
@@ -1393,13 +1431,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     }
     for (k = 0; k < n_parts; k++) {
         part *p = &pt[k];
-        p->bs = o.batch_size < p->n ? o.batch_size : p->n;
-        /* carry: batch j, row r = sample r·nb + j (B parallel streams); a
-         * remainder that does not fill a batch is left out of the epoch */
-        p->used = o.carry_state ? (p->n / p->bs) * p->bs : p->n;
-        p->n_batches = (p->used + p->bs - 1) / p->bs;
+        p->n_batches = part_batches(&o, p->n, &p->bs, &p->used);
         n_batches += p->n_batches;
     }
+    nmz_train_resolve(&o, (long)n_batches * o.max_epochs); /* the schedule's fractions of this run */
     perm = malloc((size_t)max_n * sizeof *perm);
     if (!perm) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
