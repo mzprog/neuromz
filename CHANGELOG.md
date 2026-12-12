@@ -11,9 +11,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inside `res(...)`) gets the most heads up to width/64 that divide the
   width, so each head has 64 numbers or more: 256 → 4, 384 → 6, 64 → 1,
   160 → 2 of 80, 100 → 1, below 128 one head. Before, one head. The
-  parameters are the same (the attention's width stays the block's);
-  `:heads=H` still chooses, and `:head_dim=K` sets each head's size
-  beside the default heads. Round G's 2.5M chat model (`new text 512
+  parameters are the same, as the attention keeps the block's width,
+  except in a block that writes `:head_dim=K` without `:heads=`: its
+  attention is now the default heads × K wide (before, one head of K).
+  `:heads=H` still chooses. Round G's 2.5M chat model (`new text 512
   256:embed 256 256 256 96:out`, lr 0.001, 5 epochs on the GPU) reaches
   loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
   51.5 % with `:heads=1`. The API's constructors still take heads.
