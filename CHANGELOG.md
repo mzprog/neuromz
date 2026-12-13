@@ -58,6 +58,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Every change
 
+- **`bench_device --kernels reference|fast`:** the CPU kernels of its runs
+  (the library's default, the reference loops, unless given), so its CPU
+  times can be set against the fast kernels' and PyTorch's.
 - **The sanitizer builds at `-O1`, the heavy tests on their small
   models there:** `NMZ_SANITIZE` compiles with `-O1 -g` and the frame
   pointers (it was the Debug build's no optimisation). Under
