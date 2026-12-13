@@ -17,6 +17,10 @@ two places, and each table says which:
   - *graphs*: a small net's training step on the GPU, with Adam in float
     and the step as CUDA graphs;
   - *GPT*: a GPT's training on the GPU.
+- **The release benchmarks** (2026-12-13): the released 2.0.0, 2.1.0 and
+  PyTorch on the Windows machine, the same models, data and settings:
+  training on the CPU and the GPU, importing and generating (the next
+  section).
 - **The experiments**: the comparison of whole models with PyTorch on the
   Windows machine (CIFAR-10, a GPT trained from scratch, GPT-2 imported),
   run on 2026-11-30 with the library of that day (each table names its
@@ -31,7 +35,7 @@ NeuroMZ 2.1.0-dev (library commit e363f76), the laptop running nothing else:
 the CPU training table, the text models, the CPU kernels and the lazy
 windows. **The Windows machine's numbers — its CPU tables (MSVC, vectorised
 kernels), every GPU table and the experiments — are from earlier 2.1.0
-development code.** Where
+development code,** but those of the release benchmarks (2.0.0 and 2.1.0). Where
 neither source gives the hardware, a version or a method, this page says
 "not recorded".
 
@@ -50,6 +54,11 @@ faster.
 
 | comparison | result | source |
 |---|---|---|
+| 2.1.0 against 2.0.0 (2026-12-13) | generation 4.6–6× faster on the GPU (GPT-2: 227.5 against 49.4 tokens/s at 512 tokens, 211.8 against 35.6 at 2,040) and 1.4–1.8× on the CPU, the first token 3.3–3.9× sooner, GPT-2's import 4.2× faster in a quarter of the memory; training the same within ±2 % (the CPU's attention 2–4 % slower) | the release benchmarks |
+| CPU training, Windows, 1 and 6 threads (2026-12-13) | 2.1.0 at 0.48–0.91× PyTorch's time on `bench/run.sh`'s models; PyTorch faster only for the Transformer at 6 threads (1.02×); `bench_device`'s CNN and LSTM 0.51 and 0.81×, the 25 M Transformer 0.96×; the GPT 1.49× (PyTorch faster), GPT-2's fine-tune 0.88× | the release benchmarks |
+| CPU memory, training (2026-12-13) | NeuroMZ 12–46 MiB on `bench/run.sh`'s models against PyTorch's 1.3–1.5 GB (its CUDA build's libraries included) | the release benchmarks |
+| GPU training (2026-12-13) | the MNIST CNN 5.1× and the Alice LSTM 3.3× faster than PyTorch; PyTorch 1.06× faster on the 25 M Transformer, 1.06× on the GPT (53,303 against 50,371 tokens/s) and 1.07× on GPT-2's fine-tune, with 60–80 % of NeuroMZ's allocator peak on the Transformers | the release benchmarks |
+| generation (2026-12-13) | GPU: GPT-2 3.2× and SmolLM-135M 6.4× transformers' tokens/s; CPU: GPT-2 1.13× and SmolLM 1.45–1.5×; the first token in 1.3–1.7 s from the process start against 7.0–7.5 s | the release benchmarks |
 | CPU training, laptop, GCC, 1–4 threads (2026-12-08) | fast kernels at 0.46–1.02× PyTorch's time; PyTorch faster only for the Transformer at 1 thread (1.02×), equal at 2 | fast kernels, measured again |
 | CPU training, Windows, MSVC, 1–6 threads | 0.45–1.02× PyTorch's time; PyTorch faster only for the Transformer at 6 threads (1.02×) | vectorised kernels |
 | CPU training of whole models, Windows, before the vectorised kernels | the fast kernels at 1.40–2.52× PyTorch's time (the CIFAR-10 CNN and VGG, a GPT); not measured again since | the experiments |
@@ -60,11 +69,186 @@ faster.
 | GPU, a small net's training step | NeuroMZ 0.12–0.98 ms against PyTorch's 1.85–2.48 ms for MLPs; PyTorch faster on a large convolution block (3.03 against 3.91 ms) | graphs |
 | GPU, a GPT's training | PyTorch 1.04× faster (52,600 against 50,338 tokens/s) and uses less memory (2022 against 2536.6 MB); over a whole pre-training run, 1.06× (147.0 against 139.3 s per epoch) and 2538 against 2022 MB | GPT; the experiments |
 | GPU, GPT-2 124M | generation: NeuroMZ 91.1 tokens/s against transformers' 67.1; fine-tuning: 2844 against PyTorch's 3045 tokens/s | the experiments |
+| accuracy against PyTorch | the same within the spread of seeds: CIFAR-10 test accuracy 64.76 against 64.40 % (CNN) and 81.78 against 82.02 % (VGG); the GPT's validation loss 2.1478 against 2.1492; GPT-2's logits within 1.2e-3 of transformers', its greedy continuations identical | the experiments |
 
 The rows whose source is MSVC, the vectorised kernels, cuDNN, graphs, GPT or the
 experiments were measured on the Windows machine with earlier 2.1.0
 development code.
-| accuracy against PyTorch | the same within the spread of seeds: CIFAR-10 test accuracy 64.76 against 64.40 % (CNN) and 81.78 against 82.02 % (VGG); the GPT's validation loss 2.1478 against 2.1492; GPT-2's logits within 1.2e-3 of transformers', its greedy continuations identical | the experiments |
+
+## 2.0.0, 2.1.0 and PyTorch (the release benchmarks)
+
+Measured on 2026-12-13 on the Windows machine, one benchmark at a time
+and nothing else computing: the released 2.0.0, 2.1.0 and PyTorch on the
+same models, data and settings, three rounds interleaved, the median of
+the three (most rows spread within ±2 %; the most, ±16 %, 2.0.0's Alice
+LSTM updates on the GPU, 0.12 s).
+
+- **Hardware:** Intel Core i5-8500 (6 cores), 32 GB; NVIDIA GeForce
+  GTX 1660 Ti, 6 GB (Turing, no tensor cores), driver 621.40; Windows 11.
+- **NeuroMZ:** 2.0.0 is the library at its tag (7a900db) and the program
+  of the 2.0.0 release package; 2.1.0 is the library at 7469d46 and the
+  program of the final 2.1.0 development heads. Both libraries were built the same way:
+  MSVC 19.52 Release with OpenMP, CUDA 13.5 for sm_75, the examples and
+  the benchmark tools of 2.1.0 (`bench_device --kernels`, `bench_cpu`
+  from seed 42) in both. The CPU runs use the fast kernels; the GPU runs
+  NeuroMZ's native code (cuDNN for the GPT, as documented).
+- **PyTorch:** 2.14.1+cu130, eager, float32, cuDNN 9.24; transformers
+  5.24.1 for GPT-2 and SmolLM. The twins are the experiments' scripts
+  (`bench/torch_bench.py`, the experiments' `pt/gpt.py`, and twins of
+  `bench_device`'s CNN, LSTM and 25 M Transformer with the same layers,
+  initialisation scheme, data, batches and optimiser).
+- **Time:** the updates of an epoch (the training loop alone), as in the
+  sections below; `bench_device` also gives the whole epoch with
+  NeuroMZ's evaluation of the training and validation sets, in brackets.
+  Generation: tokens per second after the first token, timed per token as
+  each is printed. "2.1 ÷ PyTorch" is 2.1's time divided by PyTorch's:
+  below 1 NeuroMZ is faster.
+- **Memory:** on the CPU the peak private memory of the whole process
+  (PyTorch's includes its libraries, about 1.3 GB of the CUDA build); on
+  the GPU each library's allocator peak (`nmz_device_info.mem_peak`,
+  PyTorch's `max_memory_allocated`).
+
+### Training on the CPU
+
+`bench/run.sh`'s four models (the Method section has them), fast kernels,
+the best of epochs 2 and 3; seconds of the updates of an epoch.
+
+| model | threads | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | loss 2.0 / 2.1 / PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|---|---|
+| MLP | 1 | 0.275 | 0.290 | 0.422 | 0.69 | 2.2983 / 2.2983 / 2.3024 | 46 / 45 / 1399 |
+| MLP | 6 | 0.157 | 0.159 | 0.332 | 0.48 | 2.2983 / 2.2983 / 2.3024 | 46 / 45 / 1445 |
+| CNN | 1 | 0.401 | 0.406 | 0.453 | 0.90 | 2.2356 / 2.2356 / 2.2992 | 18 / 16 / 1338 |
+| CNN | 6 | 0.162 | 0.162 | 0.292 | 0.55 | 2.2356 / 2.2356 / 2.3002 | 37 / 17 / 1364 |
+| LSTM | 1 | 0.280 | 0.294 | 0.394 | 0.75 | 0.0457 / 0.0457 / 0.0824 | 16 / 12 / 1338 |
+| LSTM | 6 | 0.136 | 0.135 | 0.264 | 0.51 | 0.0457 / 0.0457 / 0.0830 | 16 / 12 / 1342 |
+| Transformer | 1 | 1.581 | 1.635 | 1.796 | 0.91 | 0.0427 / 0.0444 / 0.0823 | 31 / 30 / 1378 |
+| Transformer | 6 | 1.067 | 1.064 | 1.039 | 1.02 | 0.0427 / 0.0444 / 0.0828 | 31 / 30 / 1488 |
+
+2.0.0's Transformer has one more LayerNorm (before the last step), hence
+its other loss.
+
+`bench_device`'s models on six threads, fast kernels; seconds of the
+updates of an epoch (the whole epoch in brackets):
+
+| model | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | loss 2.0 / 2.1 / PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|---|
+| MNIST CNN, 60 000 images | 2.87 (4.26) | 2.85 (4.22) | 5.63 | 0.51 | 0.0442 / 0.0442 / 0.0574 | 209 / 189 / 1588 |
+| Alice LSTM (32 k) | 0.44 (0.93) | 0.44 (0.93) | 0.55 | 0.81 | 1.9279 / 1.9279 / 1.9755 | 12 / 9 / 1366 |
+| Alice Transformer (32 k) | 1.05 (1.60) | 1.09 (1.68) | | | 2.4377 / 2.4377 | 23 / 22 |
+| Alice Transformer (213 k) | 3.76 (5.30) | 3.85 (5.49) | | | 2.4470 / 2.4470 | 64 / 63 |
+| Alice Transformer (25.4 M) ¹ | 95.7 | 96.9 | 100.5 | 0.96 | | 3344 / 3344 / 3881 |
+
+¹ from 3 of the epoch's 32 batches. With the reference kernels, the
+library's default, the same rows take 2.3–10× as long (the CNN 13.3 s,
+the LSTM 4.63 s, the 25 M Transformer 505 s, on 2.0.0 and 2.1.0 alike).
+
+The GPT (6 blocks of 256, 8 heads, 256 positions, 8192 tokens, batch 32;
+6 batches of TinyStories) and GPT-2 124M's fine-tune (batch 4 × 256 tokens
+of OASST1, 6 batches), six threads; tokens per second:
+
+| model | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|
+| the GPT | 3064 | 2975 | 4438 | 1.49 | 3511 / 3511 / 4126 |
+| GPT-2's fine-tune | 296 | 290 | 255 | 0.88 | 4212 / 4211 / 5816 |
+
+### Training on the GPU
+
+`bench_device`'s models; seconds of the updates of an epoch (the whole
+epoch in brackets):
+
+| model | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | loss 2.0 / 2.1 / PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|---|
+| MNIST CNN, 60 000 images | 1.26 (1.83) | 1.18 (1.45) | 6.03 | 0.19 | 0.0450 / 0.0450 / 0.0589 | 196 / 200 / 200 |
+| Alice LSTM (32 k) | 0.12 (0.57) | 0.11 (0.68) | 0.36 | 0.32 | 1.9280 / 1.9280 / 1.9755 | 10 / 10 / 35 |
+| Alice Transformer (32 k) | 0.39 (0.48) | 0.40 (0.49) | | | 2.4377 / 2.4377 | 20 / 20 |
+| Alice Transformer (213 k) | 0.77 (0.95) | 0.76 (0.97) | | | 2.4462 / 2.4462 | 49 / 49 |
+| Alice Transformer (25.4 M) | 7.95 (10.96) | 7.96 (10.96) | 7.50 | 1.06 | 2.4730 / 2.4736 / 2.5459 | 2437 / 2471 / 1501 |
+
+The GPT (300 batches of TinyStories, cuDNN) and GPT-2's fine-tune (41
+batches); tokens per second, and the mean loss of the batches:
+
+| model | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | loss 2.0 / 2.1 / PyTorch | peak MB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|---|
+| the GPT | 50,352 | 50,371 | 53,303 | 1.06 | 5.1896 / 5.1846 / 5.2080 | 2537 / 2540 / 2018 |
+| GPT-2's fine-tune | 2866 | 2859 | 3050 | 1.07 | 2.8303 / 2.8803 / 2.8159 | 3459 / 3855 / 3423 |
+
+### Importing and generating
+
+Import: the whole program's run (2.0.0 `import-gpt2`, 2.1.0 `import`;
+2.0.0 has no import of SmolLM); PyTorch: `import torch` and transformers,
+then `from_pretrained` (alone in brackets). Warm file cache.
+
+| model | 2.0.0 | 2.1.0 | PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|
+| GPT-2 124M | 7.38 s | **1.77 s** | 8.00 s (2.73 s) | 1913 / 485 / 1838 |
+| SmolLM-135M | | **2.27 s** | 7.86 s (2.70 s) | 524 / 1734 |
+
+Generation: greedy, "The capital of France is", 512 and 2,040 new tokens;
+tokens per second after the first, and the first token's time from the
+start of the process. All three give the same text, but PyTorch's GPT-2,
+which agrees for its first 114 characters (a near tie of two tokens, decided
+differently in float32). transformers' GPT-2 cannot go past its 1,024
+positions; NeuroMZ's slides its context.
+
+| model, tokens, device | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | first token s 2.0 / 2.1 / PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
+|---|---|---|---|---|---|---|
+| GPT-2, 512, GPU | 49.4 | **227.5** | 71.0 | 0.31 | 5.26 / 1.58 / 7.44 | 3356 / 1732 / 2335 |
+| GPT-2, 2,040, GPU | 35.6 | **211.8** | | | 5.24 / 1.57 | 4968 / 3618 |
+| GPT-2, 512, CPU | 20.1 | **28.9** | 25.6 | 0.89 | 4.94 / 1.28 / 6.96 | 1995 / 575 / 1846 |
+| GPT-2, 2,040, CPU | 14.6 | **26.7** | | | 4.94 / 1.29 | 2772 / 1394 |
+| SmolLM, 512, GPU | | **131.0** | 20.6 | 0.16 | 1.71 / 7.48 | 1771 / 2353 |
+| SmolLM, 2,040, GPU | | **134.5** | 21.2 | 0.16 | 1.71 / 7.48 | 2090 / 2492 |
+| SmolLM, 512, CPU | | **28.6** | 19.7 | 0.69 | 1.41 / 6.97 | 590 / 1764 |
+| SmolLM, 2,040, CPU | | **25.7** | 16.9 | 0.66 | 1.41 / 6.99 | 732 / 1830 |
+
+Chat: three scripted turns of at most 128 tokens, greedy, the format
+"User: … Assistant:"; tokens per second, the mean of the turns. 2.0.0's
+chat runs on the CPU and prints each answer in one piece (its three turns
+took 6.3 s in all, its answers shorter: it stops at the end of a turn).
+
+| model, device | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | the run, s: 2.1 / PyTorch |
+|---|---|---|---|---|
+| GPT-2, GPU | **198.9** | 70.0 | 0.35 | 3.7 / 14.1 |
+| GPT-2, CPU | 25.3 | **26.9** | 1.06 | 15.1 / 22.6 |
+| SmolLM, GPU | **133.8** | 20.7 | 0.15 | 4.9 / 27.3 |
+| SmolLM, CPU | **28.7** | 20.2 | 0.71 | 15.1 / 27.2 |
+
+### From 2.0.0 to 2.1.0
+
+Faster or smaller in 2.1.0: generation, 4.6× on the GPU at 512 tokens
+(49.4 → 227.5 tokens/s) and 6× at 2,040 (35.6 → 211.8), 1.4–1.8× on the
+CPU, as the text grows too (the KV cache kept in place); the first token
+3.3–3.9× sooner; GPT-2's import 4.2× faster (7.38 → 1.77 s) in a quarter of
+the memory (1913 → 485 MiB); generation in 29–73 % of 2.0.0's process
+memory; the MNIST CNN's GPU epoch 1.26 (whole 1.83) → 1.18 (1.45) s.
+Training is otherwise within ±2 %, with the same losses.
+
+Slower or larger in 2.1.0:
+
+- **The CPU's attention, 2–4 %:** the Transformer at one thread (1.581 →
+  1.635 s; equal at six), the Alice Transformers on six threads (1.05 →
+  1.09 and 3.76 → 3.85 s), the GPT (3064 → 2975 tokens/s) and GPT-2's
+  fine-tune (296 → 290) on the CPU. Bisected on the one-thread
+  Transformer: +2.0 % at 4b73776, which changes only how the GPU keeps a
+  masked set (nothing this model runs: the code's placement), +1.5 %
+  between d1f4aa6 and 3e70f2b (where the attention layer's code was
+  reorganised for shared key/value heads), and steps under 1 % elsewhere.
+  The MLP and the LSTM at one thread (1.05–1.06×) are within their runs'
+  spread (±3–5 %), and equal at six threads.
+- **The Alice LSTM's whole GPU epoch, 0.57 → 0.68 s** (its updates
+  0.12 → 0.11 s): 2.1.0 keeps a text's last piece, which 2.0.0 dropped
+  (2,260 sequences against 2,259). The piece is padded, which makes the set
+  a masked one, and it falls in the validation share: the evaluation counts
+  each chunk's targets, and the validation loss is 1.9573 against 1.9545
+  (the training loss is the same).
+- **GPU memory as counted, not as used:** GPT-2's fine-tune peaks at 3855
+  against 3459 MB and the 25 M Transformer at 2471 against 2437 MiB, because
+  2.1.0 counts an allocation as the whole 2 MiB pages `cudaMalloc` takes
+  (dfe4a97). The device's memory in use (`nvidia-smi`) is the same for
+  both versions: 3931 MiB for the fine-tune.
+- **GPT-2's fine-tune loss, 2.8303 → 2.8803 over 41 batches:** the same
+  kept last piece (265 sequences against 264) shuffles the batches
+  differently; the GPT's (5.1896 → 5.1846) likewise.
 
 ## Hardware and software
 
@@ -420,8 +604,16 @@ float rounding in the loss.
 
 ## Where NeuroMZ is slower, and where it is faster
 
-Slower than PyTorch (the Windows and GPU items are from earlier 2.1.0
-development code):
+In the release benchmarks (2026-12-13, 2.1.0), PyTorch is faster on the
+CPU for the Transformer of `bench/run.sh` at six threads (1.02×), the GPT
+(1.49×) and GPT-2's chat (26.9 against 25.3 tokens/s); on the GPU for the
+25 M Transformer (1.06×), the GPT (1.06×) and GPT-2's fine-tune (1.07×),
+holding less memory on the Transformers. NeuroMZ is faster everywhere else
+it was measured: the other CPU and GPU training rows, every generation
+row but that chat, the import, and the memory on the CPU.
+
+Slower than PyTorch, the earlier measurements (the Windows and GPU items
+are from earlier 2.1.0 development code):
 
 - CPU training on the laptop (GCC, 2026-12-08): only the Transformer at 1
   thread (1.02×; equal at 2 threads, faster at 4) (fast kernels).

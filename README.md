@@ -35,7 +35,7 @@ on 2026-12-02), on the `2.1.0-dev` branch. The `v1.0` release of 2017 is the old
 * **Device backends**: the CPU by default (bit-identical to the code before them)
   and, built with `-DNMZ_CUDA=ON`, NVIDIA GPUs — every layer type trains
   there (cuBLAS + the library's own kernels; cuDNN for the convolutions if
-  chosen and installed), 10–240× faster on the models
+  chosen and installed), 2.4–12× faster than six CPU threads on the models
   below; the public API stays C, traces still work, model files are the
   same on every device, and a CUDA build still runs without a GPU
 * **Threads**: several nets train at once in several threads, each
@@ -307,43 +307,40 @@ has the results.
 
 An Intel Core i5-8500 (6 cores) and an NVIDIA GeForce GTX 1660 Ti (6 GB,
 Turing, no tensor cores), Windows 11, MSVC, CUDA 13.5; `bench_device`
-([`examples/bench_device.c`](examples/bench_device.c)): the second epoch of
-each model, including the evaluation of the training and validation sets
-the CLI reports after every epoch. *Measured on the Windows machine with earlier
-2.1.0 development code (the tables of this section).*
+([`examples/bench_device.c`](examples/bench_device.c)) with NeuroMZ 2.1.0
+on 2026-12-13: the updates of an epoch, and in brackets the whole epoch
+with the evaluation of the training and validation sets the CLI reports
+after every epoch; the CPU with the fast kernels (`--kernels fast`) on six
+threads; the median of three runs. PyTorch 2.14.1 runs the same models
+(eager, float32); [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has 2.0.0
+beside them.
 
-| model | weights | CPU, 1 thread | CPU, 6 threads (OpenMP) | GPU | GPU vs 1 / 6 threads | GPU memory, peak |
+| model | weights | CPU, 6 threads | GPU | GPU vs CPU | PyTorch: CPU / GPU | GPU memory, peak |
 |---|---|---|---|---|---|---|
-| MNIST CNN (the CLI's preset), 60 000 images | 27.6 k | 24.3 s | 24.4 s | **2.35 s** | 10× / 10× | 192 MiB |
-| Alice LSTM: embed 32 → lstm 64 | 32 k | 6.67 s | 6.68 s | **0.70 s** | 9.5× / 9.5× | 6 MiB |
-| Alice Transformer: 2 blocks of 32, context 128 | 32 k | 8.55 s | 4.13 s | **0.54 s** | 16× / 7.6× | 22 MiB |
-| Alice Transformer: 4 blocks of 64, context 128 | 213 k | 33.9 s | 13.7 s | **1.04 s** | 33× / 13× | 65 MiB |
-| Alice Transformer: 8 blocks of 512, context 256, batch 16 | 25.4 M | ≈ 36 min ¹ | ≈ 8.7 min ¹ | **12.2 s** (8.9 s ¹) | ≈ 240× / 58× ¹ | 3587 MiB |
-| XOR (quick mode `2 4 1`), the whole training | 17 | 0.00 s | | 0.15 s | slower | |
-| Iris (4 → 16 → 3), 100 epochs, the whole training | 131 | 0.01 s | | 0.42 s | 40× slower | |
+| MNIST CNN (the CLI's preset), 60 000 images | 27.6 k | 2.85 s (4.22 s) | **1.18 s** (1.45 s) | 2.4× | 5.63 s / 6.03 s | 200 MiB |
+| Alice LSTM: embed 32 → lstm 64 | 32 k | 0.44 s (0.93 s) | **0.11 s** (0.68 s) | 4.0× | 0.55 s / 0.36 s | 10 MiB |
+| Alice Transformer: 2 blocks of 32, context 128 | 32 k | 1.09 s (1.68 s) | **0.40 s** (0.49 s) | 2.7× | | 20 MiB |
+| Alice Transformer: 4 blocks of 64, context 128 | 213 k | 3.85 s (5.49 s) | **0.76 s** (0.97 s) | 5.1× | | 49 MiB |
+| Alice Transformer: 8 blocks of 512, context 256, batch 16 | 25.4 M | 96.9 s ¹ | **7.96 s** (10.96 s) | 12× | 100.5 s ¹ / 7.50 s | 2471 MiB |
 
-¹ updates only (no evaluation), from 3 (1 thread) and 4 (6 threads) of the
-epoch's 32 batches; on the GPU the updates are 8.9 s of the 12.2 s epoch.
-The largest model is sized to fit comfortably: 3.5 GB of the 6 GB.
-These times were measured with the reference CPU kernels, before cuDNN as
-a GPU driver, Adam in float on the GPU, CUDA graphs of a training step and
-the Transformer's smaller GPU memory; newer comparisons are in
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+¹ from 3 of the epoch's 32 batches. The largest model is sized to fit
+comfortably: 2.5 GB of the 6 GB (PyTorch's allocator peaks at 1.5 GB: it
+recomputes the attention weights in the backward pass where NeuroMZ keeps
+them). The reference kernels, the library's default, take 2.3–10× the fast
+kernels' time on the CPU (the 25 M Transformer 505 s, the LSTM 4.63 s).
 
 Where the GPU does not help: **tiny nets** train *slower* (XOR in 0.15 s
-instead of milliseconds, Iris in 0.42 s instead of 0.01 s) — starting the
-device and one kernel launch per operation cost more than all of their
-arithmetic, which is one reason the CPU stays the default.
-**Small models are launch-bound**: of the LSTM's 0.70 s epoch, 0.12 s are
-the updates and the rest is evaluating the text step by step, at 10–15 µs
-per launch under Windows' display driver. OpenMP helps the Transformers
-(their time is in the blocked product and the attention heads) and larger
-CNNs (the VGG-style CIFAR-10 net 4.3× on six threads), not the small MNIST CNN, whose
-layers are too small to share (this table was measured before the
-convolutions used the threads), or the LSTM. The GPU pays off as models
-grow: 10× at
-30 k weights, ≈ 240× at 25 M, where one CPU core needs over half an hour
-per epoch.
+instead of milliseconds, Iris in 0.42 s instead of 0.01 s, measured with
+earlier 2.1.0 development code) — starting the device and one kernel launch
+per operation cost more than all of their arithmetic, which is one reason
+the CPU stays the default. **Small models are launch-bound**: of the
+LSTM's 0.68 s epoch on the GPU, 0.11 s are the updates and the rest is
+evaluating the text step by step, at 10–15 µs per launch under Windows'
+display driver. The GPU pays off as models grow: 2.4–5× the six CPU
+threads' speed at 27 k–213 k weights, 12× at 25 M. Against PyTorch, NeuroMZ
+trains the CNN and the LSTM 1.25–5.1× faster on either device; PyTorch is
+1.06× faster on the 25 M Transformer's GPU updates, NeuroMZ 1.04× on its
+CPU updates.
 
 Training reaches the same quality on both devices (`ctest -L gpu`; the
 same seeds; times are whole runs; the Windows machine, earlier 2.1.0
