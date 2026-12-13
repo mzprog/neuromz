@@ -1,5 +1,5 @@
-/* cpu_fast_avx2.c — the fast GEMM's micro-kernel for AVX2 + FMA (DESIGN
- * decision 208). This file alone is compiled with -mavx2 -mfma (/arch:AVX2
+/* cpu_fast_avx2.c — the fast GEMM's micro-kernel for AVX2 + FMA.
+ * This file alone is compiled with -mavx2 -mfma (/arch:AVX2
  * with MSVC); cpu_fast.c calls it only after checking that the CPU has both.
  *
  * It computes one 6 × 16 tile of C from a packed panel of A (6 values per k)

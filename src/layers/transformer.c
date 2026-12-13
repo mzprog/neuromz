@@ -10,7 +10,8 @@
  *                         ∂L/∂x = ∂L/∂h + (back through attention and LN1)
  *               The "+ ∂L/∂y" and "+ ∂L/∂h" terms are the residual path:
  *               the gradient reaches every block unchanged, whatever the
- *               sub-layers do (DESIGN decision 93 on pre- vs post-LN).
+ *               sub-layers do. That is why the blocks are pre-LN: post-LN
+ *               would put a normalisation on that path at every block.
  *
  * tied_output   z = x·Eᵀ + b where E is the embedding matrix [V, D]: the
  *               same parameter turns characters into vectors at the bottom
@@ -134,7 +135,7 @@ static nmz_status masked(const nmz_backend *be, const nmz_tensor *a, const nmz_t
 static nmz_status block_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     block_layer *k = l->self;
     /* without dropout (rate 0, or not training) the residual adds the sub-layers' outputs as they are: no
-     * copies r1, r2 to keep and no masks (decision 212; the same numbers: a copy is exact) */
+     * copies r1, r2 to keep and no masks (the same numbers: a copy is exact) */
     const int drop = ctx->training && k->rate > 0.0f;
     nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
     relay rl;
@@ -178,7 +179,7 @@ static nmz_status block_backward(nmz_layer *l, const nmz_tensor *x, const nmz_te
     const nmz_backend *be = ctx->backend;
     /* without masks (no dropout in the forward) the gradients reach the sub-layers as they are: no copy d_o */
     const int masks = k->m1.size || k->m2.size;
-    /* backward-only: on a device, the shared workspace (bufs[i] in slot NMZ__WS_BLOCK_DA + i; decision 212) */
+    /* backward-only: on a device, the shared workspace (bufs[i] in slot NMZ__WS_BLOCK_DA + i) */
     nmz_tensor *bufs[] = {&k->d_a, &k->d_h, &k->d_x, &k->d_o};
     const nmz_tensor *g;
     relay rl;
@@ -309,10 +310,55 @@ static int block_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return n;
 }
 
+/* its residual buffers (with dropout the copies and masks; the backward's on a device in the shared slots), then
+ * what its four parts need, each part's input, output and their gradients as block_forward and block_backward pass
+ * them; traced, its own events */
+static void block_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    block_layer *k = l->self;
+    const int drop = training && k->rate > 0.0f;
+    const nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
+    nmz_tensor *dbufs[] = {&k->d_a, &k->d_h, &k->d_x, &k->d_o};
+    const nmz_tensor *io[4], *g;
+    const nmz_tensor *part[N_SUB][4]; /* x, y, dy, dx */
+    size_t n[4], m;
+    nmz__plan_item it[5];
+    int shape[NMZ_MAX_RANK + 1], i;
+    shape[0] = rows;
+    for (i = 0; i < l->in_rank; i++) shape[i + 1] = l->in_shape[i] == NMZ_ANY_LENGTH ? T : l->in_shape[i];
+    for (i = 0; i < (drop ? 9 : 5); i++) nmz_plan_tensor(p, bufs[i], l->in_rank + 1, shape);
+    for (i = 0; training && i < (drop ? 4 : 3); i++)
+        nmz__plan_transient(p, dbufs[i], l->in_rank + 1, shape, NMZ__WS_BLOCK_DA + i);
+    nmz__plan_get_io(p, io, n);
+    m = n[NMZ__IO_X]; /* every buffer is shaped as x */
+    g = drop ? &k->d_o : io[NMZ__IO_DY];
+    part[SUB_LN1][0] = io[NMZ__IO_X], part[SUB_LN1][1] = &k->a1, part[SUB_LN1][2] = &k->d_a, part[SUB_LN1][3] = &k->d_x;
+    part[SUB_ATTN][0] = &k->a1, part[SUB_ATTN][1] = &k->o1, part[SUB_ATTN][2] = drop ? &k->d_o : &k->d_h;
+    part[SUB_ATTN][3] = &k->d_a;
+    part[SUB_LN2][0] = &k->h, part[SUB_LN2][1] = &k->a2, part[SUB_LN2][2] = &k->d_a, part[SUB_LN2][3] = &k->d_h;
+    part[SUB_FFN][0] = &k->a2, part[SUB_FFN][1] = &k->o2, part[SUB_FFN][2] = g, part[SUB_FFN][3] = &k->d_a;
+    for (i = 0; i < N_SUB; i++) {
+        nmz__plan_set_io(p, part[i][0], m, part[i][1], m, training ? part[i][2] : NULL, training ? part[i][3] : NULL);
+        if (k->sub[i]->ops->memory) k->sub[i]->ops->memory(k->sub[i], rows, T, training, p);
+    }
+    nmz__plan_put_io(p, io, n);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("attn_out", drop ? &k->r1 : &k->o1, m);
+    it[2] = nmz__plan_it("h", &k->h, m);
+    it[3] = nmz__plan_it("ffn_out", drop ? &k->r2 : &k->o2, m);
+    it[4] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "block", "", 0, 5, it);
+    if (!training) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("dL/dh", &k->d_h, m);
+    it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "block", "", 0, nmz__plan_has_dx(p) ? 3 : 2, it);
+}
+
 const nmz_layer_ops nmz__block_ops = {"block",           block_setup, block_init, block_forward, block_backward,
                                       block_param_count, block_param, block_save, block_load,    block_describe,
                                       block_destroy,     block_state, NMZ_LAYER_BACKEND, NULL,
-                                      block_buffers};
+                                      block_buffers,     block_memory};
 
 nmz_layer *nmz_layer_block(int heads, int head_dim, int ff_hidden, nmz_act act, float dropout) {
     block_layer *k;
@@ -365,7 +411,7 @@ static nmz_status tied_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     nmz_status s;
     if ((s = need_rank2(in_rank, "tied output")) != NMZ_OK) return s;
     t->D = in_shape[1];
-    if ((s = nmz_tensor_init(&t->b, 1, &t->V)) != NMZ_OK || (s = nmz_tensor_init(&t->db, 1, &t->V)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&t->b, 1, &t->V)) != NMZ_OK || (s = nmz__tensor_shape_only(&t->db, 1, &t->V)) != NMZ_OK) return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
     out_shape[1] = t->V;
@@ -408,7 +454,7 @@ static nmz_status tied_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     if (!t->E) return nmz__fail(NMZ_ERR_STATE, "tied output is not bound to an embedding (build the net first)");
     px = nmz__r(be, x);
     pE = nmz__r(be, t->E);
-    pb = t->no_bias ? NULL : nmz__r(be, &t->b); /* GPT-2's head has none: no device copy of an unused tensor (220) */
+    pb = t->no_bias ? NULL : nmz__r(be, &t->b); /* GPT-2's head has none: no device copy of an unused tensor */
     py = nmz__w(be, y);
     if (!px || !pE || (!t->no_bias && !pb) || !py) return nmz__op_failed();
     if ((s = be->gemm(be, NMZ_MM_TRANS_B, rows, t->V, t->D, px, t->D, pE, t->D, py, t->V)) != NMZ_OK ||
@@ -436,7 +482,7 @@ static nmz_status tied_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     pdy = nmz__r(be, dy);
     pE = nmz__r(be, t->E);
     pdE = nmz__u(be, t->dE);
-    pdb = t->no_bias ? NULL : nmz__u(be, &t->db); /* none without a bias, as in the forward pass (220) */
+    pdb = t->no_bias ? NULL : nmz__u(be, &t->db); /* none without a bias, as in the forward pass */
     if (dx) pdx = nmz__w(be, dx);
     if (!px || !pdy || !pE || !pdE || (!t->no_bias && !pdb) || (dx && !pdx)) return nmz__op_failed();
     /* ∂L/∂E += ∂L/∂zᵀ·x: ADDED to what the embedding itself contributes */
@@ -461,7 +507,7 @@ static nmz_param tied_param(nmz_layer *l, int i) {
 }
 
 /* the vocabulary size; its top bit says "no bias" (files of models with a
- * bias are unchanged, decision 176) */
+ * bias are unchanged) */
 static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) {
     const tied_layer *t = l->self;
     return nmz_write_u32(w, (uint32_t)t->V | (t->no_bias ? 0x80000000u : 0u));
@@ -490,9 +536,33 @@ static void tied_destroy(nmz_layer *l) {
     free(t);
 }
 
+static void tied_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* its products */
+    tied_layer *t = l->self;
+    const int r = rows * T, traced = nmz__plan_traced(p) && t->E;
+    nmz__plan_item it[4];
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, t->V, t->D, t->D, t->D, t->V);
+    if (traced) {
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W", t->E);
+        it[2] = nmz__plan_param("b", &t->b);
+        it[3] = nmz__plan_io(p, "z", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "tied_output", "", 0, 4, it);
+    }
+    if (!training) return;
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, t->V, t->D, r, t->V, t->D, t->D);
+    nmz_plan_gemm(p, 0, r, t->D, t->V, t->V, t->D, t->D);
+    if (traced) {
+        it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
+        it[1] = nmz__plan_it("dL/dW", t->dE, t->E->size);
+        it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "tied_output", "", 0, nmz__plan_has_dx(p) ? 3 : 2, it);
+    }
+}
+
 const nmz_layer_ops nmz__tied_output_ops = {"tied_output",    tied_setup, tied_init, tied_forward, tied_backward,
                                             tied_param_count, tied_param, tied_save, tied_load,    tied_describe,
-                                            tied_destroy,     NULL,       NMZ_LAYER_BACKEND, tied_bind, NULL};
+                                            tied_destroy,     NULL,       NMZ_LAYER_BACKEND, tied_bind, NULL,
+                                            tied_memory};
 
 nmz_layer *nmz_layer_tied_output(int vocab) {
     tied_layer *t;
@@ -522,22 +592,50 @@ nmz_layer *nmz_layer_tied_output_nobias(int vocab) {
 /* ================================================================ queries */
 
 int nmz_layer_has_attention(const nmz_layer *l) {
-    return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops);
+    if (l && l->ops == &nmz__residual_ops) return nmz_layer_has_attention(nmz__residual_stateful(l));
+    return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops || l->ops == &nmz__rope_attention_ops);
+}
+
+int nmz__attention_heads(const nmz_layer *l) {
+    int heads = 0;
+    if (l && l->ops == &nmz__residual_ops) return nmz__attention_heads(nmz__residual_stateful(l));
+    if (l && l->ops == &nmz__attention_ops) nmz__attention_dims(l, &heads, NULL, NULL);
+    else if (l && l->ops == &nmz__block_ops) nmz__attention_dims(((const block_layer *)l->self)->sub[SUB_ATTN], &heads, NULL, NULL);
+    else if (l && l->ops == &nmz__rope_attention_ops) heads = nmz__rope_heads(l);
+    return heads;
+}
+
+static int has_block(const nmz_layer *l) {
+    int i;
+    if (l->ops == &nmz__block_ops) return 1;
+    for (i = 0; i < nmz_layer_residual_count(l); i++)
+        if (has_block(nmz_layer_residual_part(l, i))) return 1;
+    return 0;
+}
+
+int nmz__net_has_blocks(const nmz_net *net) {
+    int i;
+    for (i = 0; net && i < net->n_layers; i++)
+        if (has_block(net->layers[i])) return 1;
+    return 0;
 }
 
 int nmz_net_context_length(const nmz_net *net) {
     int i, best = 0;
     if (!net) return 0;
-    for (i = 0; i < net->n_layers; i++)
-        if (net->layers[i]->ops == &nmz__posenc_ops) {
-            int m = ((const pos_layer *)net->layers[i]->self)->max_len;
-            if (best == 0 || m < best) best = m;
-        }
+    for (i = 0; i < net->n_layers; i++) {
+        const nmz_layer *l = net->layers[i];
+        int m = 0;
+        if (l->ops == &nmz__residual_ops) l = nmz__residual_stateful(l);
+        if (l && l->ops == &nmz__posenc_ops) m = ((const pos_layer *)l->self)->max_len;
+        else if (l && l->ops == &nmz__rope_attention_ops) m = nmz__rope_max_len(l); /* rotary attention's maximum length */
+        if (m > 0 && (best == 0 || m < best)) best = m;
+    }
     return best;
 }
 
 /* gradcheck: the side of 0 of every relu input inside an ffn (also inside a
- * block), so a ±ε step across a kink is recognised (decision 45) */
+ * block), so a ±ε step across a kink is recognised */
 size_t nmz__kink_signature(const nmz_layer *l, float *out) {
     const ffn_layer *f;
     size_t e;

@@ -1,9 +1,8 @@
 /* unicode_tables.h — data, not code: the code point ranges of the general
  * categories L* (letters) and N* (numbers) of the Unicode Character Database
- * 15.1.0, sorted, for the byte-level BPE pre-tokenizer (bpe.c; library
- * decision 174). Generated once from the database's categories (Python's
- * unicodedata 15.1.0, in the owner's local experiments); no build or test
- * step needs a generator. Do not edit by hand.
+ * 15.1.0, sorted, for the byte-level BPE pre-tokenizer (bpe.c). Generated
+ * once from the database's categories (Python's unicodedata 15.1.0); no
+ * build or test step needs a generator. Do not edit by hand.
  *
  * The tables are derived from the Unicode Character Database 15.1.0
  * (https://www.unicode.org/Public/15.1.0/ucd/), distributed under the

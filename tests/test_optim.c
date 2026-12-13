@@ -253,7 +253,7 @@ static uint32_t crc32_ref(const unsigned char *p, size_t n) {
 }
 
 static void test_v2_fixture(void) {
-    /* written by the format-2 writer (phase 1), see tests/data */
+    /* written by an older library's format-2 writer, see tests/data */
     static const float X[8] = {0, 0, 0, 1, 1, 0, 1, 1};
     static const float want[4] = {0x1.6d90a8p-6f, 0x1.e86732p-1f, 0x1.e6d36cp-1f, 0x1.bcec1p-5f};
     nmz_net *net = NULL;

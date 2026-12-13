@@ -57,9 +57,9 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     ws[2] = c->kh;
     ws[3] = c->kw;
     if ((s = nmz_tensor_init(&c->Wt, 4, ws)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&c->dW, 4, ws)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&c->dW, 4, ws)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&c->b, 1, &c->filters)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&c->db, 1, &c->filters)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&c->db, 1, &c->filters)) != NMZ_OK) return s;
     free(c->acc);
     c->acc = malloc(c->Wt.size * sizeof *c->acc);
     if (!c->acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -119,7 +119,7 @@ static void emit(const nmz_ctx *ctx, conv_layer *c, nmz_trace_phase ph, int n, c
  * backend without them gets the generic path further down: one im2col for
  * the whole batch and one matrix product per pass. */
 
-/* With OpenMP (DESIGN decision 178) the work of one sample is shared among
+/* With OpenMP the work of one sample is shared among
  * threads, never the sum behind one number: every element is still computed
  * by one thread, in the order of the loops of one thread. `big` decides
  * whether a loop is worth the threads (as in matmul.c). */
@@ -360,7 +360,7 @@ static nmz_status conv_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     float *py = nmz__w(be, y);
     nmz_status s;
     if (!px || !pW || !pb || !py) return nmz__op_failed();
-    /* a device may decline (the CUDA backend without cuDNN as its driver, decision 210): the generic ops then */
+    /* a device may decline (the CUDA backend without cuDNN as its driver): the generic ops then */
     s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col)
                                     : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {
@@ -508,10 +508,56 @@ static int conv_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* the fused ops' work space, or the generic ops' columns and products */
+static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    conv_layer *c = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    nmz_conv_shape sh = conv_shape(c, rows);
+    int K = c->C * c->kh * c->kw, N = rows * c->OH * c->OW, cs[2], zs[2], pass;
+    long a[13];
+    (void)T;
+    a[0] = sh.B, a[1] = sh.C, a[2] = sh.H, a[3] = sh.W, a[4] = sh.F, a[5] = sh.kh, a[6] = sh.kw, a[7] = sh.stride;
+    a[8] = sh.pad, a[9] = sh.OH, a[10] = sh.OW, a[11] = c->algo == NMZ_CONV_NAIVE, a[12] = 1;
+    cs[0] = K;
+    cs[1] = N;
+    zs[0] = c->filters;
+    zs[1] = N;
+    for (pass = 0; pass < (training ? 2 : 1); pass++) { /* the forward, then the backward */
+        if ((pass ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) &&
+            nmz__plan_scratch(p, pass ? NMZ_SCRATCH_CONV_BACKWARD : NMZ_SCRATCH_CONV_FORWARD, a))
+            continue; /* (a backend may decline it: the generic ops then) */
+        nmz_plan_tensor(p, &c->gcol, 2, cs);
+        nmz_plan_tensor(p, &c->gz, 2, zs);
+        if (!pass) {
+            nmz_plan_gemm(p, 0, c->filters, N, K, K, N, N);
+        } else {
+            nmz_plan_tensor(p, &c->gdcol, 2, cs);
+            nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, c->filters, K, N, N, N, K);
+            nmz_plan_gemm(p, NMZ_MM_TRANS_A, K, N, c->filters, K, N, N);
+        }
+    }
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W", &c->Wt);
+        it[2] = nmz__plan_param("b", &c->b);
+        it[3] = nmz__plan_io(p, "z", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "conv2d", "", 0, 4, it);
+        if (!training) return;
+        it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
+        it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[2] = nmz__plan_param("W", &c->Wt);
+        it[3] = nmz__plan_it("dL/dW", &c->dW, c->Wt.size);
+        it[4] = nmz__plan_it("dL/db", &c->db, c->b.size);
+        it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "conv2d", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
+    }
+}
+
 const nmz_layer_ops nmz__conv2d_ops = {"conv2d",        conv_setup,   conv_init,     conv_forward,
                                        conv_backward,   conv_param_count, conv_param, conv_save,
                                        conv_load,       conv_describe, conv_destroy, NULL, NMZ_LAYER_BACKEND, NULL,
-                                       conv_buffers};
+                                       conv_buffers,    conv_memory};
 
 nmz_status nmz_layer_conv2d_set_algo(nmz_layer *l, nmz_conv_algo algo) {
     if (!l || l->ops != &nmz__conv2d_ops) return nmz__fail(NMZ_ERR_ARG, "not a conv2d layer");

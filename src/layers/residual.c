@@ -1,5 +1,5 @@
-/* residual.c — the residual connection as a composite layer (DESIGN
- * decisions 184-185), built like the Transformer block (§3.2): it owns its
+/* residual.c — the residual connection as a composite layer, built like
+ * the Transformer block (transformer.c): it owns its
  * parts, calls them through their ops tables with its own buffers, and
  * exposes their parameters under prefixed names.
  *
@@ -14,7 +14,7 @@
  * a part reach the net's callback with `detail` = "f<i>" (or "f<i>.<its
  * own detail>", e.g. "f1.relu"); the layer adds its own event with x, f(x)
  * and y. Its own arithmetic is the backend's add, so on a device it and its
- * parts compute there (decision 204); a part without device kernels moves
+ * parts compute there; a part without device kernels moves
  * its own data to the host. */
 #include "internal.h"
 
@@ -180,7 +180,7 @@ static nmz_status res_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
         in = &r->buf[i];
     }
     if (r->buf[r->n - 1].size != x->size) return nmz__fail(NMZ_ERR_SHAPE, "res: f(x) does not have the shape of x");
-    px = nmz__r(ctx->backend, x); /* y = x + f(x) where the parts computed (decision 204) */
+    px = nmz__r(ctx->backend, x); /* y = x + f(x) where the parts computed */
     pf = nmz__r(ctx->backend, &r->buf[r->n - 1]);
     py = nmz__w(ctx->backend, y);
     if (!px || !pf || !py) return nmz__op_failed();
@@ -324,9 +324,52 @@ static int res_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return n;
 }
 
+/* the parts' outputs (and their gradients), then what the parts need themselves, each part's input, output and their
+ * gradients its buffers (as res_forward and res_backward pass them); traced, its own events */
+static void res_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    res_layer *r = l->self;
+    const nmz_tensor *io[4];
+    size_t n[4], prev = 0;
+    nmz__plan_item it[3];
+    int i, dev[RES_MAX_PARTS];
+    nmz__plan_get_io(p, io, n);
+    for (i = 0; i < r->n; i++) {
+        nmz_layer *sub = r->sub[i];
+        const size_t out = nmz__plan_floats(rows, sub->out_rank, sub->out_shape, T),
+                     in = i ? prev : n[NMZ__IO_X];
+        nmz__plan_set_io(p, i ? &r->buf[i - 1] : io[NMZ__IO_X], in, &r->buf[i], out,
+                         !training ? NULL : i == r->n - 1 ? io[NMZ__IO_DY] : &r->dbuf[i + 1],
+                         training ? &r->dbuf[i] : NULL);
+        nmz__plan_hosted(p);
+        if (sub->ops->memory) sub->ops->memory(sub, rows, T, training, p);
+        dev[i] = !nmz__plan_hosted(p);
+        prev = out;
+    }
+    /* the parts' outputs and their inputs' gradients where they are written and read: a part computing on the host
+     * of a device's net (a traced decoder's) keeps them there; the sum's own on the net's backend */
+    for (i = 0; i < r->n; i++) {
+        const nmz_layer *sub = r->sub[i];
+        if (dev[i] || i + 1 == r->n || dev[i + 1])
+            nmz__plan_batch(p, &r->buf[i], rows, sub->out_rank, sub->out_shape, T);
+        if (training && (dev[i] || i == 0 || dev[i - 1]))
+            nmz__plan_batch(p, &r->dbuf[i], rows, sub->in_rank, sub->in_shape, T);
+    }
+    nmz__plan_put_io(p, io, n);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("f(x)", &r->buf[r->n - 1], n[NMZ__IO_X]);
+    it[2] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "residual", "", 0, 3, it);
+    if (!training) return;
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("dL/dx_f", &r->dbuf[0], n[NMZ__IO_X]);
+    it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "residual", "", 0, nmz__plan_has_dx(p) ? 3 : 2, it);
+}
+
 const nmz_layer_ops nmz__residual_ops = {"residual",      res_setup, res_init, res_forward,  res_backward,
                                          res_param_count, res_param, res_save, res_load,     res_describe,
-                                         res_destroy,     res_state, NMZ_LAYER_BACKEND, NULL,  res_buffers};
+                                         res_destroy,     res_state, NMZ_LAYER_BACKEND, NULL,  res_buffers, res_memory};
 
 nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers) {
     res_layer *r = NULL;
@@ -391,7 +434,7 @@ nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i) {
     return r && i >= 0 && i < r->n ? r->sub[i] : NULL;
 }
 
-/* gradcheck's switch pattern (decision 45) of one layer whose input is
+/* gradcheck's switch pattern of one layer whose input is
  * `in`: relu sides, max-pool winners, and the same inside res and block */
 size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
     size_t e, n = 0;
@@ -430,4 +473,12 @@ int nmz__running_stats(nmz_layer *l, nmz_tensor **out, int max) {
     for (i = 0; i < ((res_layer *)l->self)->n; i++)
         n += nmz__running_stats(((res_layer *)l->self)->sub[i], out + (n < max ? n : max), n < max ? max - n : 0);
     return n;
+}
+
+/* the part that carries state (an attention inside res(...) holds the KV cache), or NULL */
+const nmz_layer *nmz__residual_stateful(const nmz_layer *l) {
+    const res_layer *r;
+    if (!l || l->ops != &nmz__residual_ops) return NULL;
+    r = l->self;
+    return r->stateful >= 0 ? r->sub[r->stateful] : NULL;
 }

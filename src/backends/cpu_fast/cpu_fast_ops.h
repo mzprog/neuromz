@@ -1,5 +1,5 @@
-/* cpu_fast_ops.h — the fast CPU kernels other than the GEMM (DESIGN
- * decisions 208 and 217), written once and compiled twice: cpu_fast_ops_c.c
+/* cpu_fast_ops.h — the fast CPU kernels other than the GEMM,
+ * written once and compiled twice: cpu_fast_ops_c.c
  * for any CPU and cpu_fast_ops_avx2.c with AVX2, chosen at run time. FAST(x)
  * names this compilation's copy (x_c, x_avx2).
  *
@@ -13,7 +13,7 @@
  *    in a fixed order: deterministic, though no longer the reference order.
  *  - Every intermediate stays in float.
  *
- * Vectors are explicit (decision 217): every kernel works on v8, eight
+ * Vectors are explicit: every kernel works on v8, eight
  * floats, eight elements at a time, and the elements left over one at a time
  * with the scalar helpers. In the AVX2 compilation v8 is a __m256 and its
  * operations are AVX2 intrinsics, so the speed no longer depends on a
@@ -415,7 +415,7 @@ static void FAST(lstm_backward)(int B, int H, nmz_rows gates, nmz_rows c, nmz_ro
     }
 }
 
-/* GRU (decision 217): z, r = σ; r ⊙ h_prev for the candidate's product; n = tanh; h = z·h_prev + (1 − z)·n */
+/* GRU: z, r = σ; r ⊙ h_prev for the candidate's product; n = tanh; h = z·h_prev + (1 − z)·n */
 static void FAST(gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
     int b, j;
     for (b = 0; b < B; b++) {
@@ -596,67 +596,79 @@ FINLINE void axpy(float a, const float *x, float *y, int d) {
     for (; k < d; k++) y[k] += a * x[k];
 }
 
-/* the core for one (row b, head h), as the reference's attend() but in float, with fexp */
-/* kvs: the row stride of kv (2E for the separate keys | values; 3E when they are read in place in qkv) */
-static void FAST(attend)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv, float *Pw,
-                         float *cv, int b, int h) {
+/* the core for row b's key | value head kh and its G query heads (nmz_attn_dims), as the reference's but in float,
+ * with fexp; each key and value is read once for the G heads */
+static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV, float *P, float *C, int b, int kh) {
+    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d, h0 = kh * G;
     const float scale = 1.0f / sqrtf((float)d);
-    int t, j, k;
+    const float *keys = KV + (size_t)b * Tk * g->kvs + (size_t)kh * d, *vals = keys + g->vo;
+    int t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = Tp + t;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = Pw + (((size_t)b * H + h) * T + t) * Tk, *c = cv + ((size_t)b * T + t) * E + (size_t)h * d;
-        float mx = -3.0e38f, sum = 0.0f, inv;
+        const int last = g->Tp + t;
+        const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
+        float *p0 = P + (((size_t)b * H + h0) * T + t) * Tk, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
+        const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
         for (j = 0; j <= last; j++) {
-            p[j] = dotf(q, kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d, d) * scale;
-            mx = p[j] > mx ? p[j] : mx;
+            const float *kj = keys + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) p0[i * ps + j] = dotf(q + (size_t)i * d, kj, d) * scale;
         }
-        {
-            const v8 vm = vset(mx);
-            for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, fexp8(vsub(vld(p + j), vm)));
-            for (; j <= last; j++) p[j] = fexp(p[j] - mx);
+        for (i = 0; i < G; i++) {
+            float *p = p0 + i * ps, mx = -3.0e38f, sum = 0.0f, inv;
+            for (j = 0; j <= last; j++) mx = p[j] > mx ? p[j] : mx;
+            {
+                const v8 vm = vset(mx);
+                for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, fexp8(vsub(vld(p + j), vm)));
+                for (; j <= last; j++) p[j] = fexp(p[j] - mx);
+            }
+            for (j = 0; j <= last; j++) sum += p[j];
+            inv = 1.0f / sum;
+            {
+                const v8 vi = vset(inv);
+                for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, vmul(vld(p + j), vi));
+                for (; j <= last; j++) p[j] *= inv;
+            }
+            for (j = last + 1; j < Tk; j++) p[j] = 0.0f;
+            for (k = 0; k < d; k++) c[(size_t)i * d + k] = 0.0f;
         }
-        for (j = 0; j <= last; j++) sum += p[j];
-        inv = 1.0f / sum;
-        {
-            const v8 vi = vset(inv);
-            for (j = 0; j + 8 <= last + 1; j += 8) vst(p + j, vmul(vld(p + j), vi));
-            for (; j <= last; j++) p[j] *= inv;
+        for (j = 0; j <= last; j++) {
+            const float *vj = vals + (size_t)j * g->kvs;
+            for (i = 0; i < G; i++) axpy(p0[i * ps + j], vj, c + (size_t)i * d, d);
         }
-        for (j = last + 1; j < Tk; j++) p[j] = 0.0f;
-        for (k = 0; k < d; k++) c[k] = 0.0f;
-        for (j = 0; j <= last; j++) axpy(p[j], kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d, c, d);
     }
 }
 
-static void FAST(attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                              const float *P, const float *dcv, float *dP, float *dqkv, float *dkv, int b, int h) {
+/* backward of the core for row b's key | value head kh and its G query heads, one head after another (the key |
+ * value gradients sum theirs in head order); DP NULL: a score row's gradient in row (Tk) */
+static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const float *KV, const float *P, const float *DC,
+                              float *DP, float *DQ, float *DKV, int b, int kh, float *row) {
+    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
     const float scale = 1.0f / sqrtf((float)d);
-    int t, j;
-    for (t = 0; t < T; t++) {
-        const int last = Tp + t;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d, *p = P + (((size_t)b * H + h) * T + t) * Tk;
-        const float *dc = dcv + ((size_t)b * T + t) * E + (size_t)h * d;
-        float *dp = dP + (((size_t)b * H + h) * T + t) * Tk, *dq = dqkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float dot = 0.0f;
-        for (j = 0; j <= last; j++) {
-            const float *v = kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            float *dv = dkv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            const float pj = p[j], g = dotf(dc, v, d);
-            dot += pj * g;
-            dp[j] = g;
-            axpy(pj, dc, dv, d);
+    const size_t at_kv = (size_t)b * Tk * g->kvs + (size_t)kh * d;
+    const float *keys = KV + at_kv, *vals = keys + g->vo;
+    float *dkeys = DKV + at_kv, *dvals = dkeys + g->vo;
+    int h, t, j;
+    for (h = kh * G; h < (kh + 1) * G; h++)
+        for (t = 0; t < T; t++) {
+            const int last = g->Tp + t;
+            const size_t at = (((size_t)b * H + h) * T + t) * Tk;
+            const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
+            const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
+            float *dp = DP ? DP + at : row, *dq = DQ + ((size_t)b * T + t) * g->qs + (size_t)h * d;
+            float dot = 0.0f;
+            for (j = 0; j <= last; j++) {
+                const float pj = p[j], gj = dotf(dc, vals + (size_t)j * g->kvs, d);
+                dot += pj * gj;
+                dp[j] = gj;
+                axpy(pj, dc, dvals + (size_t)j * g->kvs, d);
+            }
+            for (j = 0; j <= last; j++) {
+                const float ds = p[j] * (dp[j] - dot), gs = ds * scale;
+                dp[j] = ds;
+                axpy(gs, keys + (size_t)j * g->kvs, dq, d);
+                axpy(gs, q, dkeys + (size_t)j * g->kvs, d);
+            }
+            for (j = last + 1; DP && j < Tk; j++) dp[j] = 0.0f;
         }
-        for (j = 0; j <= last; j++) {
-            const float *kj = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
-            float *dk = dkv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
-            const float ds = p[j] * (dp[j] - dot), g = ds * scale;
-            dp[j] = ds;
-            axpy(g, kj, dq, d);
-            axpy(g, q, dk, d);
-        }
-        for (j = last + 1; j < Tk; j++) dp[j] = 0.0f;
-    }
 }
 
 /* -------------------------------------------------- the optimizers, the rest */
@@ -736,7 +748,7 @@ static void FAST(softmax)(size_t rows, int cols, const float *z, float *p) {
     }
 }
 
-/* the losses (decision 217): MSE ½ Σ (y − t)² and cross-entropy −Σ t·log p, averaged over rows; sums in float
+/* the losses: MSE ½ Σ (y − t)² and cross-entropy −Σ t·log p, averaged over rows; sums in float
  * lanes. kind: 0 MSE, 1 cross-entropy; z (cross-entropy): the logits, else log p from y */
 static double FAST(loss_value)(int kind, size_t rows, int cols, const float *y, const float *t, const float *z) {
     double total = 0.0;

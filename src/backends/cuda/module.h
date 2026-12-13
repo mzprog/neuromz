@@ -1,4 +1,4 @@
-/* module.h — the CUDA backend as a module loaded at run time (decision 224): what the library's loader
+/* module.h — the CUDA backend as a module loaded at run time: what the library's loader
  * (src/backends/cuda_loader.c) and the module (module.c with backend_cuda.cu) agree on.
  *
  * The module is its own file (neuromz_cuda.dll, libneuromz_cuda.so) with the CUDA runtime linked into it, so

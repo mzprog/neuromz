@@ -14,7 +14,7 @@
 #define NMZ_MAX_VOCAB 65536
 
 /* thread-local storage: the last error message and a thread's own backend
- * selection (decision 158) */
+ * selection */
 #if defined(_MSC_VER)
 #define NMZ_THREAD_LOCAL __declspec(thread)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -34,14 +34,14 @@ char *nmz__strdup(const char *s);
 /* the status of the last recorded failure on this thread */
 nmz_status nmz__last_status(void);
 
-/* ----- backends and device copies of tensors (backend.c, DESIGN §11) */
+/* ----- backends and device copies of tensors (backend.c) */
 extern const nmz_backend nmz__cpu_backend;         /* the reference loops                */
 extern const nmz_backend nmz__cpu_generic_backend; /* the same ops, no fused kernels     */
-extern const nmz_backend nmz__cpu_fast_backend;    /* the fast kernels (decision 208)    */
+extern const nmz_backend nmz__cpu_fast_backend;    /* the fast kernels    */
 /* the reference CPU kernels for this thread, whatever is selected (tracing, gradcheck); nests */
 void nmz__reference_begin(void);
 void nmz__reference_end(void);
-/* the fast kernels (cpu_fast.c, decision 208): the register tile, its AVX2 micro-kernel, the strided GEMM */
+/* the fast kernels (cpu_fast.c): the register tile, its AVX2 micro-kernel, the strided GEMM */
 #define NMZ_FAST_MR 6
 #define NMZ_FAST_NR 16
 void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ldc, int store);
@@ -51,11 +51,32 @@ void nmz__row_nt_avx2(int K, const float *a, const float *b, size_t ldb, int n, 
 void nmz__row_t_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store);
 nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
                           float *C, int ldc);
-/* the attention core on the fast kernels with keys | values at row stride kvs (attention.c reads them in place) */
-nmz_status nmz__fast_attention(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                               float *P, float *ctx);
-nmz_status nmz__fast_attention_back(int B, int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv,
-                                    const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, float *dkv);
+/* The attention core on the CPU (the Transformer's attention and the decoder's; nmz_attn_dims, neuromz_backend.h):
+ * a task is a row's key | value head with its G query heads, so each key and value is read once for them (and,
+ * backward, its gradient is summed by one thread, its heads in order), and the tasks share the threads once there
+ * is enough work. Every query's sums run in the same order whatever T and the threads, so a cached pass equals the
+ * whole pass bit for bit. */
+/* the core's threads: no more than its tasks, and only as many as its work keeps busy (2^15 multiply-adds of scores
+ * each), as the fast products size their teams: a short core on a whole team would wake threads that the products
+ * around it (a generation step's few rows) leave asleep, which costs more than the core */
+static inline int nmz__attn_team(const nmz_attn_dims *g) {
+    const int tasks = g->B * (g->H / g->G);
+    const double work = (double)g->B * g->H * g->T * g->Tk * g->d;
+    int team = nmz_threads();
+    if (work < 32768.0 * team) team = (int)(work / 32768.0);
+    if (team > tasks) team = tasks;
+    return team < 1 ? 1 : team;
+}
+/* the reference core (attention.c: the loops, dot products and softmax in double; S: the raw scores too, or NULL)
+ * and the fast one (float, vectorised) */
+void nmz__ref_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *S, float *ctx);
+void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx);
+/* the core's backward: the reference (attention.c) and the fast one; dP NULL: the scores' gradient is not kept (a
+ * row of it at a time) */
+nmz_status nmz__ref_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                const float *dctx, float *dP, float *dq, float *dkv);
+nmz_status nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
+                                 const float *dctx, float *dP, float *dq, float *dkv);
 nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
                            nmz_act act, float alpha, float *out);
 /* a dense layer and the activation layer after it in one pass on the fast kernels (dense.c); 1 = done */
@@ -72,16 +93,15 @@ typedef struct nmz_fast_ops {
                               float *xhat, float *mean, float *rstd);
     void (*layernorm_backward)(size_t rows, int D, const float *dy, const float *xhat, const float *rstd,
                                const float *gain, float *dx, float *ag, float *ab);
-    void (*attend)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv, float *P,
-                   float *ctx, int b, int h);
-    void (*attend_back)(int H, int T, int Tk, int Tp, int d, int E, int kvs, const float *qkv, const float *kv,
-                        const float *P, const float *dctx, float *dP, float *dqkv, float *dkv, int b, int h);
+    void (*attend)(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx, int b, int kh);
+    void (*attend_back)(const nmz_attn_dims *g, const float *q, const float *kv, const float *P, const float *dctx,
+                        float *dP, float *dq, float *dkv, int b, int kh, float *row); /* row: Tk, when dP is NULL */
     void (*adam)(size_t n, float lr, float b1, float b2, float eps, float bc1, float bc2, float decay, float *w,
                  const float *g, float *m, float *v);
     void (*norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,
                        int grad);
     void (*softmax)(size_t rows, int cols, const float *z, float *p);
-    /* decision 217: the GRU's gates, SGD, the losses (0 MSE, 1 cross-entropy) */
+    /* the GRU's gates, SGD, the losses (0 MSE, 1 cross-entropy) */
     void (*gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh);
     void (*gru_forward2)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows h);
     void (*gru_backward1)(int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows da,
@@ -94,9 +114,18 @@ typedef struct nmz_fast_ops {
 } nmz_fast_ops;
 extern const nmz_fast_ops nmz__fast_ops_table_c, nmz__fast_ops_table_avx2;
 const nmz_fast_ops *nmz__fast_ops(void);
-void *nmz__fast_scratch_take(size_t n, float **p); /* a pooled buffer of n floats (decision 217) */
+void *nmz__fast_scratch_take(size_t n, float **p); /* a pooled buffer of n floats */
+/* nmz__fast_gemm with the caller's packing buffer (nmz__fast_gemm_scratch floats; any when that is 0): an op that
+ * runs products inside takes all its work space from the pool at once */
+nmz_status nmz__fast_gemm_in(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
+                             float *C, int ldc, float *work);
 void nmz__fast_scratch_give(void *h);
-/* the CUDA backend, from its module (decision 224; src/backends/cuda_loader.c): loaded on the first use of
+/* the floats the fast GEMM's packing takes for a product (0: none); the pool's buffers back to the system */
+size_t nmz__fast_gemm_scratch(unsigned flags, int M, int N, int K);
+void nmz__fast_pool_release(void);
+/* the floats nmz_matmul takes for its copies of Bᵀ and Aᵀ while it runs, into blocks[0..2); returns how many */
+int nmz__matmul_scratch(unsigned flags, int M, int N, int K, size_t *blocks);
+/* the CUDA backend, from its module (src/backends/cuda_loader.c): loaded on the first use of
  * "cuda" with the registry's lock held, or NULL and why */
 const nmz_backend *nmz__cuda_module_load(char *why, size_t n);
 const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n); /* that file (tests) */
@@ -107,7 +136,7 @@ struct nmz_tensor_dev {
     float *ptr;            /* device memory (NULL until first needed)    */
     size_t cap;            /* floats at ptr                               */
     int where;             /* NMZ__HOST / NMZ__DEVICE: that copy is newer */
-    int borrowed;          /* ptr is a backend workspace (212): never released, contents dead
+    int borrowed;          /* ptr is a backend workspace: never released, contents dead
                             * once the layer's backward returns */
 };
 /* the slow path of the accessors below: binds t to a device backend,
@@ -143,11 +172,11 @@ static inline int nmz__list(nmz_tensor **out, int max, int n, nmz_tensor *const 
 /* give a tensor's device memory back; keep = bring its newest data to the
  * host first (else the contents are dropped: caches) */
 void nmz__tensor_drop_device(nmz_tensor *t, int keep);
-/* t shaped [rank, shape] for a buffer a layer needs only inside its backward (decision 212): on a device
+/* t shaped [rank, shape] for a buffer a layer needs only inside its backward: on a device
  * backend with a workspace, untraced, its device memory is the shared slot's; else t is the layer's own
  * tensor as before. The contents are written before they are read and are dead after the backward. */
 nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int slot);
-enum { /* the workspace slots of the layers' backward-only buffers (212) */
+enum { /* the workspace slots of the layers' backward-only buffers */
     NMZ__WS_BLOCK_DA,
     NMZ__WS_BLOCK_DH,
     NMZ__WS_BLOCK_DX,
@@ -193,11 +222,10 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
                                  const float *h0, const float *gates, const float *Wx, const float *Wh,
                                  const float *dy, float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                  const nmz_seq_record *rec);
-nmz_status nmz__cpu_attention_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                      const float *qkv, const float *kv, float *P, float *S, float *ctx);
-nmz_status nmz__cpu_attention_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                       const float *qkv, const float *kv, const float *P, const float *dctx,
-                                       float *dP, float *dqkv, float *dkv);
+nmz_status nmz__cpu_attention_forward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                      float *P, float *S, float *ctx);
+nmz_status nmz__cpu_attention_backward(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                       const float *P, const float *dctx, float *dP, float *dq, float *dkv);
 nmz_status nmz__cpu_layernorm_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x,
                                       const float *g, const float *b, float *y, float *xhat, float *mean,
                                       float *rstd);
@@ -231,11 +259,102 @@ nmz_status nmz__cpu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows,
 /* status for an op that got NULL for data it needs (an acquire failed and
  * set the message), or a generic one */
 nmz_status nmz__op_failed(void);
-/* the portability layer (platform.c, decision 173): file names are UTF-8 on
+/* the portability layer (platform.c): file names are UTF-8 on
  * every system; the process-wide lock of the backend registry; with CUDA,
  * CUDA libraries loaded at run time ("cublas", 13 → cublas64_13.dll or
  * libcublas.so.13) */
 FILE *nmz__fopen(const char *path, const char *mode);
+const char *nmz__abspath(const char *path, char *buf, size_t n); /* for messages */
+nmz_status nmz__open_fail(const char *path, int err);            /* "no file /abs/path" */
+/* the import registry's architectures (import.c) */
+nmz_status nmz__import_gpt2(nmz_net **out, const char *dir, const char *weights, nmz_line_fn print, void *user);
+nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *const *merges, int n_merges, const char *what);
+/* decoder_parts.c */
+extern const nmz_layer_ops nmz__rmsnorm_ops;
+extern const nmz_layer_ops nmz__rope_attention_ops;
+extern const nmz_layer_ops nmz__glu_ffn_ops;
+int nmz__rope_max_len(const nmz_layer *l);
+int nmz__rope_heads(const nmz_layer *l);
+int nmz__attention_heads(const nmz_layer *l); /* an attention layer's (or block's) heads, 0 for another layer */
+/* memory.c: sizes that saturate at SIZE_MAX; measuring (tensors shaped, nothing allocated, the bytes added
+ * up); the room where the computation runs and the check against it (NMZ_ERR_NOMEM saying both) */
+size_t nmz__add_sat(size_t a, size_t b);
+/* the library's host allocations (tensors, workspaces) counted: take before allocating (-1: past
+ * nmz_memory_limit, nothing taken), give after freeing */
+int nmz__mem_take(size_t bytes);
+void nmz__mem_give(size_t bytes);
+size_t nmz__mul_sat(size_t a, size_t b);
+void nmz__measure_begin(void);
+size_t nmz__measure_end(void);
+int nmz__measuring(void);
+void nmz__measure_add(size_t bytes);
+size_t nmz__memory_room(int *device);
+/* need bytes against the computation's memory: the device's on a device, else the host's (a pass, training) */
+nmz_status nmz__memory_check(size_t need, const char *what);
+/* need bytes against the host's memory, whichever backend computes: what the library allocates on the host (a
+ * model's values, a dataset, a file read whole, and training's gradients and optimizer state when they are stored) */
+nmz_status nmz__host_memory_check(size_t need, const char *what);
+/* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
+ * sets of at most max_rows samples like ds (carry: carrying the state, as nmz_train_opts; ds: its targets, class ids
+ * on the device as nmz__class_ids says, one per step; NULL: a row of the output's); checked before the first step,
+ * with the best epoch's weights when they are kept */
+int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds); /* train.c: a data set's targets as class ids there */
+size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
+                         int device);
+size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
+                       int device);
+nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
+                                   int keep_best);
+/* the layers' memory plans (memory.c): a buffer a backward borrows from a device's shared slot (as
+ * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
+void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);
+int nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg); /* 0: the backend declines the op */
+/* the attention ops' own work space: B rows, H query heads in groups of G per key | value head, T queries against T
+ * keys (an untraced pass), heads of d; the backward's too when training */
+void nmz__plan_attention(nmz_memory_plan *p, int B, int H, int G, int T, int d, int training);
+void nmz__plan_device_buffer(nmz_memory_plan *p, size_t floats); /* a device backend's own buffer, shared by all */
+const nmz_backend *nmz__plan_backend(const nmz_memory_plan *p);
+int nmz__plan_carry(const nmz_memory_plan *p); /* the passes carry the recurrent layers' state */
+int nmz__plan_rows(const nmz_layer *l, int rows, int T); /* its input's rows: all but the last dimension */
+/* t shaped [rows, shape] (a sequence's any-length dimension as T): like a layer's input or output */
+void nmz__plan_batch(nmz_memory_plan *p, const nmz_tensor *t, int rows, int rank, const int *shape, int T);
+size_t nmz__plan_floats(int rows, int rank, const int *shape, int T); /* the floats of such a tensor */
+void nmz__plan_floats_of(nmz_memory_plan *p, const nmz_tensor *t, size_t floats); /* t at floats, where it computes */
+/* where the layer computes from here on (its tensors' memory). nmz__plan_on_host: a layer computing on the host in
+ * a device's pass (a decoder's part when traced): its input, output, their gradients and its parameters copied to the
+ * host (its weights not on the device for it), the CPU's backend planned until the one returned is put back
+ * (nmz__plan_compute_on). nmz__plan_hosted: whether a layer planned since the last call computed on the host */
+void nmz__plan_compute_on(nmz_memory_plan *p, const nmz_backend *be);
+const nmz_backend *nmz__plan_on_host(nmz_memory_plan *p, const nmz_layer *l, int training);
+int nmz__plan_hosted(nmz_memory_plan *p);
+/* t at n floats on the host: a device tensor's host copy (its numbers read there), or a tensor of the host's */
+void nmz__plan_host(nmz_memory_plan *p, const nmz_tensor *t, size_t floats);
+/* A traced pass (nmz__plan_traced: the layers' traced paths planned, their events reported): a layer's trace events
+ * as it emits them, one (steps 0) or one per time step (steps), each item a tensor (NULL: none) of n floats. The
+ * items: the layer's input, output and their gradients as the net or a composite layer passes them (nmz__plan_io:
+ * NMZ__IO_X …; the input's gradient NULL when the layer gets none), a parameter, any tensor at n floats. A composite
+ * layer sets its parts' (nmz__plan_set_io), its own kept and put back around them. */
+typedef struct nmz__plan_item {
+    const char *name;
+    const nmz_tensor *t;
+    size_t n;
+} nmz__plan_item;
+int nmz__plan_traced(const nmz_memory_plan *p);
+void nmz__plan_event(nmz_memory_plan *p, nmz_trace_phase phase, const char *type, const char *detail, int steps, int n,
+                     const nmz__plan_item *items);
+enum { NMZ__IO_X, NMZ__IO_Y, NMZ__IO_DY, NMZ__IO_DX };
+nmz__plan_item nmz__plan_io(const nmz_memory_plan *p, const char *name, int which);
+nmz__plan_item nmz__plan_it(const char *name, const nmz_tensor *t, size_t n);
+nmz__plan_item nmz__plan_param(const char *name, const nmz_tensor *t); /* at its size */
+int nmz__plan_has_dx(const nmz_memory_plan *p);
+void nmz__plan_set_io(nmz_memory_plan *p, const nmz_tensor *x, size_t xn, const nmz_tensor *y, size_t yn,
+                      const nmz_tensor *dy, const nmz_tensor *dx);
+void nmz__plan_get_io(const nmz_memory_plan *p, const nmz_tensor **io, size_t *n);
+void nmz__plan_put_io(nmz_memory_plan *p, const nmz_tensor *const *io, const size_t *n);
+nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x); /* a net's first pass on a device */
+nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs); /* before its arrays */
+nmz_status nmz__file_memory_check(const char *path);                                 /* a file read whole */
+const nmz_layer *nmz__residual_stateful(const nmz_layer *l); /* the part of a res(...) that carries state, or NULL */
 int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);
 void nmz__lock(void);
@@ -251,12 +370,79 @@ void *nmz__cuda_lib_open(const char *file); /* the CUDA module's folder first, t
 void *nmz__cuda_lib_open_in(const char *dir, const char *file); /* in dir (cuDNN), or by the system's search */
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
 const char *nmz__env_utf8(const char *name, char *buf, size_t n);
+/* the code point that s[0..n) starts with, and its length in bytes; 0 when s does not start with a whole UTF-8
+ * character (text.c) */
+size_t nmz__utf8_one(const unsigned char *s, size_t n, uint32_t *cp);
+/* A text model's units, as its views show them (inspect.c): the characters of its vocabulary, or its byte-level BPE
+ * tokens. nmz__units_count: 0 when the net is not a text model. nmz__char_label: a character itself, or a visible
+ * stand-in (a space, a line break, a tab, a control character; in ASCII also any non-ASCII one). nmz__unit_label:
+ * a character's label, or a token's text with its spaces and line breaks made visible (ASCII: '_' and "\n"), its
+ * other control bytes and the bytes that are no whole character as \xNN. A separator: white space or punctuation
+ * (a token: nothing else); a token that starts a word: its text begins with white space, a word follows. */
+typedef struct nmz__units {
+    const nmz_vocab *v;
+    const nmz_bpe *bpe;
+} nmz__units;
+nmz__units nmz__net_units(const nmz_net *net);
+int nmz__units_count(const nmz__units *u);
+const char *nmz__units_noun(const nmz__units *u, int plural);
+const char *nmz__char_label(uint32_t cp, int ascii, char *buf, size_t n);
+const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, size_t n);
+int nmz__unit_is_sep(const nmz__units *u, int id);
+int nmz__unit_starts_word(const nmz__units *u, int id);
+nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u);
+/* a forward event of an attention layer: "attention", or "rope_attention" (rotary positions, shared key | value
+ * heads: its "kv_heads" says how many) */
+int nmz__is_attention_event(const nmz_trace_event *ev);
+/* trace.c: a recorder with a filter, for a pass recorded for its view alone (explain/keep.c). The filter says which
+ * items of an event to keep (keep[i] = 1) and, for a weight's update, the rows to keep of each item (rows->idx, with
+ * rows->gathered: the items hold those rows alone, in that order); it returns 1 to keep the event, 0 to leave it out,
+ * -1 when out of memory. The recorder keeps a copy of the filter's state (size bytes) as long as it lives. */
+typedef struct nmz__trace_rows {
+    size_t n;                      /* the weight's values */
+    int rank, shape[NMZ_MAX_RANK]; /* its shape (a row's index is written in it) */
+    double sum_abs, max_abs;       /* sum of |delta| and the largest |delta|, over all of them */
+    size_t top;                    /* the first of the largest |delta| */
+    size_t k, *idx;                /* the rows shown, in their order */
+    int gathered;                  /* the event's items hold those rows alone */
+} nmz__trace_rows;
+typedef int (*nmz__trace_keep_fn)(void *state, const nmz_trace_event *ev, unsigned char *keep, nmz__trace_rows *rows);
+nmz_status nmz__trace_recorder_filter(nmz_trace_recorder *rec, nmz__trace_keep_fn fn, const void *state, size_t size);
+const void *nmz__trace_recorder_filter_state(const nmz_trace_recorder *rec);
+/* event i's rows when its items hold only some (NULL: its items are whole) */
+const nmz__trace_rows *nmz__trace_recorder_rows(const nmz_trace_recorder *rec, size_t i);
+void nmz__trace_rows_free(nmz__trace_rows *r);
+/* explain/trace.c: the rows of a weight's update its table shows: every one (all, or no more than
+ * NMZ__UPDATE_ROWS), else the NMZ__UPDATE_ROWS largest |delta| (equal ones by index) */
+#define NMZ__UPDATE_ROWS 8
+nmz_status nmz__update_rows_select(const nmz_tensor *w, const nmz_tensor *delta, int all, nmz__trace_rows *out);
+/* A view's passes (memory.c), planned together before the first: one forward over rows samples of steps steps,
+ * with its backward (the activations' and the weights' gradients) and an update's terms (optimizer >= 0, previewed,
+ * or applied: the optimizer's step on the net's backend), its state carried (carry), its trace events emitted
+ * (traced) and copied by a recorder (record: every item, or what the filter keep keeps of the layers' events, its
+ * state as the recorder starts it; of each weight's update update_rows values of each item, SIZE_MAX all), and the
+ * pass's own extras (host, device: bytes).
+ * nmz__view_need: the bytes beyond what the net holds, on its device and on the host; nmz__view_check: refused with
+ * NMZ_ERR_NOMEM, saying `what`, when either does not fit; else the view runs its passes until nmz__view_done
+ * (net->view_checked), their own checks covered by its check. nmz__view_last_need: what the last view check on this
+ * thread worked out (the memory test compares it with the passes' real peak). */
+typedef struct nmz__pass {
+    int rows, steps, backward, optimizer, apply, carry, traced, record;
+    nmz__trace_keep_fn keep;
+    const void *keep_state;
+    size_t keep_size, update_rows;
+    size_t host, device;
+} nmz__pass;
+void nmz__view_need(nmz_net *net, const nmz__pass *ps, int n, size_t *dev, size_t *host);
+nmz_status nmz__view_check(nmz_net *net, const nmz__pass *ps, int n, const char *what);
+void nmz__view_done(nmz_net *net);
+void nmz__view_last_need(size_t *host, size_t *dev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
 void *nmz__lib_load(const char *path, char *why, size_t n); /* a shared library by path, or NULL and why */
 void nmz__lib_free(void *lib);
-/* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN; decision 210) and where
+/* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN) and where
  * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
 int nmz__gpu_driver(void);
 const char *nmz__cudnn_path(char *buf, size_t n);
@@ -267,6 +453,27 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
 nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out);
 /* Product of dims with overflow/limit checks. */
 nmz_status nmz__shape_size(int rank, const int *shape, size_t *out);
+/* nmz_tensor_reshape for a tensor that grows a step at a time (growing != 0: a KV cache, and the tensors sized by
+ * it, one position more per generated token), about to be used on `be`. When such a tensor outgrows its memory,
+ * the host (and its copy on be, when be is a device) get half as much again as it needs, so n steps allocate
+ * O(log n) times instead of n times (each reallocation copied, and each device one waited for the GPU). Its first
+ * allocation is exact, as is every reshape with growing = 0. The contents are unspecified after a growth, as with
+ * nmz_tensor_reshape. */
+nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape, int growing, const nmz_backend *be);
+/* t [B, R, C] grown to [B, R + n, C] with every row's R·C values kept, in be's memory (a carried KV cache, which a
+ * pass extends by its new positions; t of another shape counts as empty: it becomes [B, n, C]). The new positions
+ * are unspecified. One row (B = 1) grows in place, and is copied only when it outgrows its storage, which then has
+ * room to grow (half as much again): no copy per step. The rows of a batch move apart: one copy into spare, which
+ * becomes t (spare then holds t's old storage). */
+nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, int C, const nmz_backend *be);
+/* Training state on demand: a parameter's gradient (and the optimizer's state) is shaped when its layer is set up,
+ * with no storage (data NULL, capacity 0: its size is known, so the memory checks count it), and gets its storage,
+ * zero-filled, when training needs it (nmz__tensor_storage; nothing when it has it). nmz__tensor_unstore gives
+ * the storage (the host's and a device's) back and keeps the shape. */
+nmz_status nmz__tensor_shape_only(nmz_tensor *t, int rank, const int *shape);
+nmz_status nmz__tensor_storage(nmz_tensor *t);
+void nmz__tensor_unstore(nmz_tensor *t);
+static inline int nmz__tensor_stored(const nmz_tensor *t) { return t->capacity >= t->size; }
 int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b);
 
 /* ----- byte I/O (io/nmz.c) */
@@ -281,6 +488,9 @@ struct nmz_reader {
     nmz_status err;
 };
 uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
+/* the CRC-32 of a message A moved past n more bytes: crc(A ‖ B) = nmz__crc32_shift(crc(A), |B|) ^ crc(B), so two
+ * CRCs combine, and crc(B) = crc(A ‖ B) ^ nmz__crc32_shift(crc(A), |B|) (zlib's crc32_combine) */
+uint32_t nmz__crc32_shift(uint32_t crc, uint64_t n);
 /* batchnorm.c: running statistics kept outside the parameters (early stopping) */
 int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
 
@@ -296,10 +506,11 @@ typedef struct nmz__csv_row {
 nmz_status nmz__csv_read_all(const char *path, char **out);
 nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n);
 void nmz__csv_free_rows(nmz__csv_row *rows, int n);
-/* the generator's sampler with top-p and the repetition penalty (decision 216; seen: VS flags, or NULL) */
+/* the generator's sampler with top-p and the repetition penalty (seen: VS flags, or NULL) */
 int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsigned char *seen, nmz_rng *rng, double *probs);
 int nmz__csv_number(const char *s, float *out);
-int nmz__csv_number_d(const char *s, double *out); /* the same field in double precision (decision 215) */
+int nmz__csv_value(const char *s, float *out); /* a number, or NaN for an empty or nan cell */
+int nmz__csv_number_d(const char *s, double *out); /* the same field in double precision */
 
 /* ----- built-in layer ops */
 extern const nmz_layer_ops nmz__dense_ops;
@@ -319,7 +530,7 @@ extern const nmz_layer_ops nmz__ffn_ops;
 extern const nmz_layer_ops nmz__block_ops;
 extern const nmz_layer_ops nmz__tied_output_ops;
 /* layers for time series and convolutions (pool2d.c, batchnorm.c,
- * residual.c, time_layers.c; decisions 181-189) */
+ * residual.c, time_layers.c) */
 extern const nmz_layer_ops nmz__pool2d_ops;
 extern const nmz_layer_ops nmz__batchnorm_ops;
 extern const nmz_layer_ops nmz__residual_ops;
@@ -399,14 +610,14 @@ nmz_status nmz__loss_value_queued(const nmz_backend *be, nmz_loss kind, const nm
  * CE (fused with softmax): g = ∂L/∂z = (p·Σt − t)/rows. */
 nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor *y, const nmz_tensor *t,
                           nmz_tensor *g);
-/* cross-entropy against class ids (decision 212): `ids` holds one class per row of y (be's ce_ids ops,
+/* cross-entropy against class ids: `ids` holds one class per row of y (be's ce_ids ops,
  * which a caller checks for first); the numbers of the two above on the one-hot rows */
 int nmz__ce_ids_ok(const nmz_backend *be);
 nmz_status nmz__ce_ids_value_queued(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids,
                                     const nmz_tensor *z, double *out);
 nmz_status nmz__ce_ids_grad(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids, nmz_tensor *g);
 
-/* ----- losses for forecasting (loss_heads.c, decisions 190-195). They are
+/* ----- losses for forecasting (loss_heads.c). They are
  * computed on the host whatever the backend: the outputs are read with
  * nmz__hr and ∂L/∂y is written to the host copy (a device reads it from
  * there), so no backend op is needed. */
@@ -420,6 +631,13 @@ int nmz__net_target_cols(const struct nmz_net *net);
  * target columns (called when the net is built and when the loss is set on
  * a built net) */
 nmz_status nmz__loss_check(struct nmz_net *net);
+nmz_status nmz__loss_check_links(const struct nmz_net *net); /* no sigmoid before bce/ce heads */
+int nmz__head_decisions(const struct nmz_net *net, int h); /* outputs of a bce head, 1 for a ce head */
+/* the AUC of each bce output over the rows [first[i], first[i] + count[i]) of ds[i], i < n;
+ * auc[k] for output k (NaN as nmz_net_output_auc), at most max; returns the outputs (0: none) */
+int nmz__output_auc_ranges(struct nmz_net *net, const struct nmz_dataset *const *ds, const int *first, const int *count,
+                           int n, int chunk, double *auc, int max); /* chunk: rows per pass, at most 256 (in training:
+                                                                    * the batch, so the buffers keep their size) */
 /* the loss of `rows` rows: *total = Σ w_h L_h, per_head[h] = L_h (may be
  * NULL), g (may be NULL) = ∂total/∂y, rows × out_cols */
 nmz_status nmz__heads_loss(const struct nmz_net *net, size_t rows, const float *y, const float *t, double *total,
@@ -450,8 +668,13 @@ typedef struct nmz__param_ref {
 
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
-    int recording;       /* a training step is being recorded as a graph (decision 211): the loss is queued */
-    double loss_pending; /* ... into here, delivered at the sync after the graph ran */
+    int recording;       /* a training step is being recorded as a graph: the loss is queued; the optimizer's
+                            SGD update is one op (sgd_update) */
+    double loss_pending; /* ... into here, delivered at the sync after the graph ran (or checked on the device:
+                            step_check) */
+    double loss_count;   /* > 0: the one-hot targets of this pass are masked: the loss is a mean over this
+                            many counted rows, not over all of them (the training loop sets it per batch
+                            gathered on the host; class-id targets count their rows on the device) */
     int in_rank;
     int in_shape[NMZ_MAX_RANK];
 
@@ -466,12 +689,25 @@ struct nmz_net {
     nmz__param_ref *param_refs;
     /* optimizer state, one pair per parameter tensor:
      * SGD: opt_m = velocity ; Adam: opt_m = first moment, opt_v = second */
-    nmz_tensor *opt_m, *opt_v;
+    nmz_tensor *opt_m, *opt_v; /* shaped with the net, stored when an optimizer step needs them (nmz__net_moments) */
     int opt_kind; /* nmz_optimizer the state belongs to, -1 = none yet */
     long opt_t;   /* Adam step counter */
+    /* the state of a model read from a file stays in the file, its values not read or checked, until an optimizer
+     * step needs it: the file, the section's place and length, and the CRC-32 of its values (the bytes after the
+     * section's head: the file's "opt_crc" section, or for a file from before it, computed when the model was read).
+     * Read back, its head must be the one read with the model, and its values must give that CRC. */
+    char *opt_file;
+    int64_t opt_file_at;
+    uint64_t opt_file_len;
+    uint32_t opt_file_crc;
+    /* the largest training pass (rows, steps) found to fit on pass_be (nmz__pass_check): a pass no larger needs
+     * nothing more there, so it is not planned again */
+    const nmz_backend *pass_be;
+    int pass_rows, pass_steps;
+    int view_checked; /* a view runs the passes its check covered (nmz__view_check): theirs are not checked again */
     nmz_tensor scratch[6]; /* trace-only temporaries */
 
-    /* input normalization (DESIGN decision 34) */
+    /* input normalization */
     nmz_norm norm;
     int norm_fitted;
     int norm_groups;
@@ -486,8 +722,8 @@ struct nmz_net {
     int built;
     int have_forward;
     int have_grads;
-    int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state (218) */
-    int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values (221) */
+    int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state */
+    int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values */
     int training;
     int train_batch; /* the batch size of the last training run (device evaluation chunks) */
     nmz_rng rng;
@@ -503,11 +739,17 @@ struct nmz_net {
     int carry;            /* recurrent layers continue from their state */
     nmz_vocab *vocab;     /* text models: the character vocabulary      */
     nmz_bpe *bpe;         /* ... or a byte-level BPE tokenizer (bpe.c)  */
-    char *data_path;      /* training data source (decision 111)        */
+    char *data_path;      /* training data source        */
     uint64_t *item_hash;  /* sorted FNV-1a hashes of training items     */
     int n_item_hash;
+    /* text models: generation settings stored with the model */
+    int gen_length;        /* 0 = none                                   */
+    float gen_temperature; /* 0 = none                                   */
+    char *gen_end;         /* NULL = none                                */
+    char *chat_user;       /* chat's turn prefixes (NULL = none)         */
+    char *chat_agent;
 
-    /* losses for forecasting (loss_heads.c, decisions 190-195): huber and
+    /* losses for forecasting (loss_heads.c): huber and
      * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */
     int n_heads;
     nmz_loss_head *heads;
@@ -517,11 +759,13 @@ void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n);
 
 /* The backend the net computes on now (follows nmz_backend_select). */
 const nmz_backend *nmz__net_backend(nmz_net *net);
+/* the backend a traced pass computes on where the net computes on be: the reference kernels for the fast ones */
+const nmz_backend *nmz__traced_backend(const nmz_backend *be);
 /* After running out of device memory: free the activations and layer
  * caches on the device (they are rebuilt at the size the next call needs) */
 void nmz__net_drop_buffers(nmz_net *net);
 #define NMZ__INFERENCE_ONLY "this net's training state was dropped (nmz_net_drop_training_state): it only infers"
-/* windows cut from a series (decision 223; io/table.c): the columns they read, copied once; a lazy dataset
+/* windows cut from a series (io/table.c): the columns they read, copied once; a lazy dataset
  * (ds->lazy) holds one and fills each window's inputs when a batch needs them */
 typedef struct nmz__wsrc {
     int rows, window, ni, ns, ncol;
@@ -533,6 +777,7 @@ typedef struct nmz__wsrc {
     int has_range;
     double range_lo, range_hi, add;
     int *starts, n_win;       /* window k starts at row starts[k] */
+    double *scales;           /* NULL, or kept (nmz_dataset_window_scales): window k's offset [k], factor [n_win + k] */
     int owned;                /* freed with its dataset (a view's copy is not) */
     const int *perm;          /* permutation importance's view: the columns of pmask come from row perm[k] */
     const unsigned char *pmask;
@@ -547,7 +792,7 @@ void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs);
 /* rows of a dataset's inputs, materialized or lazy (idx NULL: first..first+n) */
 nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *out);
 
-/* a device allocation and its release, counted per thread (decision 222; backend.c) */
+/* a device allocation and its release, counted per thread (backend.c) */
 void *nmz__dev_alloc(const nmz_backend *be, size_t bytes);
 void nmz__dev_release(const nmz_backend *be, void *p, size_t bytes);
 #define NMZ__STRUCTURE_ONLY "this net is a model's structure without its parameters (NMZ_SAVE_STRUCTURE): it cannot compute"
@@ -559,13 +804,38 @@ int nmz__net_fused_ce_possible(const nmz_net *net);
 /* Forward with explicit training flag. */
 nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
                             const nmz_tensor **y);
-/* nmz_net_backward with class ids as the targets (decision 212): one per output row, on the device; the
+/* nmz_net_backward with class ids as the targets: one per output row, on the device; the
  * net ends in a softmax trained with cross-entropy and the backend has the ce_ids ops */
 nmz_status nmz__net_backward_ids(nmz_net *net, const nmz_tensor *ids, double *loss);
-/* Allocate optimizer state etc. after layers exist and params are allocated. */
+/* After the layers exist: the parameters' table, the activations' slots and the optimizer's state, shaped (none of
+ * the training state is stored: see nmz__tensor_shape_only). */
 nmz_status nmz__net_finish_build(nmz_net *net);
+/* Training state on demand. The gradients stored, zero-filled (a backward pass, clipping); the state of `optimizer`
+ * stored (SGD: the velocity; Adam, AdamW: both moments), and with `restore` the state the net's model file holds read
+ * back into it (io/nmz.c's nmz__optimizer_read_back) when it is that optimizer's. */
+nmz_status nmz__net_grads(nmz_net *net);
+nmz_status nmz__net_moments(nmz_net *net, int optimizer, int restore);
+int nmz__optimizer_uses_v(int optimizer); /* Adam and AdamW keep a second moment */
+void nmz__net_forget_opt_file(nmz_net *net); /* the state is in memory now, or another optimizer's replaced it */
+nmz_status nmz__optimizer_read_back(nmz_net *net);
+/* A pass's memory, checked before it allocates (memory.c), on the host and on the net's device, refused with
+ * NMZ_ERR_NOMEM saying what it needs and what is available. A training pass (training != 0) of `rows` samples of
+ * `steps` steps: the forward pass with what its backward reads, the backward, the gradients and, for optimizer >= 0,
+ * that optimizer's state; `extra` host bytes of the caller's. Not training: the weights a device does not hold yet
+ * and an inference pass's activations. A training pass no larger than one that fitted on the same backend is not
+ * planned again (net->pass_be). nmz__moments_check: an optimizer step's, what is not stored yet (the gradients, the
+ * state of `optimizer`; on a device, also the weights it does not hold). A traced pass's or a view's passes:
+ * nmz__view_check, before the first. */
+nmz_status nmz__pass_check(nmz_net *net, int rows, int steps, int training, int optimizer, size_t extra);
+nmz_status nmz__moments_check(nmz_net *net, int optimizer);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
+/* the shares of the run a new model of its kind takes for its schedule (0: none): warm-up and cosine end at a tenth
+ * of the run's rate in a model with Transformer blocks and warm up over 5% of the run's updates in a text model.
+ * `new` gives them; a file without the train_rel section (written before they were stored) takes them on load. */
+void nmz__schedule_shares(nmz_schedule schedule, int is_text, int has_blocks, float *min_lr_fraction,
+                          float *warmup_fraction);
+int nmz__net_has_blocks(const nmz_net *net); /* a Transformer block among its layers (or inside a res(...)) */
 
 /* generate.c: temperature + top-k sampling from logits z[0..V); probs is
  * scratch for V doubles and receives the final distribution. */

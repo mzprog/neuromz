@@ -1,4 +1,4 @@
-/* cuda_loader.c — the CUDA backend comes from a module loaded at run time (decision 224).
+/* cuda_loader.c — the CUDA backend comes from a module loaded at run time.
  *
  * The library links no CUDA library: the backend, the CUDA runtime and its kernels are a module of their own,
  * neuromz_cuda.dll (Windows) or libneuromz_cuda.so (Linux), loaded the first time the "cuda" backend is

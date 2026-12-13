@@ -1,4 +1,4 @@
-/* module.c — the CUDA module's glue (decision 224): its two exported entry points, and the library functions
+/* module.c — the CUDA module's glue: its two exported entry points, and the library functions
  * backend_cuda.cu calls, defined here as calls through the table the program's loader hands over. Compiled
  * into the module only (neuromz_cuda.dll, libneuromz_cuda.so), never into the library. */
 #include <stdarg.h>

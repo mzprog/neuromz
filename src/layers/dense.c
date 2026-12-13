@@ -32,9 +32,9 @@ static nmz_status dense_setup(nmz_layer *l, int in_rank, const int *in_shape, in
     wshape[0] = d->n_in;
     wshape[1] = d->units;
     if ((s = nmz_tensor_init(&d->W, 2, wshape)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&d->dW, 2, wshape)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&d->dW, 2, wshape)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&d->b, 1, &d->units)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&d->db, 1, &d->units)) != NMZ_OK) return s;
+    if ((s = nmz__tensor_shape_only(&d->db, 1, &d->units)) != NMZ_OK) return s;
     *out_rank = in_rank;
     for (i = 0; i < in_rank - 1; i++) out_shape[i] = in_shape[i];
     out_shape[in_rank - 1] = d->units;
@@ -63,8 +63,8 @@ static nmz_status dense_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) 
     return NMZ_OK;
 }
 
-/* The CPU kernels: the reference loops. The forward sums each row in double
- * (decision 1); the weight gradient adds row by row in float. */
+/* The CPU kernels: the reference loops. The forward sums each row in double;
+ * the weight gradient adds row by row in float. */
 nmz_status nmz__cpu_dense_forward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
                                   const float *W, const float *b, float *y) {
     double stack[1024], *acc = units <= 1024 ? stack : malloc((size_t)units * sizeof *acc);
@@ -114,7 +114,7 @@ nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int n_in,
     return NMZ_OK;
 }
 
-/* the fast kernels' fusion (decision 208): z = x·W + b and a = act(z) in one GEMM epilogue; the net then skips
+/* the fast kernels' fusion: z = x·W + b and a = act(z) in one GEMM epilogue; the net then skips
  * the activation layer's own forward (its backward reads z, as always) */
 int nmz__dense_act_fused(nmz_layer *l, const nmz_layer *act, const nmz_tensor *x, nmz_tensor *z, nmz_tensor *a,
                          nmz_status *s) {
@@ -238,9 +238,46 @@ static void dense_destroy(nmz_layer *l) {
     free(d);
 }
 
+/* its products: the forward's (fused or a GEMM), the backward's two */
+static void dense_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    dense_layer *d = l->self;
+    const nmz_backend *be = nmz__plan_backend(p);
+    int n = d->n_in, u = d->units, r = nmz__plan_rows(l, rows, T);
+    if (NMZ_FUSED(be, dense_forward)) {
+        long a[3];
+        a[0] = r;
+        a[1] = n;
+        a[2] = u;
+        nmz__plan_scratch(p, NMZ_SCRATCH_DENSE_FORWARD, a);
+    } else {
+        nmz_plan_gemm(p, 0, r, u, n, n, u, u);
+    }
+    if (training && !NMZ_FUSED(be, dense_backward)) {
+        nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, n, u, r, n, u, u);
+        nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, n, u, u, u, n);
+    }
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W", &d->W);
+        it[2] = nmz__plan_param("b", &d->b);
+        it[3] = nmz__plan_io(p, "z", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "dense", "", 0, 4, it);
+        if (!training) return;
+        it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
+        it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[2] = nmz__plan_param("W", &d->W);
+        it[3] = nmz__plan_it("dL/dW", &d->dW, d->W.size);
+        it[4] = nmz__plan_it("dL/db", &d->db, d->b.size);
+        it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "dense", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
+    }
+}
+
 const nmz_layer_ops nmz__dense_ops = {
     "dense", dense_setup, dense_init, dense_forward, dense_backward, dense_param_count,
-    dense_param, dense_save, dense_load, dense_describe, dense_destroy, NULL, NMZ_LAYER_BACKEND, NULL, NULL};
+    dense_param, dense_save, dense_load, dense_describe, dense_destroy, NULL, NMZ_LAYER_BACKEND, NULL, NULL,
+    dense_memory};
 
 int nmz_layer_dense_init(const nmz_layer *l) {
     if (!l || l->ops != &nmz__dense_ops) return -1;

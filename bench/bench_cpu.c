@@ -1,24 +1,26 @@
-/* bench_cpu.c — CPU benchmarks of the library (DESIGN decision 208).
+/* bench_cpu.c — CPU benchmarks of the library.
  *
- *   bench_cpu gemm [--kernels reference|fast] [--reps N]
+ *   bench_cpu gemm [--kernels fast|reference] [--reps N]
  *       GFLOP/s of C = A·B (and A·Bᵀ, Aᵀ·B) at several sizes. The fast
  *       product is checked against the reference: the largest relative
  *       error is printed beside its speed.
- *   bench_cpu MODEL [--kernels reference|fast] [--epochs N]
+ *   bench_cpu MODEL [--kernels fast|reference] [--epochs N]
  *       MODEL = mlp | cnn | lstm | transformer: an epoch of synthetic data,
- *       the same models as bench/torch_bench.py (sizes in DESIGN 208):
+ *       the same models as bench/torch_bench.py (sizes in docs/BENCHMARKS.md):
  *         mlp          784 → 256 relu → 128 relu → 10 softmax, 12 800 samples, batch 64
  *         cnn          1x28x28 conv 8 3x3 relu → pool 2 → conv 16 3x3 relu → pool 2 → 64 relu → 10, 3 200, batch 32
  *         lstm         32 steps x 16 features → lstm 64 → last → 1, 3 200, batch 32
  *         transformer  32 x 16 → proj 64 → learned positions → 2 blocks (4 heads, ff 256, gelu) → ln → last → 1
- *       All train with Adam (lr 1e-3). Two times: the updates of an epoch
+ *       All train with Adam (lr 1e-3) from the weights of seed 42 (a run's
+ *       losses are the same every time). Two times: the updates of an epoch
  *       (first batch to last, as PyTorch's loop does them), and the whole
  *       epoch as the library runs it (with its evaluation of the training
  *       set); the first epoch is a warm-up, the best of the others counts.
  *       Peak memory: the process's maximum resident set (one model per run;
  *       on Windows its peak working set).
- * Threads: OMP_NUM_THREADS (a build with NMZ_OPENMP). The last line of each
- * run is machine-readable: RESULT ... */
+ * Kernels: the fast ones, as the program uses, unless --kernels reference
+ * (the library's default). Threads: OMP_NUM_THREADS (a build with
+ * NMZ_OPENMP). The last line of each run is machine-readable: RESULT ... */
 #include "neuromz.h"
 
 #include <math.h>
@@ -143,7 +145,7 @@ static double rel(const float *a, const float *b, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    const char *model = argc > 1 ? argv[1] : "gemm", *kern = "reference";
+    const char *model = argc > 1 ? argv[1] : "gemm", *kern = "fast"; /* the program's CPU kernels */
     int agree = 0;
     int epochs = 3, reps = 5, i, n, in, out, batch, e, classes = 0;
     nmz_net *net = NULL;
@@ -184,19 +186,21 @@ int main(int argc, char **argv) {
         ARGS("784", "256:relu", "128:relu", "10:softmax", "--loss", "ce");
         n = 12800, in = 784, out = 10, batch = 64, classes = 1;
     } else if (!strcmp(model, "cnn")) {
-        ARGS("1x28x28", "conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax", "--loss", "ce");
+        ARGS("1x28x28", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax", "--loss", "ce");
         n = 3200, in = 784, out = 10, batch = 32, classes = 1;
     } else if (!strcmp(model, "lstm")) {
-        ARGS("32x16", "lstm:64", "last", "1:linear", "--loss", "mse");
+        ARGS("32x16", "64:lstm", "64:last", "1:linear", "--loss", "mse");
         n = 3200, in = 512, out = 1, batch = 32;
     } else if (!strcmp(model, "transformer")) {
-        ARGS("32x16", "proj:64", "pos:learned:32", "block:heads=4:ff=256:gelu", "block:heads=4:ff=256:gelu", "ln", "last",
-             "1:linear", "--loss", "mse");
+        ARGS("32x16", "64:proj", "64:heads=4:ff=256:gelu", "64:heads=4:ff=256:gelu", "64:last", "1:linear", "--loss",
+             "mse");
         n = 3200, in = 512, out = 1, batch = 32;
     } else {
-        fprintf(stderr, "usage: bench_cpu gemm|mlp|cnn|lstm|transformer [--kernels reference|fast] [--epochs N]\n");
+        fprintf(stderr, "usage: bench_cpu gemm|mlp|cnn|lstm|transformer [--kernels fast|reference] [--epochs N]\n");
         return 2;
     }
+    margs[nargs++] = "--seed"; /* the weights of 2.0, which gave such models seed 42; without it each run differs */
+    margs[nargs++] = "42";
     memset(&env, 0, sizeof env);
     TRY(nmz_model_new(nargs, margs, &env, &net));
     /* the data built in place (nmz_dataset_create would copy it: twice the peak memory) */

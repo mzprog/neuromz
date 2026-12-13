@@ -1,4 +1,4 @@
-/* reasons.c — why the GPU is not used (decision 226; reasons.h). Plain C: the module and the library's tests
+/* reasons.c — why the GPU is not used (reasons.h). Plain C: the module and the library's tests
  * build the same texts. */
 #include "reasons.h"
 

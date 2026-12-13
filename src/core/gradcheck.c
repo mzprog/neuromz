@@ -6,7 +6,12 @@
  *     ∂L/∂w ≈ (L(w + ε) − L(w − ε)) / 2ε
  *
  * which has O(ε²) truncation error. If backprop is right the two agree to
- * float precision. This is how the engine's own derivatives are tested, and
+ * float precision. The loss is computed in float32, so the quotient also
+ * carries rounding of about |L|·2⁻²³/ε, which a LayerNorm amplifies (it
+ * divides by a spread that can be small): a scalar that fails at ε is
+ * measured again at 10ε, where that rounding is ten times smaller and the
+ * truncation still small, and passes if it agrees there. A wrong derivative
+ * fails at both. This is how the engine's own derivatives are tested, and
  * it is public so students can check layers they write themselves. */
 #include "internal.h"
 
@@ -86,6 +91,33 @@ static nmz_status loss_at(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t
     return nmz_net_compute_loss(net, t, L);
 }
 
+static int agrees(double a, double n, double atol, double rtol) {
+    return fabs(a - n) <= atol + rtol * fmax(fabs(a), fabs(n));
+}
+
+/* (L(v + h) - L(v - h)) / 2h for the scalar e of `v` (a parameter, set in every copy, or the input itself);
+ * *kink: the switch pattern changed within ±h (no derivative there) */
+static nmz_status quotient(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, int training, const nmz_rng *rng0,
+                           sigbuf *sb, nmz_tensor *v, int is_input, size_t e, double h, double *dq, int *kink) {
+    float orig = is_input ? v->data[e] : nmz__hr(v)[e];
+    double lp = 0, lm = 0;
+    nmz_status s;
+    sb->crossed = 0;
+    if (is_input) v->data[e] = (float)(orig + h);
+    else if ((s = nmz__tensor_set(v, e, (float)(orig + h))) != NMZ_OK) return s;
+    s = loss_at(net, x, t, training, rng0, sb, &lp);
+    if (s == NMZ_OK) {
+        if (is_input) v->data[e] = (float)(orig - h);
+        else s = nmz__tensor_set(v, e, (float)(orig - h));
+    }
+    if (s == NMZ_OK) s = loss_at(net, x, t, training, rng0, sb, &lm);
+    if (is_input) v->data[e] = orig;
+    else if (s == NMZ_OK) s = nmz__tensor_set(v, e, orig);
+    *dq = (lp - lm) / (2.0 * h);
+    *kink = sb->crossed;
+    return s;
+}
+
 /* Track errors; "worst" = largest error relative to its tolerance. */
 static void compare(nmz_gradcheck_result *r, double *worst_ratio, double a, double n, int layer,
                     const char *name, size_t index, double atol, double rtol) {
@@ -124,7 +156,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     nmz_rng rng0;
     sigbuf sb = {NULL, NULL, 0, 0, NULL};
     nmz_tensor *states = NULL;
-    nmz_tensor *stats[64], saved_stats[64]; /* batchnorm running statistics (decision 183) */
+    nmz_tensor *stats[64], saved_stats[64]; /* batchnorm running statistics */
     int n_stats = 0;
     int li;
     int k;
@@ -133,7 +165,22 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     if (atol <= 0) atol = 1e-4;
     if (rtol <= 0) rtol = 2e-2;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
-    nmz__reference_begin(); /* gradient checks compare against the reference kernels (decision 208) */
+    nmz__reference_begin(); /* gradient checks compare against the reference kernels */
+    { /* its memory checked first (on those kernels): a training pass's, the copies of the gradients it compares
+       * against and of the input */
+        nmz__pass ps;
+        memset(&ps, 0, sizeof ps);
+        ps.rows = x->rank > 0 ? x->shape[0] : 1;
+        ps.steps = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+        ps.backward = 1;
+        ps.optimizer = -1;
+        ps.host = nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), nmz__mul_sat(x->size, 2)), sizeof(float));
+        if ((s = nmz__view_check(net, &ps, 1, "a gradient check (a training pass, and the copies of its gradients and "
+                                              "input it compares against)")) != NMZ_OK) {
+            nmz__reference_end();
+            return s;
+        }
+    }
     memset(&r, 0, sizeof r);
     saved_fn = net->trace;
     saved_step = net->step;
@@ -194,43 +241,38 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
         nmz_layer *l = net->layers[net->param_refs[k].layer];
         int pi = net->param_refs[k].index;
         nmz_tensor *w = nmz__param(l, pi).value;
-        for (e = 0; e < w->size; e++) {
-            float orig = nmz__hr(w)[e];
-            double lp = 0, lm = 0;
-            /* nmz__tensor_set changes the number in every copy (a device's too) */
-            if ((s = nmz__tensor_set(w, e, (float)(orig + eps))) != NMZ_OK) goto out;
-            sb.crossed = 0;
-            s = loss_at(net, x, t, training, &rng0, &sb, &lp);
-            if (s == NMZ_OK) s = nmz__tensor_set(w, e, (float)(orig - eps));
-            if (s == NMZ_OK) s = loss_at(net, x, t, training, &rng0, &sb, &lm);
-            if (s == NMZ_OK) s = nmz__tensor_set(w, e, orig);
-            if (s != NMZ_OK) goto out;
-            if (sb.crossed) {
+        for (e = 0; e < w->size; e++) { /* nmz__tensor_set changes the number in every copy (a device's too) */
+            double dq = 0, dq10 = 0;
+            int kink = 0, kink10 = 0;
+            if ((s = quotient(net, x, t, training, &rng0, &sb, w, 0, e, eps, &dq, &kink)) != NMZ_OK) goto out;
+            if (kink) {
                 r.kinks++;
                 continue;
             }
-            compare(&r, &worst, grads.data[off + e], (lp - lm) / (2.0 * eps), net->param_refs[k].layer,
-                    nmz_layer_param_name(l, pi), e, atol, rtol);
+            if (!agrees(grads.data[off + e], dq, atol, rtol)) { /* rounding, or a wrong derivative: 10 eps tells */
+                if ((s = quotient(net, x, t, training, &rng0, &sb, w, 0, e, 10 * eps, &dq10, &kink10)) != NMZ_OK) goto out;
+                if (!kink10 && agrees(grads.data[off + e], dq10, atol, rtol)) dq = dq10;
+            }
+            compare(&r, &worst, grads.data[off + e], dq, net->param_refs[k].layer, nmz_layer_param_name(l, pi), e, atol,
+                    rtol);
         }
         off += w->size;
     }
     /* input (not for token ids: they have no gradient) */
     if ((s = nmz_tensor_copy(&xp, x)) != NMZ_OK) goto out;
     for (e = 0; e < xp.size && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT); e++) {
-        float orig = xp.data[e];
-        double lp = 0, lm = 0;
-        xp.data[e] = (float)(orig + eps);
-        sb.crossed = 0;
-        s = loss_at(net, &xp, t, training, &rng0, &sb, &lp);
-        xp.data[e] = (float)(orig - eps);
-        if (s == NMZ_OK) s = loss_at(net, &xp, t, training, &rng0, &sb, &lm);
-        xp.data[e] = orig;
-        if (s != NMZ_OK) goto out;
-        if (sb.crossed) {
+        double dq = 0, dq10 = 0;
+        int kink = 0, kink10 = 0;
+        if ((s = quotient(net, &xp, t, training, &rng0, &sb, &xp, 1, e, eps, &dq, &kink)) != NMZ_OK) goto out;
+        if (kink) {
             r.kinks++;
             continue;
         }
-        compare(&r, &worst, grads.data[off + e], (lp - lm) / (2.0 * eps), -1, "x", e, atol, rtol);
+        if (!agrees(grads.data[off + e], dq, atol, rtol)) {
+            if ((s = quotient(net, &xp, t, training, &rng0, &sb, &xp, 1, e, 10 * eps, &dq10, &kink10)) != NMZ_OK) goto out;
+            if (!kink10 && agrees(grads.data[off + e], dq10, atol, rtol)) dq = dq10;
+        }
+        compare(&r, &worst, grads.data[off + e], dq, -1, "x", e, atol, rtol);
     }
     s = NMZ_OK;
 out:
@@ -254,5 +296,6 @@ out:
     }
     *result = r;
     nmz__reference_end();
+    nmz__view_done(net);
     return s;
 }

@@ -1,4 +1,4 @@
-/* test_gated.c — LSTM and GRU layers (phase 4): forward values by hand,
+/* test_gated.c — LSTM and GRU layers: forward values by hand,
  * numerical gradient checks (multi-step, carried state, stacked, dropout in
  * evaluation mode), the gradient through c_{t−1}, orthogonal
  * initialisation, the forget-gate bias, save/load. */
@@ -463,10 +463,10 @@ static void test_carry_continues_stream(void) {
 }
 
 
-/* a character RNN written by the last phase-3 commit (b0047fc): format 3
- * with vocab and train_ext sections, rnn with the phase-3 (Glorot) init.
- * It must load and generate exactly what phase 3 generated. */
-static void test_phase3_file_loads(void) {
+/* a character RNN written by an older library (commit b0047fc): format 3
+ * with vocab and train_ext sections, rnn with the Glorot init it had then.
+ * It must load and generate exactly what that library generated. */
+static void test_format3_char_rnn_file_loads(void) {
     static const char *const want[4] = {
         "\xd8\xad\xd8\xa8\xd8\xaa\xd9\x87\xd9\x85\xd8\xa8\xd9\x81\xd8\xae\x0a",
         "\xd8\xb4\xd8\xa6\xd8\xb9\xd8\xb6\xd8\xa7\xd8\xaf\xd9\x84\xd8\xb6\x0a",
@@ -476,7 +476,7 @@ static void test_phase3_file_loads(void) {
     nmz_net *net = NULL;
     nmz_gen_opts g = nmz_gen_defaults();
     int s;
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase3_names_ar.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_ar.nmz"));
     if (!net) return;
     CHECK(nmz_net_is_sequence(net) && nmz_net_vocab(net) && nmz_net_vocab(net)->items == 1);
     CHECK(!strcmp(nmz_layer_type(nmz_net_layer(net, 1)), "rnn"));
@@ -641,7 +641,7 @@ const test_case gated_tests[] = {
     {"gated/orthogonal_init", test_orthogonal_init},
     {"gated/forget_bias_saveload", test_forget_bias_and_saveload},
     {"gated/carry_continues_stream", test_carry_continues_stream},
-    {"io/phase3_char_rnn_file_loads", test_phase3_file_loads},
+    {"io/format3_char_rnn_file_loads", test_format3_char_rnn_file_loads},
     {"gen/batch_equals_single_runs", test_batch_generation},
     {"gen/text_normalization_saved", test_normalize_saved},
     {"train/separate_validation_set", test_val_file},

@@ -1,16 +1,16 @@
 /*
- * neuromz_backend.h — the device backend interface (DESIGN §11).
+ * neuromz_backend.h — the device backend interface.
  *
  * A backend is a table of functions: memory management and the numeric
  * kernels ("ops") the layers are written in. Every layer computes through
  * the backend in its nmz_ctx, so the same layer code runs on the CPU and on
  * a GPU. The CPU backend is the reference: its ops are the reference loops
- * (the library's CPU code from before the backends, DESIGN decision 128),
+ * (the library's CPU code from before the backends),
  * so results on the CPU are bit-identical to that code.
  *
  * Who needs this header:
  *   - authors of a new backend (HIP, Vulkan, OpenCL, ...): implement the
- *     table and add it to the registry in src/backend.c (DESIGN §11.6);
+ *     table and add it to the registry in src/backend.c;
  *   - authors of a layer that should run on every backend: get pointers
  *     with nmz_tensor_ptr() and call ctx->backend->ops (a layer that reads
  *     tensor->data directly still works: the engine moves its data to the
@@ -37,11 +37,11 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 5 /* bumped when the table below changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows) */
+#define NMZ_BACKEND_ABI 12 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld) */
 
 typedef struct nmz_backend nmz_backend;
 
-/* A lazy dataset's windows in a backend's memory (window_rows, ABI 5; decision 225): every pointer is in that
+/* A lazy dataset's windows in a backend's memory (window_rows, ABI 5): every pointer is in that
  * memory. */
 typedef struct nmz_window_src {
     int window, inputs;  /* rows per window, inputs per row                                          */
@@ -64,7 +64,7 @@ typedef struct nmz_window_src {
 /* Pointer to t's data in `be`'s memory, valid until the next access of t
  * through another backend or a host access. A tensor keeps one copy per
  * memory and moves data only when the copy asked for is out of date
- * (DESIGN §11.3). Returns NULL for t == NULL, or on failure (out of device
+ * Returns NULL for t == NULL, or on failure (out of device
  * memory: nmz_last_error() says how much was needed). */
 float *nmz_tensor_ptr(const nmz_backend *be, nmz_tensor *t, unsigned mode);
 
@@ -75,6 +75,17 @@ typedef struct nmz_rows {
     float *p;
     int ld;
 } nmz_rows;
+
+/* One call of the attention core (attention_forward/backward, ABI 9): B rows of T new positions after Tp cached
+ * ones (Tk = Tp + T visible keys), H query heads of d values over H / G key | value heads (query head h reads
+ * key | value head h / G). The queries are rows of stride qs (head h at column h·d), the keys | values of every
+ * visible position rows of stride kvs (key head j at column j·d, its values vo further), the contexts rows of
+ * stride cs; the gradients are laid out as what they are the gradients of. The keys | values may sit in the
+ * queries' rows (a projection's [q | k | v]: kv = q + E, kvs = qs) or in a cache of their own. */
+typedef struct nmz_attn_dims {
+    int B, H, G, T, Tk, Tp, d;
+    size_t qs, kvs, vo, cs;
+} nmz_attn_dims;
 
 /* Trace-only per-step values of a recurrent backward pass, each [B, T, H]
  * (da: [B, T, G], G = gates·H). NULL members are not wanted. */
@@ -192,16 +203,15 @@ struct nmz_backend {
     nmz_status (*layernorm_backward)(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
                                      const float *rstd, const float *g, float *dx, float *dg, float *db,
                                      float *dxhat);
-    /* the core of causal multi-head attention for every (row, head):
-     * qkv [B, T, 3E] (q at columns h·d), kv [B, Tk, 2E] (k | v), Tp cached
-     * positions (query t sees keys 0 … Tp+t); P [B, H, T, Tk] (0 where
-     * masked), S (optional, trace) raw scores, ctx [B, T, E] */
-    nmz_status (*attention_forward)(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                    const float *qkv, const float *kv, float *P, float *S, float *ctx);
-    /* dP = ∂L/∂scores (out); dqkv (q columns) and dkv += (zero them first) */
-    nmz_status (*attention_backward)(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                     const float *qkv, const float *kv, const float *P, const float *dctx, float *dP,
-                                     float *dqkv, float *dkv);
+    /* the core of causal multi-head attention for every (row, query head) of g (nmz_attn_dims): query t sees
+     * keys 0 … Tp+t; P [B, H, T, Tk] the weights (0 where masked), S (optional, trace) the raw scores, ctx the
+     * contexts */
+    nmz_status (*attention_forward)(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                    float *P, float *S, float *ctx);
+    /* dP = ∂L/∂scores (out); dq and dkv += (zero them first: a key | value head's gradient sums its G query
+     * heads'); they may share rows as q and kv do */
+    nmz_status (*attention_backward)(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
+                                     const float *P, const float *dctx, float *dP, float *dq, float *dkv);
 
     /* ---- recurrent gate math: one time step of B rows (nmz_rows slices).
      * The layers do the matrix products around them with gemm. */
@@ -297,7 +307,7 @@ struct nmz_backend {
                                float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                const nmz_seq_record *rec);
 
-    /* ---- ABI 2: give back what the backend keeps between uses (decision 199):
+    /* ---- ABI 2: give back what the backend keeps between uses:
      * every thread's own state (streams, library handles, scratch buffers,
      * pinned host memory) and, when no tensor holds device memory any more,
      * the device context itself. Called only while no thread computes on the
@@ -306,10 +316,10 @@ struct nmz_backend {
      * *held: what tensors still hold. */
     nmz_status (*trim)(const nmz_backend *be, size_t *freed, size_t *held);
 
-    /* ---- ABI 3: optional kernels of the layers of decisions 181-188 (decision
-     * 204). NULL, or NMZ_ERR_UNSUPPORTED before touching anything: the layer
-     * computes on the host (its data moved there and back), as before. */
-    /* pool2d on planes of H×W (decision 181): kh×kw windows, strides sh×sw,
+    /* ---- ABI 3: optional kernels of pool2d, batchnorm and the last/tmean layers. NULL, or
+     * NMZ_ERR_UNSUPPORTED before touching anything: the layer computes on the host (its data moved
+     * there and back). */
+    /* pool2d on planes of H×W: kh×kw windows, strides sh×sw,
      * OH×OW out; avg 1 = the mean, 0 = the maximum, with its index in the
      * plane (ties to the first, row-major) into arg as a float */
     nmz_status (*pool2d_forward)(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
@@ -318,7 +328,7 @@ struct nmz_backend {
      * the window (each input's sum in the order of the outputs) */
     nmz_status (*pool2d_backward)(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
                                   int OH, int OW, int avg, const float *dy, const float *arg, float *dx);
-    /* batchnorm of x [outer, F, inner] per feature (decision 182): batch_stats
+    /* batchnorm of x [outer, F, inner] per feature: batch_stats
      * 1 = the batch's mean and biased variance, rmean/rvar moved by momentum
      * (the unbiased variance); 0 = rmean/rvar used. mean, var, rstd [F], xhat
      * and y written */
@@ -330,12 +340,12 @@ struct nmz_backend {
     nmz_status (*batchnorm_backward)(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats,
                                      const float *dy, const float *xhat, const float *rstd, const float *gamma,
                                      float *dgamma, float *dbeta, float *dx, float *dxhat);
-    /* [B, T, H] → [B, H] (decision 186): mean 0 = the last step, 1 = the mean over the steps */
+    /* [B, T, H] → [B, H]: mean 0 = the last step, 1 = the mean over the steps */
     nmz_status (*steps_forward)(const nmz_backend *be, int B, int T, int H, int mean, const float *x, float *y);
     /* dx = ∂L/∂x [B, T, H] */
     nmz_status (*steps_backward)(const nmz_backend *be, int B, int T, int H, int mean, const float *dy, float *dx);
 
-    /* ---- ABI 4: graphs of a training step (decision 211). NULL: none. graph_begin records the calling
+    /* ---- ABI 4: graphs of a training step. NULL: none. graph_begin records the calling
      * thread's later ops instead of running them, until graph_end makes them a graph (*graph; failure:
      * NULL and NMZ_ERR_UNSUPPORTED, and nothing ran). While recording, the optimizer ops read their
      * step-dependent numbers (the learning rate, Adam's two bias corrections) from a block graph_run
@@ -346,17 +356,18 @@ struct nmz_backend {
     nmz_status (*graph_run)(const nmz_backend *be, void *graph, const float *scalars, int n_scalars);
     void (*graph_free)(const nmz_backend *be, void *graph);
     /* A grow-only buffer of at least `floats` floats in the calling thread's state, by slot
-     * (0 <= slot < NMZ_WORKSPACE_SLOTS; decision 212): every layer of one kind puts a buffer it needs only
+     * (0 <= slot < NMZ_WORKSPACE_SLOTS): every layer of one kind puts a buffer it needs only
      * during its backward there, so a stack of blocks holds one set instead of one per block. Valid until
      * the next call for that slot asks for more. NULL (the op or the result): each layer keeps its own.
-     * A device backend that has this op also takes two conventions of attention_forward/backward
-     * (decision 212): kv == qkv + E means the keys and values are qkv's columns E…3E (rows of 3E; dkv
-     * likewise in dqkv), and dP == NULL means a buffer of its own for the score gradients. */
+     * A device backend that has this op also takes dP == NULL in attention_backward: a buffer of its own for
+     * the score gradients. */
     float *(*workspace)(const nmz_backend *be, int slot, size_t floats);
-    /* Cross-entropy against class ids (decision 212): ids[r], an integer held in a float, is row r's class;
-     * one outside [0, cols) marks a row without one (its one-hot row would be all zeros). The same numbers
-     * as loss_value, loss_grad and count_correct (mode 1) on the one-hot rows, without a [rows, cols]
-     * target in memory. NULL (any of the three): the one-hot rows. */
+    /* Cross-entropy against class ids: ids[r], an integer held in a float, is row r's class;
+     * one outside [0, cols) marks a row without one (a padded position: the mask travels with the ids). The
+     * same numbers as loss_value, loss_grad and count_correct (mode 1) on the one-hot rows, without a [rows,
+     * cols] target in memory, except that a row without a class counts for nothing: the value and the gradient
+     * are means over the n rows that have one (counted in this memory; n = 0: 0), and it is never a right
+     * answer. NULL (any of the three): the one-hot rows. */
     nmz_status (*ce_ids_value)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                const float *z, double *out);
     nmz_status (*ce_ids_grad)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
@@ -364,15 +375,97 @@ struct nmz_backend {
     nmz_status (*ce_ids_correct)(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                  double *out);
 
-    /* ---- ABI 5: a lazy dataset's windows (decision 223) cut in this memory (decision 225). out [rows,
+    /* ---- ABI 5: a lazy dataset's windows cut in this memory. out [rows,
      * window, inputs] = windows idx[0 … rows) (floats in this memory; NULL: first, first + 1, …) as the host
      * cuts them, bit for bit: input j of row r of window k is x = its column's value at row starts[k] + r,
      * in double; then (x − off[k])·mul[k] (+ add when add ≠ 0) for mode 1 when scaled, x·mul[k] for mode 2;
      * rounded to float. NULL: the windows are cut on the host and copied batch by batch. */
     nmz_status (*window_rows)(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
                               float *out);
+
+    /* ---- ABI 6: the decoder layers (RMSNorm, rotary attention with shared key/value heads, the gated
+     * feed-forward) in this memory. NULL (any of them): those layers compute on the host.
+     * rmsnorm_forward: r[row] = 1/√(mean(x²) + eps), xn = x·r, y = g ⊙ xn.
+     * rmsnorm_backward: dg += Σ dy ⊙ xn; dx (optional) = r·(g ⊙ dy − xn·(Σ g ⊙ dy ⊙ xn)/D). */
+    nmz_status (*rmsnorm_forward)(const nmz_backend *be, size_t rows, int D, double eps, const float *x,
+                                  const float *g, float *y, float *xn, float *r);
+    nmz_status (*rmsnorm_backward)(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+                                   const float *r, const float *g, float *dx, float *dg);
+    /* the rotary turn: row (b, t) of B×T rows, at x + (b·T + t)·ld, holds n heads of d values; in each head the
+     * pairs (i, i + d/2) turn by the angle of position p0 + t, from cs [positions][d/2][cos, sin]; sign −1 turns
+     * them back */
+    nmz_status (*rope_rotate)(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
+                              size_t ld, int sign);
+    /* the gated feed-forward's product: a = act(g) ⊙ u (act: silu, given as NMZ_ACT_SIGMOID, or gelu_tanh);
+     * backward: du = da ⊙ act(g), dg = da ⊙ u ⊙ act′(g) */
+    nmz_status (*glu_forward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u, float *a);
+    nmz_status (*glu_backward)(const nmz_backend *be, nmz_act act, size_t n, const float *g, const float *u,
+                               const float *da, float *dg, float *du);
+
+    /* ---- ABI 7: graphs run without waiting for the host. NULL (any of them): the caller waits as before.
+     * keep_begin (queued): the list of kept scalars emptied, with room for n; keep: the scalar queued last for dst
+     * goes to the end of that list in this memory instead of reaching dst (also while recording: each run of the
+     * graph adds its scalar again); keep_end: waits, then the first n kept scalars into out, in the order kept.
+     * step_check (while recording): the scalar queued last for dst (a training step's loss) stays in this
+     * memory instead of reaching dst: each run writes it to the next place of a ring of NMZ_STEP_RING, and
+     * a value that is not finite stops what the recorded ops would change for good (the optimizer's update,
+     * the running statistics) in that run and in every later run, until step_reset. step_reset (queued): the
+     * ring's count to 0 and the stop off. step_mark (k-th check since step_reset, its ops queued): marks it;
+     * step_wait: waits until the ops of marked check k have run, *value the scalar it checked. At most
+     * NMZ_STEP_RING checks may be marked and not yet waited for. sgd_update: sgd_velocity, then w += v, the
+     * same numbers; recorded, it reads the learning rate as sgd_velocity does and the stop as above. */
+    nmz_status (*keep_begin)(const nmz_backend *be, size_t n);
+    nmz_status (*keep)(const nmz_backend *be, double *dst);
+    nmz_status (*keep_end)(const nmz_backend *be, double *out, size_t n);
+    nmz_status (*step_check)(const nmz_backend *be, double *dst);
+    nmz_status (*step_reset)(const nmz_backend *be);
+    nmz_status (*step_mark)(const nmz_backend *be, long k);
+    nmz_status (*step_wait)(const nmz_backend *be, long k, double *value);
+    nmz_status (*sgd_update)(const nmz_backend *be, size_t n, float lr, float mu, int fresh, const float *g, float *v,
+                             float *w);
+
+    /* ---- ABI 10: the memory an op takes for itself while it runs (packing buffers, columns), so that a step's
+     * memory is known before it runs: op is one of NMZ_SCRATCH_* with its arguments in arg; the buffers it holds
+     * at once go to blocks (floats each, at most max of them); returns how many it holds, or -1 when the backend
+     * declines the op (the layer's generic ops run instead). NULL: none, and every op runs.
+     * scratch_kept: 1 when the buffers stay with the backend for the next ops, by index: blocks[i] is the
+     * backend's buffer i, which grows to the largest any op asks of it (a pool that settles at the largest
+     * buffer of each rank gives its ranks); a device backend's buffers 0 … NMZ_WORKSPACE_SLOTS − 1 are its
+     * workspace slots and NMZ_WORKSPACE_SLOTS its own buffer, as the engine plans them. 0: freed as the op
+     * returns. NMZ_SCRATCH_HELD (ABI 11): what the calling thread holds now, by the same index, without
+     * allocating anything; 0 when it is not known (then a run's need is counted from nothing). */
+    int (*scratch)(const nmz_backend *be, int op, const long *arg, size_t *blocks, int max);
+    int scratch_kept;
+
+    /* ---- ABI 11: the memory an allocation of `bytes` takes (a device's allocator gives whole pages, or a share of
+     * one to a small allocation), which is what the library counts and plans for each tensor and buffer; NULL:
+     * bytes. scratch's blocks are one allocation each. */
+    size_t (*allocated)(const nmz_backend *be, size_t bytes);
+
+    /* ---- ABI 12: give back the per-thread states no thread holds (their threads ended; the next threads would
+     * take them again): their streams, library handles and buffers. Other threads may compute meanwhile; a state
+     * is not taken while it goes. Returns how many went. NULL: the backend keeps none. */
+    int (*trim_unheld)(const nmz_backend *be);
 };
 #define NMZ_WORKSPACE_SLOTS 8
+/* scratch's ops and their arguments */
+enum {
+    NMZ_SCRATCH_GEMM,           /* flags, M, N, K, lda, ldb, ldc */
+    NMZ_SCRATCH_DENSE_FORWARD,  /* rows, n_in, units */
+    NMZ_SCRATCH_CONV_FORWARD,   /* nmz_conv_shape's B, C, H, W, F, kh, kw, stride, pad, OH, OW, then naive */
+    NMZ_SCRATCH_CONV_BACKWARD,  /* the same, then 1 when dx is computed */
+    NMZ_SCRATCH_LSTM_FORWARD,   /* B, T, D, H */
+    NMZ_SCRATCH_LSTM_BACKWARD,  /* B, T, D, H, then 1 when dx is computed */
+    NMZ_SCRATCH_HELD,           /* none (ABI 11) */
+    NMZ_SCRATCH_GRU_FORWARD,    /* B, T, D, H */
+    NMZ_SCRATCH_GRU_BACKWARD,   /* B, T, D, H, then 1 when dx is computed */
+    NMZ_SCRATCH_RNN_FORWARD,    /* B, T, D, H */
+    NMZ_SCRATCH_RNN_BACKWARD,   /* B, T, D, H, then 1 when dx is computed */
+    NMZ_SCRATCH_LOSS,           /* rows, cols: the loss and its gradient on the backend */
+    NMZ_SCRATCH_ATTENTION_FORWARD, /* B, H, G, T, Tk, d (nmz_attn_dims) */
+    NMZ_SCRATCH_ATTENTION_BACKWARD /* the same */
+};
+#define NMZ_STEP_RING 64
 
 /* Add a backend to the registry (selectable by name with
  * nmz_backend_select). `be` must stay valid for the life of the program.

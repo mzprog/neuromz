@@ -37,7 +37,7 @@ nmz_status nmz_quick_defaults(int n_sizes, const int *sizes, nmz_quick *q) {
     return nmz_quick_train_defaults(q->loss, q);
 }
 
-/* huber, gaussian_nll and heads (decision 195): linear outputs whose scale
+/* huber, gaussian_nll and heads: linear outputs whose scale
  * is the data's, and a Gaussian NLL that can be negative, so Adam at its
  * usual rate and no loss target */
 static nmz_status forecast_train_defaults(nmz_loss loss, nmz_quick *q) {

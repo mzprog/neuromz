@@ -1,14 +1,15 @@
-/* platform.c — the library's portability layer (DESIGN decision 173), the
+/* platform.c — the library's portability layer, the
  * only file with operating-system code:
  *   - file names are UTF-8 on every system; on Windows the C runtime's
  *     narrow functions use the ANSI code page, so names are converted to
- *     UTF-16 for _wfopen and its kin (decision 113);
+ *     UTF-16 for _wfopen and its kin;
  *   - the process-wide lock of the backend registry and selection (an SRW
- *     lock on Windows, a pthread mutex elsewhere; decision 158);
+ *     lock on Windows, a pthread mutex elsewhere);
  *   - with the CUDA backend, loading a CUDA library at run time (cuBLAS:
  *     LoadLibrary on Windows, dlopen elsewhere), so that a CUDA build
  *     starts on a machine without the library.
- *   - seeking in files larger than 2 GiB (_fseeki64 / fseeko).
+ *   - seeking in files larger than 2 GiB (_fseeki64 / fseeko);
+ *   - the memory available now (MemAvailable, the available physical memory).
  * Everything else in the library is plain C11. */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L /* fseeko, ftello under strict C11 */
@@ -20,9 +21,10 @@
 #include <windows.h>
 #include <wchar.h>
 #else
-#include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time (decisions 140, 224) */
+#include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time */
 #if defined(__APPLE__)
 #include <mach-o/dyld.h> /* _NSGetExecutablePath: macOS has no /proc/self/exe */
+#include <mach/mach.h>   /* host_statistics64: the memory available */
 #include <stdint.h>
 #endif
 #include <pthread.h>
@@ -32,6 +34,7 @@
 
 #include "internal.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +64,33 @@ static wchar_t *widen(const char *s) {
     return w;
 }
 #endif
+
+/* the absolute form of path, for messages: the current folder joined to a relative path, not
+ * resolved further (the file may not exist); path itself when the folder is unknown */
+const char *nmz__abspath(const char *path, char *buf, size_t n) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path), full[4096];
+    DWORD k = wp ? GetFullPathNameW(wp, (DWORD)(sizeof full / sizeof full[0]), full, NULL) : 0;
+    free(wp);
+    if (k == 0 || k >= sizeof full / sizeof full[0] ||
+        WideCharToMultiByte(CP_UTF8, 0, full, -1, buf, (int)n, NULL, NULL) <= 0)
+        snprintf(buf, n, "%s", path);
+    return buf;
+#else
+    char cwd[4096];
+    if (path[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(buf, n, "%s", path);
+    else snprintf(buf, n, "%s/%s", strcmp(cwd, "/") ? cwd : "", path[0] == '.' && path[1] == '/' ? path + 2 : path);
+    return buf;
+#endif
+}
+
+/* a file that cannot be opened (err: its errno): "no file /abs/path", or "cannot open /abs/path: why" */
+nmz_status nmz__open_fail(const char *path, int err) {
+    char abs[4200];
+    nmz__abspath(path ? path : "(null)", abs, sizeof abs);
+    if (err == ENOENT) return nmz__fail(NMZ_ERR_IO, "no file %s", abs);
+    return nmz__fail(NMZ_ERR_IO, "cannot open %s: %s", abs, strerror(err));
+}
 
 FILE *nmz__fopen(const char *path, const char *mode) {
 #if defined(_WIN32)
@@ -253,7 +283,7 @@ void *nmz__cuda_lib_open(const char *file) {
     const char *md = nmz__cuda_module_dir();
 #if defined(_WIN32)
     HMODULE h = NULL;
-    if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it (decision 224) */
+    if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it */
         char path[1200];
         wchar_t *wp;
         snprintf(path, sizeof path, "%s\\%s", md, file);
@@ -277,7 +307,7 @@ void *nmz__cuda_lib_open(const char *file) {
 #else
     void *h = NULL;
     char path[1200];
-    if (md[0]) { /* the CUDA module's folder first (decision 224) */
+    if (md[0]) { /* the CUDA module's folder first */
         snprintf(path, sizeof path, "%s/%s", md, file);
         h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
@@ -290,7 +320,7 @@ void *nmz__cuda_lib_open(const char *file) {
 #endif
 }
 
-/* a library in a directory (cuDNN, decision 210), or by the system's search (dir NULL or ""). On
+/* a library in a directory (cuDNN), or by the system's search (dir NULL or ""). On
  * Windows the directory goes first in this process's PATH too: cudnn64_9.dll loads its parts
  * (cudnn_cnn64_9.dll, ...) by name when it first needs them, and finds them there. */
 void *nmz__cuda_lib_open_in(const char *dir, const char *file) {
@@ -351,5 +381,33 @@ void *nmz__cuda_lib_symbol(void *lib, const char *name) {
     return (void *)GetProcAddress((HMODULE)lib, name);
 #else
     return dlsym(lib, name);
+#endif
+}
+
+/* ------------------------------------------------------- memory available */
+
+/* What a program can use now without swapping: on Linux MemAvailable (the free memory plus the page cache
+ * and buffers the kernel gives back), on Windows the available physical memory (free, standby and zeroed
+ * pages), on macOS the free, inactive and purgeable pages. Never "free" alone: a large page cache leaves
+ * little memory free while most of it is available. */
+size_t nmz_memory_available(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (size_t)m.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return 0;
+    return (size_t)(vs.free_count + vs.inactive_count + vs.purgeable_count) * (size_t)sysconf(_SC_PAGESIZE);
+#else
+    char line[160];
+    unsigned long long kb = 0;
+    int found = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof line, f)) found = sscanf(line, "MemAvailable: %llu kB", &kb) == 1;
+    fclose(f);
+    return found ? (size_t)(kb * 1024ULL) : 0;
 #endif
 }

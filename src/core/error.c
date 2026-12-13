@@ -1,5 +1,5 @@
 /* error.c — status strings, the thread-local last-error message and small
- * helpers. File names (UTF-8 everywhere, decision 113) are platform.c's. */
+ * helpers. File names (UTF-8 everywhere) are platform.c's. */
 #include "internal.h"
 
 #include <stdio.h>

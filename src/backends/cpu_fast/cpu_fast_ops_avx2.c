@@ -1,5 +1,5 @@
 /* cpu_fast_ops_avx2.c — the kernels of cpu_fast_ops.h with AVX2 intrinsics (this file gets -mavx2 -mfma, or
- * /arch:AVX2; used only on a CPU that has them) (DESIGN decisions 208, 217) */
+ * /arch:AVX2; used only on a CPU that has them) */
 #include "internal.h"
 
 #include <math.h>

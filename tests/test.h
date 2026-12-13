@@ -55,6 +55,19 @@ extern int g_checks, g_failures;
     CHECK_MSG(fabs((double)(a) - (double)(b)) <= (tol), "%.9g vs %.9g (tol %g)",          \
               (double)(a), (double)(b), (double)(tol))
 
+/* 1 in a build with AddressSanitizer (NMZ_SANITIZE): the heaviest tests run their small models only there, every
+ * model in the other builds */
+#if defined(__SANITIZE_ADDRESS__)
+#define TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_SANITIZED 1
+#endif
+#endif
+#ifndef TEST_SANITIZED
+#define TEST_SANITIZED 0
+#endif
+
 typedef void (*test_fn)(void);
 
 /* Each test file exposes a table of tests. */
@@ -68,6 +81,7 @@ extern const test_case math_tests[];
 extern const test_case train_tests[];
 extern const test_case io_tests[];
 extern const test_case layer_tests[];
+extern const test_case decoder_tests[];
 extern const test_case optim_tests[];
 extern const test_case text_tests[];
 extern const test_case seq_tests[];
@@ -76,6 +90,7 @@ extern const test_case transformer_tests[];
 extern const test_case backend_tests[];
 extern const test_case thread_tests[];
 extern const test_case model_tests[];
+extern const test_case memory_tests[];
 extern const test_case bpe_tests[];
 extern const test_case gpt2_tests[];
 extern const test_case table_tests[];
@@ -93,6 +108,22 @@ int test_run_threads(int n, test_thread_fn fn, void **args);
 int test_mkdir(const char *path);
 /* Scratch file path inside the build directory. */
 const char *test_path(const char *name);
+/* A long generation, timed (test_long_gen.c): a decoder of 4 blocks (6 query heads of 32 over 2 key | value heads,
+ * SwiGLU, rotary positions up to 1024) with weights at random over the characters of a short text (NULL: it could
+ * not be made), its options (greedy, `length` characters after "the cat ", its cache growing to length + 8
+ * positions: TEST_LONG_LEN on the CPU, TEST_LONG_GPU_LEN on the GPU), and up to TEST_LONG_RUNS timed generations
+ * (the same text each time, *text the first; *runs: how many ran) until one's shortest step among its last
+ * TEST_LONG_WIN tokens takes at most `limit` times the shortest among its first (after the first token, which
+ * includes the prime): the least such ratio, *start and *end its two steps. */
+enum { TEST_LONG_LEN = 200, TEST_LONG_GPU_LEN = 992, TEST_LONG_WIN = 32, TEST_LONG_RUNS = 3 };
+nmz_net *test_long_decoder(void);
+nmz_gen_opts test_long_opts(int length);
+/* a long prompt: TEST_PROMPT_LEN characters of the decoder's text (more than a block of the cache's 512 positions),
+ * then TEST_PROMPT_GEN greedy characters; free the prime */
+enum { TEST_PROMPT_LEN = 600, TEST_PROMPT_GEN = 12 };
+nmz_gen_opts test_prompt_opts(void);
+double test_long_timing(nmz_net *net, int length, double limit, char **text, double *start, double *end, int *runs);
+
 /* Print an informational line (shown in the test log). */
 void test_note(const char *fmt, ...)
 #if defined(__GNUC__)

@@ -24,12 +24,12 @@ static nmz_status ffn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     f->F = f->F_req ? f->F_req : 4 * f->D;
     s2[0] = f->D;
     s2[1] = f->F;
-    if ((s = nmz_tensor_init(&f->W1, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&f->dW1, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&f->W1, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->dW1, 2, s2)) != NMZ_OK) return s;
     s2[0] = f->F;
     s2[1] = f->D;
-    if ((s = nmz_tensor_init(&f->W2, 2, s2)) != NMZ_OK || (s = nmz_tensor_init(&f->dW2, 2, s2)) != NMZ_OK) return s;
-    if ((s = nmz_tensor_init(&f->b1, 1, &f->F)) != NMZ_OK || (s = nmz_tensor_init(&f->db1, 1, &f->F)) != NMZ_OK ||
-        (s = nmz_tensor_init(&f->b2, 1, &f->D)) != NMZ_OK || (s = nmz_tensor_init(&f->db2, 1, &f->D)) != NMZ_OK)
+    if ((s = nmz_tensor_init(&f->W2, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->dW2, 2, s2)) != NMZ_OK) return s;
+    if ((s = nmz_tensor_init(&f->b1, 1, &f->F)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->db1, 1, &f->F)) != NMZ_OK ||
+        (s = nmz_tensor_init(&f->b2, 1, &f->D)) != NMZ_OK || (s = nmz__tensor_shape_only(&f->db2, 1, &f->D)) != NMZ_OK)
         return s;
     *out_rank = 2;
     out_shape[0] = in_shape[0];
@@ -40,7 +40,7 @@ static nmz_status ffn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
 static nmz_status ffn_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     ffn_layer *f = l->self;
     (void)next;
-    /* He before relu (decision 12), Glorot otherwise; W2 feeds the residual sum: Glorot */
+    /* He before relu, Glorot otherwise; W2 feeds the residual sum: Glorot */
     uniform(&f->W1, f->act == NMZ_ACT_RELU ? sqrt(6.0 / f->D) : sqrt(6.0 / (f->D + f->F)), rng);
     uniform(&f->W2, sqrt(6.0 / (f->D + f->F)), rng);
     nmz_tensor_zero(&f->b1);
@@ -183,10 +183,48 @@ static int ffn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+static void ffn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    ffn_layer *f = l->self;
+    const int r = rows * T, D = f->D, F = f->F;
+    int shape[3];
+    shape[0] = rows;
+    shape[1] = T;
+    shape[2] = F;
+    nmz_plan_tensor(p, &f->z, 3, shape);
+    nmz_plan_tensor(p, &f->a, 3, shape);
+    nmz_plan_gemm(p, 0, r, F, D, D, F, F);
+    nmz_plan_gemm(p, 0, r, D, F, F, D, D);
+    if (nmz__plan_traced(p)) {
+        nmz__plan_item it[6];
+        it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+        it[1] = nmz__plan_param("W1", &f->W1);
+        it[2] = nmz__plan_it("z", &f->z, (size_t)r * F);
+        it[3] = nmz__plan_it("a", &f->a, (size_t)r * F);
+        it[4] = nmz__plan_param("W2", &f->W2);
+        it[5] = nmz__plan_io(p, "y", NMZ__IO_Y);
+        nmz__plan_event(p, NMZ_TRACE_FORWARD, "ffn", "", 0, 6, it);
+    }
+    if (!training) return;
+    nmz__plan_transient(p, &f->dz, 3, shape, NMZ__WS_FFN_DZ);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, F, D, r, F, D, D);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, F, D, D, D, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, F, r, D, F, F);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, D, F, F, F, D);
+    if (nmz__plan_traced(p)) { /* ∂L/∂a, then ∂L/∂z in the same buffer */
+        nmz__plan_item it[2];
+        it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+        it[1] = nmz__plan_it("dL/da", &f->dz, (size_t)r * F);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "ffn", "", 0, 2, it);
+        it[0] = nmz__plan_it("dL/dz", &f->dz, (size_t)r * F);
+        it[1] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+        nmz__plan_event(p, NMZ_TRACE_BACKWARD, "ffn", "", 0, nmz__plan_has_dx(p) ? 2 : 1, it);
+    }
+}
+
 const nmz_layer_ops nmz__ffn_ops = {"ffn",           ffn_setup, ffn_init, ffn_forward, ffn_backward,
                                     ffn_param_count, ffn_param, ffn_save, ffn_load,    ffn_describe,
                                     ffn_destroy,     NULL,      NMZ_LAYER_BACKEND, NULL,
-                                    ffn_buffers};
+                                    ffn_buffers,     ffn_memory};
 
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act) {
     ffn_layer *f;

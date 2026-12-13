@@ -3,7 +3,7 @@
     python torch_bench.py MODEL --threads N [--epochs E]
 
 Same sizes, data shapes, batch sizes, optimizer (Adam, lr 1e-3) and float32
-as bench_cpu.c (DESIGN decision 208). Two times, like bench_cpu: the updates
+as bench_cpu.c. Two times, like bench_cpu: the updates
 of an epoch (the training loop over shuffled mini-batches) and the whole
 epoch with an evaluation of the training set, as NeuroMZ's training loop
 does after every epoch. The first epoch is a warm-up; the best of the others
@@ -66,7 +66,6 @@ class Transformer(nn.Module):
         self.proj = nn.Linear(16, 64)
         self.pos = nn.Parameter(torch.zeros(32, 64))
         self.blocks = nn.ModuleList([Block(64, 4, 256) for _ in range(2)])
-        self.ln = nn.LayerNorm(64)
         self.out = nn.Linear(64, 1)
         self.register_buffer("mask", torch.triu(torch.full((32, 32), float("-inf")), 1))
 
@@ -74,7 +73,7 @@ class Transformer(nn.Module):
         h = self.proj(x) + self.pos
         for b in self.blocks:
             h = b(h, self.mask)
-        return self.out(self.ln(h)[:, -1])
+        return self.out(h[:, -1])
 
 
 class Lstm(nn.Module):

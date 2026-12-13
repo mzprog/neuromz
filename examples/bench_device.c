@@ -1,23 +1,26 @@
 /* bench_device.c — training time per epoch on a chosen backend, for the
- * models of the README's device table (README "Performance", DESIGN §11):
+ * models of the README's device table (README "Performance"):
  *
  *   mnist-cnn      the CLI preset: conv 8 → pool → conv 16 → pool → 64 → 10
  *                  (27.6 k weights), Adam, batch 32, 60 000 images
- *   alice-lstm     the char-lstm preset: embed 32 → lstm 64 → softmax
+ *   alice-lstm     a character LSTM: embed 32 → lstm 64 → softmax
  *                  (32 k), 16 streams of 64 characters, carried state
- *   alice-gpt      the char-gpt preset: 2 blocks of 32, context 128 (32 k)
+ *   alice-gpt      the program's char-gpt preset: 2 blocks of 32, context 128 (32 k)
  *   alice-gpt-213k 4 blocks of 64, 4 heads, dropout 0.2, context 128 (213 k)
  *   alice-gpt-big  8 blocks of 512, 8 heads, context 256, batch 16 (25 M):
  *                  sized for a 6 GB GPU (about half of it)
  *
  * Usage: bench_device MODEL [--device cpu|cuda|auto] [--epochs N]
  *                           [--batches N] [--batch N] [--data DIR]
+ *                           [--kernels fast|reference]
  * Two times are reported: a whole epoch as the CLI shows it (the updates
  * and the evaluation of the whole training and validation sets), and the
  * updates alone: the time from the first to the last update of epoch 1,
  * scaled to its number of batches. --batches N stops after N updates (for
  * runs that would take hours on one CPU core): then only the second is
- * measured. The last line is machine-readable:
+ * measured. --kernels chooses the CPU kernels: the fast ones, as the
+ * program uses, unless given (reference: the library's default, the loops
+ * that trace and gradcheck show). The last line is machine-readable:
  *   RESULT model device threads params epoch_s updates_s measured_batches
  *          batches_per_epoch train_loss val_loss vram_peak_MiB vram_total_MiB
  * Exit 77 = the data is missing (cmake --build build --target data data-text). */
@@ -80,7 +83,7 @@ static int exists(const char *p) {
 }
 
 int main(int argc, char **argv) {
-    const char *model = argc > 1 ? argv[1] : "", *device = "cpu", *dir = "data";
+    const char *model = argc > 1 ? argv[1] : "", *device = "cpu", *dir = "data", *kernels = "fast";
     char p1[512], p2[512];
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
@@ -96,6 +99,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--batches") && i + 1 < argc) tm.max_batches = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--data") && i + 1 < argc) dir = argv[++i];
+        else if (!strcmp(argv[i], "--kernels") && i + 1 < argc) kernels = argv[++i];
+    }
+    {
+        nmz_cpu_kernels k;
+        if (nmz_cpu_kernels_parse(kernels, &k) != NMZ_OK || nmz_cpu_kernels_set(k) != NMZ_OK) {
+            fprintf(stderr, "--kernels: fast or reference\n");
+            return 2;
+        }
     }
 #ifdef NMZ_HAVE_BACKENDS
     {
@@ -179,7 +190,8 @@ int main(int argc, char **argv) {
         o.val_fraction = 0.1f;
     } else {
         fprintf(stderr, "usage: bench_device mnist-cnn|alice-lstm|alice-gpt|alice-gpt-213k|alice-gpt-big "
-                        "[--device cpu|cuda|auto] [--epochs N] [--batches N] [--data DIR]\n");
+                        "[--device cpu|cuda|auto] [--epochs N] [--batches N] [--batch N] [--data DIR] "
+                        "[--kernels fast|reference]\n");
         return 2;
     }
     TRY(nmz_net_build(net));
@@ -193,8 +205,8 @@ int main(int argc, char **argv) {
     o.on_epoch = on_epoch;
     o.on_batch = on_batch;
     o.user = &tm;
-    printf("%s: %zu weights, %d samples%s, batch %d, %d thread(s)\n", model, nmz_net_param_count(net), ds->n_samples,
-           seq ? " (sequences)" : "", o.batch_size, threads);
+    printf("%s: %zu weights, %d samples%s, batch %d, %d thread(s), %s CPU kernels\n", model, nmz_net_param_count(net),
+           ds->n_samples, seq ? " (sequences)" : "", o.batch_size, threads, nmz_cpu_kernels_name(nmz_cpu_kernels_get()));
     t_total = now();
     tm.t0 = t_total;
     TRY(nmz_net_train(net, ds, &o, &res));

@@ -128,7 +128,7 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
     return NMZ_OK;
 }
 
-/* Warm-up + cosine, per batch (DESIGN decision 95): the first W updates ramp
+/* Warm-up + cosine, per batch: the first W updates ramp
  * linearly up to η (Adam's second-moment estimates are still noisy, and a
  * Transformer's early updates through LayerNorm and attention can be large),
  * then a cosine from η towards η_min: batch W+1 uses η, batch S uses a rate
@@ -261,7 +261,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
         const nmz_dataset *ds = parts[k];
         size_t rows = counts ? (size_t)counts[k] : (size_t)ds->n_samples, chunk = 256, c0 = (size_t)-1;
         float *buf = NULL;
-        if (ds->lazy && !(buf = malloc(chunk * per * sizeof *buf + 1))) { /* lazy windows, a chunk at a time (223) */
+        if (ds->lazy && !(buf = malloc(chunk * per * sizeof *buf + 1))) { /* lazy windows, a chunk at a time */
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto out;
         }

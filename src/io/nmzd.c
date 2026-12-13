@@ -1,7 +1,7 @@
 /* nmzd.c — tables in binary: reading and writing .nmzd, and
  * nmz_table_load (a .nmzd or a CSV file, told apart by the magic).
  *
- * .nmzd (DESIGN §7.1), little-endian:
+ * .nmzd, little-endian:
  *   magic 89 4E 4D 5A 44 0D 0A 1A, u32 version (1, or 2 with float64
  *   columns), u32 flags (bit 0: the first data row is a CSV's undecided
  *   first row), u64 rows, u32 cols, u32 dtype (1 = float32; 3 = per column,
@@ -285,7 +285,7 @@ nmz_status nmz_table_load(nmz_table **out, const char *path, const nmz_table_opt
     if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
     f = nmz__fopen(path, "rb");
-    if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+    if (!f) return nmz__open_fail(path, errno);
     got = fread(head, 1, sizeof head, f);
     if (got == sizeof head && !memcmp(head, k_nmzd_magic, 8)) { /* binary: read it whole */
         unsigned char *buf = NULL;
@@ -394,6 +394,10 @@ static void w_f32(fwriter *w, float f) {
     w_u32(w, u);
 }
 
+int nmz_table_col_digits(const nmz_table *t, int col) {
+    return t && col >= 0 && col < t->cols && t->digits ? t->digits[col] : 0;
+}
+
 int nmz_table_col_f64(const nmz_table *t, int col) {
     return t && t->v64 && col >= 0 && col < t->cols && t->v64[col] != NULL;
 }
@@ -410,7 +414,7 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
     nmz_status s = NMZ_OK;
     char ***cnames = NULL;
     int *cn = NULL;
-    unsigned char *f64 = NULL; /* the columns written as float64 (decision 215) */
+    unsigned char *f64 = NULL; /* the columns written as float64 */
     if (!t || !path || !*path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (t->cols < 1 || t->cols > NMZ_TABLE_MAX_COLS) return nmz__fail(NMZ_ERR_ARG, "a table of %d columns", t->cols);
     if (t->broken_line)
@@ -418,6 +422,8 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
     if (!(f64 = calloc((size_t)t->cols, 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (f64_columns && !strcmp(f64_columns, "auto")) { /* what the table holds in double precision */
         for (c = 0; c < t->cols; c++) any64 |= f64[c] = (unsigned char)nmz_table_col_f64(t, c);
+    } else if (f64_columns && !strcmp(f64_columns, "digits")) { /* more than 7 significant digits (float32 keeps ~7) */
+        for (c = 0; c < t->cols; c++) any64 |= f64[c] = (unsigned char)(nmz_table_col_f64(t, c) && nmz_table_col_digits(t, c) > 7);
     } else if (f64_columns && *f64_columns) {
         int *cols = malloc((size_t)t->cols * sizeof *cols), nc = 0, k;
         if (!cols) {
@@ -454,7 +460,7 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
         data0 = !header;
         if (data0)
             for (c = 0; c < t->cols; c++)
-                if (!t->nclass[c] && !row0_number(t, c)) {
+                if (!t->nclass[c] && !row0_value(t, c)) {
                     s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: column %d: '%s' is not a number", t->path,
                                   t->line ? t->line[0] : 1, c + 1, t->row0[c]);
                     goto out;

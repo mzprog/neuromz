@@ -50,6 +50,134 @@ static void test_predict_batch(void) {
     nmz_dataset_free(d);
 }
 
+/* a sample whose output has several rows (a dense layer on [5, 3] gives [5, 4]): every row's numbers, the same as
+ * one sample at a time, over two chunks; and nmz_net_predict_dataset's the same */
+static void test_predict_batch_rows(void) {
+    enum { N = 300, IN = 15, OUT = 20 };
+    char *argv[] = {"5x3", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *d = NULL;
+    float *x = malloc(N * IN * sizeof *x), *t = calloc(N * OUT, sizeof *t), *yb = malloc(N * OUT * sizeof *yb);
+    float *yd = malloc(N * OUT * sizeof *yd), y1[OUT];
+    int i, bad = -1;
+    memset(&env, 0, sizeof env);
+    CHECK_OK(nmz_model_new(8, argv, &env, &net));
+    if (!net || !x || !t || !yb || !yd) goto out;
+    CHECK(nmz_net_output_size(net) == OUT);
+    for (i = 0; i < N * IN; i++) x[i] = (float)((i * 7) % 11) / 11.0f - 0.5f;
+    CHECK_OK(nmz_net_predict_batch(net, x, N, yb));
+    for (i = 0; i < N && bad < 0; i++) {
+        CHECK_OK(nmz_net_predict(net, x + (size_t)i * IN, y1));
+        if (memcmp(yb + (size_t)i * OUT, y1, sizeof y1)) bad = i;
+    }
+    CHECK_MSG(bad < 0, "sample %d: the batch's outputs differ from one sample's", bad);
+    CHECK_OK(nmz_dataset_create(&d, N, IN, OUT, x, t));
+    if (d) CHECK_OK(nmz_net_predict_dataset(net, d, yd, NULL, NULL, NULL));
+    CHECK(d && !memcmp(yb, yd, N * OUT * sizeof *yb));
+out:
+    nmz_dataset_free(d);
+    nmz_net_free(net);
+    free(x);
+    free(t);
+    free(yb);
+    free(yd);
+}
+
+/* on_rows: the rows done, each call's; stops at the first call when *user's stop is set */
+typedef struct rows_seen {
+    int calls, last, total, stop;
+} rows_seen;
+
+static int on_rows_seen(int done, int total, void *user) {
+    rows_seen *r = user;
+    r->calls++;
+    r->last = done;
+    r->total = total;
+    return r->stop;
+}
+
+/* nmz_net_predict_dataset: the numbers nmz_net_predict_batch gives for the dataset's inputs, a plain dataset and a
+ * lazy one (windows cut from a series); progress every 16,384 rows; a stop after the first block keeps its rows */
+static void test_predict_dataset(void) {
+    enum { N = 40000 };
+    nmz_net *net = NULL;
+    int sizes[3] = {3, 8, 1}, done = -1, i;
+    nmz_dataset *d = make_ds(N, 7);
+    float *ya = malloc(N * sizeof *ya), *yb = malloc(N * sizeof *yb);
+    rows_seen seen = {0, 0, 0, 0};
+    CHECK_OK(nmz_net_create_quick(&net, 3, sizes, 3, NULL));
+    if (!net || !d || !ya || !yb) goto out;
+    CHECK_OK(nmz_net_predict_batch(net, d->x, N, ya));
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
+    CHECK(!memcmp(ya, yb, N * sizeof *ya));
+    CHECK_MSG(seen.calls == 3 && seen.last == N && seen.total == N && done == N, "%d calls, last %d of %d, done %d",
+              seen.calls, seen.last, seen.total, done);
+    seen.calls = 0;
+    seen.stop = 1;
+    for (i = 0; i < N; i++) yb[i] = -1.0f;
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
+    CHECK_MSG(seen.calls == 1 && done == 16384 && !memcmp(ya, yb, 16384 * sizeof *ya) && yb[16384] == -1.0f,
+              "stopped: %d calls, done %d", seen.calls, done);
+    CHECK_OK(nmz_net_predict_dataset(net, d, yb, NULL, NULL, NULL)); /* no callback, no count */
+    CHECK(!memcmp(ya, yb, N * sizeof *ya));
+    { /* a lazy dataset: windows of 4 rows of x0 and x2 from a series, z-scored per window */
+        nmz_net *wn = NULL;
+        nmz_dataset *lz = NULL;
+        nmz_table *t = NULL;
+        nmz_select sel = nmz_select_defaults();
+        nmz_window_opts w = nmz_window_defaults();
+        int shape[2] = {4, 2}, n;
+        float *x = NULL, *wa = NULL, *wb = NULL;
+        FILE *f = fopen(test_path("t_pred_lazy.csv"), "w");
+        if (f) {
+            fprintf(f, "a,b,y\n");
+            for (i = 0; i < 20000; i++) fprintf(f, "%.4f,%g,%g\n", d->x[3 * i], (double)(i % 7), (double)d->y[i]);
+            fclose(f);
+        }
+        CHECK_OK(nmz_table_load(&t, test_path("t_pred_lazy.csv"), NULL));
+        sel.inputs = "a,b";
+        sel.targets = "y";
+        w.window = 4;
+        w.scale = NMZ_WSCALE_ZSCORE;
+        w.lazy = 1;
+        if (t) CHECK_OK(nmz_table_windows(t, &sel, &w, &lz));
+        CHECK_OK(nmz_net_create(&wn, 2, shape, 4));
+        if (wn) {
+            nmz_net_add(wn, nmz_layer_flatten());
+            nmz_net_add_dense(wn, 5, NMZ_ACT_TANH, NMZ_INIT_AUTO);
+            nmz_net_add_dense(wn, 1, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO);
+            nmz_net_set_loss(wn, NMZ_LOSS_MSE);
+        }
+        if (lz && wn && nmz_dataset_is_lazy(lz)) {
+            n = lz->n_samples;
+            x = malloc((size_t)n * lz->n_inputs * sizeof *x);
+            wa = malloc((size_t)n * sizeof *wa);
+            wb = malloc((size_t)n * sizeof *wb);
+            if (x && wa && wb) {
+                CHECK_OK(nmz_dataset_inputs(lz, NULL, 0, n, x));
+                CHECK_OK(nmz_net_predict_batch(wn, x, n, wa));
+                CHECK_OK(nmz_net_predict_dataset(wn, lz, wb, NULL, NULL, &done));
+                CHECK_MSG(done == n && !memcmp(wa, wb, (size_t)n * sizeof *wa), "lazy: done %d of %d", done, n);
+                CHECK(wb[0] > 0.0f && wb[0] < 1.0f); /* the sigmoid's outputs */
+            }
+        } else {
+            CHECK_MSG(0, "no lazy dataset: %s", nmz_last_error());
+        }
+        free(x);
+        free(wa);
+        free(wb);
+        nmz_dataset_free(lz);
+        nmz_table_free(t);
+        nmz_net_free(wn);
+    }
+out:
+    free(ya);
+    free(yb);
+    nmz_net_free(net);
+    nmz_dataset_free(d);
+}
+
 static void test_importance(void) {
     nmz_net *net = NULL;
     int sizes[3] = {3, 8, 1}, *go = NULL, ng = 0, g;
@@ -113,8 +241,15 @@ static int count_pass(int done, int total, void *user) {
     return 0;
 }
 
-/* decision 206: overlapping groups, each permuted on its own; a seed per
+/* overlapping groups, each permuted on its own; a seed per
  * repeat; each target's own term (two targets: y0 = 2 x0, y1 = x1) */
+static int g_stop_at;
+static int stop_at(int done, int total, void *user) {
+    (void)total;
+    (void)user;
+    return done >= g_stop_at;
+}
+
 static void test_importance_set(void) {
     nmz_net *net = NULL;
     char *args[] = {"3", "8:tanh", "2:linear", "--loss", "mse:0,mse:1:w=0.5", "--seed", "3"};
@@ -182,6 +317,29 @@ static void test_importance_set(void) {
     CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
     if (imp && alone)
         for (g = 0; g < 3; g++) CHECK(alone->delta[g] == imp->repeat_delta[g * 3 + 2]);
+    nmz_importance_free(alone);
+    alone = NULL;
+    /* stopped after 2 whole repeats (and one group of the third): their result, flagged */
+    io.repeats = 3;
+    io.seed = 42;
+    io.on_pass = stop_at;
+    g_stop_at = 1 + 3 * 2 + 1;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    if (imp && alone) {
+        CHECK(alone->stopped == 1 && alone->repeats == 2);
+        for (g = 0; g < 3; g++) CHECK_NEAR(alone->delta[g], (imp->repeat_delta[g * 3] + imp->repeat_delta[g * 3 + 1]) / 2.0, 1e-12);
+        CHECK(!isnan(alone->target_ci[0]) && !isnan(imp->target_ci[0]) && imp->target_ci[0] >= 0.0);
+    }
+    nmz_importance_free(alone);
+    alone = NULL;
+    g_stop_at = 2; /* before a whole repeat: an error */
+    CHECK(nmz_net_importance_set(net, d, set, &io, &alone) != NMZ_OK && !alone);
+    /* sample: 50 of the 300 rows, at random, the same draw for the same seed */
+    io.on_pass = NULL;
+    io.repeats = 1;
+    io.sample = 50;
+    CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    if (alone) CHECK(alone->samples == 50 && fabs(alone->delta[0]) > 0.05);
     nmz_importance_free(imp);
     nmz_importance_free(alone);
     nmz_importance_set_free(set);
@@ -244,6 +402,8 @@ static void test_importance_groups_windows(void) {
 
 const test_case predict_tests[] = {
     {"predict_batch", test_predict_batch},
+    {"predict_batch_rows", test_predict_batch_rows},
+    {"predict_dataset", test_predict_dataset},
     {"importance", test_importance},
     {"importance_set", test_importance_set},
     {"importance_groups_windows", test_importance_groups_windows},

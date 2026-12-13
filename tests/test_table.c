@@ -315,13 +315,15 @@ static void test_table_windows(void) {
     w.series = "sym";
     CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_FORMAT); /* no series is that long */
     w.window = 2;
-    w.max_bytes = 16;
-    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG);
+    nmz_memory_limit(16); /* the windows do not fit: refused before they are made, saying what they need */
+    CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_NOMEM);
+    CHECK(strstr(nmz_last_error(), "windows of 2 x") && strstr(nmz_last_error(), "of memory; 0.0 MiB is available"));
+    nmz_memory_limit(0);
     nmz_table_free(t);
 }
 
 
-/* decision 207: a minmax range, a scale-only column, a mode per target, the
+/* a minmax range, a scale-only column, a mode per target, the
  * rows that end a window (the references computed by hand) */
 static void test_table_windows_study(void) {
     nmz_table *t = NULL;
@@ -460,7 +462,7 @@ static int same_windows(const nmz_dataset *a, const nmz_dataset *b) {
            !memcmp(a->y, b->y, (size_t)a->n_samples * a->n_outputs * sizeof(float));
 }
 
-/* float64 columns (decision 215): kept from a CSV where float32 is not exact, written as .nmzd version 2,
+/* float64 columns: kept from a CSV where float32 is not exact, written as .nmzd version 2,
  * read back exactly; windows scaled from them in double equal the CSV's */
 static void test_table_f64(void) {
     static const char *csv = "time,open,high,low,close,vol,dir,next\n"
@@ -605,7 +607,7 @@ static void test_table_f64(void) {
     nmz_table_free(cache);
 }
 
-/* decision 223: lazy windows equal the windows made at once, bit for bit: the inputs and targets, every
+/* lazy windows equal the windows made at once, bit for bit: the inputs and targets, every
  * scaling (minmax with a range, zscore, last, scale-only columns, target modes), a float64 column, a series
  * column and a column of window ends; then training (shuffled, with validation and a fitted
  * normalization), evaluation, batch prediction and permutation importance give the same numbers */
@@ -740,10 +742,11 @@ static void test_table_lazy_windows(void) {
         sel.inputs = "price,f1,f2,atr";
         sel.targets = "y";
         w.window = 300;
-        w.max_bytes = 100000; /* the windows: 101 x 300 x 4 x 4 = 485 KB; the series: 400 x 4 columns */
-        CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_ARG);
+        nmz_memory_limit(100000); /* the windows: 101 x 300 x 4 x 4 = 485 KB; the series: 400 x 4 columns */
+        CHECK_STATUS(nmz_table_windows(t, &sel, &w, &d), NMZ_ERR_NOMEM);
         w.lazy = 1;
         CHECK_OK(nmz_table_windows(t, &sel, &w, &d));
+        nmz_memory_limit(0);
         nmz_dataset_free(d);
     }
     nmz_table_free(t);

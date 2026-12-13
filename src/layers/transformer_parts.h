@@ -1,5 +1,5 @@
 /* transformer_parts.h — private to the Transformer layers (posenc.c,
- * layernorm.c, ffn.c, transformer.c; decision 219): the helpers they share
+ * layernorm.c, ffn.c, transformer.c): the helpers they share
  * and the two layer structs another of them reads (the block reads its ffn,
  * the tied output the position encoding's length). */
 #ifndef NMZ_TRANSFORMER_PARTS_H

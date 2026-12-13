@@ -4,6 +4,593 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2.1.0 — 2026-12-13
+
+### Release notes
+
+**New**
+
+- Imports of GGUF (float and quantised), PyTorch `.bin` and ONNX weights
+  besides safetensors, and decoders with RMSNorm, rotary attention and a
+  gated feed-forward (SmolLM, for example), on the CPU and the GPU.
+- Memory is known before it is used: a model, a training run or a view that
+  does not fit is refused before anything is allocated, saying what it
+  needs and what is available.
+- Text models store how they generate (length, temperature, end text) and
+  their chat turn format.
+- Every view (trace, step, gradient check, attention, compare) works for
+  every text model, BPE tokenizers included; passes are explained in words.
+- `nmz_net_predict_dataset`, `nmz_table_create`, missing values in CSV
+  files, importance, AUC per bce output and `nmz_net_health`.
+
+**Changed**
+
+- Every layer is written `NUMBER:type:option=value`, and text and
+  time-series models layer by layer; an older form is refused with the
+  same command written the new way.
+- A Transformer block has one head per 64 of its width by default;
+  `head_dim=K` alone gives width/K heads of K.
+- A run's warm-up and end rate are shares of the run: a Transformer text
+  model made by `new` warms up over 5% of its updates and ends at 10% of
+  its rate.
+- Every new model starts from random weights unless a seed is given.
+- Presets are the program's files: `nmz_preset_*` is gone.
+- Faster: generation no longer slows down as the text grows (CPU and GPU),
+  model files read and write five times faster, and GPU training waits
+  less for the device.
+
+**Fixed**
+
+- The last piece of a text was left out of training; masked text sets
+  stayed off the GPU; the dead-unit count counted non-relu units; with the
+  GPU selected, what lives in host memory was checked against the GPU's.
+
+**Upgrading**
+
+- Transformer blocks of width 128 or more written without `heads=` now
+  get more heads, one per 64 of the width (256 → 4); the parameter count
+  is the same, and stored models keep the heads they were saved with.
+- A Transformer text model's schedule is a share of each run: a warm-up
+  of 5% of its updates and an end rate of a tenth of its rate, also for
+  a model saved by 2.0 (its stored absolute values are not consulted).
+  A value set for the run wins over the shares: a program that copies
+  the model's configuration and sets `warmup_steps` or `min_lr` trains
+  with that value, as with 2.0, and so does the program's
+  `train --warmup N` or `--min-lr X`; the shares apply only when
+  nothing was set.
+- 2.0 programs and servers can still stall on uploads to a busy disk:
+  the fix needs both sides at 2.1.
+- The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
+  each other, and what 2.1 adds is announced as capabilities.
+- A CUDA module of 2.0 does not load: the backend ABI is 12.
+
+### Every change
+
+- **A value set for the run wins over the schedule's shares:** options
+  copied from `nmz_net_train_config` with `warmup_steps` or `min_lr`
+  changed and the fraction left as stored train with that value (a
+  program written for 2.0 sets the absolute values alone); the shares
+  apply when nothing was set.
+- **`bench_device --kernels fast|reference`:** the CPU kernels of its
+  runs, the fast ones (the program's) unless given, as `bench_cpu`'s; its
+  CPU times are set against PyTorch's as the program trains.
+- **The sanitizer builds at `-O1`, the heavy tests on their small
+  models there:** `NMZ_SANITIZE` compiles with `-O1 -g` and the frame
+  pointers (it was the Debug build's no optimisation). Under
+  AddressSanitizer the memory tests run their small models alone (SmolLM's
+  and GPT-2's shapes and the large cases are left out there), and
+  `decoder/long_generation` compares the cached text with the whole pass's
+  over 48 characters instead of 200; the other builds run all of them. The
+  unit suite under the sanitizers (Clang) took more than 2 h 15 min, almost
+  all of it the memory tests on the two decoders; it now takes 5 min.
+- **Faults the sanitizers found:** a character not in a model's
+  vocabulary was named from the text after it was freed
+  (`nmz_vocab_encode`), a pass with no events sorted a NULL array, and a
+  test lost a model it had made.
+- **A Transformer block's heads: one per 64 of its width by default.**
+  A block written with neither `:heads=` nor `:head_dim=` (in a text or
+  time-series model, and inside `res(...)`) gets the most heads up to width/64 that divide the
+  width, so each head has 64 numbers or more: 256 → 4, 384 → 6, 64 → 1,
+  160 → 2 of 80, 100 → 1, below 128 one head. Before, one head. The
+  parameters are the same, as the attention keeps the block's width.
+  `:heads=H` alone gives H heads of width/H, as before. `:head_dim=K`
+  alone now gives width/K heads of K, so the attention keeps the width
+  too (`256:head_dim=32`: 8 heads of 32; before, one head of K, an
+  attention K wide); a width that K does not divide is refused, naming
+  both numbers. Both given are used as written (`256:heads=2:head_dim=32`:
+  an attention 64 wide). `new --explain` says which rule chose a block's
+  heads. A 2.5M chat model (`new text 512 256:embed 256 256 256
+  96:out`, lr 0.001, 5 epochs on the GPU) reaches
+  loss 1.2843 / 62.3 % with the default four heads against 1.6283 /
+  51.5 % with `:heads=1`. The API's constructors still take heads.
+- **The schedule follows the run's rate and length:** a Transformer text
+  model made by `new` ends its cosine at a tenth of the rate each run
+  uses and warms up over 5% of each run's updates (at least 10 batches,
+  at most all), worked out when training starts. Before, `new` stored
+  absolute values: `train --lr 0.003` still ended at 0.0001, and the
+  warm-up was estimated from the text `new` saw (10 batches without
+  data), while `new --explain` described a tenth of the rate and 5% of
+  the updates. `nmz_train_opts` has `min_lr_fraction` and
+  `warmup_fraction` (0: `min_lr` and `warmup_steps` as they are);
+  `--min-lr 10%` and `--warmup 5%` (and the settings `min-lr` and
+  `warmup`) take them, a plain number is absolute. `nmz_train_batches`
+  counts an epoch's batches as training does and `nmz_train_resolve`
+  works out a run's schedule, so a program (and a server's job) can say
+  exactly what the run will do. The model file's `train_rel` section
+  holds the shares; `new` still stores the absolute values for older
+  readers.
+- **What nothing uses is given back before a refusal for memory:** a check
+  that would refuse a pass for the GPU's memory first tears down the
+  per-thread GPU states of threads that ended (their streams, cuBLAS
+  handles and buffers, which the next threads would take again: a server's
+  requests leave theirs), then calls the program's reclaim, set with
+  `nmz_memory_set_reclaim` (for the host's memory too), which gives back
+  what the program keeps idle (a server's cached models), and looks again.
+  A state that a thread holds is never touched. Backend ABI 12:
+  `trim_unheld`, the states no thread holds, while other threads compute.
+- **Every view's pass checked by its own plan:** `show attention`,
+  `show gates`, `trace`, `step`, `compare` (gradient survival) and
+  `gradcheck` are checked before they allocate against a plan built from
+  the same per-layer memory reports as training's: the passes in the order
+  they run (the forward, the loss, the backward layer by layer), each op's
+  work space on what is live when it runs, the copies a trace keeps of the
+  values its view shows, where each tensor lives on a GPU (a traced
+  decoder computes its blocks' parts on the host; an optimizer's update,
+  applied or previewed by Adam or AdamW, reads every weight on the device
+  after the backward), and the kernels a traced pass runs on (the
+  reference CPU kernels; a gradient check is checked under them). The
+  check had used a backward pass's estimate with its own extras: under a
+  GPU cap of 791 MiB, `compare` on SmolLM-135M (43 tokens) was refused for
+  1.2 GiB, and runs now (788.6 MiB). In the memory test (the 14 models of
+  training's test and the decoders of SmolLM-135M's and GPT-2's shapes;
+  with `NMZ_MEMORY_MODELS`, the real SmolLM-135M and GPT-2 small files)
+  every pass's estimate is within −2.3 … +3.7 % of the measured peak on
+  the CPU (the real files within 0.51 %) and within 0.3 % of the GPU's
+  memory; on a GPU the host side stays an upper bound (up to +64 % for a
+  traced training pass), and a gradient check's host side is under by up
+  to 0.3 MiB (the copies it reads back).
+- **Batch prediction gives every row of a sample's output:** for a model
+  whose output has several rows (a dense layer on `[H, W]` inputs gives
+  `[H, units]`), `nmz_net_predict_batch` and `nmz_net_predict_dataset` (on
+  the CPU and the GPU) wrote one value in H of each chunk of samples and
+  left the rest unset; `predict --rows` printed numbers from uninitialised
+  memory after the first samples. They take every row now, as
+  `nmz_net_predict` did. The bug was in 2.0.0 too.
+- **Builds with clang-cl:** the fast CPU kernels check for AVX2 with
+  `__cpuid` wherever the MSVC runtime is used. clang-cl defines `__clang__`
+  too, and took `__builtin_cpu_supports`, which needs compiler-rt (absent
+  with that runtime): the server and the program did not link. Without
+  OpenMP, `matmul.c` keeps no thread count it never reads. clang-cl fuses
+  `a·b + c` into one multiply-add where it can, as Clang does (MSVC's cl
+  does not): the AVX2 kernels then differed from the portable ones in the
+  last bits. It gets `-ffp-contract=off` (through `/clang:`) as GCC and
+  Clang do. The library, server and program build with clang-cl and
+  `-Wshadow -Wpedantic -Wstrict-prototypes -Wmissing-prototypes -Wvla` as
+  errors, and pass their tests.
+- **The examples' tests write into the build folder:** `example_xor` saved
+  `api_xor.nmz` into the source folder; it and `example_mnist` get
+  `NMZ_TEST_DIR` as the other tests do.
+- **Training's state only for training:** a model loaded, built, created or
+  imported holds its weights only. The gradients are allocated by the first
+  backward pass (training, a step, a gradient check, clipping) and the
+  optimizer's state by the first update that uses it (SGD's velocity, Adam's
+  two moments), each when it is needed. A model file's optimizer state stays
+  in the file until training resumes, then is read back (checked: a file
+  changed since is refused with what to do); saving such a model copies it
+  from the file. `nmz_layer_param_grad` is NULL until the first
+  backward pass, and `nmz_net_drop_training_state` gives all of it back.
+  Training's results are unchanged, byte for byte. Generating with
+  SmolLM-135M from a file with Adam's state: a peak of 530 MiB instead of
+  2,071 MiB (GPT-2: 491 MiB instead of 1,916).
+- **The optimizer state checked when it is read:** reading a model reads
+  its optimizer state's head (which optimizer, its step) and passes over
+  its values. Their CRC-32 is in a new section of the file, `opt_crc` (19
+  bytes, right after `optimizer`), so the rest of the file is still checked
+  whole when it is read, and the values when training reads them back or a
+  save copies them: a file changed or damaged since is refused then. A file
+  from before has no `opt_crc`: its values are read once when it is read,
+  as before, and saving it adds the section. Reading SmolLM-135M with
+  Adam's state: 1.37 s instead of 2.53 (GPT-2: 1.29 s instead of 2.30;
+  the medians of 12 reads, CPU and GPU). Resuming its training, to the end
+  of a 4-sample epoch: 6.1 s instead of 6.7 on the CPU, 3.9 s instead of
+  5.1 on the GPU (GPT-2: 4.8 instead of 5.7, 3.7 instead of 4.7). The files
+  are the same bytes but for the new section and the footer; the generated
+  text and the trainings' results are unchanged.
+- **A trace records what its view prints** (`nmz_net_trace_view`): the
+  pass of `nmz_net_trace_pass`, with a recorder that keeps what
+  `nmz_explain_trace` prints for the same choices (`full`, the recurrent
+  layer, the attention layer) and nothing more: of each weight's update,
+  the rows its table shows (the 8 largest changes; every row with `full`);
+  of a text model's pass, the events and values its view reads. The view
+  printed from it is the same, byte for byte; a view with other choices is
+  refused (`NMZ_ERR_ARG`). The up-front check counts 8 values per weight
+  for it. Tracing SmolLM-135M over 15 positions: a peak of 2,657 MiB
+  instead of 6,953 MiB on the CPU (2,972 instead of 7,268 with the GPU),
+  in 6.8 s instead of 47 s; the check asks 2.2 GiB instead of 5.7.
+  `nmz_net_trace_pass` still records every value.
+- **Every pass that trains is checked first:** a step, a backward pass, a
+  gradient check and an optimizer step take the memory check of
+  `nmz_net_train` before they allocate, on the CPU and the GPU, and are
+  refused with what they need and what is available ("a training step (the
+  gradients, the optimizer's state, and a batch's activations, …) needs
+  X; Y is available"); a check made once is not asked again for the same
+  shapes, so a recorded GPU step asks the device nothing. A traced pass
+  (`nmz_net_trace_pass`) counts what its trace records as well: each value
+  of the pass and, for each weight, its update's terms (SmolLM-135M: 5.7
+  GiB beyond its weights).
+- **Every view for every text model:** a model that reads BPE tokens (SmolLM,
+  GPT-2) is traced and explained as a character model is, its tokens shown
+  where a character model shows characters (`nmz_net_encode`,
+  `nmz_net_unit_label`, `nmz_net_unit_name`, `nmz_net_unit_count`), and
+  `nmz_net_attention_stats` counts its tokens. A rotary attention layer
+  (`rope_attention`, the Llama family) is seen by the statistics and the
+  trace view, which read its rotated keys, values and scores when traced,
+  each query head with the key/value head it shares.
+- **Training's memory is known before it runs, exactly**
+  (`nmz_net_train_memory`): each layer reports what a pass shapes and runs
+  (the new optional `memory` op of `nmz_layer_ops`, with `nmz_plan_tensor`
+  and `nmz_plan_gemm`), the engine adds the activations, their gradients,
+  the batch and the evaluation's chunks, and the backend what its products
+  and fused ops take for themselves (backend ABI 10: `scratch`,
+  `scratch_kept`). Against the library's own count of its memory, 14 models
+  (dense, convolutional, LSTM, GRU, attention, a Llama-family decoder and a
+  series model, small and large) come out within 1.6 % with the reference
+  kernels and exact with the fast ones, on one thread or several; the
+  estimate it replaces (three times each layer's output) was 40–90 % off.
+  On the GPU the same 14 come out within 1.1 % of the device memory the run
+  held at most (before, 8 of them were 6 to 94 % off): the CUDA backend
+  reports each of its buffers by index (the workspace slots, the attention's
+  and the fused sequences' work, the reductions, cuBLAS's workspace, cuDNN's)
+  and what the thread holds already, a fused op it would decline is planned
+  as the layer's own ops (a convolution without cuDNN, a recurrent layer too
+  wide for its kernel), and targets kept on the device as class ids are
+  counted as such (backend ABI 11: `NMZ_SCRATCH_HELD`, the GRU's, RNN's and
+  the loss's scratch, -1 for a declined op).
+  Training that does not fit is refused before its first step, saying what
+  it needs, what is available and that a smaller batch needs less.
+- **GPU memory counted as the device gives it:** `cudaMalloc` takes whole
+  2 MiB pages for an allocation above 1 MiB (a tensor of 1.3 MiB takes 2,
+  one of 3.5 MiB takes 4), and the library counted the bytes asked for.
+  SmolLM-135M's training at 4 × 128 took 4.5 GiB of the device while the
+  library counted 3.5 GiB, so 8 × 128 passed the check and ran out of GPU
+  memory in its first epoch; it is now refused before it starts (it needs
+  6.3 GiB of 5.0). What the CUDA backend holds, its cap, the per-thread
+  peak and every memory plan count each allocation's pages (backend ABI 11:
+  `allocated`), within 3 % of what the device lost.
+- **The library counts its memory:** `nmz_memory_used`, `nmz_memory_peak`
+  and `nmz_memory_peak_reset` (tensors and work space); `nmz_memory_limit`
+  now also refuses an allocation beyond it (`NMZ_ERR_NOMEM`).
+- **A step that runs out of memory is no step:** the weights, the step count
+  and the optimizer's state stay as they were (the update brings every
+  tensor it touches to where it computes before it changes a weight), and
+  the same step runs once there is room. A step whose loss is not finite is
+  no step either, whether the GPU's steps wait, run as recorded graphs or
+  are queued: the saved net is the same, byte for byte.
+- **Model files read and copied without their values**
+  (`nmz_net_load_structure`, `nmz_file_copy` with `NMZ_SAVE_NO_OPTIMIZER` or
+  `NMZ_SAVE_STRUCTURE`): every byte checked (lengths, CRC), in memory
+  independent of the model's size; a copy is the file saving the loaded
+  model would write. A model's measured size is its weights (training's
+  state is allocated when training needs it).
+- **The fast kernels' packing buffers fit the product** (they were 1 MiB
+  and more whatever its size), and an op takes all its work space at once;
+  a training run gives the pool back at its end.
+
+- **Masked text sets train on the GPU with class ids again** (fixes a
+  2.1.0-dev regression): a running text's padded last piece, CSV rows of
+  different lengths and one item per line mark their padding as masked, and
+  a masked set was gathered on the host as one-hot rows. Evaluation went in
+  chunks of 64 sequences of `[T, V]` one-hot targets: GPT-2's one-epoch
+  fine-tune and a 25 M Transformer ran out of GPU memory at the end of the
+  epoch, and a 6.9 M GPT trained at 34,700 instead of 50,000 tokens/s with a
+  4.9 GB instead of a 2.5 GB peak, its validation taking 525 s instead of
+  62 s. The class-id cross-entropy ops now skip a row without a class (id
+  outside `[0, V)`) and average over the rows that have one, counted on the
+  device (inside recorded CUDA graphs too); a masked set stays on the device
+  whenever class ids apply, its mask travelling with the data as those ids.
+  Unmasked sets give the same bits as before. Backend ABI 8 (what the
+  class-id ops compute changed).
+- **Generation on the GPU no longer slows down as the text grows:** each new
+  position reallocated the KV cache and the tensors sized by it on the host
+  and the device (a `cudaFree`, which waits for the GPU, per tensor, layer
+  and token) and uploaded a stale copy of the cache; such tensors now grow
+  with room for half as much again. The attention of a few query rows over
+  many keys (one new position per head) runs a block per row instead of a
+  warp. SmolLM-135M on a GTX 1660 Ti: 512 tokens at about 112 tokens/s from
+  the first to the last (before: 72 tokens/s falling to 14, 24.4 s in all
+  instead of 6.3 s); the text is the CPU's.
+- **Generation on the CPU no longer slows down as the text grows:** each
+  new position copied the whole attention cache twice in every layer (into
+  the pass's buffer and back), and the decoder layers' CPU attention read
+  a shared key/value head once for each of its query heads. The cache is
+  now extended in place, on the CPU and the GPU: it is copied only when its
+  storage is outgrown (then with room for half as much again), and for a
+  batch once a step, since its rows move apart. The decoder's CPU attention
+  is the Transformer's core, a task per row and key/value head that reads
+  each key and value once for all its query heads, with a thread per 2¹⁵
+  multiply-adds at most. With the fast kernels it computes in float, as the
+  Transformer's does; the reference kernels compute the same numbers in the
+  same order as before. SmolLM-135M on an Intel Core i5-8500 (6 cores, fast
+  kernels): 512 tokens at 29.6 tokens/s at the start and 27.4 at the end
+  (before: 26.7 falling to 17.9; 19.8 s in all instead of 26.7 s), and a
+  three-turn chat at 28.1, 28.2 and 27.5 tokens/s (before: 25.9, 22.9 and
+  16.3). The greedy text is the GPU's, byte for byte.
+- **On the GPU, query heads read their shared key/value head in the
+  cache** (models with fewer key/value heads than query heads: SmolLM, the
+  Llama family): every step copied each shared head out over the whole
+  cache once per query head (and training summed the copies' gradients
+  back). The attention core now takes its dimensions (`nmz_attn_dims`: G
+  query heads per key/value head and the rows' strides) and reads keys and
+  values where they are, as the CPU's does; the Transformer's attention
+  without a cache reads them in the projection's rows on every backend.
+  For the few query rows of generation, a block takes 256 keys of a
+  position for up to 8 query heads of one key/value head, reading each key
+  and value once for them, and the position's last block to finish
+  combines the blocks in their order: one launch, the same bits every run,
+  and a long cache spread over many blocks. SmolLM-135M on a GTX 1660 Ti,
+  2,040 tokens: 135 to 136 tokens/s over a run, 114 to 141 at its start,
+  middle and end (before: 83 to 87; 103 to 119 at the start falling to 63
+  to 64 at the end), 16.7 to 16.9 s instead of 25.4 to 26.4 s, with 931 MiB
+  of GPU memory instead of 1,292 to 1,299 MiB; 512 tokens in 5.5 s instead
+  of 6.2 to 6.8 s, a three-turn chat in 4.6 to 4.7 s instead of 5.0 to
+  5.1 s. The greedy text is the CPU's, byte for byte. Backend ABI 9:
+  `attention_forward` and `attention_backward` take `nmz_attn_dims`, and
+  `kv_heads` is gone.
+- **On the GPU, long query blocks stack the query heads of a shared
+  key/value head** (training, a prompt): their rows become one block G·T
+  rows deep, so that each product is one cuBLAS call over all key/value
+  heads and reads each key and value once, where each query head was its
+  own product. Attention's forward and backward for one layer of
+  SmolLM-135M's heads (9 over 3, of 64) on a GTX 1660 Ti, the copies
+  included: 2.63–2.71 ms instead of 3.71–3.75 at 4 × 512 positions, 1.51–1.60
+  instead of 1.88 at 8 × 256, 4.87 instead of 5.28 at 2 × 1024, the same at
+  1 × 2048; SmolLM-135M's training epochs are 3 % shorter at 4 × 128 and
+  2 × 256 (the products of its weights take most of a step). Heads that do
+  not share a key/value head stay where they are (stacking them costs 14 to
+  20 %). Backend ABI 11: `NMZ_SCRATCH_ATTENTION_FORWARD` and `_BACKWARD`,
+  the stacked heads' buffer in training's memory.
+- **A long prompt goes into the cache in blocks of 512 positions**, each
+  against the keys and values of the ones before: a pass's attention
+  weights grow with the block times the window instead of the window's
+  square. A 2,047-token prompt of SmolLM-135M was refused on a 6 GiB GPU
+  (its one pass needed 8.0 GiB) and is now encoded in 0.35 s; 1,023 tokens
+  take 0.163 to 0.166 s instead of 0.176 to 0.181 s, the same next token.
+  `no_cache` passes are one whole window, the reference the blocks are
+  tested against (the same text, bit for bit, with the reference kernels;
+  the GPU's in blocks is the CPU's in one pass).
+- **One CPU attention core for training too:** the decoder layers' CPU
+  attention gradients had loops of their own; they now come from the
+  Transformer's core, a task per row and key/value head that reads each key
+  and value once for all its query heads. With the reference kernels the
+  gradients are the former loops' bits (tested against them); with the fast
+  kernels they are computed in float, as the Transformer's are, within
+  1e-5 of them. The core keeps a score row's gradient in double before it
+  is rounded once, as the decoder did, where 2.0.0's Transformer rounded
+  it twice. **So the Transformer's results with the reference kernels
+  differ from 2.0.0's in the last digits:** its attention gradients, and
+  what follows from them (`trace`, `step`, `gradcheck` and `compare`, which
+  always use the reference kernels, and training on them, the library's
+  default). The more exact form is kept on purpose. The fast CPU kernels
+  and the GPU compute as before.
+- **Passes explained in words** (`nmz_explain_trace`, `nmz_explain_gates`,
+  `nmz_explain_attention`, `nmz_explain_matrix`, `nmz_net_trace_pass`,
+  `nmz_net_survival`): the views the program printed of a trace or a step
+  (every value with its formula, a text model unrolled, attention step by
+  step), of a text model's gates and attention, and a comparison's numbers,
+  as lines through a callback. A program and a server make the same pass and
+  print the same lines, so a server's model is explained where it is and
+  only the lines travel. The views write per thread (a server explains
+  several passes at once).
+- **Memory is measured before it is allocated, against what is available**
+  (`nmz_memory_available`, `nmz_memory_limit`, `nmz_net_train_memory`): a
+  model built (`nmz_model_new`), read (`nmz_net_load`) or imported is first
+  measured (its layers shaped, nothing allocated), training checks its
+  gradients, optimizer state and a batch's activations before the first
+  step, a model's first pass on a GPU its weights and activations, and a
+  dataset its arrays (and a CSV or .nmzd file its bytes) before they are
+  made; each is refused with `NMZ_ERR_NOMEM` saying what it needs and what
+  is available: MemAvailable on Linux (not the free memory: a large page
+  cache leaves little free but most of it available), the available
+  physical memory on Windows, the GPU's free memory. Sizes saturate, so an
+  absurd description is refused, never wrapped. `nmz_window_opts`'
+  `max_bytes` is removed: windows are measured the same way.
+- **Fixed: what the host holds is checked against the host's memory.** A
+  model built, read or imported, a dataset and a file read whole were
+  checked against the GPU's free memory whenever the GPU was the selected
+  device, although they live in host memory: with the GPU selected, a
+  1.6 GB model (6.0 GiB with its gradients and Adam's moments) could not be
+  read on a 6 GB GPU, so a server refused to generate with it, while the
+  program, which reads its model before it selects the device, generated on
+  the GPU holding 1.5 GiB there. They are now checked against the host's
+  memory; a pass or training on the GPU is checked against the GPU's, as
+  before.
+- **What a character model does over a text** (`nmz_vocab_encode`,
+  `nmz_net_gate_stats`, `nmz_net_attention_stats`, `nmz_attn_stats_add`
+  for a recorded trace's events): a text's ids under the
+  model's vocabulary (read as a text file is, normalised, an unknown
+  character named), the activity of every LSTM and GRU gate, and what every
+  attention head attends to with one head's weights over the first window.
+  The program's `show gates` and `show attention` computed these numbers
+  themselves; a program and a server now compute them with the same code,
+  so a server's model is examined where it is and gives the same numbers.
+
+- **`nmz_import_files`:** the files an import of a path reads (the weights,
+  an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
+  `tokenizer.json`), each with a path below one folder and the path to
+  import there: what a program sends a server so that it imports the same
+  model.
+- **A net's training settings by name** (`nmz_train_setting_count`, `_name`,
+  `_main`, `_index`, `nmz_net_train_setting`, `nmz_net_set_train_setting`):
+  the stored training configuration and the loss as words and text values
+  (`lr` `0.005`, `shuffle` `off`, `loss` `mse:0-1,bce:2`), read for a
+  program's `show` and changed for its `set`, checked as
+  `nmz_train_option` checks them; a refused value changes nothing.
+- **The dead-unit count of `nmz_net_health` counts relu units only:** a
+  leaky_relu unit passes alpha·z below zero and never dies, but it was
+  counted, so a net like `16:relu:he 8:leaky_relu=0.05` warned "N of 24
+  relu units dead" (the program's warning and a server job's `dead_units`).
+- **Every layer is written `NUMBER:type:option=value`** (`nmz_model_new`):
+  `8:conv:k=3:stride=2:pad=same:relu`, `8:pool:k=2[:avg]`,
+  `64:bn[:momentum=M][:eps=E]`, `64:dropout:rate=0.1`, `16:res(16:relu,16)`,
+  `64:embed[:pos=learned|sin]`. The number is what the layer outputs or the
+  width (channels) it keeps; a kept width that differs from the one reaching
+  the layer is refused, naming the layer that set it. `flatten` and `dense:N`
+  are removed (a flatten is inserted before a dense layer that follows maps;
+  `N` is a dense layer). The older forms are refused with the whole command
+  in the current form; the aliases `batchnorm`, `maxpool`, `avgpool`,
+  `epsilon=`, `hd=`, `forget-bias=` and `pos=sinusoidal` are gone.
+- **Text models are written layer by layer** (`nmz_model_new`): `text 320
+  64:embed 64 64 96:out` — the length, embed (width and positions), a block
+  per number (one head unless `:heads=H`), `W:rnn|lstm|gru`, and the output
+  (the final LayerNorm and embed's table; its number must be the vocabulary's
+  size). The old words are refused with the command in the new form;
+  `--vocab ascii` (the default) or `--vocab FILE`; `--data` is not an option
+  of `new`; without `--seed` a text model's weights are new each time;
+  `nmz_net_text_line`. Removed: `embed` and `vocab` from the
+  generic layer grammar.
+- **Presets are the program's files, not the library's:** `nmz_model_new`
+  no longer takes `--preset`, and `nmz_preset_count`, `_name`, `_summary`,
+  `_input` and `_data` are removed (a program ships its presets as files of
+  these arguments).
+- **A text model stores its chat turn format:** `nmz_net_set_chat_user`,
+  `nmz_net_set_chat_agent` and their getters; `nmz_model_new` takes
+  `--chat-user TEXT` and `--chat-agent TEXT`; saved in a `chat` section of
+  the `.nmz` when set (older readers skip it).
+- **Every new model starts from random weights** unless `--seed N` is given
+  (numeric and image models had seed 42): `nmz_random_seed`, the seed
+  `--explain` shows as `[random]`; `reinit` without a seed uses one too.
+- **Time-series models are written the same way:** `64x4 32:proj 32 32:last
+  1:linear` — `STEPSxFEATURES`, an optional `N:proj` first (the width, and
+  the positions: `pos=learned` by default with blocks, `pos=sin`, `pos=none`),
+  a block per number (one head unless `:heads=H`), `W:rnn|lstm|gru` (they
+  read the features directly), `N:last` or `N:mean` (the width it receives),
+  then the dense head. The old words (`proj:D`, `pos:`, `block`, `attn`,
+  `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the
+  new form; standalone attention, feed-forward and LayerNorm layers are no
+  longer written (a block holds them).
+- **`nmz_net_gradcheck` tells rounding from a wrong derivative:** a scalar that
+  fails at ε is measured again at 10ε.
+- **A text model stores how it generates:** `nmz_net_set_gen_length`,
+  `_temperature`, `_end` and `nmz_net_gen_opts`; saved in a `generate`
+  section when set.
+- **Quantised GGUF files import:** Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K … Q8_K,
+  IQ4_NL, IQ4_XS are dequantised to float32 as ggml does, bit for bit; the other IQ
+  types, TQ1_0, TQ2_0 and MXFP4 are refused by name; `nmz_import_ex` reports the
+  types.
+- **No name decides what is built:** imports recognise a structure by its tensors,
+  not by `model_type` or `general.architecture`, and refuse tensors or settings
+  they would not compute.
+- **The tokenizer's digit rule** (`nmz_bpe_set_digits`, `nmz_bpe_digits`): numbers
+  kept with the space before them (the default, GPT-2's), one by one, in groups
+  of up to N, or whole runs; stored in the model file, set by imports from
+  tokenizer.json or the vocabulary.
+- **Imports from GGUF, PyTorch .bin and ONNX** (F32, F16, BF16, and the
+  quantised GGUF types above; a pickle is read by a reader that runs no code;
+  Keras refused: HDF5).
+- **Decoder layers:** `nmz_layer_rmsnorm`, `nmz_layer_rope_attention`
+  (rotary positions, shared key/value heads, KV cache) and
+  `nmz_layer_glu_ffn` (SwiGLU, GeGLU).
+- **Decoders with RMSNorm, rotary attention and gated feed-forward
+  imported** (config.json `llama`, or a GGUF file): SmolLM-135M gives
+  transformers' greedy text.
+- **The decoder layers compute on the GPU:** RMSNorm, rotary attention
+  (shared key/value heads, the KV cache) and the gated feed-forward run
+  forward and backward on the CUDA backend (backend ABI 6: `rmsnorm_forward`,
+  `rmsnorm_backward`, `rope_rotate`, `glu_forward`, `glu_backward`,
+  `kv_heads`); the projections are device matrix products and the attention
+  core is the backend's fused one. They agree with the CPU to 2·10⁻⁷, pass
+  the gradient checks on the device, and the KV cache gives what a whole
+  pass gives. The CPU's arithmetic is unchanged. SmolLM-135M on a GTX 1660 Ti:
+  51 tokens/s generated (22 on the CPU), and a training step of 4 × 128
+  tokens with AdamW in 0.29 s (4.4 s on the CPU).
+- **Fixed: a limited text set stayed off the GPU.** A running text's last,
+  shorter piece is padded, which marks the whole set as masked, and masked
+  sets are gathered on the host batch by batch. `nmz_dataset_truncate` now
+  checks again whether any target is left uncounted, so a limited set without
+  the padded piece trains on the device (with class-id targets).
+- **An ONNX model whose weights are in a separate data file** (as exports of
+  2 GB or more are) imports with the data file beside it; when that file is
+  missing, the error names the file and where it was looked for.
+- **`nmz_net_predict_dataset`:** every sample's outputs of a dataset, the
+  numbers of `nmz_net_predict_batch` (the same 256-row passes), with progress
+  and a stop every 16,384 rows. On a GPU the inputs stay on the device (a
+  lazy dataset's windows are cut there) and the device is waited for once per
+  16,384 rows instead of once per 256: 863,951 windows of a small forecaster
+  on a GTX 1660 Ti are predicted in 0.52 s instead of 0.92 s.
+- **Training steps on the GPU do not wait for the device:** where a step runs
+  as CUDA graphs, the device checks its loss; a loss that is not finite stops
+  that step's update and everything the steps queued behind it would change,
+  and the run ends there with the same message and the same net as before.
+  The host queues the epoch's full batches and reads each loss one step
+  later. The batch callbacks come in order, one step late; one that asks to
+  stop ends the run after the step already queued behind it (applied, without
+  a callback). `NMZ_STEP_QUEUE=0` waits for every step, as before. A
+  forecaster of 897 parameters on 60 series (10,140 batches of 256 an epoch)
+  on a GTX 1660 Ti: 173.7 µs a step instead of 196.9 µs, the same weights bit
+  for bit.
+- **The re-evaluation of the training set each epoch, and
+  `nmz_net_evaluate`, run as CUDA graphs:** eight chunks of rows per graph,
+  each chunk's loss and count kept on the device and read once at the end of
+  the pass, so no chunk waits for the one before; the same numbers bit for
+  bit. The forecaster above: 0.615 s a pass instead of 1.314 s, an epoch
+  2.38 s instead of 3.31 s.
+- **`nmz_net_predict_dataset` runs as CUDA graphs:** a block of 64 passes of
+  256 rows is one graph, the same outputs bit for bit; 863,951 windows in
+  0.31 µs a window instead of 0.48 µs.
+- **`nmz_dataset_window_scales`:** a lazy dataset's window scales computed
+  ahead and kept with it (16 bytes a window), so training or prediction on a
+  device starts without computing them; a server prepares the next stage's
+  data this way while a stage trains. The same numbers.
+- **Backend ABI 7:** `keep_begin`, `keep`, `keep_end` (results kept on the
+  device), `step_check`, `step_reset`, `step_mark`, `step_wait` (a step's loss
+  checked on the device) and `sgd_update` (SGD with momentum as one op). All
+  optional; a backend without them waits for the device as before.
+- **Model files are read and written five times faster:** the parameters and
+  the optimizer's state move in blocks of 16 KiB instead of one number per
+  call, and the file's CRC-32 takes eight bytes a step. SmolLM-135M with its
+  AdamW state (538 MB): loaded in 1.07 s instead of 5.33 s, saved in 0.97 s
+  instead of 6.27 s. The bytes are the same.
+- **A tokenizer may lack a byte** no text of it uses; encoding drops it.
+- **Text rows from a CSV** (`nmz_dataset_load_text_csv`): every row is one
+  sequence, input + output from position 0, and only the output is
+  counted in the loss.
+- **Items are sequences of their own:** a one-item-per-line text gives one
+  sequence per line from position 0, padded, the padding not counted; a
+  line longer than the context is refused with its number.
+- **Fixed: the last piece of a text was dropped** unless one more character
+  followed it.
+- **Validation of items is taken at random,** not from the end of the file;
+  `nmz_train_result` says how many samples trained and validated.
+- **`nmz_table_create`** (a table from numbers, e.g. predictions as
+  `.nmzd`) and **`nmz_table_col_digits`** (a CSV column's significant
+  digits; `--f64-columns digits`).
+- **Missing values:** an empty or `nan` CSV cell is NaN in a numeric
+  column, not a reason to read the column as labels; training refuses
+  NaN data with the first one's place.
+- **Importance:** a stopped run keeps its whole repeats (`stopped`),
+  `sample` rows at random, and `target_ci` per target.
+- **`nmz_net_health`:** dead relu units, constant outputs and the largest
+  pre-activation over one pass; **`nmz_dataset_concat`**
+  joins data sets of the same shape.
+- **AUC per bce output:** `nmz_net_output_auc`, and each epoch's
+  `val_auc` with `nmz_train_opts.output_metrics`.
+- **bce:** a sigmoid output before a bce or ce head is refused (it never
+  learned); its accuracy counts each output's decision, and
+  `nmz_net_output_accuracy` gives each output's; the loss trace event
+  names the loss's spec.
+- **`--vocab ascii`** in `nmz_model_new`: printable ASCII and newline as
+  a fixed vocabulary; a character a model does not know is refused with
+  its line and column.
+- **`nmz_net_backward_view`:** a backward pass that is not counted as a
+  training step; fixes `step` counting two.
+- **`nmz_import`:** a model made elsewhere through a registry of formats
+  (safetensors; GGUF, PyTorch `.bin`, ONNX and Keras recognised and refused
+  by name) and of architectures read from `config.json` (GPT-2 first); the
+  same model file as `nmz_import_gpt2`.
+- **`nmz_trace_event_write_json_obj`:** a trace event as an object of one
+  JSON document, without the fields that do not apply.
+- **File errors name the absolute path:** "no file /abs/path".
+
 ## 2.0.0 — 2026-12-02
 
 The first release of NeuroMZ 2, a rewrite of the 2017 NeuroMZ 1.0 (a
@@ -33,13 +620,12 @@ main changes since 1.0:
 - MIT licence.
 
 The version numbers 2.0.0, 2.0.1, 2.1.0 and 2.2.0 in the entries below
-were development snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
-decisions 169–172); the entries dated after that are the development of
-this release.
+were development snapshots, withdrawn on 2026-11-28; the entries dated
+after that are the development of this release.
 
 ### One package; when the GPU cannot be used — 2026-12-02
 
-- **A machine without a GPU gets one short note** (decision 226): no CUDA
+- **A machine without a GPU gets one short note**: no CUDA
   module, no NVIDIA driver and no CUDA device all make `"auto"` note
   `auto: no usable GPU, using the CPU`; `show device` keeps the reason. A
   GPU that is there but cannot be used keeps its full note.
@@ -58,12 +644,12 @@ this release.
 - `src/text/unicode_tables.h` carries the Unicode License v3 notice of the
   Unicode Character Database 15.1.0 it is derived from.
 
-### The Linux check of the CUDA module — 2026-12-02
+### The CUDA module on Linux — 2026-12-02
 
 - **GCC builds again:** the loader no longer casts `dlsym`'s pointer to a
   function pointer (GCC's `-pedantic` refused it), and the new OpenMP loops
   are inside `#ifdef _OPENMP` (GCC refused an unknown pragma without
-  OpenMP). Decisions 224, 225.
+  OpenMP).
 - **`libneuromz_cuda.so` exports its two entry points only** and links with
   `--no-undefined`; CI's Linux CUDA job checks its exports, `ldd -r`, that
   the programs import no CUDA library, and the no-driver message.
@@ -73,7 +659,7 @@ this release.
 
 ### Lazy windows on the threads and the GPU — 2026-12-01
 
-- **A lazy dataset's windows are cut on the GPU** (decision 225): backend
+- **A lazy dataset's windows are cut on the GPU**: backend
   ABI 5 adds `window_rows` and `nmz_window_src`. Training copies the
   series (the columns the inputs read, each window's scale and start) to
   the device once and cuts each batch there, the same floats as the host's
@@ -82,13 +668,13 @@ this release.
   0.61 s for the windows made at once and 4.29 s cut on the host before.
   `NMZ_LAZY_DEVICE=0` cuts them on the host. Test
   `gpu/lazy_windows_cut_on_device`.
-- **Cut by the threads on the host** (decision 225): `nmz__dataset_rows`
+- **Cut by the threads on the host**: `nmz__dataset_rows`
   cuts a batch's windows in parallel; the numbers do not depend on the
   thread count.
 
 ### One program, the GPU at run time — 2026-12-01
 
-- **The CUDA backend is a module loaded at run time** (decision 224):
+- **The CUDA backend is a module loaded at run time**:
   `neuromz_cuda.dll` / `libneuromz_cuda.so`, with the CUDA runtime linked
   into it. The library and the programs built on it link nothing of CUDA,
   with or without `NMZ_CUDA` (which now builds the module too, next to the
@@ -99,31 +685,29 @@ this release.
   CPU. cuBLAS is looked for next to the module first. New:
   `nmz_cuda_module_set`, `nmz_cuda_module_file`, `NMZ_HAVE_CUDA_MODULE`;
   the `"cuda"` backend is always listed. Test `backend/cuda_module`.
-- **Loading the module or a CUDA library never shows Windows' error box**
-  (decision 224): a file that is no DLL made the loader show a "Bad Image"
+- **Loading the module or a CUDA library never shows Windows' error box**: a
+  file that is no DLL made the loader show a "Bad Image"
   dialog besides failing; the reason now comes back as text only. Without
   the module, `auto` notes `no CUDA module, using the CPU`; the
   messages for a missing cuBLAS or driver say how to add it.
 
-### The Windows check of the model cache and the layout — 2026-12-01
+### The model cache and the source layout on Windows — 2026-12-01
 
-- **A released net leaves nothing on the device** (decision 220): GPT-2's
+- **A released net leaves nothing on the device**: GPT-2's
   head (the tied output without a bias) asked for its unused bias's device
   copy on every forward pass, and its gradient's in the backward pass, so
   `nmz_net_release_device` left 0.2 MiB on the GPU and
   `nmz_backend_release_idle` kept the CUDA context of a server that cached
   GPT-2. Both passes now leave the tensor alone; the numbers are the same
   bit for bit. New test `backend/release_device_everything`.
-- **The layout checked with MSVC and CUDA** (decision 219): plain, OpenMP,
+- **The layout checked with MSVC and CUDA**: plain, OpenMP,
   CUDA and CUDA with OpenMP build with `/W4 /WX` and pass every suite.
-- **`docs/BENCHMARKS.md` checked** against the Windows machine's
-  experiments and decision 217's table: the machine's versions filled in,
-  the experiments' whole-model results and accuracy added, the "to be
-  checked" note removed.
+- **`docs/BENCHMARKS.md`**: the Windows machine's versions filled in, and
+  the whole-model comparison with PyTorch and its accuracy added.
 
 ### Lazy windows — 2026-12-01
 
-- **Windows cut from the series per batch** (decision 223):
+- **Windows cut from the series per batch**:
   `nmz_window_opts.lazy` keeps one copy of the series and cuts each window
   when a batch needs it, in training, evaluation, prediction, input
   normalization and permutation importance, with the same numbers as
@@ -134,20 +718,20 @@ this release.
 
 ### A model's structure alone — 2026-12-01
 
-- **`NMZ_SAVE_STRUCTURE`** (decision 221): a model file without its
+- **`NMZ_SAVE_STRUCTURE`**: a model file without its
   parameters' values (layers, parameter names and shapes, vocabulary,
   tokenizer, classes, settings), marked in the header so older readers
   refuse it; loaded, a structure-only net (`nmz_net_is_structure_only`)
   that describes but refuses to compute. For a remote `show` or `trace`
   without downloading the weights.
-- Decision 220 (Windows): a released net leaves nothing on the device.
-- **Device memory per thread** (decision 222): `nmz_backend_thread_used`,
+- A released net leaves nothing on the device (completed in the entry above).
+- **Device memory per thread**: `nmz_backend_thread_used`,
   `nmz_backend_thread_peak`, `nmz_backend_thread_peak_reset`, so a server
   reports each job's own GPU memory peak.
 
 ### The source layout — 2026-12-01
 
-- **The sources in directories** (decision 219): `src/core`, `src/layers`,
+- **The sources in directories**: `src/core`, `src/layers`,
   `src/backends` (`cpu`, `cpu_fast`, `cuda`), `src/io`, `src/text`,
   `src/model`, `src/platform`, moved with `git mv`; `io.c` is now
   `io/nmz.c`. Three files split along their sections: `transformer.c`
@@ -162,7 +746,7 @@ this release.
 
 ### The model cache — 2026-11-30
 
-- **A net kept between uses** (decision 218, for the server's model
+- **A net kept between uses** (for the server's model
   cache): `nmz_net_release_device` gives a net's device memory back (its
   parameters to the host first), `nmz_net_drop_training_state` frees its
   gradients and optimizer state for a net that only infers (GPT-2 small:
@@ -170,9 +754,9 @@ this release.
   with `NMZ_ERR_STATE`), and `nmz_net_host_bytes` says what its tensors
   hold.
 
-### 2.0.0 items — 2026-11-30
+### Fast CPU kernels completed, generation options, float64 columns — 2026-11-30
 
-- **The fast CPU path completed** (decision 217): the element-wise kernels
+- **The fast CPU path completed**: the element-wise kernels
   are written on an eight-float vector (AVX2 intrinsics, or a portable
   struct), so their speed no longer depends on the compiler's vectoriser
   (MSVC's left them scalar), and both builds give the same bits (tested);
@@ -181,15 +765,15 @@ this release.
   partition (the same result at any thread count): the CNN 1.4× and the
   LSTM 1.2× faster at 2 threads on the laptop. With MSVC on Windows the
   LSTM now takes 0.52–0.74× PyTorch's time and the Transformer 0.83–1.02×
-  at 1–6 threads (they took 1.6–2.5×; decision 217's table).
-- **Generation: streaming, top-p, stop texts, a repetition penalty, sessions**
-  (decision 216): `nmz_gen_opts` gains `on_text` (each final piece of the
+  at 1–6 threads (they took 1.6–2.5×; `docs/BENCHMARKS.md`).
+- **Generation: streaming, top-p, stop texts, a repetition penalty,
+  sessions**: `nmz_gen_opts` gains `on_text` (each final piece of the
   output; a stop text is never streamed), `top_p`, `stops`/`n_stops` and
   `repetition_penalty`, all off by default (then every text is what it
   was, bit for bit). `nmz_gen_session_*` keeps a Transformer's KV cache
   between calls and feeds only the part of a prime that the cache does
   not hold.
-- **Float64 columns** (decision 215): a table keeps a column in double
+- **Float64 columns**: a table keeps a column in double
   precision where float32 cannot hold its values exactly (a CSV's prices)
   or where a `.nmzd` stores it so, and window scaling is computed from
   those values: a CSV's windows are now exact to its text, and equal to
@@ -199,31 +783,31 @@ this release.
   columns are kept. Plain (non-windowed) datasets are unchanged, bit for
   bit.
 
-### The Linux check of the Windows commits — 2026-11-30
+### Build fixes on Linux — 2026-11-30
 
-- **The build id of a tree inside another repository** (decision 209): a
+- **The build id of a tree inside another repository**: a
   source tree without its own `.git` (an archive unpacked inside another
   checkout) was stamped with the enclosing repository's commit. Its SHA is
   now `unknown`, as outside any checkout.
 - **GCC `-Wshadow`**: `nmz__transient`'s parameter `slot` shadowed the
   backend registry's type `slot`; renamed `ws_slot`. No change in behaviour.
 
-### The Windows check, a field report, the GPU — 2026-11-30
+### Threads, faster generation, the GPU — 2026-11-30
 
-- **`nmz_threads_set(n)`: the library's thread count, set by the program**
-  (decision 214). `OMP_NUM_THREADS` is read once, when the OpenMP runtime
+- **`nmz_threads_set(n)`: the library's thread count, set by the program**.
+  `OMP_NUM_THREADS` is read once, when the OpenMP runtime
   loads, so a server that set it from its configuration changed nothing.
   Every parallel region now uses `nmz_threads()`, which is this count or
   OpenMP's default (0). The results are the same at any count.
-- **Generation on the fast CPU kernels 2–2.8× faster** (decision 213;
-  GPT-2 124M on one thread: 8.9 → 24.9 tokens/s, the reference 15.3,
+- **Generation on the fast CPU kernels 2–2.8× faster** (GPT-2 124M on one
+  thread: 8.9 → 24.9 tokens/s, the reference 15.3,
   PyTorch 24.6): a product of fewer than 6 rows computes each row of C from
   B in place, with no packing. The register tile used to compute 6 rows and
   keep one, and a tied output layer (B transposed) gathered the whole
   embedding into panels on every token. Still deterministic at any thread
   count; the reference path is unchanged.
-- **The Transformer on the GPU 1.3× faster in 35% less memory** (decision
-  212; the comparison's GPT: 38,775 → 50,338 tokens/s, 3888.6 → 2536.6 MB;
+- **The Transformer on the GPU 1.3× faster in 35% less memory** (the
+  comparison's GPT: 38,775 → 50,338 tokens/s, 3888.6 → 2536.6 MB;
   PyTorch 52,600 in 2022): per-element math in float with row sums in
   double; attention reads keys and values in place and shares one
   score-gradient buffer; no residual copies without dropout; the layers'
@@ -232,7 +816,7 @@ this release.
   one-hot batch: the same numbers bit for bit, `NMZ_CE_IDS=0` for
   comparisons). The CPU's numbers are unchanged. Backend ABI 4 adds
   `workspace`, `ce_ids_value`, `ce_ids_grad` and `ce_ids_correct`.
-- **A small net's GPU step 1.3–3.5× faster** (decision 211): the device's
+- **A small net's GPU step 1.3–3.5× faster**: the device's
   Adam computes in float (in double it was 3/4 of a small MLP's step on a
   GPU with slow float64: 1.21 → 0.49 ms), and full mini-batches of a
   resident data set run as two CUDA graphs per step (forward + backward,
@@ -241,7 +825,7 @@ this release.
   a trace, and any recording that used the host is discarded.
   `nmz_cuda_graphs_set`, `NMZ_CUDA_GRAPHS=0`, `nmz_device_info.graph_runs`.
   Backend ABI 4 (`graph_begin`, `graph_end`, `graph_run`, `graph_free`).
-- **cuDNN as a GPU driver** (decision 210): `nmz_gpu_driver_set` /
+- **cuDNN as a GPU driver**: `nmz_gpu_driver_set` /
   `nmz_gpu_driver_set_thread` choose `native` (the default) or `cudnn`, which
   computes the convolutions (forward, input, filter and bias gradients) with
   cuDNN 9 where it is installed — 2–4× faster on VGG-sized layers, less
@@ -249,9 +833,9 @@ this release.
   needed to build; deterministic algorithms only. `nmz_device_info` says
   which driver runs, cuDNN's version or why it is missing, and how many
   convolution calls it computed. Pooling stays native (measured). The guide
-  of when each wins is in the decision. `bench/bench_gpu.c` times training
+  of when each wins is in `docs/DESIGN.md`. `bench/bench_gpu.c` times training
   steps on the GPU.
-- **`nmz_build_id()`** (decision 209): "SHA DATE", the git short SHA of the
+- **`nmz_build_id()`**: "SHA DATE", the git short SHA of the
   library's source and its build date, stamped at every build
   (`cmake/build_id.cmake`); `NMZ_HAVE_BUILD_ID`.
 - MSVC: the fast kernels' AVX2 micro-kernel is built (`/arch:AVX2` defines
@@ -261,7 +845,7 @@ this release.
 
 ### Fast CPU kernels — 2026-11-30
 
-- **A fast CPU path beside the reference** (decision 208):
+- **A fast CPU path beside the reference**:
   `nmz_cpu_kernels_set(NMZ_CPU_FAST)` (or per thread) makes "the CPU" run a
   packed, cache-blocked GEMM with an AVX2/FMA micro-kernel chosen at run
   time (a portable one elsewhere), OpenMP threads over the products, the
@@ -275,9 +859,9 @@ this release.
   `torch_bench.py`, `run.sh` (the table against PyTorch).
 - `scripts/linux-check.sh` builds the server and the program with OpenMP.
 
-### The remaining gaps of a study — 2026-11-29
+### Importance groups, window scalings, a curriculum — 2026-11-29
 
-- **Importance over overlapping groups** (decision 206):
+- **Importance over overlapping groups**:
   `nmz_importance_set_parse` and `nmz_net_importance_set`. Each group is
   permuted on its own pass, so groups may share inputs (a group with none is
   an error); repeat r uses seed `seed + r` for every group (`seeds`,
@@ -285,11 +869,11 @@ this release.
   (`target_base`, `target_delta`, which add up to it); `on_pass` reports
   progress. `nmz_importance_groups` refuses an overlap instead of emptying
   a group. `nmz_net_importance` is unchanged.
-- **Window scalings for studies** (decision 207): `minmax` to a range
+- **Window scalings for studies**: `minmax` to a range
   (`has_range`, `range_lo`, `range_hi`), scale-only input columns
   (`scale_only`), a mode per target (`target_modes`), and a column of the
   rows that end a window (`rows`). Without them nothing changes.
-- **A curriculum before the shuffle** (decision 205):
+- **A curriculum before the shuffle**:
   `nmz_parts_opts.shuffle_from`, the listed order before that epoch.
 - `nmz_train_result.early_stopped`: patience ended the run before
   `max_epochs` (a run that reaches the limit is 0, even when it kept an
@@ -298,8 +882,8 @@ this release.
 
 ### The GPU across many threads (Windows) — 2026-11-29
 
-- **Fixed: GPU memory left behind by every thread that ended** (decision
-  203). On Windows the CUDA backend's per-thread state (stream, cuBLAS
+- **Fixed: GPU memory left behind by every thread that ended**. On Windows
+  the CUDA backend's per-thread state (stream, cuBLAS
   handle and buffers) was freed at the thread's end, where CUDA did not
   give the memory back: 8.5 MiB per thread. A server's thread per request
   filled the card until Windows paged it to the host, and an epoch took up
@@ -320,8 +904,8 @@ this release.
 
 - **CUDA kernels for `pool2d` (max and average, any window and stride),
   `batchnorm` (training and evaluation, the running statistics), `last` and
-  `tmean`; `res(...)` and its parts compute on the device** (decision 204,
-  backend ABI 3: optional `pool2d_*`, `batchnorm_*`, `steps_*` ops). On the
+  `tmean`; `res(...)` and its parts compute on the device** (backend ABI 3:
+  optional `pool2d_*`, `batchnorm_*`, `steps_*` ops). On the
   GTX 1660 Ti an epoch of `conv bn res(conv,bn,conv) avgpool:2` went from
   19.6 s to 0.56 s, `lstm bn last` from 1.68 s to 0.18 s. pool2d, last and
   tmean give the CPU's outputs bit for bit; the CPU path is unchanged.
@@ -332,7 +916,7 @@ this release.
 
 - **Huber loss** (`NMZ_LOSS_HUBER`, `--loss huber[:delta=D]`, δ = 1 by
   default): ½e² near the target, linear beyond, so heavy-tailed targets
-  pull with at most δ (decision 191).
+  pull with at most δ.
 - **Gaussian negative log-likelihood** (`NMZ_LOSS_GAUSSIAN_NLL`, `--loss
   gauss` or `gaussian_nll`): 2K outputs, K means then K log-variances
   clamped to [−15, 15], trained on K targets; the value leaves out
@@ -341,73 +925,73 @@ this release.
   "mse:0-3,bce:4:w=0.5,ce:5-7,huber:8:delta=2,gauss:9-10"`): mse, huber,
   bce (sigmoid inside, stable), ce (softmax over the head) and gauss heads;
   L = Σ w_h · (head h's mean over rows); every output in exactly one head,
-  with clear errors otherwise (decision 190). `nmz_loss_spec_parse`,
+  with clear errors otherwise. `nmz_loss_spec_parse`,
   `nmz_net_set_loss_spec`, `nmz_net_set_loss_heads`, `nmz_net_loss_spec`,
   `nmz_net_loss_head_count`, `nmz_net_loss_head`, `nmz_head_kind_name`.
 - **`nmz_net_target_size`**: the target columns the loss reads (K for a
   gauss range of 2K outputs); data sets are checked against it.
-- **Predictions with links** (decision 193): `nmz_net_predict` applies the
+- **Predictions with links**: `nmz_net_predict` applies the
   links of the new losses (probabilities, softmax, means and σ) and is
   unchanged for mse and cross_entropy; `nmz_net_predict_raw` and
   `nmz_net_output_links` are new.
 - **Per-head metrics**: `nmz_net_evaluate_heads` (each head's loss, the
   accuracy of bce and ce heads); regression-only models keep accuracy NaN.
 - **Model files**: the new kinds in the header and their heads in a new
-  optional `loss` section (decision 194), written only for them; format 3,
+  optional `loss` section, written only for them; format 3,
   other models byte-identical. A reader from before stops at the loss id.
 - **`nmz_model_new`**: the `--loss` grammar, a linear output for these
   losses, one explanation line per head and the target columns the data
   needs; defaults Adam 0.001, 1000 epochs, no loss target (for these
-  losses a target loss of 0 means none, decision 195).
-- The new losses are computed on the host on every backend (decision 192);
+  losses a target loss of 0 means none).
+- The new losses are computed on the host on every backend;
   MSE and cross-entropy, their results, models and files are unchanged.
 
 ### Data for real studies — 2026-11-29
 
-- **Tables** (decisions 196–198): `nmz_table_load` (CSV or `.nmzd`),
+- **Tables**: `nmz_table_load` (CSV or `.nmzd`),
   `nmz_table_dataset` (the legacy split, equal to `nmz_dataset_load_csv`,
   or columns by index, range, name or `NAME..NAME`), `nmz_table_windows`
   (windows of a series: stride, horizon, a series column, per-window
-  minmax / zscore / last scaling), `nmz_table_save_nmzd` (§7.1). Datasets
+  minmax / zscore / last scaling), `nmz_table_save_nmzd` (the format:
+  `docs/DESIGN.md`). Datasets
   carry their input names.
-- **Several data sets per run** (decision 199): `nmz_net_train_parts`,
+- **Several data sets per run**: `nmz_net_train_parts`,
   `nmz_net_fit_normalization_parts`; `nmz_net_train` and
   `nmz_net_train_val` are one part of it, bit-identical. The steps
   schedule `NMZ_SCHED_STEPS` and `nmz_lr_steps_parse` (`--lr-steps`, also
   in `nmz_train_option`). Early stopping keeps the best epoch's batchnorm
   statistics.
-- **Normalization groups** (decision 200): `nmz_net_set_normalization_groups`
+- **Normalization groups**: `nmz_net_set_normalization_groups`
   (channel or feature); the result says on how many rows a run fitted.
-- **`nmz_net_predict_batch`, `nmz_net_importance`, `nmz_importance_groups`**
-  (decision 201).
-- **`nmz_backend_release_idle`** (decision 202): backend ABI 2 with
+- **`nmz_net_predict_batch`, `nmz_net_importance`, `nmz_importance_groups`**.
+- **`nmz_backend_release_idle`**: backend ABI 2 with
   `trim`; the CUDA backend's thread registry and device reset (to verify on
   a GPU).
-- The CSV number forms are documented (§7.1).
+- The CSV number forms are documented (`docs/DESIGN.md`).
 - Bit identity: every model, trace and output of the CLI harness is
   unchanged.
 
 ### Layers for time series and convolutions — 2026-11-29
 
-- **`pool2d`** (`nmz_layer_pool2d`, decision 181): max or average pooling
+- **`pool2d`** (`nmz_layer_pool2d`): max or average pooling
   over kh × kw windows with strides sh × sw, on `[C, H, W]`. Specs
   `pool:KxL`, `maxpool:KxL`, `avgpool:K[xL]`, `pool:K[xL]:avg|max`,
   `:stride=S` or `:stride=SxT`. `pool:K` (square max pooling, square
   stride) still builds `maxpool2d`, so earlier specs and files are
   unchanged.
-- **`batchnorm`** (`nmz_layer_batchnorm`, `nmz_layer_batchnorm_stats`,
-  decisions 182–183): per feature for `[F]`, per channel for `[C, H, W]`,
+- **`batchnorm`** (`nmz_layer_batchnorm`, `nmz_layer_batchnorm_stats`): per
+  feature for `[F]`, per channel for `[C, H, W]`,
   per last-dim feature for `[T, F]`; batch statistics in training (running
   mean and variance updated with the momentum), running statistics in
   evaluation; parameters `gamma` and `beta`; the running statistics are
   stored in the layer's config and a training-mode gradient check leaves
   them unchanged. Spec `bn` / `batchnorm[:momentum=M][:eps=E]`.
-- **`res(SPEC,SPEC,...)`** (`nmz_layer_residual`, decisions 184–185): the
+- **`res(SPEC,SPEC,...)`** (`nmz_layer_residual`): the
   residual connection y = x + f(x) for any net, a composite layer like the
   Transformer block — parameters `f<i>.<name>`, its parts' trace events
   with `detail` `f<i>[.theirs]` plus its own (x, f(x), y), saved and
   loaded nested; f must keep x's shape (the error says what it became).
-- **Numbers in sequence** (decisions 186–188): the input `STEPSxFEATURES`
+- **Numbers in sequence**: the input `STEPSxFEATURES`
   (`new 500x4 lstm:64 last 1`) is a `[T, F]` sequence of floats when the
   net has a sequence layer and no conv/pool layer (otherwise `HxW` is the
   one-channel image it was); rnn, lstm, gru and the Transformer layers
@@ -415,7 +999,7 @@ this release.
   (`nmz_layer_last_step`, `nmz_layer_time_mean`: `[T, H]` → `[H]`) for a
   dense head. Such nets default to Adam 0.001, 50 epochs, clipping, and a
   linear output for one unit. Text models are unchanged.
-- The five layers are host code (decision 189): on a device the engine
+- The five layers are host code: on a device the engine
   brings their data to the host, so they run on every backend; device
   kernels are not written yet.
 - Existing models are bit-identical: the same outputs, trained weights and
@@ -425,7 +1009,7 @@ this release.
 ### Explanations of the values you set — 2026-11-29
 
 - **`nmz_model_new` explains a training setting you gave in your own
-  words** (the field report): `--batch 128` or `--target-loss 0` showed
+  words**: `--batch 128` or `--target-loss 0` showed
   `[yours]` beside the default's reason ("mini-batches of 32 ...",
   "stop when the average cross-entropy <= 0.07 ..."). The learning rate,
   momentum, batch size, epochs and target loss now say what your value
@@ -441,37 +1025,36 @@ this release.
   240-byte note (`-Wformat-truncation`; with 200 the end of the note could
   be cut).
 - **`scripts/linux-check.sh`**: the local Linux check of the four
-  repositories side by side (decision 171): the protocol, the library
+  repositories side by side: the protocol, the library
   (plain and OpenMP), the server and the program, each with GCC and Clang,
   Release and ASan + UBSan, warnings as errors, every test suite, the
   smoke test's remote section against the server just built and the
   conformance suite against it. It never reads the user's `client.conf`.
-- **Docs: decision 180**, shared by every repository: before any push,
+- **Docs:** a rule shared by every repository: before any push,
   `linux-check.sh` passes on Linux.
 
 ### CIFAR-10, byte-level BPE, GPT-2 — 2026-11-28
 
-- **Byte-level BPE tokenizer** (`nmz_bpe_*`, decision 174): GPT-2's
+- **Byte-level BPE tokenizer** (`nmz_bpe_*`): GPT-2's
   pre-tokenizer and merges, training on a corpus, encode/decode (Arabic and
   invalid UTF-8 round-trip byte for byte), special tokens, GPT-2's
   `vocab.json` + `merges.txt` both ways, stored in the model (`bpe`
   section). Text models with a tokenizer: `nmz_text_opts.bpe`,
   `nmz_net_set_tokenizer`, generation in tokens, `nmz_gen_opts.stop`;
   `new text … --bpe N` or `--tokenizer DIR|FILE.nmz`.
-- **safetensors reader** (`nmz_safetensors_*`, decision 175): F32, F16 and
+- **safetensors reader** (`nmz_safetensors_*`): F32, F16 and
   BF16 to float32, files past 2 GiB.
-- **GPT-2 import** (`nmz_import_gpt2`, decision 176), with the activation
+- **GPT-2 import** (`nmz_import_gpt2`), with the activation
   `gelu_tanh` (CPU and CUDA) and the tied head without bias
   (`nmz_layer_tied_output_nobias`, `vocab:tied:nobias`).
 - **CIFAR-10** (`nmz_dataset_load_cifar10`, `scripts/get_cifar10.sh|.ps1`,
-  `--target data-cifar10`) and the presets `cifar10-cnn`, `cifar10-vgg`
-  (decision 177).
-- **The CPU convolution uses OpenMP's threads** (decision 178): one
+  `--target data-cifar10`) and the presets `cifar10-cnn`, `cifar10-vgg`.
+- **The CPU convolution uses OpenMP's threads**: one
   sample's work is shared, each number still computed by one thread in the
   same order — bit-identical, now 4.3× faster on cifar10-vgg with six
   threads. **CUDA**: 32-bit index arithmetic in the convolution helpers
   (cifar10-vgg 32.9 → 30.2 s per epoch, same results).
-- **Generation on the CPU 3–5× faster** (decision 179): a product of a
+- **Generation on the CPU 3–5× faster**: a product of a
   few rows is shared among threads by columns and reads a transposed B in
   place instead of copying it (GPT-2: 5.2 → 15.0 tokens/s on one thread,
   24.2 on six; the same text).
@@ -483,9 +1066,9 @@ this release.
 - **`src/platform.c`**, the library's portability layer: the UTF-8 file
   names (from `error.c`), the backend registry's lock (from `backend.c`)
   and loading cuBLAS at run time (from the CUDA backend) moved there
-  unchanged; no other file has operating-system code (decision 173).
+  unchanged; no other file has operating-system code.
   Results are unchanged, bit for bit.
-- The shared decisions in their new words (169–173): neuromz-protocol
+- Docs, the rules shared by the repositories: neuromz-protocol
   versions the protocol (1.0.0-dev, protocol 1), testing is local, platform
   code stays in the portability layers, nothing depends on Python.
 - The CI file (kept for the badge) reads NVIDIA's redistributable index
@@ -501,9 +1084,9 @@ this release.
 - **Development on the branch `2.0.0-dev`**, the default branch; `master`
   stays as it was until a release. CI runs on pushes to both and on pull
   requests (no longer on the old `v2` branch).
-- **No releases and no version tags** until the owner says the project is
-  ready; versions move in lockstep by MAJOR across the repositories, and
-  the wire protocol has its own number (decisions 169–172).
+- **No releases and no version tags** until the project is ready; versions
+  move in lockstep by MAJOR across the repositories, and
+  the wire protocol has its own number.
 - Comments and documents name the CPU backend's ops "the reference loops"
   (the code from before the backends) instead of a withdrawn version.
   Results are unchanged, bit for bit.
@@ -513,7 +1096,7 @@ this release.
 Threads, and models described in words, for
 [neuromz-server](https://github.com/mzprog/neuromz-server) (which runs
 several jobs at once) and the program's remote mode. Design:
-[`docs/DESIGN.md`](docs/DESIGN.md) §11.8 and decisions 158–165. On the CPU,
+[`docs/DESIGN.md`](docs/DESIGN.md). On the CPU,
 everything computes exactly as in 2.1.0, bit for bit.
 
 #### Added
@@ -524,7 +1107,7 @@ everything computes exactly as in 2.1.0, bit for bit.
   for a thread's queued device work. The CUDA backend gives every host
   thread its own stream, cuBLAS handle, pinned buffers and work buffers;
   the device, cuBLAS and the memory cap are shared. The rules (what is and
-  is not thread-safe) are at the top of `neuromz.h` and in DESIGN §11.8.
+  is not thread-safe) are at the top of `neuromz.h` and in `docs/DESIGN.md`.
   On POSIX the library now links the platform's threads (`Threads::Threads`,
   found by the package config).
 - **Models described in words** (moved from the program): `nmz_model_new`
@@ -545,7 +1128,7 @@ everything computes exactly as in 2.1.0, bit for bit.
 
 #### Unchanged
 - The public API of 2.1 (everything added is new), the file format, and
-  every CPU result: the probe of decision 128 gives the same 75 lines and
+  every CPU result: the golden probe gives the same 75 lines and
   11 model files as 2.0.1 and 2.1.0. Progress and stopping already had
   their hooks (`on_batch` / `on_epoch` returning non-zero); they are now
   tested mid-epoch.
@@ -553,8 +1136,8 @@ everything computes exactly as in 2.1.0, bit for bit.
 ### 2.1.0 — development snapshot, 2026-11-27 (withdrawn)
 
 Device backends, and a CUDA backend that trains every model type on an
-NVIDIA GPU. Design: [`docs/DESIGN.md`](docs/DESIGN.md) §11 and decisions
-127–157. On the CPU, everything computes exactly as in 2.0.1, bit for bit.
+NVIDIA GPU. Design: [`docs/DESIGN.md`](docs/DESIGN.md). On the CPU,
+everything computes exactly as in 2.0.1, bit for bit.
 
 #### Added
 - **The backend layer** (`include/neuromz_backend.h`): a table of memory
@@ -564,7 +1147,7 @@ NVIDIA GPU. Design: [`docs/DESIGN.md`](docs/DESIGN.md) §11 and decisions
   recurrent cells, the optimizer updates, clipping, the training loop's
   gathers), plus optional fused layer kernels. Every layer computes
   through it; a new backend (HIP, Vulkan, OpenCL) needs no change to the
-  engine, the layers or the file format (DESIGN §11.6).
+  engine, the layers or the file format.
   `nmz_backend_register` adds one from outside the library.
 - **The CUDA backend** (`-DNMZ_CUDA=ON`, off by default): cuBLAS for the
   matrix products (also strided batched for attention), the library's own
@@ -626,24 +1209,24 @@ NVIDIA GPU. Design: [`docs/DESIGN.md`](docs/DESIGN.md) §11 and decisions
 ### 2.0.0 — development snapshot, 2026-11-27 (withdrawn)
 
 The first public release of v2, a rewrite of the 2017 v1 (kept in
-`legacy/`, tag `v1-legacy`). The design and every decision are in
-[`docs/DESIGN.md`](docs/DESIGN.md); decisions 111–124 are this release's.
+`legacy/`, tag `v1-legacy`). The design is in
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
-#### The library (phases 1–5)
+#### The library
 - Dense layers and activations, MSE and fused softmax + cross-entropy,
   SGD with momentum; trace events for every number of a pass; numerical
-  gradient checks; portable model files (phase 1).
+  gradient checks; portable model files.
 - Conv2D (naive and im2col), MaxPool2D, Flatten, Dropout, Adam, step and
-  cosine schedules, input normalisation, IDX/MNIST loading (phase 2).
+  cosine schedules, input normalisation, IDX/MNIST loading.
 - UTF-8 text, code-point vocabularies, Embedding, RNN with BPTT inside the
   layer, truncated BPTT with a carried state, gradient clipping, validation
-  and early stopping, text generation (phase 3).
+  and early stopping, text generation.
 - LSTM and GRU, orthogonal initialisation, stacking, gate traces, gradient
-  survival, Arabic normalisation, batch generation (phase 4).
+  survival, Arabic normalisation, batch generation.
 - A decoder-only Transformer (position encodings, LayerNorm, causal
   multi-head attention, GELU feed-forward, pre-LN blocks, weight tying),
   a cache-blocked matrix product, AdamW, warm-up + cosine, KV-cache
-  generation, optional OpenMP (phase 5).
+  generation, optional OpenMP.
 
 #### Added in 2.0.0
 - CMake build (≥ 3.21) for GCC, Clang and MSVC, replacing the Makefile;

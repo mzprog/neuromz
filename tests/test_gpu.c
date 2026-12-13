@@ -1,4 +1,4 @@
-/* test_gpu.c — the CUDA backend against the CPU (DESIGN §11.7, decision 141).
+/* test_gpu.c — the CUDA backend against the CPU.
  *
  * Op level: every required op of the table, CPU vs CUDA, on random inputs
  * and many shapes (odd sizes, strides, flags), within the tolerances below.
@@ -12,8 +12,8 @@
  *   0      data movement, element-wise +, ×, one-hot, gathers, im2col,
  *          max-pool winners, normalisation, counts (the same float ops)
  *   1e-6   reductions summed in double on both sides (column/row sums,
- *          squared norms), the optimizers (SGD and, since decision 211,
- *          Adam in float on the GPU, in double on the reference CPU)
+ *          squared norms), the optimizers (SGD and
+ *          Adam: in float on the GPU, in double on the reference CPU)
  *   2e-6   transcendental functions (expf/tanhf/erff in float on the GPU,
  *          the double versions rounded on the CPU), softmax, losses,
  *          LayerNorm, recurrent cells, col2im (another summation order)
@@ -24,6 +24,8 @@
 #define _POSIX_C_SOURCE 200112L /* setenv (set_env), not in ISO C */
 #endif
 #include "test.h"
+#include "internal.h" /* where a tensor's newest copy is (gen_session_on_device) */
+#include "memory_cases.h"
 #include "neuromz_backend.h"
 #include "neuromz_layer.h"
 
@@ -465,9 +467,17 @@ static void test_ops_lookups(void) {
 
 static void test_ops_layernorm_attention(void) {
     static const int lns[][2] = {{1, 5}, {7, 64}, {300, 129}, {64, 1}, {9, 512}};
-    static const int attns[][5] = {/* B H T Tp d */ {2, 3, 5, 0, 4}, {2, 3, 5, 3, 4}, {1, 2, 1, 7, 16},
-                                   {1, 2, 70, 0, 16}, {3, 4, 33, 0, 8}, {2, 1, 40, 25, 64},
-                                   {5, 2, 20, 4, 8}};
+    /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]); the
+     * gradients start from values of their own, which the backward adds to */
+    static const int attns[][7] = {/* B H T Tp d G in-place */
+                                   {2, 3, 5, 0, 4, 1, 0},    {2, 3, 5, 3, 4, 1, 0},   {1, 2, 1, 7, 16, 1, 0},
+                                   {1, 2, 70, 0, 16, 1, 0},  {3, 4, 33, 0, 8, 1, 0},  {2, 1, 40, 25, 64, 1, 0},
+                                   {5, 2, 20, 4, 8, 1, 0},   {2, 3, 5, 0, 4, 1, 1},   {3, 4, 20, 0, 8, 1, 1},
+                                   {1, 9, 1, 300, 64, 3, 0}, {2, 6, 1, 600, 16, 3, 0}, {1, 4, 3, 5, 8, 4, 0},
+                                   {1, 16, 1, 40, 8, 16, 0}, {1, 20, 2, 290, 8, 10, 0}, {8, 8, 10, 4, 8, 2, 0},
+                                   {3, 4, 33, 0, 8, 2, 0},   {1, 6, 17, 3, 8, 3, 0},  {2, 4, 20, 0, 8, 2, 1},
+                                   {2, 6, 5, 0, 4, 3, 1},   {2, 9, 40, 0, 64, 3, 0}, {2, 9, 24, 8, 64, 3, 0},
+                                   {1, 9, 33, 0, 64, 3, 1}};
     nmz_rng r;
     size_t i;
     if (!backends()) return;
@@ -500,33 +510,38 @@ static void test_ops_layernorm_attention(void) {
         gpu->release(gpu, dDX), gpu->release(gpu, dDG), gpu->release(gpu, dDB), gpu->release(gpu, dDXH);
     }
     for (i = 0; i < sizeof attns / sizeof attns[0]; i++) {
-        const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], E = H * d,
-                  Tk = Tp + T;
-        size_t nq = (size_t)B * T * 3 * E, nkv = (size_t)B * Tk * 2 * E, nP = (size_t)B * H * T * Tk,
+        const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], G = attns[i][5],
+                  in_place = attns[i][6], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
+        const nmz_attn_dims g = {B, H, G, T, Tk, Tp, d, (size_t)qs, (size_t)(in_place ? qs : 2 * KD), (size_t)KD,
+                                 (size_t)E};
+        size_t nq = (size_t)B * T * qs, nkv = in_place ? 0 : (size_t)B * Tk * 2 * KD, nP = (size_t)B * H * T * Tk,
                nc = (size_t)B * T * E;
-        float *qkv = hrand(nq, &r, -1, 1), *kv = hrand(nkv, &r, -1, 1), *P = malloc(nP * 4), *S = calloc(nP, 4),
-              *cv = malloc(nc * 4), *dc = hrand(nc, &r, -1, 1), *dP = malloc(nP * 4), *dq = calloc(nq, 4),
-              *dkv = calloc(nkv, 4);
-        float *gq = dup_to_gpu(qkv, nq), *gkv = dup_to_gpu(kv, nkv), *gP = dup_to_gpu(NULL, nP), *gS = dup_to_gpu(S, nP),
-              *gcv = dup_to_gpu(NULL, nc), *gdc = dup_to_gpu(dc, nc), *gdP = dup_to_gpu(NULL, nP),
-              *gdq = dup_to_gpu(dq, nq), *gdkv = dup_to_gpu(dkv, nkv);
-        char name[64];
-        snprintf(name, sizeof name, "attention B%d H%d T%d Tp%d d%d", B, H, T, Tp, d);
-        CHECK_OK(cpu->attention_forward(cpu, B, H, T, Tk, Tp, d, E, qkv, kv, P, S, cv));
-        CHECK_OK(gpu->attention_forward(gpu, B, H, T, Tk, Tp, d, E, gq, gkv, gP, gS, gcv));
+        float *q = hrand(nq, &r, -1, 1), *kv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL, *P = malloc(nP * 4),
+              *S = calloc(nP, 4), *cv = malloc(nc * 4), *dc = hrand(nc, &r, -1, 1), *dP = malloc(nP * 4),
+              *dq = hrand(nq, &r, -1, 1), *dkv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL;
+        float *gq = dup_to_gpu(q, nq), *gkv0 = nkv ? dup_to_gpu(kv0, nkv) : NULL, *gP = dup_to_gpu(NULL, nP),
+              *gS = dup_to_gpu(S, nP), *gcv = dup_to_gpu(NULL, nc), *gdc = dup_to_gpu(dc, nc),
+              *gdP = dup_to_gpu(NULL, nP), *gdq = dup_to_gpu(dq, nq), *gdkv0 = nkv ? dup_to_gpu(dkv0, nkv) : NULL;
+        const float *kv = in_place ? q + E : kv0, *gkv = in_place ? gq + E : gkv0;
+        float *dkv = in_place ? dq + E : dkv0, *gdkv = in_place ? gdq + E : gdkv0;
+        char name[96];
+        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d, in_place ? " in place" : "");
+        CHECK_OK(cpu->attention_forward(cpu, &g, q, kv, P, S, cv));
+        CHECK_OK(gpu->attention_forward(gpu, &g, gq, gkv, gP, gS, gcv));
         SAME(name, P, gP, nP, 1e-5, 4);
         SAME(name, S, gS, nP, 1e-5, 4);
         SAME(name, cv, gcv, nc, 1e-5, 4);
-        CHECK_OK(cpu->attention_backward(cpu, B, H, T, Tk, Tp, d, E, qkv, kv, P, dc, dP, dq, dkv));
-        CHECK_OK(gpu->attention_backward(gpu, B, H, T, Tk, Tp, d, E, gq, gkv, gP, gdc, gdP, gdq, gdkv));
-        snprintf(name, sizeof name, "attention backward T%d Tp%d d%d", T, Tp, d);
+        CHECK_OK(cpu->attention_backward(cpu, &g, q, kv, P, dc, dP, dq, dkv));
+        CHECK_OK(gpu->attention_backward(gpu, &g, gq, gkv, gP, gdc, gdP, gdq, gdkv));
+        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d,
+                 in_place ? " in place" : "");
         SAME(name, dP, gdP, nP, 1e-5, 4);
-        SAME(name, dq, gdq, nq, 1e-5, 4);
-        SAME(name, dkv, gdkv, nkv, 1e-5, 4);
-        free(qkv), free(kv), free(P), free(S), free(cv), free(dc), free(dP), free(dq), free(dkv);
-        gpu->release(gpu, gq), gpu->release(gpu, gkv), gpu->release(gpu, gP), gpu->release(gpu, gS);
-        gpu->release(gpu, gcv), gpu->release(gpu, gdc), gpu->release(gpu, gdP), gpu->release(gpu, gdq);
-        gpu->release(gpu, gdkv);
+        SAME(name, dq, gdq, nq, 1e-5, 4); /* in place: the keys' and values' gradients too */
+        if (nkv) SAME(name, dkv0, gdkv0, nkv, 1e-5, 4);
+        free(q), free(kv0), free(P), free(S), free(cv), free(dc), free(dP), free(dq), free(dkv0);
+        gpu->release(gpu, gq), gpu->release(gpu, gP), gpu->release(gpu, gS), gpu->release(gpu, gcv);
+        gpu->release(gpu, gdc), gpu->release(gpu, gdP), gpu->release(gpu, gdq);
+        if (nkv) gpu->release(gpu, gkv0), gpu->release(gpu, gdkv0);
     }
     report_worst();
 }
@@ -712,10 +727,27 @@ static void test_ops_optim_loop(void) {
  * gradient check): recurrent layers wider than the CUDA sequence kernels
  * take (lstm H > 256, gru H > 512, rnn H > 1024), which the layers then
  * compose step by step on the GPU */
-enum { Z_DENSE, Z_ACTS, Z_CONV, Z_RNN, Z_LSTM, Z_GRU, Z_GPT, Z_PARTS, Z_CNN_BIG, Z_COUNT, Z_WIDE = Z_COUNT };
-static const char *const k_zoo[Z_COUNT] = {"dense+softmax/ce", "activations/mse", "conv+pool+dropout",
-                                           "embed+rnn (carry)", "lstm+dropout+lstm", "gru (carry)",
-                                           "transformer (tied)", "sinusoid+ln+attention+ffn", "mnist-like cnn"};
+enum { Z_DENSE, Z_ACTS, Z_CONV, Z_RNN, Z_LSTM, Z_GRU, Z_GPT, Z_PARTS, Z_LLAMA, Z_LLAMA2, Z_CNN_BIG, Z_COUNT,
+       Z_WIDE = Z_COUNT };
+static const char *const k_zoo[Z_COUNT] = {"dense+softmax/ce",   "activations/mse",
+                                           "conv+pool+dropout",  "embed+rnn (carry)",
+                                           "lstm+dropout+lstm",  "gru (carry)",
+                                           "transformer (tied)", "sinusoid+ln+attention+ffn",
+                                           "rmsnorm+rope gqa+swiglu", "rope 2 heads+bias+geglu",
+                                           "mnist-like cnn"};
+
+/* a decoder block of the Llama family: RMSNorm, rotary attention (H heads, K key/value heads, biases or not), RMSNorm,
+ * gated feed-forward (SwiGLU or GeGLU), each in a residual; then the final RMSNorm */
+static void add_llama_block(nmz_net *net, int H, int K, int bias, int gelu) {
+    nmz_layer *att[2], *ffn[2];
+    att[0] = nmz_layer_rmsnorm(1e-5);
+    att[1] = nmz_layer_rope_attention(H, K, 0, 10000.0, 16, bias);
+    nmz_net_add(net, nmz_layer_residual(2, att));
+    ffn[0] = nmz_layer_rmsnorm(1e-5);
+    ffn[1] = nmz_layer_glu_ffn(12, gelu);
+    nmz_net_add(net, nmz_layer_residual(2, ffn));
+    nmz_net_add(net, nmz_layer_rmsnorm(1e-6));
+}
 
 typedef struct model {
     nmz_net *net;
@@ -781,7 +813,7 @@ static int make(int k, model *m) {
     default:
         shape[0] = NMZ_ANY_LENGTH;
         if (nmz_net_create(&m->net, 1, shape, 8 + (uint64_t)k) != NMZ_OK) return 0;
-        nmz_net_add(m->net, nmz_layer_embedding(V, 6, NMZ_INIT_AUTO));
+        nmz_net_add(m->net, nmz_layer_embedding(V, k == Z_LLAMA || k == Z_LLAMA2 ? 8 : 6, NMZ_INIT_AUTO));
         if (k == Z_RNN) {
             nmz_net_add(m->net, nmz_layer_rnn(7, NMZ_INIT_AUTO));
             m->carry = 1;
@@ -797,6 +829,10 @@ static int make(int k, model *m) {
         } else if (k == Z_GRU) {
             nmz_net_add(m->net, nmz_layer_gru(6, NMZ_INIT_AUTO));
             m->carry = 1;
+        } else if (k == Z_LLAMA) {
+            add_llama_block(m->net, 4, 2, 0, 0); /* 4 heads of 2 sharing 2 key/value heads; SwiGLU */
+        } else if (k == Z_LLAMA2) {
+            add_llama_block(m->net, 2, 2, 1, 1); /* 2 heads of 4 with q/k/v biases; GeGLU */
         } else if (k == Z_GPT) {
             nmz_net_add(m->net, nmz_layer_posenc(NMZ_POS_LEARNED, 16));
             nmz_net_add(m->net, nmz_layer_block(2, 0, 12, NMZ_ACT_GELU, 0.2f));
@@ -924,6 +960,60 @@ static void test_layers_match_cpu(void) {
     }
 }
 
+/* the decoder layers' KV cache: a prefix of 4 positions with the cache on, then one position at a time, gives the
+ * outputs of one forward over the whole sequence (on each device), and the GPU's are the CPU's within the models'
+ * tolerance; both decoder nets of the zoo (shared key/value heads and SwiGLU; biases and GeGLU) */
+static void test_decoder_cache_gpu(void) {
+    int variant;
+    if (!backends()) return;
+    for (variant = 0; variant < 2; variant++) {
+        const int k = variant ? Z_LLAMA2 : Z_LLAMA, V = 11, n = 3 * 2 * 11;
+        float last[2][2][3 * 2 * 11]; /* [device][one forward | the cache][row, positions 4 and 5, V] */
+        double d_cpu, d_gpu, d_dev;
+        int dev;
+        memset(last, 0, sizeof last);
+        for (dev = 0; dev < 2; dev++) {
+            const int from[3] = {0, 4, 5}, len[3] = {4, 1, 1};
+            model m;
+            const nmz_tensor *y = NULL;
+            int b, t, step, shape[2];
+            nmz_backend_select(dev ? "cuda" : "cpu");
+            if (!make(k, &m)) {
+                CHECK_MSG(0, "%s: %s", k_zoo[k], nmz_last_error());
+                continue;
+            }
+            CHECK_OK(nmz_net_forward_mode(m.net, &m.x, 0, &y));
+            for (b = 0; y && b < 3; b++)
+                for (t = 4; t < 6; t++)
+                    memcpy(&last[dev][0][(b * 2 + t - 4) * V], y->data + ((size_t)b * 6 + t) * V, V * sizeof(float));
+            nmz_net_set_carry(m.net, 1);
+            nmz_net_reset_state(m.net);
+            for (step = 0; step < 3; step++) {
+                nmz_tensor part;
+                shape[0] = 3;
+                shape[1] = len[step];
+                nmz_tensor_init(&part, 2, shape);
+                for (b = 0; b < 3; b++)
+                    for (t = 0; t < len[step]; t++) part.data[b * len[step] + t] = m.x.data[b * 6 + from[step] + t];
+                y = NULL;
+                CHECK_OK(nmz_net_forward_mode(m.net, &part, 0, &y));
+                for (b = 0; y && step > 0 && b < 3; b++)
+                    memcpy(&last[dev][1][(b * 2 + from[step] - 4) * V], y->data + (size_t)b * V, V * sizeof(float));
+                nmz_tensor_free(&part);
+            }
+            unmake(&m);
+        }
+        nmz_backend_select("cpu");
+        d_cpu = rel(last[0][0], last[0][1], (size_t)n);
+        d_gpu = rel(last[1][0], last[1][1], (size_t)n);
+        d_dev = rel(last[0][1], last[1][1], (size_t)n);
+        CHECK_MSG(d_cpu < 1e-5 && d_gpu < 1e-5 && d_dev < 1e-4,
+                  "%s: the cache against one forward %.3g (CPU), %.3g (GPU); GPU vs CPU %.3g", k_zoo[k], d_cpu, d_gpu,
+                  d_dev);
+        test_note("%-28s cache vs one forward: CPU %.1e, GPU %.1e; GPU vs CPU %.1e", k_zoo[k], d_cpu, d_gpu, d_dev);
+    }
+}
+
 static void test_gradcheck_gpu(void) {
     int k, training;
     for (k = 0; k < Z_COUNT; k++)
@@ -1024,6 +1114,18 @@ static nmz_dataset *names(int n) {
     nmz_dataset *ds = NULL;
     nmz_text_opts to = nmz_text_defaults();
     to.items = 1;
+    to.seq_len = 16;
+    if (nmz_dataset_load_text(&ds, "examples/names_en.txt", &to) != NMZ_OK) return NULL;
+    if (n) nmz_dataset_truncate(ds, n);
+    return ds;
+}
+
+/* the names as one running text (windows of 16), its first n windows: the limit cuts off the last, padded piece,
+ * so nothing is masked and its one-hot rows live on the GPU too (a masked set's are gathered on the host, batch by
+ * batch: test_masked_sets_gpu) */
+static nmz_dataset *names_running(int n) {
+    nmz_dataset *ds = NULL;
+    nmz_text_opts to = nmz_text_defaults();
     to.seq_len = 16;
     if (nmz_dataset_load_text(&ds, "examples/names_en.txt", &to) != NMZ_OK) return NULL;
     if (n) nmz_dataset_truncate(ds, n);
@@ -1176,12 +1278,13 @@ static void test_kv_cache_gpu(void) {
 
 static void test_info_and_oom(void) {
     nmz_device_info di;
-    nmz_net *net = NULL;
+    nmz_net *net = NULL, *back = NULL;
     nmz_dataset *ds = NULL;
     nmz_train_opts o = nmz_train_defaults();
     nmz_train_result r;
     int shape[1] = {1024}, i;
-    float *x, *y;
+    float *x, *y, y1[10];
+    double sum = 0;
     void *big;
     nmz_status s;
     if (!backends()) return;
@@ -1194,7 +1297,7 @@ static void test_info_and_oom(void) {
     CHECK(big == NULL);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("%s", nmz_last_error());
-    /* the device's own free memory counts as well (decision 203): with a cap above it, an
+    /* the device's own free memory counts as well: with a cap above it, an
      * allocation that would leave less than 64 MiB free fails instead of WDDM paging */
     CHECK_OK(nmz_backend_memory_limit(di.mem_total * 2));
     CHECK_OK(nmz_backend_info(&di));
@@ -1223,11 +1326,28 @@ static void test_info_and_oom(void) {
      * than it holds now is less than a batch of 4096 needs */
     test_note("memory limit %.0f MiB (free when CUDA started)", di.mem_limit / 1048576.0);
     CHECK(di.mem_limit > 0 && di.mem_limit <= di.mem_total);
+    CHECK_OK(nmz_net_save(net, test_path("gpu_cap.nmz")));
     CHECK_OK(nmz_backend_memory_limit(di.mem_used + ((size_t)48 << 20)));
     s = nmz_net_train(net, ds, &o, &r);
     CHECK_STATUS(s, NMZ_ERR_NOMEM);
     CHECK(strstr(nmz_last_error(), "smaller batch") != NULL);
     test_note("training with a batch of 4096: %s", nmz_last_error());
+    /* what the host holds is checked against the host's memory, not the GPU's: under a cap below its weights the
+     * model's file loads (its weights, 17 MB, are host memory), and predicting on the GPU, where they go, is refused
+     * until there is room */
+    CHECK_OK(nmz_backend_memory_limit(di.mem_used + ((size_t)4 << 20)));
+    s = nmz_net_load(&back, test_path("gpu_cap.nmz"));
+    CHECK_MSG(s == NMZ_OK, "loading a 17 MB model under a 4 MiB GPU cap: %s", nmz_last_error());
+    if (back) {
+        CHECK_STATUS(nmz_net_predict(back, x, y1), NMZ_ERR_NOMEM);
+        CHECK(strstr(nmz_last_error(), "the model on the GPU") != NULL);
+        test_note("predicting under a 4 MiB cap: %s", nmz_last_error());
+        CHECK_OK(nmz_backend_memory_limit(0));
+        CHECK_OK(nmz_net_predict(back, x, y1));
+        for (i = 0; i < 10; i++) sum += y1[i];
+        CHECK_MSG(fabs(sum - 1.0) < 1e-4, "the softmax's outputs sum to %g", sum);
+    }
+    nmz_net_free(back);
     CHECK_OK(nmz_backend_memory_limit(0));
     CHECK_OK(nmz_net_train(net, ds, &o, &r)); /* room again: the same net trains */
     nmz_net_free(net);
@@ -1242,7 +1362,7 @@ static void test_info_and_oom(void) {
 
 /* several nets on the GPU from several threads at once (each thread has
  * its own stream): the same files as one after another; a CPU job beside
- * them is not disturbed either (decision 158) */
+ * them is not disturbed either */
 typedef struct gpu_job {
     int kind;
     const char *backend;
@@ -1301,12 +1421,12 @@ static void test_concurrent_gpu(void) {
     test_note("3 GPU jobs and 1 CPU job in 4 threads at once: every file identical to the sequential run");
 }
 
-/* ---------------- the layers and losses of decisions 181-195 on the GPU (204) */
+/* ------ the time-series and convolution layers and the forecasting losses on the GPU */
 
 enum { TS_CNN, TS_SEQ_LAST, TS_SEQ_MEAN, TS_HEADS, TS_GAUSS, TS_POOL_ONLY, TS_STEPS_ONLY, TS_LAST_ONLY, TS_COUNT };
-static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+tmean/huber",
+static const char *const k_ts[TS_COUNT] = {"conv+bn+res(conv,bn)+pool2d", "lstm+bn+last/mse", "proj+mean/huber",
                                            "dense/heads(mse,bce,ce,huber,gauss)", "dense/gauss",
-                                           "pool2d max 2x3 + avg 2x1 (alone)", "tmean (alone)", "last (alone)"};
+                                           "pool2d max 2x3 + avg 2x1 (alone)", "mean (alone)", "last (alone)"};
 static size_t g_ts_ny; /* the outputs' count of the last ts_pass: the first numbers of its result */
 
 static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
@@ -1357,7 +1477,7 @@ static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
             nmz_net_add(net, nmz_layer_time_mean());
             nmz_net_add_dense(net, 3, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
             nmz_net_set_loss(net, NMZ_LOSS_HUBER);
-        } else { /* alone: last, or tmean */
+        } else { /* alone: last, or mean */
             nmz_net_add(net, k == TS_LAST_ONLY ? nmz_layer_last_step() : nmz_layer_time_mean());
             nmz_net_set_loss(net, NMZ_LOSS_MSE);
         }
@@ -1561,7 +1681,75 @@ static void test_thread_state_released(void) {
     CHECK_MSG(grew < 64.0, "%.1f MiB of device memory were not given back by %d threads", grew, WAVE * WAVES);
 }
 
-/* ------------------------------------------------- cuDNN (decision 210) */
+/* before a check refuses for the GPU's memory, what nothing uses goes and it looks again: the per-thread states of
+ * threads that ended (a server's requests leave theirs, with their buffers), then what the program keeps idle there
+ * (nmz_memory_set_reclaim: a server's cached models). A state that a thread holds stays. */
+typedef struct gpu_cache {
+    int device, calls;
+    size_t need, available;
+    void *p;
+} gpu_cache;
+
+static void gpu_cache_free(int device, size_t need, size_t available, void *user) {
+    gpu_cache *c = (gpu_cache *)user;
+    c->device = device;
+    c->calls++;
+    c->need = need;
+    c->available = available;
+    if (c->p) gpu->release(gpu, c->p);
+    c->p = NULL;
+}
+
+static void test_reclaim_gpu(void) {
+    const size_t MiB = (size_t)1 << 20;
+    short_thread t;
+    void *args[1];
+    gpu_cache c;
+    nmz_device_info d1, d2, d3;
+    if (!backends()) return;
+    memset(&c, 0, sizeof c);
+    args[0] = &t;
+    /* this thread holds a state; another one computes and ends: its state (cuBLAS's workspace of 4 MiB with the
+     * rest) stays for the next thread, held by none */
+    memset(&t, 0, sizeof t);
+    t.seed = 3;
+    short_thread_run(&t);
+    CHECK_MSG(t.status == NMZ_OK, "%s", t.err);
+    memset(&t, 0, sizeof t);
+    t.seed = 5;
+    CHECK(test_run_threads(1, short_thread_run, args));
+    CHECK_MSG(t.status == NMZ_OK, "%s", t.err);
+    CHECK_OK(nmz_backend_select("cuda"));
+    CHECK_OK(nmz_backend_query("cuda", &d1));
+    CHECK_MSG(d1.thread_states > d1.thread_states_busy && d1.thread_states_busy >= 1, "%d states, %d held",
+              d1.thread_states, d1.thread_states_busy);
+    /* 8 MiB available under the cap: a pass of 10 MiB fits once the idle states went */
+    CHECK_OK(nmz_backend_memory_limit(d1.mem_used + 8 * MiB));
+    CHECK_MSG(nmz__memory_check(10 * MiB, "a test's pass") == NMZ_OK, "%s", nmz_last_error());
+    CHECK_OK(nmz_backend_query("cuda", &d2));
+    test_note("the idle states gave back %.1f MiB (%d of %d states)", (d1.mem_used - d2.mem_used) / (double)MiB,
+              d1.thread_states - d2.thread_states, d1.thread_states);
+    CHECK(d2.thread_states == d2.thread_states_busy && d2.thread_states_busy == d1.thread_states_busy);
+    CHECK(d2.mem_used + 2 * MiB <= d1.mem_used);
+    /* the program's cache: given back only when a pass would be refused without it */
+    CHECK_OK(nmz_backend_memory_limit(0));
+    CHECK((c.p = gpu->alloc(gpu, 16 * MiB)) != NULL);
+    CHECK_OK(nmz_backend_query("cuda", &d3));
+    CHECK_OK(nmz_backend_memory_limit(d3.mem_used + 8 * MiB));
+    nmz_memory_set_reclaim(gpu_cache_free, &c);
+    CHECK_OK(nmz__memory_check(4 * MiB, "a test's pass"));
+    CHECK(c.calls == 0 && c.p);
+    CHECK_MSG(nmz__memory_check(16 * MiB, "a test's pass") == NMZ_OK, "%s", nmz_last_error());
+    CHECK(c.calls == 1 && c.device == 1 && c.need == 16 * MiB && c.available < c.need && !c.p);
+    CHECK_STATUS(nmz__memory_check(d3.mem_total, "a test's pass"), NMZ_ERR_NOMEM); /* nothing more to give back */
+    CHECK(c.calls == 2 && strstr(nmz_last_error(), "the GPU's memory") != NULL);
+    nmz_memory_set_reclaim(NULL, NULL);
+    if (c.p) gpu->release(gpu, c.p);
+    CHECK_OK(nmz_backend_memory_limit(0));
+    nmz_backend_select("cpu");
+}
+
+/* ------------------------------------------------- cuDNN */
 
 /* convolution shapes for the cuDNN driver: kernels 1, 2×3, 3, 5; strides 1, 2; padding 0, 1, 2, "same";
  * odd and non-square inputs; batches 1 to 6 */
@@ -1738,16 +1926,19 @@ static void test_cudnn_deterministic(void) {
     nmz_backend_select("cpu");
 }
 
-/* ------------------------------------- graphs of a step (decision 211) */
+/* ------------------------------------- graphs of a step */
 
 enum { G_MLP_ADAM, G_MLP_SGD, G_CNN_BN, G_LSTM, G_BLOCK, G_DROPOUT, G_COUNT };
 static const char *const k_gname[G_COUNT] = {"mlp (adam)", "mlp (sgd + momentum, step schedule)", "cnn + batchnorm",
                                               "lstm + last (adamw)", "transformer block", "dropout (no graphs)"};
 
-/* a net of kind k and its data (8 × 7 samples: 7 full batches of 8 per epoch, then none partial) */
+/* the samples gmake makes (56: 7 full batches of 8 per epoch, then none partial) */
+static int g_rows = 56;
+
+/* a net of kind k and its data (g_rows samples) */
 static int gmake(int k, nmz_net **net, nmz_dataset **ds, nmz_train_opts *o) {
     nmz_rng r;
-    int shape[3], n = 56, nin, nout, i;
+    int shape[3], n = g_rows, nin, nout, i;
     float *x, *y;
     nmz_rng_seed(&r, 300 + (uint64_t)k, 9);
     *o = nmz_train_defaults();
@@ -1907,6 +2098,212 @@ static void set_env(const char *name, const char *value) {
 #endif
 }
 
+/* the weights of a net, one after the other (malloc'd; *n of them) */
+static float *all_weights(nmz_net *net, size_t *n) {
+    float *w = NULL;
+    int i, j;
+    *n = 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
+            const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(net, i), j);
+            float *m = realloc(w, (*n + p->size) * sizeof(float));
+            if (!m) {
+                free(w);
+                *n = 0;
+                return NULL;
+            }
+            w = m;
+            memcpy(w + *n, p->data, p->size * sizeof(float));
+            *n += p->size;
+        }
+    return w;
+}
+
+/* the passes over a set as graphs (the re-evaluation of every epoch, nmz_net_evaluate) give the same bits as op
+ * by op: 20 chunks of 256 rows, the first op by op, a group of 8 recorded, the group again, the rest op by op;
+ * with an accuracy (cross-entropy) and without (MSE) */
+static void test_pass_graphs_identical(void) {
+    static const int kinds[] = {G_MLP_ADAM, G_CNN_BN, G_LSTM};
+    int i;
+    g_rows = 20 * 256;
+    for (i = 0; i < 3; i++) {
+        int k = kinds[i], g;
+        double res[2][4];
+        float *w[2] = {NULL, NULL};
+        size_t n[2] = {0, 0};
+        unsigned long long runs[2] = {0, 0};
+        memset(res, 0, sizeof res);
+        for (g = 0; g < 2; g++) {
+            nmz_net *net = NULL;
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o;
+            nmz_train_result r;
+            unsigned long long before;
+            nmz_cuda_graphs_set(g);
+            nmz_backend_select("cuda");
+            if (!gmake(k, &net, &ds, &o)) {
+                CHECK_MSG(0, "%s: %s", k_gname[k], nmz_last_error());
+                nmz_net_free(net);
+                nmz_dataset_free(ds);
+                break;
+            }
+            o.batch_size = 64;
+            o.max_epochs = 2;
+            before = graph_runs();
+            nmz_backend_select("cuda");
+            CHECK_OK(nmz_net_train(net, ds, &o, &r));
+            res[g][0] = r.loss, res[g][1] = r.accuracy;
+            CHECK_OK(nmz_net_evaluate(net, ds, &res[g][2], &res[g][3]));
+            runs[g] = graph_runs() - before;
+            w[g] = all_weights(net, &n[g]);
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+        }
+        CHECK_MSG(n[0] == n[1] && n[0] > 0 && w[0] && w[1] && !memcmp(w[0], w[1], n[0] * sizeof(float)),
+                  "%s: the same %zu weights with the passes' graphs on and off", k_gname[k], n[0]);
+        CHECK_MSG(!memcmp(res[0], res[1], sizeof res[0]),
+                  "%s: the same losses and accuracies, graphs off and on (re-evaluation %.17g vs %.17g, %.17g vs "
+                  "%.17g; nmz_net_evaluate %.17g vs %.17g, %.17g vs %.17g)",
+                  k_gname[k], res[0][0], res[1][0], res[0][1], res[1][1], res[0][2], res[1][2], res[0][3], res[1][3]);
+        /* the steps': 79 full batches after the first of each epoch, 2 graphs each; the passes': 2 or more each */
+        CHECK_MSG(runs[0] == 0 && runs[1] >= 2 * 79 * 2 + 2 * 2,
+                  "%s: %llu graph runs with graphs on (expected the steps' 316 and the passes'), %llu off", k_gname[k],
+                  runs[1], runs[0]);
+        test_note("%-36s re-evaluation %.9g (accuracy %.4g): the same bits; %llu graph runs", k_gname[k], res[1][0],
+                  res[1][1], runs[1]);
+        free(w[0]), free(w[1]);
+    }
+    g_rows = 56;
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
+/* a loss that is not finite (an infinite target in the 5th batch) ends the run at once, with the same message and
+ * the same net (weights, running statistics, optimizer state, step: the saved file's bytes) whether every step
+ * waits (graphs off; graphs on with NMZ_STEP_QUEUE=0) or the steps are queued; that batch is no step (the net's step
+ * 4); for Adam, SGD with momentum and batch normalization */
+static void test_step_queue_nonfinite(void) {
+    static const int kinds[] = {G_MLP_ADAM, G_MLP_SGD, G_CNN_BN};
+    int i;
+    for (i = 0; i < 3; i++) {
+        int k = kinds[i], m;
+        unsigned long long h[3] = {0, 0, 0};
+        char msg[3][200];
+        long step[3] = {0, 0, 0};
+        nmz_status st[3] = {NMZ_OK, NMZ_OK, NMZ_OK};
+        for (m = 0; m < 3; m++) { /* 0: graphs off; 1: graphs on, every step waits; 2: queued */
+            nmz_net *net = NULL;
+            nmz_dataset *ds = NULL;
+            nmz_train_opts o;
+            nmz_train_result r;
+            char name[40];
+            msg[m][0] = 0;
+            nmz_cuda_graphs_set(m > 0);
+            set_env("NMZ_STEP_QUEUE", m == 1 ? "0" : "1");
+            nmz_backend_select("cuda");
+            if (!gmake(k, &net, &ds, &o)) {
+                CHECK_MSG(0, "%s: %s", k_gname[k], nmz_last_error());
+                nmz_net_free(net);
+                nmz_dataset_free(ds);
+                break;
+            }
+            o.shuffle = 0;
+            ds->y[(size_t)(4 * 8 + 3) * ds->n_outputs] = INFINITY; /* a target of the 5th batch */
+            st[m] = nmz_net_train(net, ds, &o, &r);
+            snprintf(msg[m], sizeof msg[m], "%s", nmz_last_error());
+            step[m] = nmz_net_step(net);
+            snprintf(name, sizeof name, "gpu_nonfinite_%d.nmz", m);
+            CHECK_OK(nmz_net_save(net, test_path(name)));
+            h[m] = file_hash(test_path(name));
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+        }
+        CHECK_MSG(st[0] == NMZ_ERR_NUMERIC && st[1] == st[0] && st[2] == st[0], "%s: NMZ_ERR_NUMERIC each time (%d %d %d)",
+                  k_gname[k], (int)st[0], (int)st[1], (int)st[2]);
+        CHECK_MSG(!strcmp(msg[0], msg[1]) && !strcmp(msg[0], msg[2]), "%s: the same message: \"%s\" | \"%s\" | \"%s\"",
+                  k_gname[k], msg[0], msg[1], msg[2]);
+        CHECK_MSG(step[0] == 4 && step[1] == 4 && step[2] == 4, "%s: the net's step 4 each time (%ld %ld %ld)",
+                  k_gname[k], step[0], step[1], step[2]);
+        CHECK_MSG(h[0] && h[1] == h[0] && h[2] == h[0], "%s: the same saved net, byte for byte (%llx %llx %llx)",
+                  k_gname[k], h[0], h[1], h[2]);
+        test_note("%-36s stopped at the 5th batch: \"%s\"", k_gname[k], msg[2]);
+    }
+    set_env("NMZ_STEP_QUEUE", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
+typedef struct batch_log {
+    int n, stop_epoch, stop_batch;
+    int epoch[32], batch[32];
+    double loss[32];
+    float lr[32];
+} batch_log;
+
+static int log_batch(const nmz_batch_info *bi, void *user) {
+    batch_log *l = user;
+    if (l->n < 32) {
+        l->epoch[l->n] = bi->epoch, l->batch[l->n] = bi->batch;
+        l->loss[l->n] = bi->loss, l->lr[l->n] = bi->learning_rate;
+        l->n++;
+    }
+    return bi->epoch == l->stop_epoch && bi->batch == l->stop_batch;
+}
+
+static int same_batches(const batch_log *a, const batch_log *b, int n) {
+    return !memcmp(a->epoch, b->epoch, n * sizeof(int)) && !memcmp(a->batch, b->batch, n * sizeof(int)) &&
+           !memcmp(a->loss, b->loss, n * sizeof(double)) && !memcmp(a->lr, b->lr, n * sizeof(float));
+}
+
+/* the batch callbacks with the steps queued: the same calls, in order, with the same losses and learning rates;
+ * one that asks to stop ends the run after the step queued behind it, which has run (the net as when the steps
+ * wait and the stop comes one batch later) */
+static void test_step_queue_callbacks(void) {
+    batch_log L[4];
+    unsigned long long h[4] = {0, 0, 0, 0};
+    long step[4] = {0, 0, 0, 0};
+    int m;
+    memset(L, 0, sizeof L);
+    for (m = 0; m < 4; m++) { /* 0, 1: graphs off, queued; 2: queued, stop at epoch 2's 4th batch; 3: off, at its 5th */
+        nmz_net *net = NULL;
+        nmz_dataset *ds = NULL;
+        nmz_train_opts o;
+        nmz_train_result r;
+        char name[40];
+        nmz_cuda_graphs_set(m == 1 || m == 2);
+        nmz_backend_select("cuda");
+        if (!gmake(G_MLP_SGD, &net, &ds, &o)) {
+            CHECK_MSG(0, "%s", nmz_last_error());
+            nmz_net_free(net);
+            nmz_dataset_free(ds);
+            break;
+        }
+        o.schedule = NMZ_SCHED_STEP;
+        o.step_size = 1;
+        o.gamma = 0.5f;
+        o.on_batch = log_batch;
+        o.user = &L[m];
+        L[m].stop_epoch = m >= 2 ? 2 : 0;
+        L[m].stop_batch = m == 2 ? 4 : 5;
+        CHECK_OK(nmz_net_train(net, ds, &o, &r));
+        step[m] = nmz_net_step(net);
+        snprintf(name, sizeof name, "gpu_callbacks_%d.nmz", m);
+        CHECK_OK(nmz_net_save(net, test_path(name)));
+        h[m] = file_hash(test_path(name));
+        nmz_net_free(net);
+        nmz_dataset_free(ds);
+    }
+    CHECK_MSG(L[0].n == 21 && L[1].n == 21 && same_batches(&L[0], &L[1], 21) && h[0] && h[1] == h[0],
+              "21 callbacks each, the same in the same order (%d, %d), the same net", L[0].n, L[1].n);
+    CHECK_MSG(L[2].n == 11 && same_batches(&L[0], &L[2], 11) && step[2] == 12,
+              "queued, a stop at epoch 2's 4th batch: 11 callbacks (%d), 12 steps (%ld)", L[2].n, step[2]);
+    CHECK_MSG(L[3].n == 12 && step[3] == 12 && h[2] && h[3] == h[2],
+              "the net as when the steps wait and the stop comes at the 5th batch (%d callbacks, %ld steps)", L[3].n,
+              step[3]);
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
 /* the most device memory the library held at the end of a batch */
 static int most_used(const nmz_batch_info *bi, void *user) {
     nmz_device_info di;
@@ -1917,11 +2314,12 @@ static int most_used(const nmz_batch_info *bi, void *user) {
     return 0;
 }
 
-/* decision 212: class ids as the cross-entropy targets give the same bits as the one-hot rows (training
+/* class ids as the cross-entropy targets give the same bits as the one-hot rows (training
  * and evaluation, graphs on and off, with and without dropout), with less memory held while training; the
- * backward buffers in the shared workspace keep the stacked blocks' numbers */
+ * backward buffers in the shared workspace keep the stacked blocks' numbers. A running text without padding:
+ * both kinds of targets live on the GPU */
 static void test_class_ids_and_workspace(void) {
-    nmz_dataset *ds = names(600);
+    nmz_dataset *ds = names_running(600);
     int kind;
     if (!ds) {
         CHECK_MSG(0, "examples/names_en.txt: %s", nmz_last_error());
@@ -1972,7 +2370,121 @@ static void test_class_ids_and_workspace(void) {
 }
 
 
-/* decision 225: a lazy dataset's windows cut on the GPU (window_rows) are the floats the host cuts, so training
+/* sets with padded positions live on the GPU with class ids, their mask with them: one item per line (padded to
+ * the longest), CSV rows (input,output: only the output counted) and a running text whose last piece is padded.
+ * On the GPU an evaluation's loss and accuracy and the first batch's loss are the CPU's, and a few epochs end
+ * where the CPU's end, within the models' tolerance; graphs on and off give the same weights bit for bit; the
+ * one-hot rows gathered on the host (NMZ_CE_IDS=0) give the same numbers within rounding. The running text has
+ * 300 characters, so its one-hot batches would outweigh the set itself: with class ids the GPU holds less */
+static nmz_dataset *masked_set(int kind) {
+    nmz_dataset *ds = NULL;
+    nmz_text_opts to = nmz_text_defaults();
+    const char *p = test_path(kind == 1 ? "gpu_masked.csv" : "gpu_masked.txt");
+    FILE *f;
+    int i;
+    to.seq_len = 16;
+    if (kind == 0) { /* one name per line */
+        to.items = 1;
+        if (nmz_dataset_load_text(&ds, "examples/names_en.txt", &to) != NMZ_OK) return NULL;
+        nmz_dataset_truncate(ds, 600);
+        return ds;
+    }
+    if (!(f = fopen(p, "wb"))) return NULL;
+    if (kind == 1) { /* CSV rows: a sum and its value */
+        fputs("input,output\n", f);
+        for (i = 0; i < 400; i++) fprintf(f, "%d+%d,%d\n", i % 23, i % 17, i % 23 + i % 17);
+    } else { /* a running text of 3,001 characters (300 of them, U+0400 …): 187 windows of 16 and a last piece of
+              * 8, padded */
+        for (i = 0; i < 3001; i++) {
+            unsigned c = 0x400u + (unsigned)((i * 7 + i / 22) % 300);
+            fputc((int)(0xC0u | (c >> 6)), f);
+            fputc((int)(0x80u | (c & 0x3Fu)), f);
+        }
+    }
+    fclose(f);
+    if (kind == 1 ? nmz_dataset_load_text_csv(&ds, p, &to) != NMZ_OK : nmz_dataset_load_text(&ds, p, &to) != NMZ_OK)
+        return NULL;
+    return ds;
+}
+
+typedef struct batches_seen {
+    double first;   /* the first batch's loss */
+    size_t used;    /* the most device memory held at the end of a batch */
+} batches_seen;
+
+static int on_batch_seen(const nmz_batch_info *bi, void *user) {
+    batches_seen *b = (batches_seen *)user;
+    if (bi->epoch == 1 && bi->batch == 1) b->first = bi->loss; /* before any step */
+    return most_used(bi, &b->used);
+}
+
+static void test_masked_sets_gpu(void) {
+    static const char *what[3] = {"items", "CSV rows", "running text"};
+    static const char *how[4] = {"CPU", "GPU", "GPU, graphs off", "GPU, one-hot rows"};
+    int kind;
+    for (kind = 0; kind < 3; kind++) {
+        nmz_dataset *ds = masked_set(kind);
+        double L[4], A[4];
+        batches_seen seen[4];
+        nmz_train_result r[4];
+        float *w[4] = {NULL, NULL, NULL, NULL};
+        size_t n[4] = {0, 0, 0, 0};
+        int run;
+        if (!ds) {
+            CHECK_MSG(0, "%s: %s", what[kind], nmz_last_error());
+            continue;
+        }
+        CHECK_MSG(ds->masked == 1 && ds->y_index == 1, "%s: masked %d", what[kind], ds->masked);
+        for (run = 0; run < 4; run++) { /* the CPU; the GPU; graphs off; one-hot rows (gathered on the host) */
+            nmz_net *net;
+            nmz_train_opts o = text_opts(1);
+            nmz_backend_select(run ? "cuda" : "cpu");
+            nmz_cuda_graphs_set(run != 2);
+            set_env("NMZ_CE_IDS", run == 3 ? "0" : "1");
+            net = text_net(ds, 2); /* no dropout: the runs draw nothing */
+            o.clip_norm = 0.0f;    /* (a step with clipping is not a graph) */
+            o.val_fraction = kind == 2 ? 0.0f : 0.2f; /* the running text's padded piece trains */
+            o.on_batch = on_batch_seen;
+            o.user = &seen[run];
+            seen[run].first = NAN;
+            seen[run].used = 0;
+            CHECK_OK(nmz_net_evaluate(net, ds, &L[run], &A[run]));
+            CHECK_OK(nmz_net_train(net, ds, &o, &r[run]));
+            w[run] = all_weights(net, &n[run]);
+            nmz_net_free(net);
+        }
+        for (run = 1; run < 4; run++) {
+            const double tl = 1e-5 * (1 + fabs(L[0])), te = 2e-3 * (1 + fabs(r[0].loss));
+            CHECK_MSG(fabs(L[run] - L[0]) <= tl && fabs(A[run] - A[0]) <= 0.005 &&
+                          fabs(seen[run].first - seen[0].first) <= tl,
+                      "%s, %s: evaluation %.9g / %.5f, first batch %.9g; the CPU's %.9g / %.5f, %.9g", what[kind],
+                      how[run], L[run], A[run], seen[run].first, L[0], A[0], seen[0].first);
+            CHECK_MSG(fabs(r[run].loss - r[0].loss) <= te &&
+                          (kind == 2 || fabs(r[run].val_loss - r[0].val_loss) <= 2e-3 * (1 + fabs(r[0].val_loss))),
+                      "%s, %s: after %d epochs loss %.6f, val %.6f; the CPU's %.6f, %.6f", what[kind], how[run],
+                      r[run].epochs, r[run].loss, r[run].val_loss, r[0].loss, r[0].val_loss);
+        }
+        CHECK_MSG(n[1] == n[2] && n[1] > 0 && !memcmp(w[1], w[2], n[1] * sizeof(float)) && r[1].loss == r[2].loss &&
+                      (kind == 2 || r[1].val_loss == r[2].val_loss) && r[1].accuracy == r[2].accuracy,
+                  "%s: graphs on and off give the same %zu weights bit for bit (loss %.9g vs %.9g)", what[kind], n[1],
+                  r[1].loss, r[2].loss);
+        if (kind == 2)
+            CHECK_MSG(seen[1].used < seen[3].used, "%s: class ids hold less device memory (%zu vs %zu bytes)",
+                      what[kind], seen[1].used, seen[3].used);
+        test_note("%-12s %4d sequences: loss %.4f -> %.4f (CPU), %.4f (GPU), %.4f (one-hot); weights %.2g apart; "
+                  "%zu bytes held (one-hot %zu)",
+                  what[kind], ds->n_samples, L[0], r[0].loss, r[1].loss, r[3].loss,
+                  n[0] == n[1] ? rel(w[0], w[1], n[0]) : NAN, seen[1].used, seen[3].used);
+        for (run = 0; run < 4; run++) free(w[run]);
+        nmz_dataset_free(ds);
+    }
+    set_env("NMZ_CE_IDS", "1");
+    nmz_cuda_graphs_set(1);
+    nmz_backend_select("cpu");
+}
+
+
+/* a lazy dataset's windows cut on the GPU (window_rows) are the floats the host cuts, so training
  * on them gives the weights of the same windows made at once, bit for bit, and of the windows cut on the host
  * (NMZ_LAZY_DEVICE=0); with graphs and without; every scaling (min-max with a range and a scale-only column,
  * z-score with a column of window ends, last with a stride, none), a float64 column, two series. And the
@@ -2017,9 +2529,9 @@ static void test_lazy_windows_gpu(void) {
         nmz_select sel = nmz_select_defaults();
         nmz_window_opts w = nmz_window_defaults();
         nmz_dataset *a = NULL, *b = NULL;
-        float *wt[5] = {NULL, NULL, NULL, NULL, NULL};
-        size_t n[5] = {0, 0, 0, 0, 0};
-        nmz_train_result res[5];
+        float *wt[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        size_t n[6] = {0, 0, 0, 0, 0, 0};
+        nmz_train_result res[6];
         int run, same = 1;
         double cpu_rel = 1.0;
         sel.inputs = "price,f1,f2,atr";
@@ -2052,10 +2564,19 @@ static void test_lazy_windows_gpu(void) {
             continue;
         }
         /* 0: made at once; 1: lazy, cut on the GPU; 2: lazy, cut on the host; 3: lazy, cut on the GPU, no graphs;
-         * 4: lazy, on the CPU */
-        for (run = 0; run < 5; run++) {
+         * 4: lazy, on the CPU; 5: lazy, cut on the GPU, its scales kept beforehand (nmz_dataset_window_scales) */
+        for (run = 0; run < 6; run++) {
             nmz_net *net;
             int i, j;
+            if (run == 5) {
+                size_t bytes = nmz_dataset_bytes(b), bytes_a = nmz_dataset_bytes(a);
+                CHECK_OK(nmz_dataset_window_scales(b));
+                CHECK_OK(nmz_dataset_window_scales(b)); /* kept already: nothing */
+                CHECK_OK(nmz_dataset_window_scales(a)); /* not lazy: nothing */
+                CHECK_MSG(nmz_dataset_bytes(b) == bytes + 16 * (size_t)b->n_samples && nmz_dataset_bytes(a) == bytes_a,
+                          "the kept scales are counted: %zu -> %zu bytes for %d windows", bytes, nmz_dataset_bytes(b),
+                          b->n_samples);
+            }
             set_env("NMZ_LAZY_DEVICE", run == 2 ? "0" : "1");
             nmz_cuda_graphs_set(run != 3);
             nmz_backend_select(run == 4 ? "cpu" : "cuda");
@@ -2072,17 +2593,18 @@ static void test_lazy_windows_gpu(void) {
         }
         /* the weights of all four; the losses too where the set is resident (cut on the GPU): the host's cut
          * evaluates in chunks of 256 rows, not of the batch, so its losses are summed in another order */
-        for (run = 1; run < 4; run++)
-            if (!(n[run] == n[0] && n[0] > 0 && wt[run] && !memcmp(wt[0], wt[run], n[0] * sizeof(float)) &&
+        for (run = 1; run < 6; run++)
+            if (run != 4 && !(n[run] == n[0] && n[0] > 0 && wt[run] && !memcmp(wt[0], wt[run], n[0] * sizeof(float)) &&
                   (run == 2 || (res[run].loss == res[0].loss && res[run].val_loss == res[0].val_loss))))
                 same = 0;
-        CHECK_MSG(same, "configuration %d: the windows cut on the GPU train other weights (val loss %.9g / %.9g / %.9g / %.9g)",
-                  cfg, res[0].val_loss, res[1].val_loss, res[2].val_loss, res[3].val_loss);
+        CHECK_MSG(same,
+                  "configuration %d: the windows cut on the GPU train other weights (val loss %.9g / %.9g / %.9g / %.9g / %.9g)",
+                  cfg, res[0].val_loss, res[1].val_loss, res[2].val_loss, res[3].val_loss, res[5].val_loss);
         if (n[4] == n[1] && wt[4] && wt[1]) cpu_rel = rel(wt[4], wt[1], n[1]);
         CHECK_MSG(cpu_rel <= 1e-4, "configuration %d: the CPU's weights differ by %.3g of the largest", cfg, cpu_rel);
-        test_note("configuration %d: %zu weights identical (made at once, cut on the GPU, on the host, no graphs); "
-                  "the CPU's within %.2g", cfg, n[0], cpu_rel);
-        for (run = 0; run < 5; run++) free(wt[run]);
+        test_note("configuration %d: %zu weights identical (made at once, cut on the GPU, on the host, no graphs, scales "
+                  "kept); the CPU's within %.2g", cfg, n[0], cpu_rel);
+        for (run = 0; run < 6; run++) free(wt[run]);
         nmz_dataset_free(a);
         nmz_dataset_free(b);
     }
@@ -2090,6 +2612,414 @@ static void test_lazy_windows_gpu(void) {
     nmz_cuda_graphs_set(1);
     nmz_backend_select("cpu");
     nmz_table_free(t);
+}
+
+/* nmz_net_predict_dataset on the GPU: a lazy dataset's windows cut on the device, the same windows made at once
+ * (uploaded once), and the windows cut on the host (NMZ_LAZY_DEVICE=0) give the outputs of nmz_net_predict_batch
+ * on the host-cut inputs, bit for bit (the same chunks of 256 rows); the CPU's within 1e-5. Three blocks of
+ * 16,384 rows and a last chunk shorter than 256; a float64 column, z-scored windows, two series. */
+static double pd_now(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void test_predict_dataset_gpu(void) {
+    FILE *f;
+    nmz_table *t = NULL;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts w = nmz_window_defaults();
+    nmz_dataset *a = NULL, *b = NULL;
+    nmz_net *net = NULL;
+    float *x = NULL, *y[5] = {NULL, NULL, NULL, NULL, NULL};
+    double t_batch = 0, t_dev = 0, cpu_rel = 1.0;
+    unsigned long long runs = 0;
+    int r, n = 0, k, done = 0, same = 1;
+    if (!backends()) return;
+    if (!(f = fopen(test_path("t_pred_gpu.csv"), "w"))) return;
+    fprintf(f, "sym,price,f1,f2,atr,y\n");
+    for (r = 0; r < 40100; r++) { /* two series; price needs float64 (2650.123...) */
+        double p = 2650.0 + 0.123 * (r % 997) + ((r * 37) % 11) * 0.5;
+        fprintf(f, "%s,%.3f,%g,%g,%g,%g\n", r < 23000 ? "A" : "B", p, (double)((r * 13) % 17) - 8.0, sin(r * 0.1),
+                0.5 + (r % 5) * 0.25, cos(r * 0.07) * 3.0 + p * 0.001);
+    }
+    fclose(f);
+    CHECK_OK(nmz_table_load(&t, test_path("t_pred_gpu.csv"), NULL));
+    if (!t) return;
+    sel.inputs = "price,f1,f2,atr";
+    sel.targets = "y";
+    w.window = 12;
+    w.series = "sym";
+    w.scale = NMZ_WSCALE_ZSCORE;
+    w.scale_columns = "price,f1";
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
+    w.lazy = 1;
+    CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
+    nmz_backend_select("cuda");
+    net = lazy_gpu_net(12, 4);
+    if (!a || !b || !net) goto out;
+    n = b->n_samples;
+    CHECK(n > 3 * 16384 / 2 && n % 256 != 0 && a->n_samples == n);
+    x = malloc((size_t)n * b->n_inputs * sizeof *x);
+    for (k = 0; k < 5; k++) y[k] = malloc((size_t)n * sizeof(float));
+    if (!x || !y[0] || !y[1] || !y[2] || !y[3] || !y[4]) goto out;
+    /* 0: the host's cut, nmz_net_predict_batch; 1: cut on the GPU; 2: made at once, uploaded once; 3: cut on the
+     * host (NMZ_LAZY_DEVICE=0); 4: on the CPU */
+    for (k = 0; k < 2; k++) { /* the second pass is the one timed (the first starts the device) */
+        double t0 = pd_now();
+        CHECK_OK(nmz_dataset_inputs(b, NULL, 0, n, x));
+        CHECK_OK(nmz_net_predict_batch(net, x, n, y[0]));
+        t_batch = pd_now() - t0;
+        runs = graph_runs();
+        nmz_backend_select("cuda");
+        t0 = pd_now();
+        CHECK_OK(nmz_net_predict_dataset(net, b, y[1], NULL, NULL, &done));
+        t_dev = pd_now() - t0;
+        runs = graph_runs() - runs;
+    }
+    CHECK(done == n);
+    CHECK_MSG(runs == 1, "the second block of 16384 windows as a graph (%llu graph runs)", runs);
+    nmz_cuda_graphs_set(0); /* every block op by op: the same outputs */
+    CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
+    nmz_cuda_graphs_set(1);
+    CHECK_MSG(!memcmp(y[1], y[3], (size_t)n * sizeof(float)), "the outputs with the graphs and without are the same");
+    CHECK_OK(nmz_net_predict_dataset(net, a, y[2], NULL, NULL, NULL));
+    set_env("NMZ_LAZY_DEVICE", "0");
+    CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
+    set_env("NMZ_LAZY_DEVICE", "1");
+    for (k = 1; k < 4; k++) same &= !memcmp(y[0], y[k], (size_t)n * sizeof(float));
+    CHECK_MSG(same, "the outputs differ from nmz_net_predict_batch's (%d windows)", n);
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    net = lazy_gpu_net(12, 4); /* the same weights (seed 9), on the CPU */
+    if (net) {
+        CHECK_OK(nmz_net_predict_dataset(net, b, y[4], NULL, NULL, NULL));
+        cpu_rel = rel(y[4], y[0], (size_t)n);
+    }
+    CHECK_MSG(cpu_rel <= 1e-5, "the CPU's outputs differ by %.3g of the largest", cpu_rel);
+    test_note("%d windows: the host's cut and nmz_net_predict_batch %.3f s, nmz_net_predict_dataset (cut on the GPU) "
+              "%.3f s, the same outputs; the CPU's within %.2g", n, t_batch, t_dev, cpu_rel);
+out:
+    set_env("NMZ_LAZY_DEVICE", "1");
+    nmz_backend_select("cpu");
+    nmz_net_free(net);
+    free(x);
+    for (k = 0; k < 5; k++) free(y[k]);
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_table_free(t);
+}
+
+/* a sample whose output has several rows (a dense layer on [5, 3] gives [5, 4]): on the GPU, nmz_net_predict_dataset
+ * (computed on the device) gives every row's numbers, those of nmz_net_predict_batch; the CPU's within 1e-5 */
+static void test_predict_rows_gpu(void) {
+    enum { N = 300, IN = 15, OUT = 20 };
+    char *argv[] = {"5x3", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *d = NULL;
+    float *x = malloc(N * IN * sizeof *x), *t = calloc(N * OUT, sizeof *t), *y[3];
+    double cpu_rel = 1.0;
+    int i, k;
+    for (k = 0; k < 3; k++) y[k] = malloc(N * OUT * sizeof(float));
+    memset(&env, 0, sizeof env);
+    if (!backends() || !x || !t || !y[0] || !y[1] || !y[2]) goto out;
+    for (i = 0; i < N * IN; i++) x[i] = (float)((i * 7) % 11) / 11.0f - 0.5f;
+    CHECK_OK(nmz_dataset_create(&d, N, IN, OUT, x, t));
+    for (k = 0; k < 2 && d; k++) { /* 0: the GPU, 1: the CPU (the same weights: seed 3) */
+        nmz_backend_select(k ? "cpu" : "cuda");
+        CHECK_OK(nmz_model_new(8, argv, &env, &net));
+        if (!net) break;
+        CHECK_OK(nmz_net_predict_dataset(net, d, y[k], NULL, NULL, NULL));
+        if (!k) CHECK_OK(nmz_net_predict_batch(net, x, N, y[2]));
+        nmz_net_free(net);
+        net = NULL;
+    }
+    CHECK_MSG(d && !memcmp(y[0], y[2], N * OUT * sizeof(float)), "on the GPU, the dataset's outputs are the batch's");
+    if (d) cpu_rel = rel(y[1], y[0], N * OUT);
+    CHECK_MSG(cpu_rel <= 1e-5, "the CPU's outputs differ by %.3g of the largest", cpu_rel);
+out:
+    nmz_backend_select("cpu");
+    nmz_dataset_free(d);
+    free(x);
+    free(t);
+    for (k = 0; k < 3; k++) free(y[k]);
+}
+
+/* a generation session (a chat) on the GPU: its KV caches stay on the device between calls, a call takes from
+ * them what the CPU's session takes, and the text is the CPU's (greedy, so float rounding cannot change a token) */
+static void test_gen_session_gpu(void) {
+    nmz_dataset *ds;
+    char *text[2][2];
+    int cached[2][2], reused[2][2], dev, k, i;
+    if (!backends() || !(ds = names_running(600))) return;
+    memset(text, 0, sizeof text);
+    memset(cached, 0, sizeof cached);
+    memset(reused, 0, sizeof reused);
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_gen_session *ss = NULL;
+        nmz_gen_opts g = nmz_gen_defaults();
+        char prime[64] = "an";
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = text_net(ds, 2);
+        CHECK_OK(nmz_gen_session_new(net, &ss));
+        g.length = 4;
+        g.top_k = 1;
+        g.seed = 3;
+        for (k = 0; ss && k < 2; k++) {
+            size_t n = strlen(prime);
+            g.prime = prime;
+            CHECK_OK(nmz_gen_session_generate(ss, &g, &text[dev][k], NULL));
+            reused[dev][k] = nmz_gen_session_reused(ss);
+            cached[dev][k] = nmz_gen_session_cached(ss);
+            for (i = 0; dev && i < nmz_net_layer_count(net); i++) { /* between the calls, every cache is on the device */
+                nmz_layer *l = nmz_net_layer(net, i);
+                const nmz_tensor *st = nmz_layer_has_attention(l) && l->ops->state ? l->ops->state(l) : NULL;
+                if (nmz_layer_has_attention(l))
+                    CHECK_MSG(st && st->size && st->dev && st->dev->be == gpu && st->dev->ptr && st->dev->where != NMZ__HOST,
+                              "layer %d: the attention cache is not on the device after call %d", i, k + 1);
+            }
+            snprintf(prime + n, sizeof prime - n, "%s\nb", text[dev][k] ? text[dev][k] : ""); /* the next turn */
+        }
+        nmz_gen_session_free(ss);
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    for (k = 0; k < 2; k++) {
+        CHECK_MSG(text[0][k] && text[1][k] && !strcmp(text[0][k], text[1][k]), "call %d: the GPU's text differs", k + 1);
+        CHECK_MSG(reused[0][k] == reused[1][k] && cached[0][k] == cached[1][k],
+                  "call %d: reused %d / %d, cached %d / %d (CPU / GPU)", k + 1, reused[0][k], reused[1][k], cached[0][k],
+                  cached[1][k]);
+        free(text[0][k]);
+        free(text[1][k]);
+    }
+    CHECK_MSG(reused[1][1] == cached[1][0] && cached[1][0] > 0, "the second call took %d of the %d cached positions",
+              reused[1][1], cached[1][0]);
+    test_note("two calls: cached %d, then %d reused and %d cached, on both devices", cached[1][0], reused[1][1],
+              cached[1][1]);
+    nmz_dataset_free(ds);
+}
+
+/* a KV cache grown a position at a time for 300 steps (generation), in a Transformer block and in a decoder block
+ * (RoPE, shared key/value heads): every step's output on the GPU is the CPU's, and the GPU's one forward pass over
+ * the whole sequence. Through the cache's growth (room for half as much again whenever it is outgrown) and the
+ * attention of few rows over many keys (blocks of 256 keys, from the second chunk on combined by the last) */
+static void test_long_cache_gpu(void) {
+    enum { STEPS = 300, ROWS = 2, V = 11 };
+    int variant;
+    if (!backends()) return;
+    for (variant = 0; variant < 2; variant++) {
+        float *out[2] = {NULL, NULL}, *full = NULL;
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        nmz_rng r;
+        int dev, t, b, shape[2];
+        size_t i;
+        nmz_rng_seed(&r, 9, 9);
+        shape[0] = ROWS;
+        shape[1] = STEPS;
+        nmz_tensor_init(&x, 2, shape);
+        for (i = 0; i < x.size; i++) x.data[i] = (float)nmz_rng_below(&r, V);
+        for (dev = 0; dev < 2; dev++) {
+            nmz_net *net = NULL;
+            const nmz_tensor *y = NULL;
+            int in_shape[1] = {NMZ_ANY_LENGTH};
+            nmz_backend_select(dev ? "cuda" : "cpu");
+            out[dev] = calloc((size_t)ROWS * STEPS * V, sizeof(float));
+            nmz_net_create(&net, 1, in_shape, 31);
+            nmz_net_add(net, nmz_layer_embedding(V, 8, NMZ_INIT_AUTO));
+            if (variant == 0) {
+                nmz_net_add(net, nmz_layer_posenc(NMZ_POS_LEARNED, STEPS));
+                nmz_net_add(net, nmz_layer_block(2, 0, 0, NMZ_ACT_GELU, 0.0f));
+                nmz_net_add(net, nmz_layer_layernorm());
+                nmz_net_add(net, nmz_layer_tied_output(V));
+            } else {
+                add_llama_block(net, 4, 2, 0, 0);
+                nmz_net_add(net, nmz_layer_dense(V, NMZ_INIT_AUTO));
+            }
+            nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+            if (dev) { /* the whole sequence at once */
+                CHECK_OK(nmz_net_forward_mode(net, &x, 0, &y));
+                full = y ? hcopy(y->data, y->size) : NULL;
+            }
+            nmz_net_set_carry(net, 1);
+            for (t = 0; out[dev] && t < STEPS; t++) {
+                nmz_tensor xt = NMZ_TENSOR_EMPTY;
+                shape[1] = 1;
+                nmz_tensor_init(&xt, 2, shape);
+                for (b = 0; b < ROWS; b++) xt.data[b] = x.data[b * STEPS + t];
+                y = NULL;
+                CHECK_OK(nmz_net_forward_mode(net, &xt, 0, &y));
+                for (b = 0; y && b < ROWS; b++)
+                    memcpy(out[dev] + ((size_t)b * STEPS + t) * V, y->data + (size_t)b * V, V * sizeof(float));
+                nmz_tensor_free(&xt);
+            }
+            shape[1] = STEPS;
+            nmz_net_free(net);
+        }
+        nmz_backend_select("cpu");
+        if (out[0] && out[1] && full) {
+            const size_t n = (size_t)ROWS * STEPS * V;
+            const double d_dev = rel(out[0], out[1], n), d_full = rel(full, out[1], n);
+            CHECK_MSG(d_dev < 1e-4 && d_full < 1e-4, "%s: the GPU's cache against the CPU's %.3g, against one pass %.3g",
+                      variant ? "decoder" : "Transformer", d_dev, d_full);
+            test_note("%-11s %d steps of the cache: GPU vs CPU %.1e, vs one pass %.1e", variant ? "decoder" : "Transformer",
+                      STEPS, d_dev, d_full);
+        } else {
+            CHECK_MSG(0, "out of memory");
+        }
+        free(out[0]);
+        free(out[1]);
+        free(full);
+        nmz_tensor_free(&x);
+    }
+}
+
+/* the decoder of decoder/long_generation (test_long_decoder: 6 query heads over 2 key | value heads) generates 992
+ * characters on the GPU, its cache growing to 1000 positions: the text is the CPU's, and the shortest step of the
+ * last 32 tokens may take 1.6 times the shortest of the first 32, the least slowed of up to three runs counting, as
+ * on the CPU. The query heads read their key | value head in the cache itself, so what grows with the text is that
+ * read alone (a small part of a step at 1000 positions: the time catches a step that reallocates). The device
+ * memory the generations hold beyond the model (its weights put there by a short generation first) is the cache
+ * with its spare as they grow and the steps' small buffers: at most 3 times the cache at the end (2.06 on the
+ * development machine). A step that copies each shared head out for its query heads holds that copy too, three
+ * times the cache more (6 query heads over 2): 6.10 times with 216f03e, whose steps are too small here for the
+ * copy to show in their time */
+static void test_long_generation_gpu(void) {
+    const double limit = 1.6, mem_limit = 3.0;
+    const size_t cache = (size_t)4 * (TEST_LONG_GPU_LEN + 8) * 2 * 2 * 32 * sizeof(float); /* blocks, positions, K|V */
+    char *text[2] = {NULL, NULL};
+    double start = 0.0, end = 0.0, ratio = HUGE_VAL;
+    size_t held = 0, grown = 0;
+    int dev, runs = 0;
+    if (!backends()) return;
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = test_long_decoder();
+        CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+        if (!net) continue;
+        if (dev) {
+            nmz_gen_opts w = test_long_opts(8);
+            char *warm = NULL;
+            CHECK_OK(nmz_net_generate(net, &w, &warm, NULL)); /* the weights on the device */
+            free(warm);
+            nmz_backend_thread_peak_reset();
+            held = nmz_backend_thread_peak();
+            ratio = test_long_timing(net, TEST_LONG_GPU_LEN, limit, &text[1], &start, &end, &runs);
+            grown = nmz_backend_thread_peak() - held;
+        } else {
+            nmz_gen_opts g = test_long_opts(TEST_LONG_GPU_LEN);
+            CHECK_OK(nmz_net_generate(net, &g, &text[0], NULL));
+        }
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    CHECK_MSG(text[0] && text[1] && !strcmp(text[0], text[1]), "the GPU's text is the CPU's");
+    if (ratio < HUGE_VAL) {
+        CHECK_MSG(ratio <= limit, "a token at the end takes %.3f ms, at the start %.3f ms (%d runs)", end * 1e3,
+                  start * 1e3, runs);
+        test_note("%d positions: %.3f ms a token at the start, %.3f ms at the end (%.2fx, %d run%s)", TEST_LONG_GPU_LEN + 8,
+                  start * 1e3, end * 1e3, ratio, runs, runs > 1 ? "s" : "");
+    }
+    CHECK_MSG(grown > 0 && (double)grown <= mem_limit * (double)cache,
+              "the generations held %zu bytes on the device beyond the model, %.2f times the cache's %zu", grown,
+              (double)grown / (double)cache, cache);
+    test_note("%zu bytes on the device beyond the model: %.2f times the cache at the end", grown,
+              (double)grown / (double)cache);
+    free(text[0]);
+    free(text[1]);
+}
+
+/* decoder/long_prompt on the GPU: a prompt of 600 characters goes into the cache in blocks of 512 and 88 positions
+ * (the second a long block whose 6 query heads are stacked over their 2 key | value heads, against 600 keys), and
+ * the text is the CPU's in one pass over the whole window at every step */
+static void test_long_prompt_gpu(void) {
+    nmz_gen_opts g = test_prompt_opts();
+    char *text[2] = {NULL, NULL};
+    int dev;
+    if (!backends()) return;
+    CHECK(g.prime != NULL);
+    for (dev = 0; dev < 2; dev++) {
+        nmz_net *net;
+        nmz_backend_select(dev ? "cuda" : "cpu");
+        net = test_long_decoder();
+        CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+        if (!net) continue;
+        g.no_cache = !dev;
+        CHECK_OK(nmz_net_generate(net, &g, &text[dev], NULL));
+        nmz_net_free(net);
+    }
+    nmz_backend_select("cpu");
+    CHECK_MSG(text[0] && text[1] && !strcmp(text[0], text[1]), "the GPU's '%s' in blocks, the CPU's '%s' in one pass",
+              text[1] ? text[1] : "", text[0] ? text[0] : "");
+    free((char *)g.prime);
+    free(text[0]);
+    free(text[1]);
+}
+
+/* what training needs on the device, worked out before it runs, against the device memory the run held at most
+ * (its tensors and the backend's workspaces, beyond the data set kept there): within 5% for every family */
+static void test_train_memory_gpu(void) {
+    int i;
+    if (!backends()) return;
+    CHECK_OK(nmz_backend_select("cuda"));
+    for (i = 0; i < mem_case_count(); i++) {
+        mem_case c;
+        size_t est = 0, real = 0, data;
+        double off;
+        if (mem_case_make(i, &c)) {
+            CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+            mem_case_free(&c);
+            continue;
+        }
+        CHECK_OK(mem_case_train(&c, 1, &est, &real));
+        data = mem_case_data(&c);
+        real = real > data ? real - data : 0;
+        off = real ? 100.0 * ((double)est - (double)real) / (double)real : 0.0;
+        test_note("%-16s on the GPU: real %10.3f MiB, estimate %10.3f MiB, %+6.2f%%", c.label, (double)real / 1048576.0,
+                  (double)est / 1048576.0, off);
+        CHECK_MSG(real > 0 && off <= 5.0 && off >= -5.0, "%s: real %zu bytes, estimate %zu (%+.2f%%)", c.label, real,
+                  est, off);
+        mem_case_free(&c);
+    }
+    nmz_backend_select("cpu");
+}
+
+/* the passes behind the views on the device, each on a model that has run nothing yet (its weights go to the
+ * device in the pass): what the pass's check estimates against the device memory it held at most, within 5%; the
+ * host's share (a trace's copies) as on the CPU */
+static void test_pass_memory_gpu(void) {
+    int i, p;
+    if (!backends()) return;
+    CHECK_OK(nmz_backend_select("cuda"));
+    for (i = 0; i < mem_pass_case_count(); i++)
+        for (p = 0; p < MEM_PASSES; p++) {
+            mem_case c;
+            size_t est[2], real[2];
+            double off, off_host;
+            if (mem_pass_case_make(i, &c)) {
+                CHECK_MSG(0, "case %d: %s", i, nmz_last_error());
+                mem_case_free(&c);
+                break;
+            }
+            if (!mem_case_has_pass(&c, (mem_pass)p)) {
+                mem_case_free(&c);
+                continue;
+            }
+            CHECK_MSG(mem_case_pass(&c, (mem_pass)p, 1, est, real) == NMZ_OK, "%s %s: %s", c.label,
+                      mem_pass_name((mem_pass)p), nmz_last_error());
+            off = real[1] ? 100.0 * ((double)est[1] - (double)real[1]) / (double)real[1] : 0.0;
+            off_host = real[0] ? 100.0 * ((double)est[0] - (double)real[0]) / (double)real[0] : 0.0;
+            test_note("%-18s %-9s on the GPU: real %10.3f MiB, estimate %10.3f MiB, %+7.2f%%; host real %9.3f MiB, "
+                      "estimate %9.3f MiB, %+7.2f%%",
+                      c.label, mem_pass_name((mem_pass)p), (double)real[1] / 1048576.0, (double)est[1] / 1048576.0,
+                      off, (double)real[0] / 1048576.0, (double)est[0] / 1048576.0, off_host);
+            CHECK_MSG(real[1] > 0 && off <= 5.0 && off >= -5.0, "%s %s: real %zu bytes, estimate %zu (%+.2f%%)",
+                      c.label, mem_pass_name((mem_pass)p), real[1], est[1], off);
+            mem_case_free(&c);
+        }
+    nmz_backend_select("cpu");
 }
 
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
@@ -2107,15 +3037,29 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/determinism_and_files", test_determinism_and_files},
                                {"gpu/kv_cache", test_kv_cache_gpu},
                                {"gpu/info_and_out_of_memory", test_info_and_oom},
+                               {"gpu/train_memory", test_train_memory_gpu},
+                               {"gpu/pass_memory", test_pass_memory_gpu},
                                {"gpu/concurrent_threads", test_concurrent_gpu},
                                {"gpu/thread_state_released", test_thread_state_released},
+                               {"gpu/reclaim_before_refusal", test_reclaim_gpu},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},
                                {"gpu/cudnn_convs_match_cpu", test_cudnn_convs},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},
                                {"gpu/graphs_bit_identical", test_graphs_bit_identical},
+                               {"gpu/pass_graphs_bit_identical", test_pass_graphs_identical},
+                               {"gpu/step_queue_nonfinite_stop", test_step_queue_nonfinite},
+                               {"gpu/step_queue_callbacks", test_step_queue_callbacks},
                                {"gpu/class_ids_and_workspace", test_class_ids_and_workspace},
+                               {"gpu/masked_sets_on_device", test_masked_sets_gpu},
                                {"gpu/lazy_windows_cut_on_device", test_lazy_windows_gpu},
+                               {"gpu/predict_dataset_on_device", test_predict_dataset_gpu},
+                               {"gpu/predict_rows_on_device", test_predict_rows_gpu},
+                               {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
+                               {"gpu/gen_session_on_device", test_gen_session_gpu},
+                               {"gpu/long_kv_cache", test_long_cache_gpu},
+                               {"gpu/long_generation", test_long_generation_gpu},
+                               {"gpu/long_prompt", test_long_prompt_gpu},
                                {NULL, NULL}};
 
 /* --------------------------------------------------------------- parity */
@@ -2248,7 +3192,7 @@ static void test_parity_mnist(void) {
     nmz_dataset_free(te);
 }
 
-/* the same with cuDNN computing the convolutions (decision 210) */
+/* the same with cuDNN computing the convolutions */
 static void test_parity_mnist_cudnn(void) {
     if (!cudnn_here()) return;
     nmz_gpu_driver_set_thread(NMZ_GPU_CUDNN);
@@ -2262,11 +3206,11 @@ static nmz_status b_text(nmz_net **net, const nmz_dataset *ds) {
     nmz_status s;
     if ((s = nmz_net_create(net, 1, shape, 42)) != NMZ_OK) return s;
     nmz_net_set_vocab(*net, ds->vocab);
-    if (g_text_kind == 0) { /* the names preset: embed 16, rnn 128 */
+    if (g_text_kind == 0) { /* a names RNN: embed 16, rnn 128 */
         nmz_net_add(*net, nmz_layer_embedding(V, 16, NMZ_INIT_AUTO));
         nmz_net_add(*net, nmz_layer_rnn(128, NMZ_INIT_XAVIER));
         nmz_net_add_dense(*net, V, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
-    } else if (g_text_kind == 1) { /* char-lstm */
+    } else if (g_text_kind == 1) { /* a character LSTM: embed 32, lstm 64 */
         nmz_net_add(*net, nmz_layer_embedding(V, 32, NMZ_INIT_AUTO));
         nmz_net_add(*net, nmz_layer_lstm(64, NMZ_INIT_AUTO, 1.0f));
         nmz_net_add_dense(*net, V, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);

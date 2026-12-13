@@ -1,4 +1,4 @@
-/* test_backend.c — the backend layer (DESIGN §11), without a GPU.
+/* test_backend.c — the backend layer, without a GPU.
  *
  *   - selection and information (auto falls back to the CPU here);
  *   - every layer type on "cpu" (the reference kernels) against
@@ -55,7 +55,7 @@ static nmz_status fake_move(const nmz_backend *be, void *dst, const void *src, s
     return NMZ_OK;
 }
 
-/* a lazy dataset's windows cut "on the device" (backend ABI 5, decision 225): the op as the CUDA kernel does it */
+/* a lazy dataset's windows cut "on the device" (backend ABI 5): the op as the CUDA kernel does it */
 static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
                                    float *out) {
     int i, r, j;
@@ -282,6 +282,100 @@ static double rel_diff(const result *a, const result *b) {
     return worst / scale;
 }
 
+/* ------------------------------------------------- the decoder layers on a device (backend ABI 6) */
+
+/* embedding, res(rmsnorm, rope_attention H heads over K key/value heads), res(rmsnorm, glu_ffn), rmsnorm, dense,
+ * softmax over 11 tokens */
+static nmz_net *dec_net(int H, int K, int bias, int gelu) {
+    nmz_net *net = NULL;
+    nmz_layer *att[2], *ffn[2];
+    int shape[1] = {NMZ_ANY_LENGTH};
+    if (nmz_net_create(&net, 1, shape, 31) != NMZ_OK) return NULL;
+    nmz_net_add(net, nmz_layer_embedding(11, 8, NMZ_INIT_AUTO));
+    att[0] = nmz_layer_rmsnorm(1e-5);
+    att[1] = nmz_layer_rope_attention(H, K, 0, 10000.0, 16, bias);
+    nmz_net_add(net, nmz_layer_residual(2, att));
+    ffn[0] = nmz_layer_rmsnorm(1e-5);
+    ffn[1] = nmz_layer_glu_ffn(12, gelu);
+    nmz_net_add(net, nmz_layer_residual(2, ffn));
+    nmz_net_add(net, nmz_layer_rmsnorm(1e-6));
+    nmz_net_add(net, nmz_layer_dense(11, NMZ_INIT_AUTO));
+    nmz_net_add(net, nmz_layer_activation(NMZ_ACT_SOFTMAX, 0));
+    nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY);
+    if (nmz_net_build(net) != NMZ_OK) {
+        nmz_net_free(net);
+        return NULL;
+    }
+    return net;
+}
+
+/* one training pass of the decoder on a backend: the output, every parameter's gradient, the input's; *moves: the
+ * transfers of a second pass (the weights are in the device's memory by then) */
+static int dec_pass(const char *backend, int variant, result *out, size_t *moves) {
+    nmz_net *net;
+    nmz_tensor x, t;
+    nmz_rng r;
+    const nmz_tensor *y;
+    int shape[3], i, j;
+    size_t e, m0;
+    memset(out, 0, sizeof *out);
+    if (nmz_backend_select(backend) != NMZ_OK) return 0;
+    if (!(net = variant ? dec_net(2, 2, 1, 1) : dec_net(4, 2, 0, 0))) return 0;
+    nmz_rng_seed(&r, 5, 9);
+    shape[0] = 3, shape[1] = 6, shape[2] = 11;
+    nmz_tensor_init(&x, 2, shape);
+    nmz_tensor_init(&t, 3, shape);
+    for (e = 0; e < x.size; e++) x.data[e] = (float)nmz_rng_below(&r, 11);
+    for (e = 0; e < 18; e++) t.data[e * 11 + nmz_rng_below(&r, 11)] = 1.0f;
+    if (nmz_net_forward_mode(net, &x, 1, &y) != NMZ_OK) return 0;
+    push(out, y);
+    if (nmz_net_backward(net, &t, &out->loss) != NMZ_OK) return 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++)
+            push(out, nmz_layer_param_grad(nmz_net_layer(net, i), j));
+    push(out, nmz_net_input_grad(net));
+    m0 = g_fake_moves;
+    if (nmz_net_forward_mode(net, &x, 1, &y) != NMZ_OK || nmz_net_backward(net, &t, NULL) != NMZ_OK) return 0;
+    if (moves) *moves = g_fake_moves - m0;
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+    nmz_backend_select("cpu");
+    return 1;
+}
+
+/* the decoder layers' device path on the fake device (its decoder ops are the CPU table's): a decoder with shared
+ * key/value heads and SwiGLU, and one with q/k/v biases and GeGLU, give the CPU's pass within float rounding (the
+ * attention core sums in another order), as their host code on that device does; and the device path keeps the
+ * layers' tensors in the device's memory (far fewer transfers than the host code) */
+static void test_fake_device_decoder(void) {
+    int variant;
+    if (!use_fake()) return;
+    for (variant = 0; variant < 2; variant++) {
+        result a, b, c;
+        size_t mb = 0, mc = 0;
+        nmz_status (*saved)(const nmz_backend *, size_t, int, double, const float *, const float *, float *, float *,
+                            float *) = g_fake.rmsnorm_forward;
+        CHECK_MSG(dec_pass("cpu", variant, &a, NULL), "decoder %d on the CPU: %s", variant, nmz_last_error());
+        CHECK_MSG(dec_pass("fake-device", variant, &b, &mb), "decoder %d on the fake device: %s", variant,
+                  nmz_last_error());
+        g_fake.rmsnorm_forward = NULL; /* without the decoder ops: the layers' host code on the device */
+        CHECK_MSG(dec_pass("fake-device", variant, &c, &mc), "decoder %d on the fake device, host code: %s", variant,
+                  nmz_last_error());
+        g_fake.rmsnorm_forward = saved;
+        CHECK_MSG(rel_diff(&a, &b) < 1e-5 && fabs(a.loss - b.loss) < 1e-6 * (1 + fabs(a.loss)),
+                  "decoder %d: the device path differs from the CPU (rel %.3g, loss %.9g vs %.9g)", variant,
+                  rel_diff(&a, &b), a.loss, b.loss);
+        CHECK_MSG(rel_diff(&a, &c) < 1e-5, "decoder %d: the host code on the device differs from the CPU (rel %.3g)",
+                  variant, rel_diff(&a, &c));
+        CHECK_MSG(mb * 2 < mc, "decoder %d: a pass moved %zu times on the device path, %zu with the host code", variant,
+                  mb, mc);
+        test_note("decoder %d: %zu numbers, device path rel %.1e; a pass's transfers %zu (host code %zu)", variant, a.n,
+                  rel_diff(&a, &b), mb, mc);
+        free(a.v), free(b.v), free(c.v);
+    }
+}
+
 /* ----------------------------------------------------------------- tests */
 
 static void test_select(void) {
@@ -478,7 +572,7 @@ static void test_fake_device_generate(void) {
     int i;
     if (!use_fake()) return;
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     g.length = 30;
     g.seed = 3;
@@ -527,7 +621,7 @@ static void test_fake_device_generate(void) {
     nmz_backend_select("cpu");
 }
 
-/* a net kept between uses (decision 218): its device memory given back and its size on the host */
+/* a net kept between uses: its device memory given back and its size on the host */
 static void test_release_device(void) {
     char *a = NULL, *b = NULL, *c = NULL;
     nmz_net *net = NULL;
@@ -535,7 +629,7 @@ static void test_release_device(void) {
     size_t before, held;
     if (!use_fake()) return;
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     before = nmz_net_host_bytes(net);
     CHECK_MSG(before >= nmz_net_param_count(net) * sizeof(float), "%zu bytes for %zu parameters", before,
@@ -557,7 +651,7 @@ static void test_release_device(void) {
     CHECK_OK(nmz_net_generate(net, &g, &c, NULL)); /* on the device again: uploaded afresh */
     CHECK(a && b && c && strcmp(a, b) == 0 && strcmp(b, c) == 0);
     CHECK_OK(nmz_net_release_device(net));
-    { /* inference only: the gradients and the optimizer state go, the text stays */
+    { /* inference only (a read model holds no gradients or optimizer state: nothing more goes), the text stays */
         char *d = NULL;
         size_t full = nmz_net_host_bytes(net);
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
@@ -565,7 +659,7 @@ static void test_release_device(void) {
         const nmz_tensor *y;
         CHECK_OK(nmz_backend_select("cpu-generic"));
         CHECK_OK(nmz_net_drop_training_state(net));
-        CHECK_MSG(nmz_net_host_bytes(net) < full, "%zu bytes after the drop, %zu before", nmz_net_host_bytes(net), full);
+        CHECK_MSG(nmz_net_host_bytes(net) <= full, "%zu bytes after the drop, %zu before", nmz_net_host_bytes(net), full);
         CHECK_OK(nmz_net_generate(net, &g, &d, NULL));
         CHECK(a && d && strcmp(a, d) == 0);
         use_fake();
@@ -593,8 +687,8 @@ static void test_release_device(void) {
     free(c);
 }
 
-/* lazy windows on a device: cut there from the series (window_rows, decision 225), or on the host and uploaded
- * per batch (without the op, decision 223), where windows made at once live on the device (resident); the same
+/* lazy windows on a device: cut there from the series (window_rows), or on the host and uploaded
+ * per batch (without the op), where windows made at once live on the device (resident); the same
  * weights, bit for bit, and the cut on the device moves far less */
 static void test_lazy_windows_device(void) {
     FILE *f = fopen(test_path("t_lazy_dev.csv"), "w");
@@ -602,8 +696,8 @@ static void test_lazy_windows_device(void) {
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts w = nmz_window_defaults();
     nmz_dataset *a = NULL, *b = NULL;
-    nmz_net *nets[3] = {NULL, NULL, NULL};
-    size_t held[3] = {0, 0, 0}, moves[3] = {0, 0, 0};
+    nmz_net *nets[4] = {NULL, NULL, NULL, NULL};
+    size_t held[4] = {0, 0, 0, 0}, moves[4] = {0, 0, 0, 0};
     int r, k;
     if (!f) return;
     fprintf(f, "a,b,y\n");
@@ -621,11 +715,18 @@ static void test_lazy_windows_device(void) {
     CHECK_OK(nmz_table_windows(t, &sel, &w, &a));
     w.lazy = 1;
     CHECK_OK(nmz_table_windows(t, &sel, &w, &b));
-    for (k = 0; k < 3 && a && b; k++) { /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host */
+    /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host, 3 lazy cut on the device with the scales
+     * kept beforehand (nmz_dataset_window_scales) */
+    for (k = 0; k < 4 && a && b; k++) {
         int shape[2] = {10, 2};
         nmz_train_opts *o;
         size_t before = g_fake_used, m0;
         nmz_backend_select("cpu");
+        if (k == 3) {
+            size_t bytes = nmz_dataset_bytes(b);
+            CHECK_OK(nmz_dataset_window_scales(b));
+            CHECK(nmz_dataset_bytes(b) == bytes + 16 * (size_t)b->n_samples);
+        }
         if (nmz_net_create(&nets[k], 2, shape, 4) != NMZ_OK) break;
         nmz_net_add(nets[k], nmz_layer_flatten());
         nmz_net_add_dense(nets[k], 5, NMZ_ACT_TANH, NMZ_INIT_AUTO);
@@ -646,9 +747,9 @@ static void test_lazy_windows_device(void) {
         nmz_net_release_device(nets[k]);
     }
     g_fake.window_rows = fake_window_rows;
-    if (nets[0] && nets[1] && nets[2]) {
+    if (nets[0] && nets[1] && nets[2] && nets[3]) {
         int i, j, n;
-        for (n = 1; n < 3; n++)
+        for (n = 1; n < 4; n++)
             for (i = 0; i < nmz_net_layer_count(nets[0]); i++)
                 for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nets[0], i)); j++) {
                     const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(nets[0], i), j),
@@ -659,18 +760,19 @@ static void test_lazy_windows_device(void) {
          * every batch's inputs */
         CHECK_MSG(moves[1] <= moves[0] + 8 && moves[2] > moves[1] + 30,
                   "transfers: made at once %zu, cut on the device %zu, on the host %zu", moves[0], moves[1], moves[2]);
-        (void)held; /* (memory: measured on a long series, decision 223; this one is 23 KB) */
+        (void)held; /* (the memory saving is measured on a long series by bench/bench_windows.c; this one is 23 KB) */
     }
     nmz_backend_select("cpu");
     nmz_net_free(nets[0]);
     nmz_net_free(nets[1]);
     nmz_net_free(nets[2]);
+    nmz_net_free(nets[3]);
     nmz_dataset_free(a);
     nmz_dataset_free(b);
     nmz_table_free(t);
 }
 
-/* device memory per thread (decision 222): this thread's allocations, now and at most since its reset; the
+/* device memory per thread: this thread's allocations, now and at most since its reset; the
  * fake device's own count agrees; a reset starts from what is held now */
 static void test_thread_peak(void) {
     nmz_net *net = NULL;
@@ -683,7 +785,7 @@ static void test_thread_peak(void) {
     nmz_backend_thread_peak_reset();
     CHECK(nmz_backend_thread_peak() == base);
     nmz_backend_select("cpu");
-    CHECK_OK(nmz_net_load(&net, "tests/data/v3_phase4_names_en.nmz"));
+    CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     use_fake();
     g.length = 20;
@@ -703,7 +805,7 @@ static void test_thread_peak(void) {
     free(a);
 }
 
-/* nmz_net_release_device leaves nothing on the device (decision 220). Two things stayed: the tied output
+/* nmz_net_release_device leaves nothing on the device. Two things stayed: the tied output
  * without a bias (GPT-2's head) read its unused bias on the device at every forward pass, and predict's
  * input buffer; on CUDA either kept the context alive through every idle release of a server whose model
  * cache held such a net. */
@@ -877,7 +979,7 @@ static void sc_destroy(nmz_layer *l) {
     free(c);
 }
 static const nmz_layer_ops k_scale_ops = {"scale", sc_setup, sc_init, sc_forward, sc_backward, sc_count, sc_param,
-                                          sc_save, NULL, sc_describe, sc_destroy, NULL, 0, NULL, NULL};
+                                          sc_save, NULL, sc_describe, sc_destroy, NULL, 0, NULL, NULL, NULL};
 
 static void test_host_layer_on_device(void) {
     int pass;
@@ -951,7 +1053,7 @@ static void test_fake_device_oom(void) {
     nmz_backend_select("cpu");
 }
 
-/* the CUDA backend's module (decision 224, src/internal.h's loader): a module of another ABI is refused with
+/* the CUDA backend's module (src/internal.h's loader): a module of another ABI is refused with
  * both numbers; a file that is no module cannot be loaded; with no module next to the program "cuda" says
  * what is missing and how to add it; a CUDA build's module (next to the tests) loads. */
 const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n);
@@ -981,7 +1083,7 @@ static void test_cuda_module(void) {
     }
 }
 
-/* the texts of the module's init when the GPU cannot be used (decision 226; reasons.c), and which of them are
+/* the texts of the module's init when the GPU cannot be used (reasons.c), and which of them are
  * a machine without a GPU ("auto" notes them short) */
 static void test_cuda_reasons(void) {
     char w[512];
@@ -1023,4 +1125,5 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/fake_device_trace", test_fake_device_trace},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},
                                    {"backend/fake_device_oom", test_fake_device_oom},
+                                   {"backend/fake_device_decoder", test_fake_device_decoder},
                                    {NULL, NULL}};

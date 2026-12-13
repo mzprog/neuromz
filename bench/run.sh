@@ -1,5 +1,5 @@
 #!/bin/sh
-# run.sh BENCH_CPU [PYTHON] [THREADS...] — the CPU benchmark table (DESIGN decision 208):
+# run.sh BENCH_CPU [PYTHON] [THREADS...] — the CPU benchmark table:
 # every model with the reference kernels, the fast kernels and PyTorch, at each thread
 # count (default: 1 and all), one process per run (so each peak memory is its own).
 #   BENCH_CPU  the bench_cpu program (a Release build with -DNMZ_OPENMP=ON)

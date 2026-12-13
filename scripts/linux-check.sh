@@ -1,13 +1,14 @@
 #!/bin/sh
-# linux-check.sh — the local Linux check of the four NeuroMZ repositories
-# (DESIGN 171/C3/P40/S24): neuromz-protocol, neuromz (the library),
+# linux-check.sh — the local Linux check of the four NeuroMZ repositories:
+# neuromz-protocol, neuromz (the library),
 # neuromz-server and neuromz-cli, checked out side by side, each built with
-# GCC and with Clang, in Release and with ASan + UBSan (Debug), warnings as
+# GCC and with Clang, in Release and with ASan + UBSan (Debug at -O1), warnings as
 # errors everywhere (the library's and the protocol's too when they are
 # subprojects), and every test suite run:
 #   protocol  unit, the vectors (checked and written afresh), the fuzzer
 #             (a longer run under the sanitizers)
-#   library   the unit tests and examples, plain and with OpenMP
+#   library   the unit tests and examples, plain and with OpenMP (the memory
+#             tests on their small models under the sanitizers)
 #   server    unit, integration (with the conformance suite), the example
 #             configuration; the GPU test skips without a GPU
 #   program   the smoke test, its remote section against the server just built
@@ -16,8 +17,8 @@
 #   conformance  the protocol's own nmz-conformance against that server
 # The server and the program are built from the local checkouts
 # (-DNMZ_LOCAL_PATH, -DNMZP_LOCAL_PATH), so a change is checked against its
-# dependents before any pin moves (DESIGN 172/C4/P41/S25). Before a push this
-# must pass (DESIGN 171/C3/P40/S24).
+# dependents before any pin moves. Before a push this
+# must pass.
 #
 # Usage: sh scripts/linux-check.sh [--cc gcc|clang] [--mode plain|san] [WORKSPACE]
 #   WORKSPACE  the directory that holds the four checkouts (default: the
@@ -153,7 +154,7 @@ for cc in $ccs; do
         done
 
         # the server, on the local library and protocol
-        # (OpenMP on, the programs' default: the fast CPU kernels with their threads, decision 208)
+        # (OpenMP on, the programs' default: the fast CPU kernels with their threads)
         if build "$tag/server" "$ws/neuromz-server" "$b/server" $common $ssan -DNMZS_WERROR=ON -DNMZ_OPENMP=ON $local_paths; then
             test_dir "$tag/server" "$b/server"
             if [ -x "$b/protocol/nmz-conformance" ]; then
@@ -163,7 +164,7 @@ for cc in $ccs; do
         fi
 
         # the program, its smoke test's remote section against that server; in the plain builds also GPT-2's
-        # greedy continuations against PyTorch's, when gpt2.nmz (import-gpt2) lies beside the checkouts
+        # greedy continuations against PyTorch's, when gpt2.nmz (`neuromz import gpt2/`) lies beside the checkouts
         if [ "$mode" = plain ] && [ -f "$ws/gpt2.nmz" ]; then NEUROMZ_GPT2=$ws/gpt2.nmz; export NEUROMZ_GPT2
         else unset NEUROMZ_GPT2; fi
         if build "$tag/cli" "$ws/neuromz-cli" "$b/cli" $common $lsan -DNMZ_CLI_WERROR=ON -DNMZ_OPENMP=ON $local_paths \

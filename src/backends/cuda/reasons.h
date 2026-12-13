@@ -1,4 +1,4 @@
-/* reasons.h — why the GPU is not used (decision 226): the texts the CUDA module's init gives when it cannot use
+/* reasons.h — why the GPU is not used: the texts the CUDA module's init gives when it cannot use
  * the GPU, in plain C, so that the library's tests check them on a machine without a GPU or CUDA. reasons.c is
  * compiled into the module (with backend_cuda.cu) and into the library (for the tests and for the registry's
  * notes, backend.c).

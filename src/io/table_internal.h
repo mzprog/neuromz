@@ -1,5 +1,5 @@
-/* table_internal.h — private to the table sources (table.c, csv.c, nmzd.c;
- * decision 219): the table itself and the helpers they share. */
+/* table_internal.h — private to the table sources (table.c, csv.c, nmzd.c):
+ * the table itself and the helpers they share. */
 #ifndef NMZ_TABLE_INTERNAL_H
 #define NMZ_TABLE_INTERNAL_H
 
@@ -16,7 +16,7 @@
 struct nmz_table {
     int rows, cols;   /* rows include an undecided first row */
     float *v;         /* rows × cols; label columns hold class ids; NaN where row 0 is no number */
-    double **v64;     /* cols: the column's values in double precision (rows), or NULL (decision 215) */
+    double **v64;     /* cols: the column's values in double precision (rows), or NULL */
     int undecided;    /* row 0 is a CSV's first row, maybe a header */
     char **names;     /* cols: the names, when decided (else computed per selection) */
     char **row0;      /* undecided: row 0's texts */
@@ -25,6 +25,7 @@ struct nmz_table {
     int *bad_line;    /* cols: the first field that is no number (rows >= 1 when undecided), 0 = none */
     char **bad_text;  /* its text */
     int *empty_line;  /* label columns: the first empty label, 0 = none */
+    unsigned char *digits; /* cols: the most significant digits a number of the column was written with (CSV) */
     int *line;        /* rows: CSV line numbers, or NULL */
     int broken_line;  /* a CSV row with another number of fields (its line), 0 = none: */
     int broken_n;     /* reported when a dataset is made, after the checks the loader makes first */
@@ -49,6 +50,12 @@ static inline int class_of(char **names, int n, const char *s) {
 static inline int row0_number(const nmz_table *t, int c) {
     float tmp;
     return nmz__csv_number(t->row0[c], &tmp);
+}
+
+/* 1 = row 0's field of column c is a number or a missing one (empty, nan: NaN): data, not a label */
+static inline int row0_value(const nmz_table *t, int c) {
+    float tmp;
+    return nmz__csv_value(t->row0[c], &tmp);
 }
 
 /* the per-column arrays, all zero (table.c) */

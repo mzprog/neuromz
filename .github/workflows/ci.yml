@@ -1,4 +1,4 @@
-# CI for the library (the badge; testing is local, DESIGN decision 171):
+# CI for the library (the badge; testing is local):
 # Linux (GCC, Clang; Release and sanitizers), Windows
 # (MSVC), macOS (Apple Clang), and the CUDA backend compiled on Linux and
 # Windows. No dataset downloads and no benchmarks here: the MNIST regression
@@ -7,8 +7,8 @@
 # pass, "auto" falls back to the CPU, and the GPU tests report "skipped".
 name: CI
 # Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
-# release works. It runs on pushes to pre-release (fast-forwarded from 2.0.0-dev) and to the release branch
-# (main; master until it is renamed), on tags, and by hand; never on 2.0.0-dev.
+# release works. It runs on pushes to pre-release (fast-forwarded from 2.1.0-dev) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on 2.1.0-dev.
 on:
   push:
     branches: [pre-release, main, master]
@@ -207,7 +207,7 @@ jobs:
         run: cmake --build build -j 4
       - name: "Test (no GPU here: the CPU tests pass, auto falls back to the CPU, gpu tests skipped)"
         run: ctest --test-dir build --output-on-failure
-      - name: "The CUDA module (decision 224): its exports, nothing undefined, no CUDA in the programs, the no-driver reason"
+      - name: "The CUDA module: its exports, nothing undefined, no CUDA in the programs, the no-driver reason"
         run: |
           set +e -uo pipefail # GitHub's bash runs with -e: test_gpu's exit 77 (no GPU) is expected here
           fail() { echo "::error::$1"; bad=1; }
@@ -224,9 +224,13 @@ jobs:
           # only the two entry points (and the linker's own _init/_fini where it lists them)
           extra=$(nm -D --defined-only "$m" | awk 'NF == 3 && $2 ~ /^[TDBRVW]$/ && $3 != "nmz_cuda_module_abi" && $3 != "nmz_cuda_module_backend" && $3 != "_init" && $3 != "_fini" {print $3}')
           [ -z "$extra" ] || fail "the module exports more than its entry points: $extra"
-          if ldd -r "$m" 2>&1 | grep -q "undefined symbol"; then fail "the module has undefined symbols"; fi
+          # ldd's output to a file, then grep: under pipefail, grep -q stopping at its first match can kill ldd with
+          # SIGPIPE, and the pipeline's status would then hide the match
+          ldd -r "$m" >ldd.txt 2>&1 || fail "ldd -r of the module failed"
+          if grep -q "undefined symbol" ldd.txt; then fail "the module has undefined symbols"; fi
           for p in build/test_neuromz build/test_gpu; do
-            if ldd "$p" | grep -E -q "libcuda|libcudart|libcublas|libcudnn"; then fail "$p imports a CUDA library"; fi
+            ldd "$p" >ldd.txt 2>&1 || fail "ldd $p failed"
+            if grep -E -q "libcuda|libcudart|libcublas|libcudnn" ldd.txt; then fail "$p imports a CUDA library"; fi
           done
           # the module loads (not "no CUDA module"), its init names what is missing on a runner without a GPU
           grep -q "^exit 77$" module.txt || fail "test_gpu did not skip (exit 77)"
@@ -234,7 +238,7 @@ jobs:
           if grep -q "no CUDA module" module.txt; then fail "the module was not loaded"; fi
           # the details as a notice: the public REST API returns annotations, not logs
           msg=$(sed 's/%/%25/g; s/\r//g' module.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
-          echo "::notice title=the CUDA module (decision 224)::$msg"
+          echo "::notice title=the CUDA module::$msg"
           exit $bad
       - name: Failure details (as an annotation, which the public REST API returns without a token)
         if: failure()

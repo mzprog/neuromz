@@ -1,5 +1,5 @@
-/* test_cpu_fast.c — the fast CPU kernels against the reference (DESIGN
- * decision 208): their tolerances, their determinism, and the selection
+/* test_cpu_fast.c — the fast CPU kernels against the reference:
+ * their tolerances, their determinism, and the selection
  * (tracing and gradient checks stay on the reference). */
 #include "test.h"
 #include "../src/internal.h"
@@ -26,7 +26,7 @@ static double rel_diff(const float *a, const float *b, size_t n) {
     return scale > 0 ? worst / scale : worst;
 }
 
-/* the documented tolerance of a product (decision 208): 1e-5 of the largest output for K ≤ 4096 */
+/* the documented tolerance of a product: 1e-5 of the largest output for K ≤ 4096 */
 #define GEMM_TOL 1e-5
 
 static void test_fast_gemm_matches(void) {
@@ -176,15 +176,15 @@ static void compare_net(const char *what, int argc, char **argv, int n_in, int r
 
 static void test_fast_nets(void) {
     char *mlp[] = {"20", "32:relu", "16:tanh", "4:softmax", "--loss", "ce", "--normalize", "none", "--seed", "3"};
-    char *cnn[] = {"1x12x12", "conv:4:3:relu", "pool:2", "conv:6:3:relu:pad=same", "8:relu", "3:softmax", "--loss", "ce",
+    char *cnn[] = {"1x12x12", "4:conv:k=3:relu", "4:pool:k=2", "6:conv:k=3:relu:pad=same", "8:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
-    char *lstm[] = {"7x5", "lstm:12", "gru:8", "last", "2:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
-    char *gpt[] = {"8x6", "proj:16", "pos:learned:8", "block:heads=2:ff=32:gelu", "ln", "tmean", "3:linear", "--loss", "mse",
-                   "--normalize", "none", "--seed", "6"};
+    char *lstm[] = {"7x5", "12:lstm", "8:gru", "8:last", "2:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
+    char *gpt[] = {"8x6", "16:proj", "16:heads=2:ff=32:gelu", "16:mean", "3:linear", "--loss", "mse", "--normalize", "none",
+                   "--seed", "6"};
     compare_net("mlp", 10, mlp, 20, 1, 20, 1, 1);
     compare_net("cnn", 12, cnn, 144, 3, 1, 12, 12);
     compare_net("lstm+gru", 11, lstm, 35, 2, 7, 5, 1);
-    compare_net("transformer", 13, gpt, 48, 2, 8, 6, 1);
+    compare_net("transformer", 11, gpt, 48, 2, 8, 6, 1);
 }
 
 /* the selection: the process-wide and the thread's choice; tracing and gradcheck stay on the reference */
@@ -244,7 +244,7 @@ static void test_fast_selection(void) {
     CHECK_OK(nmz_cpu_kernels_set(NMZ_CPU_REFERENCE));
 }
 
-/* nmz_threads_set (decision 214): the count the library's parallel regions use, set in the program (a
+/* nmz_threads_set: the count the library's parallel regions use, set in the program (a
  * server's configuration); the same numbers at any count, with the fast kernels and the reference */
 static void test_threads_set(void) {
     const int M = 200, N = 300, K = 400, t0 = nmz_threads();
@@ -279,7 +279,7 @@ static void test_threads_set(void) {
     for (k = 0; k < 2; k++) free(C[k]), free(R[k]);
 }
 
-/* decision 217: the AVX2 kernels (intrinsics) and the portable ones (eight-float structs) do the same float
+/* the AVX2 kernels (intrinsics) and the portable ones (eight-float structs) do the same float
  * operations in the same order: the same bits, for every kernel, at every length (the vector body and the
  * scalar tail), on values that reach the clamps and the polynomials' switch points */
 static void fill_vals(float *v, size_t n, int k) {
@@ -404,22 +404,40 @@ static void test_fast_ops_avx2_equals_c(void) {
             const int Hh = 2, T = 5, E = Hh * n;
             static float qkv[5 * 3 * 2 * 41], P1[2 * 5 * 5], P2[2 * 5 * 5], c1[5 * 2 * 41], c2[5 * 2 * 41];
             static float dq1[5 * 3 * 2 * 41], dq2[5 * 3 * 2 * 41], dP1[2 * 5 * 5], dP2[2 * 5 * 5];
+            const nmz_attn_dims g = {1, Hh, 1, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
+            const nmz_attn_dims gq = {1, Hh, Hh, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
             int hh;
             fill_vals(qkv, (size_t)(T * 3 * E), n + 2);
             memset(dq1, 0, sizeof dq1);
             memset(dq2, 0, sizeof dq2);
+            c->attend(&gq, qkv, qkv + E, P1, c1, 0, 0); /* grouped: both query heads read key | value head 0 */
+            a->attend(&gq, qkv, qkv + E, P2, c2, 0, 0);
+            SAME(P1, P2, Hh * T * T);
+            SAME(c1, c2, T * E);
             for (hh = 0; hh < Hh; hh++) {
-                c->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, 0, hh);
-                a->attend(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P2, c2, 0, hh);
+                c->attend(&g, qkv, qkv + E, P1, c1, 0, hh);
+                a->attend(&g, qkv, qkv + E, P2, c2, 0, hh);
             }
             SAME(P1, P2, Hh * T * T);
             SAME(c1, c2, T * E);
             for (hh = 0; hh < Hh; hh++) {
-                c->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh);
-                a->attend_back(Hh, T, T, 0, n, E, 3 * E, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh);
+                c->attend_back(&g, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, hh, NULL);
+                a->attend_back(&g, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, hh, NULL);
             }
             SAME(dP1, dP2, Hh * T * T);
             SAME(dq1, dq2, T * 3 * E);
+            memset(dq1, 0, sizeof dq1);
+            memset(dq2, 0, sizeof dq2);
+            c->attend_back(&gq, qkv, qkv + E, P1, c1, dP1, dq1, dq1 + E, 0, 0, NULL); /* grouped: both heads' into head 0's */
+            a->attend_back(&gq, qkv, qkv + E, P1, c1, dP2, dq2, dq2 + E, 0, 0, NULL);
+            SAME(dP1, dP2, Hh * T * T);
+            SAME(dq1, dq2, T * 3 * E);
+            { /* no dP: a row at a time, the same gradients */
+                static float dq3[5 * 3 * 2 * 41], row[5];
+                memset(dq3, 0, sizeof dq3);
+                a->attend_back(&gq, qkv, qkv + E, P1, c1, NULL, dq3, dq3 + E, 0, 0, row);
+                SAME(dq2, dq3, T * 3 * E);
+            }
         }
         { /* Adam, SGD, the normalization, softmax, the losses */
             double l1, l2;
@@ -465,7 +483,7 @@ static void test_fast_ops_avx2_equals_c(void) {
     printf("(%d kernels, lengths 1..41: the same bits) ", kernels);
 }
 
-/* decision 217: the convolution's and the LSTM's batch on the threads, in a fixed partition: a forward pass and a
+/* the convolution's and the LSTM's batch on the threads, in a fixed partition: a forward pass and a
  * training step give the same bits at 1 and at 3 threads (29 rows: groups of 4 with a remainder, LSTM parts of
  * 8, 8 and 13) */
 static void step_at(int threads, int argc, char **argv, int n_in, int rank, int s0, int s1, int s2, float **out,
@@ -517,9 +535,9 @@ static void step_at(int threads, int argc, char **argv, int n_in, int rank, int 
 }
 
 static void test_fast_batch_threads(void) {
-    char *cnn[] = {"1x12x12", "conv:6:3:relu", "pool:2", "conv:8:3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
+    char *cnn[] = {"1x12x12", "6:conv:k=3:relu", "6:pool:k=2", "8:conv:k=3:relu:pad=same", "10:relu", "3:softmax", "--loss", "ce",
                    "--normalize", "none", "--seed", "4"};
-    char *lstm[] = {"9x5", "lstm:16", "last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
+    char *lstm[] = {"9x5", "16:lstm", "16:last", "3:linear", "--loss", "mse", "--normalize", "none", "--seed", "5"};
     int c;
     for (c = 0; c < 2; c++) {
         float *o1 = NULL, *o3 = NULL, *w1 = NULL, *w3 = NULL;

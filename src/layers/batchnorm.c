@@ -1,5 +1,5 @@
-/* batchnorm.c — batch normalisation (Ioffe & Szegedy 2015; DESIGN
- * decisions 182-183). On a device with the batchnorm ops (decision 204) it
+/* batchnorm.c — batch normalisation (Ioffe & Szegedy 2015).
+ * On a device with the batchnorm ops it
  * runs there (the sums in another order: within float rounding of the host);
  * otherwise the loops below run on the host.
  *
@@ -69,7 +69,7 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
                          n->F, F);
     n->rank = in_rank;
     if ((s = nmz_tensor_init(&n->gamma, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->beta, 1, &F)) != NMZ_OK ||
-        (s = nmz_tensor_init(&n->dgamma, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->dbeta, 1, &F)) != NMZ_OK ||
+        (s = nmz__tensor_shape_only(&n->dgamma, 1, &F)) != NMZ_OK || (s = nmz__tensor_shape_only(&n->dbeta, 1, &F)) != NMZ_OK ||
         (s = nmz_tensor_init(&n->mean, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->var, 1, &F)) != NMZ_OK ||
         (s = nmz_tensor_init(&n->rstd, 1, &F)) != NMZ_OK)
         return s;
@@ -78,12 +78,12 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
         if ((s = nmz_tensor_init(&n->rmean, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->rvar, 1, &F)) != NMZ_OK)
             return s;
         v = nmz__hw(&n->rvar);
-        for (i = 0; i < F; i++) v[i] = 1.0f;
+        for (i = 0; v && i < F; i++) v[i] = 1.0f; /* (measuring: nothing to write) */
         n->F = F;
     }
     {
         float *g = nmz__hw(&n->gamma);
-        for (i = 0; i < F; i++) g[i] = 1.0f; /* a file's values replace these */
+        for (i = 0; g && i < F; i++) g[i] = 1.0f; /* a file's values replace these */
     }
     *out_rank = in_rank;
     for (i = 0; i < in_rank; i++) out_shape[i] = in_shape[i];
@@ -114,7 +114,7 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
     N = outer * inner;
     if ((s = nmz_tensor_reshape(&n->xhat, x->rank, x->shape)) != NMZ_OK) return s;
     n->batch_stats = ctx->training && N > 1;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_forward)) { /* a device kernel (decision 204) */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dxp = nmz__r(be, x), *dg = nmz__r(be, &n->gamma), *dbt = nmz__r(be, &n->beta);
         float *dyp = nmz__w(be, y), *dxh = nmz__w(be, &n->xhat), *dm = nmz__w(be, &n->mean), *dv = nmz__w(be, &n->var),
@@ -190,7 +190,7 @@ static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     bn_dims(n, x, &outer, &inner);
     N = outer * inner;
     if (tracing && (s = nmz_tensor_reshape(&n->dxhat, x->rank, x->shape)) != NMZ_OK) return s;
-    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_backward)) { /* decision 204 */
+    if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, batchnorm_backward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
         const float *dgy = nmz__r(be, dy), *dxh = nmz__r(be, &n->xhat), *dr = nmz__r(be, &n->rstd),
                     *dg = nmz__r(be, &n->gamma);
@@ -297,9 +297,12 @@ static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
         }
         rm = nmz__hw(&n->rmean);
         rv = nmz__hw(&n->rvar);
-        for (f = 0; f < F; f++) nmz_read_f32(r, &rm[f]);
-        for (f = 0; f < F; f++) nmz_read_f32(r, &rv[f]);
-        for (f = 0; f < F && r->err == NMZ_OK; f++)
+        for (f = 0; f < 2 * F; f++) { /* (measuring: no arrays, the values are passed over) */
+            float v = 0;
+            nmz_read_f32(r, &v);
+            if (rm) (f < F ? rm : rv)[f % F] = v;
+        }
+        for (f = 0; rm && f < F && r->err == NMZ_OK; f++)
             if (!isfinite(rm[f]) || !(rv[f] >= 0.0f) || !isfinite(rv[f])) {
                 nmz_layer_free(*out);
                 *out = NULL;
@@ -338,9 +341,36 @@ static int bn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
+/* x̂; traced, ∂L/∂x̂ and the events */
+static void bn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+    bn_layer *n = l->self;
+    const size_t nx = nmz__plan_floats(rows, l->in_rank, l->in_shape, T), F = (size_t)n->F;
+    nmz__plan_item it[9];
+    nmz__plan_batch(p, &n->xhat, rows, l->in_rank, l->in_shape, T);
+    if (!nmz__plan_traced(p)) return;
+    it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
+    it[1] = nmz__plan_it("mean", &n->mean, F);
+    it[2] = nmz__plan_it("var", &n->var, F);
+    it[3] = nmz__plan_it("x_hat", &n->xhat, nx);
+    it[4] = nmz__plan_param("gamma", &n->gamma);
+    it[5] = nmz__plan_param("beta", &n->beta);
+    it[6] = nmz__plan_io(p, "y", NMZ__IO_Y);
+    it[7] = nmz__plan_it("running_mean", &n->rmean, F);
+    it[8] = nmz__plan_it("running_var", &n->rvar, F);
+    nmz__plan_event(p, NMZ_TRACE_FORWARD, "batchnorm", "", 0, 9, it);
+    if (!training) return;
+    nmz__plan_floats_of(p, &n->dxhat, nx);
+    it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
+    it[1] = nmz__plan_it("dL/dx_hat", &n->dxhat, nx);
+    it[2] = nmz__plan_it("dL/dgamma", &n->dgamma, F);
+    it[3] = nmz__plan_it("dL/dbeta", &n->dbeta, F);
+    it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
+    nmz__plan_event(p, NMZ_TRACE_BACKWARD, "batchnorm", "", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
+}
+
 const nmz_layer_ops nmz__batchnorm_ops = {"batchnorm",    bn_setup, bn_init, bn_forward, bn_backward,
                                           bn_param_count, bn_param, bn_save, bn_load,    bn_describe,
-                                          bn_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL, bn_buffers};
+                                          bn_destroy,     NULL,     NMZ_LAYER_BACKEND, NULL, bn_buffers, bn_memory};
 
 nmz_layer *nmz_layer_batchnorm(float momentum, float eps) {
     bn_layer *n;

@@ -1,6 +1,6 @@
 /* csv.c — a CSV file as a table (table.c): the first row kept both ways
  * until a dataset decides whether it is a header; float64 where float32
- * cannot hold a value exactly (decision 215). */
+ * cannot hold a value exactly. */
 #include "table_internal.h"
 
 #include <errno.h>
@@ -11,10 +11,42 @@
 #include <string.h>
 
 /* 1 when float32 does not hold d exactly (a NaN does not count) */
+/* the significant digits a number is written with: "0.001250" 3, "1234.5678" 8, "1e-5" 1, "1200" 4 */
+static int sig_digits(const char *f) {
+    int n = 0, zeros = 0, started = 0, after_point = 0;
+    for (; *f && *f != 'e' && *f != 'E'; f++) {
+        if (*f == '.') {
+            after_point = 1;
+            n += zeros; /* 1200.5: the zeros before the point are digits */
+            zeros = 0;
+            continue;
+        }
+        if (*f < '0' || *f > '9') continue;
+        if (*f == '0' && !started) continue; /* leading zeros */
+        started = 1;
+        if (*f == '0') {
+            zeros++; /* counted only when a digit follows, or before the point */
+            continue;
+        }
+        n += zeros + 1;
+        zeros = 0;
+    }
+    if (!after_point) n += zeros; /* 1200: its zeros say its size */
+    return n > 255 ? 255 : n;
+}
+
+/* a cell with no number in it: empty, or nan (any case) */
+static int missing_cell(const char *f) {
+    while (*f == ' ' || *f == '\t') f++;
+    if (!*f) return 1;
+    if (*f == '-' || *f == '+') f++;
+    return (f[0] == 'n' || f[0] == 'N') && (f[1] == 'a' || f[1] == 'A') && (f[2] == 'n' || f[2] == 'N') && !f[3];
+}
+
 static int f32_inexact(double d) { return d == d && (double)(float)d != d; }
 
 /* column c keeps double precision from row i on: rows before i were exact in float32, so their doubles are
- * their floats (decision 215) */
+ * their floats */
 static int keep_f64(nmz_table *t, int c, int i) {
     int r;
     if (t->v64[c]) return 0;
@@ -106,6 +138,7 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
         for (c = 0; c < cols; c++) {
             double d;
             t->v[c] = nmz__csv_number_d(rows[0].f[c], &d) ? (float)d : NAN;
+            if (t->v[c] == t->v[c] && sig_digits(rows[0].f[c]) > t->digits[c]) t->digits[c] = (unsigned char)sig_digits(rows[0].f[c]);
             if (t->v[c] == t->v[c] && f32_inexact(d)) {
                 if (keep_f64(t, c, 0)) {
                     s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -119,6 +152,11 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
         float *row = t->v + (size_t)ri * cols;
         for (c = 0; c < cols; c++) {
             double d;
+            if (missing_cell(rows[i].f[c])) { /* an empty or nan cell is a missing number, not a label */
+                row[c] = NAN;
+                if (t->v64[c]) t->v64[c][ri] = NAN;
+                continue;
+            }
             if (!nmz__csv_number_d(rows[i].f[c], &d)) {
                 row[c] = NAN;
                 if (!t->bad_line[c]) {
@@ -131,6 +169,10 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
                 continue;
             }
             row[c] = (float)d;
+            {
+                int dg = sig_digits(rows[i].f[c]);
+                if (dg > t->digits[c]) t->digits[c] = (unsigned char)dg;
+            }
             if (!t->v64[c] && f32_inexact(d) && keep_f64(t, c, ri)) {
                 s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                 goto done;

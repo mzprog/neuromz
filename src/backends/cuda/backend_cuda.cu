@@ -1,4 +1,4 @@
-/* backend_cuda.cu — the CUDA backend (DESIGN §11.7).
+/* backend_cuda.cu — the CUDA backend.
  *
  * The C library sees one function, nmz__cuda_backend(), returning the
  * nmz_backend table (neuromz_backend.h); everything else here is private.
@@ -16,10 +16,10 @@
  *     CPU sums in double (reductions, statistics, Adam).
  *   - One stream per host thread (with its own cuBLAS handle, work
  *     buffers and pending results), so nets trained in parallel threads
- *     run side by side on the GPU without sharing state (decision 158).
+ *     run side by side on the GPU without sharing state.
  *     These states come from a pool: a thread that ends gives its state
  *     back for the next thread, so a server's thread per request holds as
- *     many as run at once, never one per request (decision 203).
+ *     many as run at once, never one per request.
  *     Ops are asynchronous; scalars an op returns (losses, norms, counts)
  *     are written by a kernel to device memory, copied to pinned host
  *     memory on the thread's stream, and delivered at that thread's sync().
@@ -43,10 +43,10 @@
 #include <string.h>
 
 #include "neuromz_backend.h"
-#include "reasons.h" /* why the GPU is not used: the texts (decision 226) */
+#include "reasons.h" /* why the GPU is not used: the texts */
 
 extern "C" nmz_status nmz__op_failed(void);
-/* the portability layer (src/platform.c, decision 173) loads cuBLAS */
+/* the portability layer (src/platform.c) loads cuBLAS */
 extern "C" const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
 extern "C" void *nmz__cuda_lib_open(const char *file);
 extern "C" void *nmz__cuda_lib_symbol(void *lib, const char *name);
@@ -75,7 +75,7 @@ typedef int cublasOperation_t;
 /* The few cuDNN 9 declarations used here (the legacy convolution API of
  * cudnn_cnn.h and cudnn_ops.h, ABI values from cuDNN 9's headers), so that
  * building needs nothing of cuDNN: the library is loaded at run time when the
- * "cudnn" GPU driver first asks for it (decision 210). */
+ * "cudnn" GPU driver first asks for it. */
 typedef struct nmz_cudnn_context *cudnnHandle_t;
 typedef struct nmz_cudnn_tensor *cudnnTensorDescriptor_t;
 typedef struct nmz_cudnn_filter *cudnnFilterDescriptor_t;
@@ -159,7 +159,8 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperatio
                                                    long long, const float *, float *, int, long long, int);
 
 #define MAX_PENDING 64
-#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap (decision 203) */
+#define GSCAL_RING 16 /* graph_run's blocks of step numbers: a run does not wait for the one before */
+#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap */
 
 typedef struct alloc_slot {
     void *p;
@@ -180,20 +181,22 @@ static struct {
     pf_set_workspace set_workspace; /* cublasSetWorkspace_v2 (cuBLAS 11.6+), or NULL */
     int blas_version;
     size_t used, peak;
-    size_t limit, limit_default; /* what alloc may hand out (decision 142) */
+    size_t limit, limit_default; /* what alloc may hand out */
     alloc_slot *slots; /* open addressing: device pointer → bytes */
     size_t n_slots, n_live;
 } g;
 static std::mutex g_mu; /* the allocation table, used/peak/limit */
 
-/* one per host thread that computes (decision 158), from a pool (decision
- * 203): a thread takes a state on its first op and gives it back when it
+/* one per host thread that computes, from a pool:
+ * a thread takes a state on its first op and gives it back when it
  * ends, and the next thread takes it again. Nothing of CUDA happens at a
  * thread's end: on Windows that runs under the loader lock, where freeing
  * CUDA objects did not give the memory back (a server's thread per request
  * left ~8 MiB on the device each, until Windows paged the card to the host
  * and every kernel crawled). */
-#define N_WORK (5 + NMZ_WORKSPACE_SLOTS)
+/* a thread's grow-only buffers: the fused sequences' (0 … 3), the attention ops' (WORK_ATTN: the backward's dP, the
+ * forward's few-rows chunks; WORK_HEADS: a long block's stacked heads), the workspace slots (WORK_SLOT + k) */
+enum { WORK_ATTN = 4, WORK_HEADS, WORK_SLOT, N_WORK = WORK_SLOT + NMZ_WORKSPACE_SLOTS };
 struct cu_thread {
     int started = 0;                  /* the CUDA objects below exist             */
     int busy = 0;                     /* a thread holds it (g_tmu)                */
@@ -204,21 +207,35 @@ struct cu_thread {
     double *dscal = NULL;             /* the same on the device                       */
     double *pend_dst[MAX_PENDING] = {};
     int n_pending = 0;
+    double sink = 0.0;                /* where a scalar keep or step_check took goes, if not the last one queued */
+    double *kept = NULL;              /* keep's list on the device, room for kept_cap, its count in kcount */
+    size_t kept_cap = 0;
+    int *kcount = NULL;
     void *scratch = NULL;             /* reductions' partial sums, offsets           */
     size_t scratch_cap = 0;
-    float *work[N_WORK] = {}; /* the fused sequences' buffers; [4]: attention's dP; [5..]: the workspace slots (212) */
+    float *work[N_WORK] = {}; /* by WORK_* */
+    unsigned *attn_count = NULL; /* the attention few-rows kernel's counters (ATTN_ROW_BLOCKS)                    */
     size_t work_cap[N_WORK] = {};
-    /* cuDNN (decision 210): this thread's handle, its workspace (counted), one entry per convolution shape */
+    /* cuDNN: this thread's handle, its workspace (counted), one entry per convolution shape */
     struct nmz_cudnn_context *dnn = NULL;
     void *dnn_ws = NULL;
     size_t dnn_ws_cap = 0;
     struct dnn_conv *convs = NULL;
     int n_convs = 0;
-    /* graphs of a training step (decision 211): recording now, and the optimizer's step numbers */
+    /* graphs of a training step: recording now, and the optimizer's step numbers */
     int capturing = 0;
     int capture_unsafe = 0;           /* the recording used the host (an upload, a download, the PRNG): discard it */
-    float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read */
-    float *gscal_h = NULL;            /* pinned: what graph_run copies there                            */
+    float *gscal = NULL;              /* on the device: [lr, bc1, bc2] the recorded optimizer ops read; [3]: the
+                                         stop of step_check (0: off), read by the recorded ops that change state */
+    float *gscal_h = NULL;            /* pinned: GSCAL_RING blocks of 4, what graph_run copies there   */
+    cudaEvent_t gscal_ev[GSCAL_RING] = {}; /* recorded after each block's copy: the block is free again once it ran */
+    int gscal_next = 0;
+    /* steps that do not wait (ABI 7): a checked scalar goes to sring[count % NMZ_STEP_RING] */
+    int *scount = NULL;               /* on the device: the checks run since step_reset                    */
+    double *sring = NULL;             /* mapped pinned memory: the host's address ...                    */
+    double *sring_d = NULL;           /* ... and the device's                                              */
+    cudaEvent_t sev[NMZ_STEP_RING] = {}; /* step_mark's events, by k % NMZ_STEP_RING                        */
+    long smark[NMZ_STEP_RING] = {};   /* the check each event marks + 1 (0: none)                          */
 };
 /* the calling thread's claim on a state: its end gives the state back */
 struct cu_claim {
@@ -297,32 +314,49 @@ static size_t table_take(void *p) {
     return n;
 }
 
+/* what cudaMalloc takes for an allocation (measured with CUDA 13.5 on Windows): above 1 MiB whole pages of 2 MiB (an
+ * allocation of 1.1 MiB takes 2 MiB, of 2.1 MiB 4 MiB); up to 1 MiB pages shared with other small allocations,
+ * counted at their size. What the library holds, its cap and its plans count this: SmolLM-135M's training holds
+ * 31% more than its tensors' sizes, its tensors of 1.3 to 3.5 MiB taking 2 and 4 MiB, and the count is within 3% of
+ * what the device lost. */
+#define DEVICE_PAGE ((size_t)2 << 20)
+static size_t dev_bytes(size_t bytes) {
+    if (!bytes) bytes = 4;
+    return bytes > DEVICE_PAGE / 2 ? (bytes + DEVICE_PAGE - 1) / DEVICE_PAGE * DEVICE_PAGE : (bytes + 511) / 512 * 512;
+}
+
+static size_t cu_allocated(const nmz_backend *be, size_t bytes) {
+    (void)be;
+    return dev_bytes(bytes);
+}
+
 static void *cu_alloc(const nmz_backend *be, size_t bytes) {
     void *p = NULL;
     cudaError_t e;
     std::lock_guard<std::mutex> lock(g_mu);
     (void)be;
     if (!bytes) bytes = 4;
-    if (g.limit && g.used + bytes > g.limit) { /* beyond the cap the driver would page memory out (WDDM) */
+    const size_t took = dev_bytes(bytes); /* what the device gives: what is counted */
+    if (g.limit && g.used + took > g.limit) { /* beyond the cap the driver would page memory out (WDDM) */
         nmz_backend_error(NMZ_ERR_NOMEM,
                           "out of GPU memory: %.1f MiB more were needed and the library already holds %.1f MiB of the "
                           "%.0f MiB it may use (%s). Try a smaller batch size (or a smaller model)",
-                          bytes / 1048576.0, g.used / 1048576.0, g.limit / 1048576.0,
+                          took / 1048576.0, g.used / 1048576.0, g.limit / 1048576.0,
                           g.limit == g.limit_default ? "what was free on the device when it started; NMZ_CUDA_MEMORY "
                                                        "or nmz_backend_memory_limit change it"
                                                      : "the limit set with NMZ_CUDA_MEMORY or nmz_backend_memory_limit");
         return NULL;
     }
-    { /* and what the device has (decision 203): the cap counts this library's memory only, while the
+    { /* and what the device has: the cap counts this library's memory only, while the
        * context, the driver and other programs use the card too; beyond its memory WDDM would page */
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < bytes + DEVICE_RESERVE) {
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < took + DEVICE_RESERVE) {
             nmz_backend_error(NMZ_ERR_NOMEM,
                               "out of GPU memory: %.1f MiB more were needed and the device has %.1f MiB free of %.0f MiB "
                               "(this library holds %.1f MiB; the CUDA context, the driver and other programs the rest), "
                               "and %.0f MiB stay free so that the driver does not page GPU memory out to the host. Try a "
                               "smaller batch size (or a smaller model)",
-                              bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
+                              took / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
                               DEVICE_RESERVE / 1048576.0);
             return NULL;
         }
@@ -336,15 +370,15 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
         nmz_backend_error(NMZ_ERR_NOMEM,
                           "out of GPU memory: %.1f MiB more were needed; the library holds %.1f MiB, %.1f MiB of %.0f "
                           "MiB are free. Try a smaller batch size (or a smaller model)",
-                          bytes / 1048576.0, g.used / 1048576.0, fr / 1048576.0, tot / 1048576.0);
+                          took / 1048576.0, g.used / 1048576.0, fr / 1048576.0, tot / 1048576.0);
         return NULL;
     }
-    if (!table_put(p, bytes)) {
+    if (!table_put(p, took)) {
         cudaFree(p);
         nmz_backend_error(NMZ_ERR_NOMEM, "out of host memory");
         return NULL;
     }
-    g.used += bytes;
+    g.used += took;
     if (g.used > g.peak) g.peak = g.used;
     return p;
 }
@@ -359,7 +393,7 @@ static void cu_release(const nmz_backend *be, void *p) {
     cudaFree(p);
 }
 
-/* ------------------------------------------- the per-thread state pool (203) */
+/* ------------------------------------------- the per-thread state pool */
 
 #define KEEP_IDLE 4                     /* started states nobody holds, kept for the next threads */
 #define MAX_EXTRA 16                    /* torn down at most per take                              */
@@ -390,11 +424,32 @@ static void teardown(cu_thread *t) {
     t->scratch_cap = 0;
     if (t->dscal) cu_release(&g_be, t->dscal);
     t->dscal = NULL;
-    dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace (decision 210) */
-    if (t->gscal) cu_release(&g_be, t->gscal); /* a graph's step numbers (decision 211) */
+    dnn_thread_free(t); /* cuDNN's handle, descriptors and workspace */
+    if (t->gscal) cu_release(&g_be, t->gscal); /* a graph's step numbers */
     t->gscal = NULL;
     if (t->gscal_h) cudaFreeHost(t->gscal_h);
     t->gscal_h = NULL;
+    for (i = 0; i < GSCAL_RING; i++) {
+        if (t->gscal_ev[i]) cudaEventDestroy(t->gscal_ev[i]);
+        t->gscal_ev[i] = NULL;
+    }
+    t->gscal_next = 0;
+    if (t->kept) cu_release(&g_be, t->kept); /* keep's list */
+    t->kept = NULL;
+    t->kept_cap = 0;
+    if (t->kcount) cu_release(&g_be, t->kcount);
+    t->kcount = NULL;
+    if (t->scount) cu_release(&g_be, t->scount); /* the step ring */
+    t->scount = NULL;
+    if (t->attn_count) cu_release(&g_be, t->attn_count);
+    t->attn_count = NULL;
+    if (t->sring) cudaFreeHost(t->sring);
+    t->sring = t->sring_d = NULL;
+    for (i = 0; i < NMZ_STEP_RING; i++) {
+        if (t->sev[i]) cudaEventDestroy(t->sev[i]);
+        t->sev[i] = NULL;
+        t->smark[i] = 0;
+    }
     if (t->pinned) cudaFreeHost(t->pinned);
     t->pinned = NULL;
     if (t->blas && g.destroy) g.destroy(t->blas);
@@ -513,6 +568,30 @@ cu_claim::~cu_claim() {
  * on its next op), and the context too when no tensor holds device memory
  * (cudaDeviceReset; the next op starts it again). The states are torn down
  * without g_tmu held, so a thread ending meanwhile never waits on CUDA. */
+/* the states no thread holds go, while other threads compute: each is held by this thread while it is torn down
+ * (as pool_take tears down the states beyond KEEP_IDLE), so no thread takes it meanwhile */
+static int cu_trim_unheld(const nmz_backend *be) {
+    cu_thread **idle = NULL;
+    int i, n = 0;
+    (void)be;
+    {
+        std::lock_guard<std::mutex> lock(tmu());
+        if (g_n_states && (idle = (cu_thread **)malloc((size_t)g_n_states * sizeof *idle)) != NULL)
+            for (i = 0; i < g_n_states; i++)
+                if (!g_states[i]->busy && g_states[i]->started) {
+                    g_states[i]->busy = 1;
+                    idle[n++] = g_states[i];
+                }
+    }
+    for (i = 0; i < n; i++) teardown(idle[i]);
+    {
+        std::lock_guard<std::mutex> lock(tmu());
+        for (i = 0; i < n; i++) idle[i]->busy = 0;
+    }
+    free(idle);
+    return n;
+}
+
 static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
     size_t before, after;
     cu_thread **all = NULL;
@@ -570,17 +649,17 @@ static float *work(int i, size_t floats) {
     return TS->work[i];
 }
 
-/* the layers' shared backward buffers (decision 212): slot k is work[5 + k] */
+/* the layers' shared backward buffers: slot k is work[WORK_SLOT + k] */
 static float *cu_workspace(const nmz_backend *be, int slot, size_t floats) {
     (void)be;
     if (slot < 0 || slot >= NMZ_WORKSPACE_SLOTS) return NULL;
-    return work(5 + slot, floats ? floats : 1);
+    return work(WORK_SLOT + slot, floats ? floats : 1);
 }
 
 static nmz_status cu_upload(const nmz_backend *be, void *dev, const void *host, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
-    if (TS->capturing) TS->capture_unsafe = 1; /* host data in a graph: the step does not repeat (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1; /* host data in a graph: the step does not repeat */
     if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         return cuda_fail(cudaGetLastError(), "copy to the device");
     return NMZ_OK;
@@ -591,7 +670,7 @@ static nmz_status cu_sync(const nmz_backend *be);
 static nmz_status cu_download(const nmz_backend *be, void *host, const void *dev, size_t bytes) {
     (void)be;
     if (!bytes) return NMZ_OK;
-    if (TS->capturing) { /* the host needs a value in the middle of the step: no graph (decision 211) */
+    if (TS->capturing) { /* the host needs a value in the middle of the step: no graph */
         TS->capture_unsafe = 1;
         return NMZ_OK;
     }
@@ -854,7 +933,7 @@ __global__ void k_softmax(size_t rows, int cols, const float *z, float *p) {
         mx = warp_max(mx);
         for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx);
         sum = warp_sumd(sum);
-        const float inv = (float)(1.0 / sum); /* one reciprocal per row, not a float64 division per value (212) */
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row, not a float64 division per value */
         for (int k = lane; k < cols; k += 32) pr[k] = expf(zr[k] - mx) * inv;
     }
 }
@@ -882,7 +961,7 @@ __global__ void k_ce_rows(size_t rows, int cols, const float *y, const float *t,
             double sum = 0, lse;
             for (int k = lane; k < cols; k += 32) mx = fmaxf(mx, zr[k]);
             mx = warp_max(mx);
-            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx); /* float exp, float64 sum (212) */
+            for (int k = lane; k < cols; k += 32) sum += expf(zr[k] - mx); /* float exp, float64 sum */
             sum = warp_sumd(sum);
             lse = mx + log(sum);
             for (int k = lane; k < cols; k += 32)
@@ -907,7 +986,7 @@ __global__ void k_ce_grad(size_t rows, int cols, double inv, const float *p, con
         double tsum = 0;
         for (int k = lane; k < cols; k += 32) tsum += tr[k];
         tsum = warp_sumd(tsum);
-        const float ts = (float)tsum, fi = (float)inv; /* per value in float (212) */
+        const float ts = (float)tsum, fi = (float)inv; /* per value in float */
         for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - tr[k]) * fi;
     }
 }
@@ -935,11 +1014,26 @@ __global__ void k_correct(int mode, size_t rows, int cols, const float *y, const
     }
 }
 
-/* the three above against class ids (decision 212): row r's one-hot row is t[k] = (k == id), so these do the
- * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit */
+/* the three above against class ids: row r's one-hot row is t[k] = (k == id), so these do the
+ * same arithmetic in the same order as k_ce_rows, k_ce_grad and k_correct (mode 1) on it, bit for bit. A row
+ * without a class (an id outside [0, cols): a padded position) counts for nothing: no loss, no gradient, not
+ * a right answer, and not in the mean, which is over the rows that have one (n of them, counted here) */
 __device__ __forceinline__ int row_class(const float *ids, size_t r, int cols) {
     int id = (int)ids[r];
     return id >= 0 && id < cols ? id : -1;
+}
+__global__ void k_count_ids(size_t rows, int cols, const float *ids, double *part) {
+    double s = 0;
+    GRID_STRIDE(r, rows) s += row_class(ids, r, cols) >= 0 ? 1.0 : 0.0;
+    block_reduce_store(s, part);
+}
+/* *out = Σ part / *n (0 when n is 0: nothing counted) */
+__global__ void k_mean_partials(const double *part, int nb, const double *n, double *out) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        double s = 0;
+        for (int i = 0; i < nb; i++) s += part[i];
+        *out = *n > 0 ? s * (1.0 / *n) : 0.0;
+    }
 }
 __global__ void k_ce_rows_ids(size_t rows, int cols, const float *y, const float *ids, const float *z, double *out) {
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
@@ -963,13 +1057,14 @@ __global__ void k_ce_rows_ids(size_t rows, int cols, const float *y, const float
         if (lane == 0) out[r] = total;
     }
 }
-__global__ void k_ce_grad_ids(size_t rows, int cols, double inv, const float *p, const float *ids, float *g) {
+__global__ void k_ce_grad_ids(size_t rows, int cols, const double *n, const float *p, const float *ids, float *g) {
+    const float fi = *n > 0 ? (float)(1.0 / *n) : 0.0f; /* the mean over the n rows with a class */
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *pr = p + r * cols;
         float *gr = g + r * cols;
         const int id = row_class(ids, r, cols);
         int lane = threadIdx.x & 31;
-        const float ts = id >= 0 ? 1.0f : 0.0f, fi = (float)inv;
+        const float ts = id >= 0 ? 1.0f : 0.0f;
         for (int k = lane; k < cols; k += 32) gr[k] = (pr[k] * ts - (k == id ? 1.0f : 0.0f)) * fi;
     }
 }
@@ -983,7 +1078,7 @@ __global__ void k_correct_ids(size_t rows, int cols, const float *y, const float
         for (int k = lane; k < cols; k += 32)
             if (yr[k] > vy) vy = yr[k], iy = k;
         warp_argmax(vy, iy);
-        if (lane == 0) out[r] = iy == (id >= 0 ? id : 0); /* an all-zero row's argmax is its first column */
+        if (lane == 0) out[r] = id >= 0 && iy == id;
     }
 }
 
@@ -1127,7 +1222,7 @@ __global__ void k_ln_fwd(size_t rows, int D, float eps, const float *x, const fl
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *xr = x + r * D;
         int lane = threadIdx.x & 31;
-        /* the row's sums in float64, each value's arithmetic in float (decision 212: float64 per value
+        /* the row's sums in float64, each value's arithmetic in float (float64 per value
          * was most of a Transformer's LayerNorm time on a GPU with slow float64) */
         double mu = 0, var = 0, rs;
         float mf, rf;
@@ -1154,7 +1249,7 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         const float *g = dy + r * D, *h = xh + r * D;
         int lane = threadIdx.x & 31;
-        double m1 = 0, m2 = 0; /* sums in float64, values in float (212) */
+        double m1 = 0, m2 = 0; /* sums in float64, values in float */
         float rs = rstd[r], f1, f2;
         for (int k = lane; k < D; k += 32) {
             float d = g[k] * gain[k];
@@ -1169,24 +1264,110 @@ __global__ void k_ln_bwd(size_t rows, int D, const float *dy, const float *xh, c
     }
 }
 
-/* ------------------------------------------------------------ attention */
+/* ------------------------------------------------------------ decoder layers (backend ABI 6): RMSNorm, the
+ * rotary turn, shared key/value heads, the gated feed-forward */
+
+/* one warp per row: the sum of squares in float64, each value's arithmetic in float (as LayerNorm) */
+__global__ void k_rms_fwd(size_t rows, int D, double eps, const float *x, const float *g, float *y, float *xn,
+                          float *r) {
+    for (size_t row = WARP_ID(); row < rows; row += WARP_STRIDE()) {
+        const float *xr = x + row * D;
+        int lane = threadIdx.x & 31;
+        double ss = 0;
+        float rf;
+        for (int k = lane; k < D; k += 32) ss += (double)xr[k] * xr[k];
+        rf = (float)(1.0 / sqrt(warp_sumd(ss) / D + eps));
+        if (lane == 0) r[row] = rf;
+        for (int k = lane; k < D; k += 32) {
+            float h = xr[k] * rf;
+            xn[row * D + k] = h;
+            y[row * D + k] = g[k] * h;
+        }
+    }
+}
+/* dx = r·(g ⊙ dy − xn·m), m = (Σ g ⊙ dy ⊙ xn)/D; one warp per row */
+__global__ void k_rms_bwd(size_t rows, int D, const float *dy, const float *xn, const float *r, const float *g,
+                          float *dx) {
+    for (size_t row = WARP_ID(); row < rows; row += WARP_STRIDE()) {
+        const float *d = dy + row * D, *h = xn + row * D;
+        int lane = threadIdx.x & 31;
+        double m = 0;
+        float rf = r[row], mf;
+        for (int k = lane; k < D; k += 32) m += (double)(g[k] * d[k]) * h[k];
+        mf = (float)(warp_sumd(m) / D);
+        for (int k = lane; k < D; k += 32) dx[row * D + k] = rf * (g[k] * d[k] - h[k] * mf);
+    }
+}
+/* one thread per pair (i, i + d/2) of a head; the host's float arithmetic (no fused multiply-add: --fmad=false) */
+__global__ void k_rope(size_t pairs, int T, int n, int d, int p0, const float *cs, float *x, size_t ld, float sign) {
+    const int h = d / 2;
+    GRID_STRIDE(e, pairs) {
+        size_t row = e / ((size_t)n * h);
+        int head = (int)((e / h) % n), i = (int)(e % h), t = (int)(row % T);
+        const float *c = cs + ((size_t)(p0 + t) * h + i) * 2;
+        float *v = x + row * ld + (size_t)head * d;
+        float co = c[0], si = sign * c[1], x1 = v[i], x2 = v[i + h];
+        v[i] = x1 * co - x2 * si;
+        v[i + h] = x2 * co + x1 * si;
+    }
+}
+__device__ __forceinline__ float glu_act(int gelu, float z) {
+    if (gelu) return 0.5f * z * (1.0f + tanhf(0.7978845608028654f * (z + 0.044715f * z * z * z)));
+    return z / (1.0f + expf(-z));
+}
+__device__ __forceinline__ float glu_dact(int gelu, float z) {
+    if (gelu) {
+        const float c = 0.7978845608028654f, t = tanhf(c * (z + 0.044715f * z * z * z));
+        return 0.5f * (1.0f + t) + 0.5f * z * (1.0f - t * t) * c * (1.0f + 3.0f * 0.044715f * z * z);
+    } else {
+        const float s = 1.0f / (1.0f + expf(-z));
+        return s * (1.0f + z * (1.0f - s));
+    }
+}
+__global__ void k_glu_fwd(size_t n, int gelu, const float *g, const float *u, float *a) {
+    GRID_STRIDE(i, n) a[i] = glu_act(gelu, g[i]) * u[i];
+}
+__global__ void k_glu_bwd(size_t n, int gelu, const float *g, const float *u, const float *da, float *dg, float *du) {
+    GRID_STRIDE(i, n) {
+        const float z = g[i], d = da[i];
+        du[i] = d * glu_act(gelu, z);
+        dg[i] = d * u[i] * glu_dact(gelu, z);
+    }
+}
+/* ------------------------------------------------------------ attention
+ * One call's dimensions are an nmz_attn_dims (neuromz_backend.h): query head h reads key | value head h / G where
+ * they are, in the projection's rows or in a cache. Query row (b, t) of head h at q_at, key j of key | value head kh
+ * at kv_at (its value vo further), the context at c_at, the weights of (b, h, t) at p_at. */
+__device__ __forceinline__ size_t q_at(const nmz_attn_dims &a, int b, int t, int h) {
+    return ((size_t)b * a.T + t) * a.qs + (size_t)h * a.d;
+}
+__device__ __forceinline__ size_t kv_at(const nmz_attn_dims &a, int b, int j, int kh) {
+    return ((size_t)b * a.Tk + j) * a.kvs + (size_t)kh * a.d;
+}
+__device__ __forceinline__ size_t c_at(const nmz_attn_dims &a, int b, int t, int h) {
+    return ((size_t)b * a.T + t) * a.cs + (size_t)h * a.d;
+}
+__device__ __forceinline__ size_t p_at(const nmz_attn_dims &a, int b, int h, int t) {
+    return (((size_t)b * a.H + h) * a.T + t) * a.Tk;
+}
 
 /* one warp per query row (b, h, t): scores, softmax over keys 0 … Tp+t, context */
-__global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                           const float *kv, float *P, float *S, float *ctx, int kvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
+__global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const float *KV, float *P, float *S,
+                           float *C) {
+    const int T = a.T, H = a.H, d = a.d;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
         int lane = threadIdx.x & 31;
-        const float *q = qkv + ((size_t)b * T + t) * 3 * E + (size_t)h * d;
-        float *p = P + (((size_t)b * H + h) * T + t) * Tk;
+        const float *q = Q + q_at(a, b, t, h), *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        float *p = P + p_at(a, b, h, t);
         float mx = -INFINITY, sum = 0.0f;
         for (int j = lane; j <= last; j += 32) {
-            const float *k = kv + ((size_t)b * Tk + j) * kvs + (size_t)h * d;
+            const float *k = keys + (size_t)j * a.kvs;
             float s = 0.0f;
             for (int c = 0; c < d; c++) s += q[c] * k[c];
             s *= scale;
             p[j] = s;
-            if (S) S[(((size_t)b * H + h) * T + t) * Tk + j] = s;
+            if (S) S[p_at(a, b, h, t) + j] = s;
             mx = fmaxf(mx, s);
         }
         mx = warp_max(mx);
@@ -1197,64 +1378,206 @@ __global__ void k_attn_fwd(int B, int H, int T, int Tk, int Tp, int d, int E, fl
         }
         sum = warp_sum(sum);
         for (int j = lane; j <= last; j += 32) p[j] = p[j] / sum;
-        for (int j = last + 1 + lane; j < Tk; j += 32) p[j] = 0.0f; /* masked: the future */
+        for (int j = last + 1 + lane; j < a.Tk; j += 32) p[j] = 0.0f; /* masked: the future */
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
-            const float *v = kv + (size_t)b * Tk * kvs + E + (size_t)h * d + c;
+            const float *v = vals + c;
             float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * kvs];
-            ctx[((size_t)b * T + t) * E + (size_t)h * d + c] = acc;
+            for (int j = 0; j <= last; j++) acc += p[j] * v[(size_t)j * a.kvs];
+            C[c_at(a, b, t, h) + c] = acc;
         }
     }
 }
-/* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into the q columns) */
-__global__ void k_attn_bwd_q(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                             const float *kv, const float *P, const float *dctx, float *dP, float *dqkv, int kvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = Tp + t;
-        int lane = threadIdx.x & 31;
-        const float *dc = dctx + ((size_t)b * T + t) * E + (size_t)h * d;
-        const float *p = P + (((size_t)b * H + h) * T + t) * Tk;
-        float *dp = dP + (((size_t)b * H + h) * T + t) * Tk;
-        float dot = 0.0f;
-        for (int j = lane; j <= last; j += 32) {
-            const float *v = kv + ((size_t)b * Tk + j) * kvs + E + (size_t)h * d;
-            float g = 0.0f;
-            for (int c = 0; c < d; c++) g += dc[c] * v[c];
-            dp[j] = g;
-            dot += p[j] * g;
-        }
-        dot = warp_sum(dot);
-        for (int j = lane; j <= last; j += 32) dp[j] = p[j] * (dp[j] - dot);
-        for (int j = last + 1 + lane; j < Tk; j += 32) dp[j] = 0.0f;
-        __syncwarp();
-        for (int c = lane; c < d; c += 32) {
-            const float *k = kv + (size_t)b * Tk * kvs + (size_t)h * d + c;
-            float acc = 0.0f;
-            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * kvs];
-            dqkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c] += acc * scale;
-        }
+/* a block's max and sum, the same for every thread, in a fixed order (red: TPB / 32 + 1 floats of shared memory) */
+__device__ float block_maxf(float v, float *red) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
+    v = warp_max(v);
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = red[0];
+        for (int k = 1; k < nw; k++) m = fmaxf(m, red[k]);
+        red[nw] = m;
     }
+    __syncthreads();
+    v = red[nw];
+    __syncthreads();
+    return v;
 }
-/* per key row (b, h, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it */
-__global__ void k_attn_bwd_kv(int B, int H, int T, int Tk, int Tp, int d, int E, float scale, const float *qkv,
-                              const float *P, const float *dctx, const float *dP, float *dkv, int dkvs) {
-    for (size_t w = WARP_ID(); w < (size_t)B * H * Tk; w += WARP_STRIDE()) {
-        int j = (int)(w % Tk), h = (int)((w / Tk) % H), b = (int)(w / ((size_t)Tk * H));
-        int lane = threadIdx.x & 31, t0 = j - Tp > 0 ? j - Tp : 0;
-        for (int c = lane; c < d; c += 32) {
-            float dk = 0.0f, dv = 0.0f;
-            for (int t = t0; t < T; t++) {
-                size_t pi = (((size_t)b * H + h) * T + t) * Tk + j;
-                dv += P[pi] * dctx[((size_t)b * T + t) * E + (size_t)h * d + c];
-                dk += dP[pi] * qkv[((size_t)b * T + t) * 3 * E + (size_t)h * d + c];
+__device__ float block_sumf(float v, float *red) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
+    v = warp_sum(v);
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int k = 0; k < nw; k++) t += red[k];
+        red[nw] = t;
+    }
+    __syncthreads();
+    v = red[nw];
+    __syncthreads();
+    return v;
+}
+
+/* The attention of few query rows over many keys (generation: one new position against the KV cache), where a warp
+ * per row would walk the keys one at a time. A block takes a chunk of blockDim keys of one new position (b, t) for
+ * n <= ATTN_GROUP query heads h0 … h0+n−1 that share key | value head kh, so it reads each key and value once for
+ * them: the scores (a key per thread), each head's largest score m and sum of exponentials s over the chunk, and the
+ * chunk's values weighed by those exponentials, o (groups of d threads split the keys, d <= blockDim.x). The last of
+ * a position's blocks to finish (count, one per position and heads, 0 between calls) combines the chunks in their
+ * order: M = max m, S = Σ s·e^(m − M), the context Σ o·e^(m − M) / S, and the scores become the weights e^(s − M) / S.
+ * Shared memory: the queries (ng·d floats, ng = min(G, ATTN_GROUP)), the chunk's exponentials (ng·blockDim), the
+ * groups' partial contexts (groups·ng·d). part: ng·(d + 2) floats per block (m, s, o). */
+#define ATTN_GROUP 8
+__global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const float *Q, const float *KV, float *P,
+                                float *S, float *C, float *part, unsigned *count) {
+    extern __shared__ float sh[];
+    __shared__ float red[TPB / 32 + 1], stat[2 * ATTN_GROUP];
+    __shared__ int last_block;
+    const int d = a.d, T = a.T, G = a.G, nkv = a.H / G, splits = (G + ATTN_GROUP - 1) / ATTN_GROUP;
+    const int ng = G < ATTN_GROUP ? G : ATTN_GROUP, CH = (int)blockDim.x, tid = (int)threadIdx.x;
+    const int groups = CH / d, grp = tid / d, c = tid % d;
+    const size_t w = blockIdx.x, ps = (size_t)T * a.Tk, pn = (size_t)ng * (d + 2);
+    const int ch = (int)(w % chunks), t = (int)((w / chunks) % T), sp = (int)((w / ((size_t)chunks * T)) % splits),
+              kh = (int)((w / ((size_t)chunks * T * splits)) % nkv), b = (int)(w / ((size_t)chunks * T * splits * nkv));
+    const int last = a.Tp + t, h0 = kh * G + sp * ATTN_GROUP, n = min(ATTN_GROUP, (kh + 1) * G - h0);
+    const int j0 = ch * CH, j1 = min(j0 + CH, last + 1), j = j0 + tid; /* the chunk's visible keys j0 … j1 − 1 */
+    const float *keys = KV + kv_at(a, b, 0, kh), *vals = keys + a.vo;
+    float *qs = sh, *ex = sh + ng * d, *pc = ex + ng * CH, *p0 = P + p_at(a, b, h0, t), *mine = part + w * pn;
+    float sc[ATTN_GROUP];
+    for (int i = tid; i < n * d; i += CH) qs[i] = Q[q_at(a, b, t, h0) + i];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ATTN_GROUP; i++) sc[i] = -INFINITY;
+    if (j < j1) { /* key j's scores */
+        const float *k = keys + (size_t)j * a.kvs;
+        float acc[ATTN_GROUP] = {};
+        for (int e = 0; e < d; e++) {
+            const float ke = k[e];
+#pragma unroll
+            for (int i = 0; i < ATTN_GROUP; i++)
+                if (i < n) acc[i] += qs[i * d + e] * ke;
+        }
+#pragma unroll
+        for (int i = 0; i < ATTN_GROUP; i++)
+            if (i < n) {
+                sc[i] = acc[i] * scale;
+                p0[i * ps + j] = sc[i];
+                if (S) S[p_at(a, b, h0 + i, t) + j] = sc[i];
             }
-            dkv[((size_t)b * Tk + j) * dkvs + (size_t)h * d + c] += dk * scale;
-            dkv[((size_t)b * Tk + j) * dkvs + E + (size_t)h * d + c] += dv;
+    }
+#pragma unroll
+    for (int i = 0; i < ATTN_GROUP; i++) /* each head's m and s over the chunk */
+        if (i < n) {
+            const float m = block_maxf(sc[i], red), e = j < j1 ? expf(sc[i] - m) : 0.0f, s = block_sumf(e, red);
+            ex[i * CH + tid] = e;
+            if (tid == 0) mine[i] = m, mine[ng + i] = s;
+        }
+    __syncthreads();
+    if (grp < groups) { /* the weighed values, the keys split among the groups */
+        float acc[ATTN_GROUP] = {};
+        for (int jj = j0 + grp; jj < j1; jj += groups) {
+            const float v = vals[(size_t)jj * a.kvs + c];
+#pragma unroll
+            for (int i = 0; i < ATTN_GROUP; i++)
+                if (i < n) acc[i] += ex[i * CH + (jj - j0)] * v;
+        }
+#pragma unroll
+        for (int i = 0; i < ATTN_GROUP; i++)
+            if (i < n) pc[(i * groups + grp) * d + c] = acc[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n * d; i += CH) {
+        float acc = 0.0f;
+        for (int k = 0; k < groups; k++) acc += pc[((i / d) * groups + k) * d + i % d];
+        mine[2 * ng + i] = acc;
+    }
+    __threadfence(); /* this block's results reach every block before its count does */
+    __syncthreads();
+    if (tid == 0) {
+        unsigned *cnt = count + w / chunks;
+        last_block = atomicAdd(cnt, 1u) == (unsigned)chunks - 1;
+        if (last_block) *cnt = 0; /* every block of the position has counted: ready for the next call */
+    }
+    __syncthreads();
+    if (!last_block) return;
+    {
+        const float *all = part + (w - ch) * pn; /* the position's chunks, in order, read past the L1 */
+        if (tid < n) {
+            float M = -INFINITY, s = 0.0f;
+            for (int k = 0; k < chunks; k++) M = fmaxf(M, __ldcg(all + k * pn + tid));
+            for (int k = 0; k < chunks; k++) s += __ldcg(all + k * pn + ng + tid) * expf(__ldcg(all + k * pn + tid) - M);
+            stat[tid] = M;
+            stat[ATTN_GROUP + tid] = s;
+        }
+        __syncthreads();
+        for (int i = tid; i < n * d; i += CH) {
+            const int hi = i / d;
+            float acc = 0.0f;
+            for (int k = 0; k < chunks; k++)
+                acc += __ldcg(all + k * pn + 2 * ng + i) * expf(__ldcg(all + k * pn + hi) - stat[hi]);
+            C[c_at(a, b, t, h0 + hi) + i % d] = acc / stat[ATTN_GROUP + hi];
+        }
+        for (int i = 0; i < n; i++) { /* the weights; the future masked */
+            float *p = p0 + i * ps;
+            const float M = stat[i], s = stat[ATTN_GROUP + i];
+            for (int jj = tid; jj < a.Tk; jj += CH) p[jj] = jj <= last ? expf(__ldcg(p + jj) - M) / s : 0.0f;
         }
     }
 }
 
+/* per query row: ∂L/∂scores (into dP) and ∂L/∂q (added into dq) */
+__global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, const float *P, const float *DC, float *dP,
+                             float *DQ) {
+    const int T = a.T, H = a.H, d = a.d;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
+        int lane = threadIdx.x & 31;
+        const float *dc = DC + c_at(a, b, t, h), *p = P + p_at(a, b, h, t);
+        const float *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        float *dp = dP + p_at(a, b, h, t);
+        float dot = 0.0f;
+        for (int j = lane; j <= last; j += 32) {
+            const float *v = vals + (size_t)j * a.kvs;
+            float gj = 0.0f;
+            for (int c = 0; c < d; c++) gj += dc[c] * v[c];
+            dp[j] = gj;
+            dot += p[j] * gj;
+        }
+        dot = warp_sum(dot);
+        for (int j = lane; j <= last; j += 32) dp[j] = p[j] * (dp[j] - dot);
+        for (int j = last + 1 + lane; j < a.Tk; j += 32) dp[j] = 0.0f;
+        __syncwarp();
+        for (int c = lane; c < d; c += 32) {
+            const float *k = keys + c;
+            float acc = 0.0f;
+            for (int j = 0; j <= last; j++) acc += dp[j] * k[(size_t)j * a.kvs];
+            DQ[q_at(a, b, t, h) + c] += acc * scale;
+        }
+    }
+}
+/* per key row (b, kh, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it, the G heads one after another */
+__global__ void k_attn_bwd_kv(nmz_attn_dims a, float scale, const float *Q, const float *P, const float *DC,
+                              const float *dP, float *DKV) {
+    const int Tk = a.Tk, nkv = a.H / a.G;
+    for (size_t w = WARP_ID(); w < (size_t)a.B * nkv * Tk; w += WARP_STRIDE()) {
+        int j = (int)(w % Tk), kh = (int)((w / Tk) % nkv), b = (int)(w / ((size_t)Tk * nkv));
+        int lane = threadIdx.x & 31, t0 = j - a.Tp > 0 ? j - a.Tp : 0;
+        float *dk = DKV + kv_at(a, b, j, kh), *dv = dk + a.vo;
+        for (int c = lane; c < a.d; c += 32) {
+            float sk = 0.0f, sv = 0.0f;
+            for (int h = kh * a.G; h < (kh + 1) * a.G; h++)
+                for (int t = t0; t < a.T; t++) {
+                    size_t pi = p_at(a, b, h, t) + j;
+                    sv += P[pi] * DC[c_at(a, b, t, h) + c];
+                    sk += dP[pi] * Q[q_at(a, b, t, h) + c];
+                }
+            dk[c] += sk * scale;
+            dv[c] += sv;
+        }
+    }
+}
 
 /* the attention softmax over the visible keys of each score row (b, h, t):
  * from S (raw scores, masked entries set to 0 for the trace) into P */
@@ -1267,7 +1590,7 @@ __global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, float *S, flo
         mx = warp_max(mx);
         for (int j = lane; j <= last; j += 32) sum += expf(sr[j] - mx);
         sum = warp_sumd(sum);
-        const float inv = (float)(1.0 / sum); /* one reciprocal per row (212) */
+        const float inv = (float)(1.0 / sum); /* one reciprocal per row */
         for (int j = lane; j < Tk; j += 32) {
             if (j <= last) {
                 pr[j] = expf(sr[j] - mx) * inv;
@@ -1284,7 +1607,7 @@ __global__ void k_attn_softmax_bwd(size_t rows, int T, int Tk, int Tp, const flo
         int lane = threadIdx.x & 31, last = Tp + (int)(r % T);
         const float *pr = P + r * Tk;
         float *dr = dP + r * Tk;
-        double dot = 0; /* the sum in float64, each value in float (212) */
+        double dot = 0; /* the sum in float64, each value in float */
         for (int j = lane; j <= last; j += 32) dot += pr[j] * dr[j];
         const float df = (float)warp_sumd(dot);
         for (int j = lane; j < Tk; j += 32) dr[j] = j <= last ? pr[j] * (dr[j] - df) : 0.0f;
@@ -1600,7 +1923,7 @@ __global__ void k_gru_seq_bwd(int T, int H, const float *y, const float *h0, con
 __global__ void k_sgd(size_t n, float lr, float mu, int fresh, const float *g, const float *vp, float *vo) {
     GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
 }
-/* Adam in float (decision 211): in double it was most of a small net's step on a GPU whose float64 runs
+/* Adam in float: in double it was most of a small net's step on a GPU whose float64 runs
  * at 1/32 of float32 (a GTX 1660 Ti: 0.7 of 1.2 ms for an MLP of 0.98 M weights); m and v are stored as
  * float either way, so float math moves the results by float rounding only (the CPU's fast Adam is float
  * too). The coefficients are rounded to float once, on the host. */
@@ -1614,11 +1937,12 @@ __global__ void k_adam(size_t n, float lr, float b1, float b2, float eps, float 
         w[i] += -lr * ((mi / bc1) / (sqrtf(vi / bc2) + eps) + decay * w[i]);
     }
 }
-/* the same with the step's numbers read from the device (a graph's recording, decision 211): sc = [lr, bc1,
+/* the same with the step's numbers read from the device (a graph's recording): sc = [lr, bc1,
  * bc2], the values k_adam takes by value, so a graph's step is the same step bit for bit */
 __global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float eps, float b1c, float b2c, float decay,
                            float *w, const float *g, float *m, float *v) {
     const float lr = sc[0], bc1 = sc[1], bc2 = sc[2];
+    if (sc[3] != 0.0f) return; /* a step's loss was not finite (step_check): no update from it on */
     GRID_STRIDE(i, n) {
         float gi = g[i];
         float mi = b1 * m[i] + b1c * gi, vi = b2 * v[i] + b2c * gi * gi;
@@ -1630,6 +1954,40 @@ __global__ void k_adam_dev(size_t n, const float *sc, float b1, float b2, float 
 __global__ void k_sgd_dev(size_t n, const float *sc, float mu, int fresh, const float *g, const float *vp, float *vo) {
     const float lr = sc[0];
     GRID_STRIDE(i, n) vo[i] = (fresh ? 0.0f : mu * vp[i]) - lr * g[i];
+}
+/* k_sgd, then k_add of the velocity to the weights, in one kernel: the same two roundings, so the same numbers. A
+ * recorded step (sc: the learning rate and the stop, as k_adam_dev) has its velocity and its weights in one op, so
+ * the stop leaves both as they were */
+__global__ void k_sgd_update(size_t n, float lr, float mu, int fresh, const float *g, float *v, float *w) {
+    GRID_STRIDE(i, n) {
+        float vi = (fresh ? 0.0f : mu * v[i]) - lr * g[i];
+        v[i] = vi;
+        w[i] = w[i] + vi;
+    }
+}
+__global__ void k_sgd_update_dev(size_t n, const float *sc, float mu, int fresh, const float *g, float *v, float *w) {
+    const float lr = sc[0];
+    if (sc[3] != 0.0f) return;
+    GRID_STRIDE(i, n) {
+        float vi = (fresh ? 0.0f : mu * v[i]) - lr * g[i];
+        v[i] = vi;
+        w[i] = w[i] + vi;
+    }
+}
+/* keep: the scalar an op queued, to the end of the list (cap: its room) */
+__global__ void k_keep(const double *x, double *list, int *count, int cap) {
+    int k = *count;
+    if (k < cap) list[k] = *x;
+    *count = k + 1;
+}
+/* step_check: the scalar a recorded op queued, to the ring; one that is not finite sets the stop */
+__global__ void k_step_check(const double *x, double *ring, int *count, float *stop) {
+    int k = *count;
+    double v = *x;
+    ring[k % NMZ_STEP_RING] = v;
+    if (!isfinite(v)) *stop = 1.0f;
+    *count = k + 1;
+    __threadfence_system(); /* the ring is the host's memory */
 }
 __global__ void k_adam_preview(size_t n, double lr, double b1, double b2, double eps, double bc1, double bc2,
                                double decay, int fresh, const float *w, const float *g, const float *m, const float *v,
@@ -1663,7 +2021,7 @@ __global__ void k_gather(int rows, size_t width, const float *idx, const float *
         dst[i] = src[(size_t)idx[r] * width + i % width];
     }
 }
-/* a lazy dataset's windows (decision 225): each value as nmz__wsrc_fill computes it on the host, in double and
+/* a lazy dataset's windows: each value as nmz__wsrc_fill computes it on the host, in double and
  * with no fused multiply-add (the intrinsics round each step, whatever the flags), so the floats are the same */
 __global__ void k_windows(nmz_window_src w, int rows, const float *idx, int first, float *out) {
     size_t per = (size_t)w.window * (size_t)w.inputs;
@@ -1897,29 +2255,43 @@ static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows
     return check("loss gradient");
 }
 
-/* cross-entropy against class ids (decision 212): cu_loss_value / cu_loss_grad / cu_count_correct's numbers */
+/* cross-entropy against class ids: cu_loss_value / cu_loss_grad / cu_count_correct's numbers, the mean over the
+ * rows that have a class (every row, when none is padding: then the same bits) */
+static void count_ids(size_t rows, int cols, const float *ids, unsigned nb, double *part, double *n) {
+    k_count_ids<<<nb, TPB, 0, TS->stream>>>(rows, cols, ids, part);
+    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0, n, 0);
+}
+
 static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                   const float *z, double *out) {
     unsigned nb = blocks_for(rows);
-    double *part, *row_loss, *slot;
+    double *part, *row_loss, *n, *slot;
     (void)be;
     NEED(y && ids && out);
     if (!rows) return nmz_backend_error(NMZ_ERR_ARG, "loss of an empty batch");
-    if (!(part = (double *)scratch((size_t)nb * sizeof(double) + rows * sizeof(double)))) return nmz__op_failed();
+    /* the loss's partials, each row's loss, the count's partials, the count */
+    if (!(part = (double *)scratch((2 * (size_t)nb + 1) * sizeof(double) + rows * sizeof(double))))
+        return nmz__op_failed();
     row_loss = part + nb;
+    n = row_loss + rows + nb;
+    count_ids(rows, cols, ids, nb, row_loss + rows, n);
     k_ce_rows_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, y, ids, z, row_loss);
     k_sum_rows<<<nb, TPB, 0, TS->stream>>>(rows, row_loss, part);
     if (!(slot = scalar_slot(out))) return nmz__op_failed();
-    k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0 / (double)rows, slot, 0);
+    k_mean_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, n, slot);
     return scalar_send();
 }
 
 static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
                                  float *gr) {
+    unsigned nb = blocks_for(rows);
+    double *part;
     (void)be;
     if (!rows) return NMZ_OK;
     NEED(y && ids && gr);
-    k_ce_grad_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, 1.0 / (double)rows, y, ids, gr);
+    if (!(part = (double *)scratch(((size_t)nb + 1) * sizeof(double)))) return nmz__op_failed();
+    count_ids(rows, cols, ids, nb, part, part + nb);
+    k_ce_grad_ids<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, part + nb, y, ids, gr);
     return check("loss gradient");
 }
 
@@ -1998,7 +2370,7 @@ static nmz_status cu_dropout_mask(const nmz_backend *be, size_t n, float rate, n
     if (!n) return NMZ_OK;
     NEED(mask);
     key = ((uint64_t)nmz_rng_u32(rng) << 32) | nmz_rng_u32(rng); /* the net's PRNG decides the mask */
-    if (TS->capturing) TS->capture_unsafe = 1;                   /* a new mask every step: not a graph (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1;                   /* a new mask every step: not a graph */
     k_dropout<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rate, 1.0f / (1.0f - rate), key, mask);
     return check("dropout");
 }
@@ -2037,7 +2409,7 @@ static int *offsets(int B, const int *off, int *off0, nmz_status *s) {
         *s = nmz__op_failed();
         return NULL;
     }
-    if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph (decision 211) */
+    if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph */
     if (cudaMemcpyAsync(d, off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         *s = check("offsets");
     return d;
@@ -2093,6 +2465,56 @@ static nmz_status cu_ln_backward(const nmz_backend *be, size_t rows, int D, cons
     return colsum(rows, D, dy, NULL, db);                       /* db += Σ dy     */
 }
 
+/* ---- the decoder layers' ops (backend ABI 6) */
+static nmz_status cu_rms_forward(const nmz_backend *be, size_t rows, int D, double eps, const float *x, const float *gn,
+                                 float *y, float *xn, float *r) {
+    (void)be;
+    if (!rows) return NMZ_OK;
+    NEED(x && gn && y && xn && r);
+    k_rms_fwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, eps, x, gn, y, xn, r);
+    return check("rmsnorm");
+}
+
+static nmz_status cu_rms_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+                                  const float *r, const float *gn, float *dx, float *dg) {
+    nmz_status s;
+    (void)be;
+    if (!rows) return NMZ_OK;
+    NEED(dy && xn && r && gn && dg);
+    if (dx) {
+        k_rms_bwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, dy, xn, r, gn, dx);
+        if ((s = check("rmsnorm backward")) != NMZ_OK) return s;
+    }
+    return colsum(rows, D, dy, xn, dg); /* dg += Σ dy ⊙ xn */
+}
+
+static nmz_status cu_rope_rotate(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
+                                 size_t ld, int sign) {
+    const size_t pairs = (size_t)B * T * n * (d / 2);
+    (void)be;
+    if (!pairs) return NMZ_OK;
+    NEED(cs && x);
+    k_rope<<<blocks_for(pairs), TPB, 0, TS->stream>>>(pairs, T, n, d, p0, cs, x, ld, sign < 0 ? -1.0f : 1.0f);
+    return check("rotary positions");
+}
+
+static nmz_status cu_glu_forward(const nmz_backend *be, nmz_act act, size_t n, const float *gt, const float *u, float *a) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gt && u && a);
+    k_glu_fwd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, act == NMZ_ACT_GELU_TANH, gt, u, a);
+    return check("gated feed-forward");
+}
+
+static nmz_status cu_glu_backward(const nmz_backend *be, nmz_act act, size_t n, const float *gt, const float *u,
+                                  const float *da, float *dg, float *du) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gt && u && da && dg && du);
+    k_glu_bwd<<<blocks_for(n), TPB, 0, TS->stream>>>(n, act == NMZ_ACT_GELU_TANH, gt, u, da, dg, du);
+    return check("gated feed-forward backward");
+}
+
 /* row-major, strided batched: C_i = α·op(A_i)·op(B_i) + β·C_i, i = 0 … batch−1 */
 static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda, long long sa,
                           const float *B, int ldb, long long sb, float beta, float *C, int ldc, long long sc, int batch) {
@@ -2103,96 +2525,217 @@ static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, cons
     return NMZ_OK;
 }
 
-/* Attention on the GPU. Long query blocks (training, a prompt): the
- * products of all (row, head) pairs as strided batched cuBLAS GEMMs (S =
- * Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V),
- * one call per head or per row (gemm_bh); the masked half of
- * S is computed and thrown away, which cuBLAS does faster than a masked
- * kernel. Short blocks (generation: one new position against the KV cache):
- * one warp per query row, one launch. */
+/* Attention on the GPU (nmz_attn_dims). Long query blocks (training, a prompt): the products of all (row, head)
+ * pairs as strided batched cuBLAS GEMMs (S = Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V);
+ * the masked half of S is computed and thrown away, which cuBLAS does faster than a masked kernel. When G query
+ * heads share a key | value head, their rows are stacked, [B, H, T, d] with the keys and values [B, H/G, Tk, d], so
+ * that each product is one call over the B·H/G key | value heads, G·T rows deep, and reads each key | value head
+ * once (stacked_heads); with a head of each, each query head reads its key | value head where it is, one call per
+ * head or per row (gemm_bh). Short blocks: one warp per query row, one launch; and when the rows are few
+ * (generation: one new position per head against the KV cache), blocks of a position's keys for the query heads of
+ * a key | value head, in place. */
 #define ATTN_GEMM_MIN_T 16
+#define ATTN_ROW_BLOCKS 512 /* query rows below which the few-rows kernel runs (and its counters) */
 
-/* where (row b, head h) of an attention tensor starts: X + b·rows + h·heads */
+/* where (row b, query head h) of an attention tensor starts: X + b·rows + h·heads, or for the keys | values (kv)
+ * X + b·rows + (h / G)·heads */
 typedef struct bh_stride {
     size_t rows, heads;
+    int kv;
 } bh_stride;
 
-/* the product for every (row, head) pair: one strided batched call per head
- * (batched over the rows) or per row (batched over the heads), whichever
- * makes fewer calls — each call costs a launch, 10–20 µs under WDDM */
-static nmz_status gemm_bh(int B, int H, int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda,
-                          bh_stride sa, const float *Bm, int ldb, bh_stride sb, float beta, float *C, int ldc,
+/* the product for every (row, query head) pair: one strided batched call per query head (batched over the rows), or
+ * per row and place in a group (batched over the key | value heads), whichever makes fewer calls — each call costs
+ * a launch, 10–20 µs under WDDM. Both add a key | value head's G products into its gradient (β = 1) in head order. */
+static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int M, int N, int K, float alpha, const float *A,
+                          int lda, bh_stride sa, const float *Bm, int ldb, bh_stride sb, float beta, float *C, int ldc,
                           bh_stride sc) {
-    const int by_head = B >= H, outer = by_head ? H : B, count = by_head ? B : H;
-    int o;
+    const int G = a->G, nkv = a->H / G;
     nmz_status s;
-    for (o = 0; o < outer; o++) {
-        size_t oa = (size_t)o * (by_head ? sa.heads : sa.rows), ob = (size_t)o * (by_head ? sb.heads : sb.rows),
-               oc = (size_t)o * (by_head ? sc.heads : sc.rows);
-        if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)(by_head ? sa.rows : sa.heads), Bm + ob, ldb,
-                         (long long)(by_head ? sb.rows : sb.heads), beta, C + oc, ldc,
-                         (long long)(by_head ? sc.rows : sc.heads), count)) != NMZ_OK)
-            return s;
+    if (a->H <= a->B * G) {
+        for (int h = 0; h < a->H; h++) {
+            const size_t oa = sa.heads * (sa.kv ? h / G : h), ob = sb.heads * (sb.kv ? h / G : h),
+                         oc = sc.heads * (sc.kv ? h / G : h);
+            if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)sa.rows, Bm + ob, ldb, (long long)sb.rows,
+                             beta, C + oc, ldc, (long long)sc.rows, a->B)) != NMZ_OK)
+                return s;
+        }
+        return NMZ_OK;
     }
+    for (int b = 0; b < a->B; b++)
+        for (int i = 0; i < G; i++) { /* query head kh·G + i of every key | value head kh */
+            const size_t oa = b * sa.rows + (sa.kv ? 0 : i * sa.heads), ob = b * sb.rows + (sb.kv ? 0 : i * sb.heads),
+                         oc = b * sc.rows + (sc.kv ? 0 : i * sc.heads);
+            if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)(sa.kv ? sa.heads : G * sa.heads), Bm + ob,
+                             ldb, (long long)(sb.kv ? sb.heads : G * sb.heads), beta, C + oc, ldc,
+                             (long long)(sc.kv ? sc.heads : G * sc.heads), nkv)) != NMZ_OK)
+                return s;
+        }
     return NMZ_OK;
 }
 
-/* Keys and values are rows of 2E (kv, a copy), or read in place in the projection (kv == qkv + E: rows of 3E,
- * no copy; dkv == dqkv + E likewise), as the CPU's fast kernels read them (decisions 208, 212). dP NULL: the
- * thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for every layer) */
-static nmz_status cu_attn_forward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                  const float *qkv, const float *kv, float *P, float *S, float *ctx) {
-    const float scale = (float)(1.0 / sqrt((double)d));
-    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E;
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
-                    sp = {(size_t)H * T * Tk, (size_t)T * Tk}, sc = {(size_t)T * E, (size_t)d};
-    nmz_status s;
-    (void)be;
-    if (!B || !T) return NMZ_OK;
-    NEED(qkv && kv && P && ctx);
-    if (T < ATTN_GEMM_MIN_T) {
-        k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P, S,
-                                                                           ctx, kvs);
-        return check("attention");
+/* a tensor's heads stacked: x [B, rows, ld] with head h at h·d (a query head, or a key | value head) ↔ y [B, heads,
+ * rows, d]; the query heads kh·G … kh·G + G − 1 of key | value head kh are then G·rows consecutive rows */
+__global__ void k_heads_stack(size_t n, int rows, int heads, int d, const float *x, size_t ld, float *y) {
+    GRID_STRIDE(i, n) {
+        const size_t c = i % d, r = i / d % rows, bh = i / ((size_t)d * rows);
+        y[i] = x[(bh / heads * rows + r) * ld + bh % heads * d + c];
     }
-    /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, scale, qkv, 3 * E, sq, kv, kvs, skv, 0.0f, S ? S : P, Tk, sp)) != NMZ_OK)
-        return s;
-    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, S ? S : P, P);
-    if ((s = check("attention softmax")) != NMZ_OK) return s;
-    /* context = weights · values, the heads side by side */
-    return gemm_bh(B, H, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + E, kvs, skv, 0.0f, ctx, E, sc);
+}
+__global__ void k_heads_unstack(size_t n, int rows, int heads, int d, const float *y, float *x, size_t ld, int add) {
+    GRID_STRIDE(i, n) {
+        const size_t c = i % d, r = i / d % rows, bh = i / ((size_t)d * rows);
+        float *o = x + (bh / heads * rows + r) * ld + bh % heads * d + c;
+        *o = add ? *o + y[i] : y[i];
+    }
+}
+static nmz_status heads_stack(int B, int rows, int heads, int d, const float *x, size_t ld, float *y) {
+    const size_t n = (size_t)B * heads * rows * d;
+    k_heads_stack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, x, ld, y);
+    return check("attention heads");
+}
+static nmz_status heads_unstack(int B, int rows, int heads, int d, const float *y, float *x, size_t ld, int add) {
+    const size_t n = (size_t)B * heads * rows * d;
+    k_heads_unstack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, y, x, ld, add);
+    return check("attention heads");
 }
 
-static nmz_status cu_attn_backward(const nmz_backend *be, int B, int H, int T, int Tk, int Tp, int d, int E,
-                                   const float *qkv, const float *kv, const float *P, const float *dctx, float *dP,
-                                   float *dqkv, float *dkv) {
+/* a long block stacks its heads (G > 1); its buffer (floats): the queries (the forward's context after them) and the
+ * keys and values, and in the backward the context's gradient (∂L/∂q after it) */
+static int stacked_heads(int G, int T) { return G > 1 && T >= ATTN_GEMM_MIN_T; }
+static size_t stacked_floats(size_t B, size_t H, size_t G, size_t T, size_t Tk, size_t d, int backward) {
+    return (backward ? 2 : 1) * B * H * T * d + 2 * B * (H / G) * Tk * d;
+}
+
+/* the few-rows kernel's chunk counters: ATTN_ROW_BLOCKS, 0 when made, and left 0 by every call */
+static unsigned *attn_counters(void) {
+    if (!TS->attn_count) {
+        if (!(TS->attn_count = (unsigned *)cu_alloc(&g_be, ATTN_ROW_BLOCKS * sizeof(unsigned)))) return NULL;
+        if (cudaMemsetAsync(TS->attn_count, 0, ATTN_ROW_BLOCKS * sizeof(unsigned), TS->stream) != cudaSuccess) {
+            cu_release(&g_be, TS->attn_count);
+            TS->attn_count = NULL;
+            cuda_fail(cudaGetLastError(), "attention");
+            return NULL;
+        }
+    }
+    return TS->attn_count;
+}
+
+/* a long block with stacked heads: per key | value head e = b·K + kh (K = H/G) the query rows Qe [G·T, d], the keys
+ * Ke and values Ve [Tk, d], the scores and weights Pe [G·T, Tk] (where P has them: [B, H, T, Tk] keeps a group's rows
+ * together); one strided batched call per product over the B·K heads */
+static nmz_status stacked_forward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, float *P,
+                                  float *S, float *ctx) {
+    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
+    float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 0)), *Kh, *V;
+    nmz_status s;
+    if (!Q) return nmz__op_failed();
+    Kh = Q + (size_t)B * H * T * d;
+    V = Kh + (size_t)B * K * Tk * d;
+    if ((s = heads_stack(B, T, H, d, q, a->qs, Q)) != NMZ_OK || (s = heads_stack(B, Tk, K, d, kv, a->kvs, Kh)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
+        return s;
+    if ((s = gemm_sb(0, 1, M, Tk, d, scale, Q, d, sq, Kh, d, skv, 0.0f, S ? S : P, Tk, sp, B * K)) != NMZ_OK) return s;
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
+    if ((s = check("attention softmax")) != NMZ_OK) return s;
+    if ((s = gemm_sb(0, 0, M, d, Tk, 1.0f, P, Tk, sp, V, d, skv, 0.0f, Q, d, sq, B * K)) != NMZ_OK) return s;
+    return heads_unstack(B, T, H, d, Q, ctx, a->cs, 0);
+}
+
+/* the stacked backward: dP = dC·Vᵀ through the softmax, then ∂L/∂v = Pᵀ·dC, ∂L/∂q = dS·K/√d, ∂L/∂k = dSᵀ·Q/√d, each
+ * into the stacked buffer whose input it no longer needs, and added to the gradients where they are */
+static nmz_status stacked_backward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, const float *P,
+                                   const float *dctx, float *dP, float *dq, float *dkv) {
+    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
+    float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 1)), *DC, *Kh, *V;
+    nmz_status s;
+    if (!Q) return nmz__op_failed();
+    DC = Q + (size_t)B * H * T * d;
+    Kh = DC + (size_t)B * H * T * d;
+    V = Kh + (size_t)B * K * Tk * d;
+    if ((s = heads_stack(B, T, H, d, q, a->qs, Q)) != NMZ_OK || (s = heads_stack(B, T, H, d, dctx, a->cs, DC)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv, a->kvs, Kh)) != NMZ_OK ||
+        (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
+        return s;
+    if ((s = gemm_sb(0, 1, M, Tk, d, 1.0f, DC, d, sq, V, d, skv, 0.0f, dP, Tk, sp, B * K)) != NMZ_OK) return s;
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
+    if ((s = check("attention softmax backward")) != NMZ_OK) return s;
+    if ((s = gemm_sb(1, 0, Tk, d, M, 1.0f, P, Tk, sp, DC, d, sq, 0.0f, V, d, skv, B * K)) != NMZ_OK ||
+        (s = gemm_sb(0, 0, M, d, Tk, scale, dP, Tk, sp, Kh, d, skv, 0.0f, DC, d, sq, B * K)) != NMZ_OK ||
+        (s = gemm_sb(1, 0, Tk, d, M, scale, dP, Tk, sp, Q, d, sq, 0.0f, Kh, d, skv, B * K)) != NMZ_OK)
+        return s;
+    if ((s = heads_unstack(B, T, H, d, DC, dq, a->qs, 1)) != NMZ_OK ||
+        (s = heads_unstack(B, Tk, K, d, Kh, dkv, a->kvs, 1)) != NMZ_OK)
+        return s;
+    return heads_unstack(B, Tk, K, d, V, dkv + a->vo, a->kvs, 1);
+}
+
+/* dP NULL (backward): the thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for
+ * every layer); the forward's few-rows kernel keeps its chunks' partial results in that buffer too */
+static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
+                                  float *P, float *S, float *ctx) {
+    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
     const float scale = (float)(1.0 / sqrt((double)d));
-    const int kvs = kv == qkv + E && Tk == T ? 3 * E : 2 * E, dkvs = dkv == dqkv + E && Tk == T ? 3 * E : 2 * E;
-    const bh_stride sq = {(size_t)T * 3 * E, (size_t)d}, skv = {(size_t)Tk * kvs, (size_t)d},
-                    sdkv = {(size_t)Tk * dkvs, (size_t)d}, sp = {(size_t)H * T * Tk, (size_t)T * Tk},
-                    sc = {(size_t)T * E, (size_t)d};
+    const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
+                    sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
     nmz_status s;
     (void)be;
     if (!B || !T) return NMZ_OK;
-    if (!dP && !(dP = work(4, (size_t)B * H * T * Tk))) return nmz__op_failed();
-    NEED(qkv && kv && P && dctx && dqkv && dkv);
+    NEED(q && kv && P && ctx && a->G >= 1 && H % a->G == 0);
+    if (T < ATTN_GEMM_MIN_T && (size_t)B * H * T < ATTN_ROW_BLOCKS && d <= TPB) {
+        const int ng = a->G < ATTN_GROUP ? a->G : ATTN_GROUP, chunks = (Tk + TPB - 1) / TPB;
+        const size_t blocks = (size_t)B * (H / a->G) * ((a->G + ATTN_GROUP - 1) / ATTN_GROUP) * T * chunks;
+        const size_t shared = (size_t)ng * (d + TPB + (TPB / d) * d) * sizeof(float);
+        float *part = work(WORK_ATTN, blocks * ng * (d + 2));
+        unsigned *count = attn_counters();
+        if (!part || !count) return nmz__op_failed();
+        k_attn_fwd_rows<<<(unsigned)blocks, TPB, shared, TS->stream>>>(*a, scale, chunks, q, kv, P, S, ctx, part, count);
+        return check("attention");
+    }
     if (T < ATTN_GEMM_MIN_T) {
-        k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, kv, P,
-                                                                             dctx, dP, dqkv, kvs);
-        k_attn_bwd_kv<<<warps_blocks((size_t)B * H * Tk), TPB, 0, TS->stream>>>(B, H, T, Tk, Tp, d, E, scale, qkv, P,
-                                                                               dctx, dP, dkv, dkvs);
+        k_attn_fwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, q, kv, P, S, ctx);
+        return check("attention");
+    }
+    if (stacked_heads(a->G, T)) return stacked_forward(a, scale, q, kv, P, S, ctx);
+    /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
+    if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int)a->qs, sq, kv, (int)a->kvs, skv, 0.0f, S ? S : P, Tk, sp)) !=
+        NMZ_OK)
+        return s;
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
+    if ((s = check("attention softmax")) != NMZ_OK) return s;
+    /* context = weights · values, the heads side by side */
+    return gemm_bh(a, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + a->vo, (int)a->kvs, skv, 0.0f, ctx, (int)a->cs, sc);
+}
+
+static nmz_status cu_attn_backward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
+                                   const float *P, const float *dctx, float *dP, float *dq, float *dkv) {
+    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
+    const float scale = (float)(1.0 / sqrt((double)d));
+    const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
+                    sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
+    const int qs = (int)a->qs, kvs = (int)a->kvs, cs = (int)a->cs;
+    nmz_status s;
+    (void)be;
+    if (!B || !T) return NMZ_OK;
+    if (!dP && !(dP = work(WORK_ATTN, (size_t)B * H * T * Tk))) return nmz__op_failed();
+    NEED(q && kv && P && dctx && dq && dkv && a->G >= 1 && H % a->G == 0);
+    if (T < ATTN_GEMM_MIN_T) {
+        k_attn_bwd_q<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>(*a, scale, kv, P, dctx, dP, dq);
+        k_attn_bwd_kv<<<warps_blocks((size_t)B * (H / a->G) * Tk), TPB, 0, TS->stream>>>(*a, scale, q, P, dctx, dP, dkv);
         return check("attention backward");
     }
+    if (stacked_heads(a->G, T)) return stacked_backward(a, scale, q, kv, P, dctx, dP, dq, dkv);
     /* ∂L/∂weights = ∂L/∂context · Vᵀ, then through the softmax: ∂L/∂S */
-    if ((s = gemm_bh(B, H, 0, 1, T, Tk, d, 1.0f, dctx, E, sc, kv + E, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
-    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, Tp, P, dP);
+    if ((s = gemm_bh(a, 0, 1, T, Tk, d, 1.0f, dctx, cs, sc, kv + a->vo, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
     if ((s = check("attention softmax backward")) != NMZ_OK) return s;
     /* ∂L/∂q += ∂L/∂S · K/√d   ∂L/∂k += ∂L/∂Sᵀ · Q/√d   ∂L/∂v += Pᵀ · ∂L/∂context */
-    if ((s = gemm_bh(B, H, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dqkv, 3 * E, sq)) != NMZ_OK ||
-        (s = gemm_bh(B, H, 1, 0, Tk, d, T, scale, dP, Tk, sp, qkv, 3 * E, sq, 1.0f, dkv, dkvs, sdkv)) != NMZ_OK)
+    if ((s = gemm_bh(a, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dq, qs, sq)) != NMZ_OK ||
+        (s = gemm_bh(a, 1, 0, Tk, d, T, scale, dP, Tk, sp, q, qs, sq, 1.0f, dkv, kvs, skv)) != NMZ_OK)
         return s;
-    return gemm_bh(B, H, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, E, sc, 1.0f, dkv + E, dkvs, sdkv);
+    return gemm_bh(a, 1, 0, Tk, d, T, 1.0f, P, Tk, sp, dctx, cs, sc, 1.0f, dkv + a->vo, kvs, skv);
 }
 
 static nmz_seq_record rec_of(const nmz_seq_record *r) {
@@ -2403,12 +2946,22 @@ static nmz_status cu_sgd_velocity(const nmz_backend *be, size_t n, float lr, flo
     return check("sgd");
 }
 
+static nmz_status cu_sgd_update(const nmz_backend *be, size_t n, float lr, float mu, int fresh, const float *gr, float *v,
+                                float *w) {
+    (void)be;
+    if (!n) return NMZ_OK;
+    NEED(gr && v && w);
+    if (TS->capturing) k_sgd_update_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, mu, fresh, gr, v, w);
+    else k_sgd_update<<<blocks_for(n), TPB, 0, TS->stream>>>(n, lr, mu, fresh, gr, v, w);
+    return check("sgd");
+}
+
 static nmz_status cu_adam_update(const nmz_backend *be, size_t n, double lr, double b1, double b2, double eps,
                                  double bc1, double bc2, double decay, float *w, const float *gr, float *m, float *v) {
     (void)be;
     if (!n) return NMZ_OK;
     NEED(w && gr && m && v);
-    if (TS->capturing) /* a graph's recording: the step's numbers come from graph_run (decision 211) */
+    if (TS->capturing) /* a graph's recording: the step's numbers come from graph_run */
         k_adam_dev<<<blocks_for(n), TPB, 0, TS->stream>>>(n, TS->gscal, (float)b1, (float)b2, (float)eps, (float)(1.0 - b1),
                                                       (float)(1.0 - b2), (float)decay, w, gr, m, v);
     else
@@ -2529,7 +3082,7 @@ static const char *cublas_lib(void) {
 }
 #define CUBLAS_LIB cublas_lib()
 
-/* ---------------------------------------------------- cuDNN (decision 210) */
+/* ---------------------------------------------------- cuDNN */
 
 /* cuDNN, loaded once per process when the "cudnn" driver first asks for it (or show device does) */
 static struct {
@@ -2778,7 +3331,7 @@ static nmz_status cu_conv_bwd(const nmz_backend *be, const nmz_conv_shape *s, in
     return check("conv2d backward (cuDNN)");
 }
 
-/* ------------------------------------------- graphs of a step (decision 211) */
+/* ------------------------------------------- graphs of a step */
 
 /* a recorded graph and the scalars its ops return (their slots are the recording's) */
 struct cu_graph {
@@ -2788,17 +3341,43 @@ struct cu_graph {
 };
 static std::atomic<unsigned long long> g_graph_runs(0); /* steps run as graphs (the device info's graph_runs) */
 
+/* what graph_run and the recorded optimizer ops use: the step numbers' block on the device (zeroed: the stop
+ * off) and the ring of host blocks with their events, made the first time. 0 = they could not be made */
+static int graph_state(cu_thread *t) {
+    int i;
+    if (!t->stream) return 0;
+    if (!t->gscal) {
+        if (!(t->gscal = (float *)cu_alloc(&g_be, 4 * sizeof(float)))) return 0;
+        if (cudaMemsetAsync(t->gscal, 0, 4 * sizeof(float), t->stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cu_release(&g_be, t->gscal);
+            t->gscal = NULL;
+            return 0;
+        }
+    }
+    if (!t->gscal_h) {
+        for (i = 0; i < GSCAL_RING; i++)
+            if (!t->gscal_ev[i] && cudaEventCreateWithFlags(&t->gscal_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                t->gscal_ev[i] = NULL; /* those made are kept: the teardown destroys them */
+                return 0;
+            }
+        if (cudaMallocHost((void **)&t->gscal_h, GSCAL_RING * 4 * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            t->gscal_h = NULL;
+            return 0;
+        }
+        t->gscal_next = 0;
+    }
+    return 1;
+}
+
 static nmz_status cu_graph_begin(const nmz_backend *be) {
     cu_thread *t = TS;
     (void)be;
     if (!t->stream || t->capturing) return NMZ_ERR_UNSUPPORTED;
     if (t->n_pending && cu_sync(&g_be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED; /* the slots start at 0 in a graph */
-    if (!t->gscal && !(t->gscal = (float *)cu_alloc(&g_be, 4 * sizeof(float)))) return NMZ_ERR_UNSUPPORTED;
-    if (!t->gscal_h && cudaMallocHost((void **)&t->gscal_h, 4 * sizeof(float)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        t->gscal_h = NULL;
-        return NMZ_ERR_UNSUPPORTED;
-    }
+    if (!graph_state(t)) return NMZ_ERR_UNSUPPORTED;
     /* relaxed: an op that allocates (it should not, after a warm step) does not break the recording */
     if (cudaStreamBeginCapture(t->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -2840,20 +3419,158 @@ static nmz_status cu_graph_run(const nmz_backend *be, void *gp, const float *sc,
     cu_thread *t = TS;
     cu_graph *cg = (cu_graph *)gp;
     nmz_status s;
+    int i;
     (void)be;
     if (!cg || !t->stream) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: no graph to run");
     if (t->n_pending && (s = cu_sync(&g_be)) != NMZ_OK) return s; /* its scalars use the slots from 0 */
-    if (n_sc > 0) {
-        if (n_sc > 4 || !t->gscal || !t->gscal_h) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: graph scalars");
-        memcpy(t->gscal_h, sc, (size_t)n_sc * sizeof(float)); /* the last copy from it ended at the last sync */
-        if (cudaMemcpyAsync(t->gscal, t->gscal_h, (size_t)n_sc * sizeof(float), cudaMemcpyHostToDevice, t->stream) !=
-            cudaSuccess)
+    if (n_sc > 0) { /* into the next block of the ring: the run before may not have read its own yet */
+        float *h;
+        int b = t->gscal_next;
+        if (n_sc > 3 || !t->gscal || !t->gscal_h) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: graph scalars");
+        if (cudaEventSynchronize(t->gscal_ev[b]) != cudaSuccess) /* the block's last copy (long done, as a rule) */
             return cuda_fail(cudaGetLastError(), "the graph's step numbers");
+        h = t->gscal_h + 4 * b;
+        memcpy(h, sc, (size_t)n_sc * sizeof(float));
+        if (cudaMemcpyAsync(t->gscal, h, (size_t)n_sc * sizeof(float), cudaMemcpyHostToDevice, t->stream) != cudaSuccess ||
+            cudaEventRecord(t->gscal_ev[b], t->stream) != cudaSuccess)
+            return cuda_fail(cudaGetLastError(), "the graph's step numbers");
+        t->gscal_next = (b + 1) % GSCAL_RING;
     }
     if (cudaGraphLaunch(cg->exec, t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a graph");
-    memcpy(t->pend_dst, cg->pend_dst, sizeof cg->pend_dst);
+    for (i = 0; i < cg->n_pending; i++) t->pend_dst[i] = cg->pend_dst[i];
     t->n_pending = cg->n_pending;
     g_graph_runs++;
+    return NMZ_OK;
+}
+
+/* the pending scalar last queued for dst, or -1 */
+static int pending_of(const cu_thread *t, const double *dst) {
+    int i;
+    for (i = t->n_pending - 1; i >= 0 && t->pend_dst[i] != dst; i--) {
+    }
+    return i;
+}
+
+/* that scalar no longer goes to the host: the last one queued leaves the queue (a run of a graph that kept it
+ * leaves nothing for the host), an earlier one goes to the sink */
+static void pending_drop(cu_thread *t, int i) {
+    if (i == t->n_pending - 1) t->n_pending--;
+    else t->pend_dst[i] = &t->sink;
+}
+
+static nmz_status cu_keep_begin(const nmz_backend *be, size_t n) {
+    cu_thread *t = TS;
+    (void)be;
+    if (t->capturing || !t->stream) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep_begin while recording");
+    if (n < 1) n = 1;
+    if (n > t->kept_cap) {
+        if (t->kept) cu_release(&g_be, t->kept);
+        t->kept_cap = 0;
+        if (!(t->kept = (double *)cu_alloc(&g_be, n * sizeof(double)))) return nmz__op_failed();
+        t->kept_cap = n;
+    }
+    if (!t->kcount && !(t->kcount = (int *)cu_alloc(&g_be, sizeof(int)))) return nmz__op_failed();
+    if (cudaMemsetAsync(t->kcount, 0, sizeof(int), t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "keep_begin");
+    return NMZ_OK;
+}
+
+static nmz_status cu_keep(const nmz_backend *be, double *dst) {
+    cu_thread *t = TS;
+    int i = pending_of(t, dst);
+    (void)be;
+    if (i < 0 || !t->kept || !t->kcount) {
+        if (t->capturing) t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep: %s", i < 0 ? "no scalar was queued for that place" : "no keep_begin");
+    }
+    k_keep<<<1, 1, 0, t->stream>>>(t->dscal + i, t->kept, t->kcount, (int)(t->kept_cap < 0x7fffffff ? t->kept_cap : 0x7fffffff));
+    pending_drop(t, i);
+    return check("keep");
+}
+
+static nmz_status cu_keep_end(const nmz_backend *be, double *out, size_t n) {
+    cu_thread *t = TS;
+    (void)be;
+    if (t->capturing || n > t->kept_cap) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: keep_end of %zu", n);
+    if (!n) return cu_sync(&g_be);
+    if (cudaMemcpyAsync(out, t->kept, n * sizeof(double), cudaMemcpyDeviceToHost, t->stream) != cudaSuccess)
+        return cuda_fail(cudaGetLastError(), "copy the kept results to the host");
+    return cu_sync(&g_be);
+}
+
+/* the step ring, its count and its events, made the first time */
+static nmz_status step_ready(cu_thread *t) {
+    int i;
+    if (t->sring) return NMZ_OK;
+    if (!graph_state(t)) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: no graph state for the step checks");
+    if (!t->scount && !(t->scount = (int *)cu_alloc(&g_be, sizeof(int)))) return nmz__op_failed();
+    for (i = 0; i < NMZ_STEP_RING; i++)
+        if (!t->sev[i] && cudaEventCreateWithFlags(&t->sev[i], cudaEventDisableTiming) != cudaSuccess) {
+            t->sev[i] = NULL;
+            return cuda_fail(cudaGetLastError(), "the step checks' events");
+        }
+    if (cudaHostAlloc((void **)&t->sring, NMZ_STEP_RING * sizeof(double), cudaHostAllocMapped) != cudaSuccess) {
+        t->sring = NULL;
+        return cuda_fail(cudaGetLastError(), "the step checks' ring");
+    }
+    if (cudaHostGetDevicePointer((void **)&t->sring_d, t->sring, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaFreeHost(t->sring);
+        t->sring = t->sring_d = NULL;
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "CUDA: no device address for the step checks' ring");
+    }
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_reset(const nmz_backend *be) {
+    cu_thread *t = TS;
+    nmz_status s;
+    int i;
+    (void)be;
+    if (t->capturing) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_reset while recording");
+    if ((s = step_ready(t)) != NMZ_OK) return s;
+    if (cudaMemsetAsync(t->scount, 0, sizeof(int), t->stream) != cudaSuccess ||
+        cudaMemsetAsync(t->gscal + 3, 0, sizeof(float), t->stream) != cudaSuccess)
+        return cuda_fail(cudaGetLastError(), "step_reset");
+    for (i = 0; i < NMZ_STEP_RING; i++) t->smark[i] = 0;
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_check(const nmz_backend *be, double *dst) {
+    cu_thread *t = TS;
+    int i;
+    (void)be;
+    if (!t->capturing) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check outside a recording");
+    if (!t->sring || !t->gscal) { /* step_reset made them: without it no check */
+        t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check before step_reset");
+    }
+    if ((i = pending_of(t, dst)) < 0) {
+        t->capture_unsafe = 1;
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_check: no scalar was queued for that place");
+    }
+    k_step_check<<<1, 1, 0, t->stream>>>(t->dscal + i, t->sring_d, t->scount, t->gscal + 3);
+    pending_drop(t, i);
+    return check("step_check");
+}
+
+static nmz_status cu_step_mark(const nmz_backend *be, long k) {
+    cu_thread *t = TS;
+    int slot = (int)(k % NMZ_STEP_RING);
+    (void)be;
+    if (t->capturing || !t->sring || k < 0) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_mark %ld", k);
+    if (cudaEventRecord(t->sev[slot], t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "step_mark");
+    t->smark[slot] = k + 1;
+    return NMZ_OK;
+}
+
+static nmz_status cu_step_wait(const nmz_backend *be, long k, double *value) {
+    cu_thread *t = TS;
+    int slot = (int)(k % NMZ_STEP_RING);
+    (void)be;
+    if (t->capturing || !t->sring || k < 0 || t->smark[slot] != k + 1)
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_wait: check %ld is not marked", k);
+    if (cudaEventSynchronize(t->sev[slot]) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a kernel failed");
+    if (value) *value = ((volatile double *)t->sring)[slot];
     return NMZ_OK;
 }
 
@@ -2958,6 +3675,115 @@ static nmz_status cu_memory_limit(const nmz_backend *be, size_t bytes) {
     return NMZ_OK;
 }
 
+/* ------------------------------------------------ the work space of an op (scratch, ABI 10 and 11)
+ * A thread's buffers by index, in floats, as the engine plans them, one allocation each: 0 … NMZ_WORKSPACE_SLOTS − 1
+ * the workspace slots (work[WORK_SLOT + k]), SB_ATTN the attention ops' (work[WORK_ATTN]), SB_HEADS their stacked
+ * heads (work[WORK_HEADS]), SB_SEQ … SB_SEQ + 3 the fused sequences' (work[0 … 3]), then the reductions' partial
+ * sums, the thread's own (cuBLAS's workspace, the scalars on their way to the host: made by its first op) and
+ * cuDNN's workspace. Every op counts the thread's own and the reductions' least. */
+enum { SB_ATTN = NMZ_WORKSPACE_SLOTS, SB_HEADS, SB_SEQ, SB_REDUCE = SB_SEQ + 4, SB_BLAS, SB_SCALARS, SB_DNN, SB_COUNT };
+
+static size_t floats_of(size_t bytes) { return (bytes + sizeof(float) - 1) / sizeof(float); }
+
+/* colsum's partial sums over rows × cols (bytes) */
+static size_t colsum_bytes(size_t rows, size_t cols) {
+    size_t gy = (rows + 255) / 256;
+    return (gy > 256 ? 256 : gy) * cols * sizeof(double);
+}
+
+/* cuDNN's workspace for a convolution (bytes), as dnn_entry picks it; -1: cuDNN declines it (the native code)
+ * or does not run it on this thread. A shape this thread has not run yet counts the most dnn_entry allows. */
+static long long dnn_need(const long *a, int backward) {
+    const cu_thread *t = t_claim.t;
+    nmz_conv_shape s;
+    size_t fr = 0, tot = 0;
+    int i;
+    if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load()) return -1;
+    s.B = (int)a[0], s.C = (int)a[1], s.H = (int)a[2], s.W = (int)a[3], s.F = (int)a[4], s.kh = (int)a[5];
+    s.kw = (int)a[6], s.stride = (int)a[7], s.pad = (int)a[8], s.OH = (int)a[9], s.OW = (int)a[10];
+    for (i = 0; t && t->started && i < t->n_convs; i++) {
+        const dnn_conv *c = &t->convs[i];
+        if (memcmp(&c->s, &s, sizeof s)) continue;
+        if (!backward) return c->fwd < 0 ? -1 : (long long)c->ws_fwd;
+        if (c->bwd_filter < 0 || (a[12] && c->bwd_data < 0)) return -1;
+        return (long long)(c->ws_filter > (a[12] ? c->ws_data : 0) ? c->ws_filter : (a[12] ? c->ws_data : 0));
+    }
+    cudaMemGetInfo(&fr, &tot);
+    (void)cudaGetLastError();
+    return (long long)(fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX);
+}
+
+static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+    size_t b[SB_COUNT], reduce = 65536; /* scratch()'s least */
+    int i;
+    (void)be;
+    memset(b, 0, sizeof b);
+    if (op == NMZ_SCRATCH_HELD) { /* the calling thread's state, without taking one */
+        const cu_thread *t = t_claim.t;
+        if (!t || !t->started) return 0;
+        for (i = 0; i < NMZ_WORKSPACE_SLOTS; i++) b[i] = t->work[WORK_SLOT + i] ? t->work_cap[WORK_SLOT + i] : 0;
+        b[SB_ATTN] = t->work[WORK_ATTN] ? t->work_cap[WORK_ATTN] : 0;
+        b[SB_HEADS] = t->work[WORK_HEADS] ? t->work_cap[WORK_HEADS] : 0;
+        for (i = 0; i < 4; i++) b[SB_SEQ + i] = t->work[i] ? t->work_cap[i] : 0;
+        b[SB_REDUCE] = floats_of(t->scratch ? t->scratch_cap : 0);
+        b[SB_BLAS] = floats_of(t->blas_ws ? BLAS_WS_BYTES : 0);
+        b[SB_SCALARS] = floats_of(t->dscal ? MAX_PENDING * sizeof(double) : 0);
+        b[SB_DNN] = floats_of(t->dnn_ws ? t->dnn_ws_cap : 0);
+    } else {
+        switch (op) { /* the fused sequences' limits and buffers are those of cu_*_forward and cu_*_backward */
+        case NMZ_SCRATCH_CONV_FORWARD:
+        case NMZ_SCRATCH_CONV_BACKWARD: {
+            const long long ws = dnn_need(a, op == NMZ_SCRATCH_CONV_BACKWARD);
+            if (ws < 0) return -1;
+            b[SB_DNN] = floats_of((size_t)ws);
+            break;
+        }
+        case NMZ_SCRATCH_LSTM_FORWARD:
+            if (4 * a[3] > 1024) return -1;
+            break;
+        case NMZ_SCRATCH_GRU_FORWARD:
+            if (2 * a[3] > 1024) return -1;
+            break;
+        case NMZ_SCRATCH_RNN_FORWARD:
+            if (a[3] > 1024) return -1;
+            b[SB_SEQ + 1] = (size_t)a[0] * a[1] * a[3]; /* z */
+            break;
+        case NMZ_SCRATCH_LSTM_BACKWARD:
+        case NMZ_SCRATCH_GRU_BACKWARD:
+        case NMZ_SCRATCH_RNN_BACKWARD: {
+            const size_t BT = (size_t)a[0] * a[1], H = (size_t)a[3],
+                         G = op == NMZ_SCRATCH_LSTM_BACKWARD ? 4 * H : op == NMZ_SCRATCH_GRU_BACKWARD ? 3 * H : H;
+            if (G > 1024) return -1;
+            b[SB_SEQ] = G * H;      /* W_hᵀ */
+            b[SB_SEQ + 1] = BT * G; /* the gates' gradient */
+            b[SB_SEQ + 2] = BT * H; /* the previous states (seq_grads) */
+            if (op == NMZ_SCRATCH_GRU_BACKWARD) b[SB_SEQ + 3] = BT * H; /* r ⊙ h */
+            if (colsum_bytes(BT, G) > reduce) reduce = colsum_bytes(BT, G);
+            break;
+        }
+        case NMZ_SCRATCH_LOSS: { /* the per-row losses after the blocks' partials, the counted ids, MSE's partials */
+            const size_t rows = (size_t)a[0], nb = blocks_for(rows), ce = (2 * nb + 1 + rows) * sizeof(double),
+                         mse = blocks_for(rows * (size_t)a[1]) * sizeof(double);
+            if (ce > reduce) reduce = ce;
+            if (mse > reduce) reduce = mse;
+            break;
+        }
+        case NMZ_SCRATCH_ATTENTION_FORWARD:
+        case NMZ_SCRATCH_ATTENTION_BACKWARD: /* B, H, G, T, Tk, d: a long block's stacked heads */
+            if (stacked_heads((int)a[2], (int)a[3]))
+                b[SB_HEADS] = stacked_floats(a[0], a[1], a[2], a[3], a[4], a[5], op == NMZ_SCRATCH_ATTENTION_BACKWARD);
+            break;
+        default: /* a product (cuBLAS's workspace) or an op of the engine's own */
+            break;
+        }
+        b[SB_REDUCE] = floats_of(reduce);
+        b[SB_BLAS] = floats_of(g.set_workspace ? BLAS_WS_BYTES : 0);
+        b[SB_SCALARS] = floats_of(MAX_PENDING * sizeof(double));
+    }
+    for (i = 0; i < SB_COUNT && i < max; i++) blocks[i] = b[i];
+    return SB_COUNT;
+}
+
 static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     size_t fr = 0, tot = 0;
     (void)be;
@@ -2968,7 +3794,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     cudaMemGetInfo(&fr, &tot);
     out->mem_total = tot ? tot : g.prop.totalGlobalMem;
     out->mem_free = fr;
-    { /* the per-thread states (decision 203) */
+    { /* the per-thread states */
         int i, j;
         std::lock_guard<std::mutex> lock(tmu());
         for (i = 0; i < g_n_states; i++) {
@@ -2976,12 +3802,13 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
             if (!s->started) continue;
             out->thread_states++;
             if (s->busy) out->thread_states_busy++;
-            out->mem_thread_states += (s->blas_ws ? BLAS_WS_BYTES : 0) + (s->dscal ? MAX_PENDING * sizeof(double) : 0) +
-                                      (s->scratch ? s->scratch_cap : 0) + (s->dnn_ws ? s->dnn_ws_cap : 0);
-            for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? s->work_cap[j] * sizeof(float) : 0;
+            out->mem_thread_states += (s->blas_ws ? dev_bytes(BLAS_WS_BYTES) : 0) +
+                                      (s->dscal ? dev_bytes(MAX_PENDING * sizeof(double)) : 0) +
+                                      (s->scratch ? dev_bytes(s->scratch_cap) : 0) + (s->dnn_ws ? dev_bytes(s->dnn_ws_cap) : 0);
+            for (j = 0; j < N_WORK; j++) out->mem_thread_states += s->work[j] ? dev_bytes(s->work_cap[j] * sizeof(float)) : 0;
         }
     }
-    /* the GPU driver of the calling thread, and whether cuDNN is there (decision 210) */
+    /* the GPU driver of the calling thread, and whether cuDNN is there */
     snprintf(out->gpu_driver, sizeof out->gpu_driver, "%s", nmz_gpu_driver_name(nmz_gpu_driver_get()));
     if (dnn_load())
         snprintf(out->cudnn, sizeof out->cudnn, "%zu.%zu.%zu", g_dnn.version / 10000, g_dnn.version % 10000 / 100,
@@ -2996,7 +3823,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     out->mem_limit = g.limit;
 }
 
-/* --------------------------- pool2d, batchnorm, last/tmean (decision 204) */
+/* --------------------------- pool2d, batchnorm, last/tmean */
 
 /* pool2d: one output per thread, the loops of pool2d.c (the same numbers bit for bit) */
 template <typename I>
@@ -3142,7 +3969,7 @@ __device__ double block_sumd(double v, double *red) {
 /* one block per feature: the batch's mean and biased variance (two passes, as
  * batchnorm.c), the running statistics moved, μ and 1/σ kept in double (d) */
 __global__ void k_bn_stats(size_t outer, int F, size_t inner, double momentum, double eps, const float *x, float *mean,
-                           float *var, float *rstd, float *rm, float *rv, double *d) {
+                           float *var, float *rstd, float *rm, float *rv, double *d, const float *stop) {
     __shared__ double red[33];
     const int f = blockIdx.x;
     const size_t N = outer * inner;
@@ -3156,8 +3983,10 @@ __global__ void k_bn_stats(size_t outer, int F, size_t inner, double momentum, d
     sq = block_sumd(sq, red);
     if (threadIdx.x == 0) {
         double v = sq / (double)N, rs = 1.0 / sqrt(v + eps);
-        rm[f] = (float)((1.0 - momentum) * rm[f] + momentum * mu);
-        rv[f] = (float)((1.0 - momentum) * rv[f] + momentum * (sq / (double)(N - 1)));
+        if (!stop || *stop == 0.0f) { /* a recorded step after one whose loss was not finite moves nothing */
+            rm[f] = (float)((1.0 - momentum) * rm[f] + momentum * mu);
+            rv[f] = (float)((1.0 - momentum) * rv[f] + momentum * (sq / (double)(N - 1)));
+        }
         mean[f] = (float)mu;
         var[f] = (float)v;
         rstd[f] = (float)rs;
@@ -3231,7 +4060,8 @@ static nmz_status cu_bn_fwd(const nmz_backend *be, size_t outer, int F, size_t i
     NEED(x && gamma && beta && y && xhat && mean && var && rstd && rmean && rvar);
     NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
     if (batch_stats)
-        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d);
+        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d,
+                                              TS->capturing ? TS->gscal + 3 : NULL);
     else
         k_bn_running<<<blocks_for((size_t)F), TPB, 0, TS->stream>>>(F, eps, rmean, rvar, mean, var, rstd, d);
     k_bn_apply<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, x, gamma, beta, d, xhat, y);
@@ -3268,15 +4098,16 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->download = cu_download;
     b->sync = cu_sync;
     b->trim = cu_trim;
-    b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 (decision 204) */
+    b->trim_unheld = cu_trim_unheld; /* ABI 12 */
+    b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 */
     b->pool2d_backward = cu_pool2d_bwd;
     b->batchnorm_forward = cu_bn_fwd;
     b->batchnorm_backward = cu_bn_bwd;
     b->steps_forward = cu_steps_fwd;
     b->steps_backward = cu_steps_bwd;
-    b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined (decision 210) */
+    b->conv_forward = cu_conv_fwd;   /* cuDNN when it is the thread's driver, else declined */
     b->conv_backward = cu_conv_bwd;
-    b->graph_begin = cu_graph_begin; /* ABI 4 (decision 211) */
+    b->graph_begin = cu_graph_begin; /* ABI 4 */
     b->graph_end = cu_graph_end;
     b->graph_run = cu_graph_run;
     b->graph_free = cu_graph_free;
@@ -3330,12 +4161,28 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->gather_rows = cu_gather_rows;
     b->onehot = cu_onehot;
     b->count_correct = cu_count_correct;
-    b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device (decision 225) */
+    b->window_rows = cu_window_rows; /* ABI 5: a lazy dataset's windows cut on the device */
+    b->rmsnorm_forward = cu_rms_forward; /* ABI 6: the decoder layers */
+    b->rmsnorm_backward = cu_rms_backward;
+    b->rope_rotate = cu_rope_rotate;
+    b->glu_forward = cu_glu_forward;
+    b->glu_backward = cu_glu_backward;
+    b->keep_begin = cu_keep_begin; /* ABI 7: graphs that do not wait */
+    b->keep = cu_keep;
+    b->keep_end = cu_keep_end;
+    b->step_check = cu_step_check;
+    b->step_reset = cu_step_reset;
+    b->step_mark = cu_step_mark;
+    b->step_wait = cu_step_wait;
+    b->sgd_update = cu_sgd_update;
     b->rnn_forward = cu_rnn_forward; /* the recurrences: one launch per sequence */
     b->rnn_backward = cu_rnn_backward;
     b->lstm_forward = cu_lstm_forward;
     b->lstm_backward = cu_lstm_backward;
     b->gru_forward = cu_gru_forward;
     b->gru_backward = cu_gru_backward;
+    b->scratch = cu_scratch; /* ABI 10: this thread's buffers, kept */
+    b->scratch_kept = 1;
+    b->allocated = cu_allocated; /* ABI 11: cudaMalloc's pages */
     return b;
 }

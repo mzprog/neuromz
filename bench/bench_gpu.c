@@ -1,5 +1,5 @@
 /* bench_gpu.c — training steps on the GPU, timed per step, for the GPU
- * driver guide (DESIGN decisions 210-212) and the CUDA graphs of small nets:
+ * driver guide and the CUDA graphs of small nets:
  *
  *   bench_gpu conv B C H W F K [S P] one convolution block: conv F×K×K
  *                                    (stride S, padding P) → relu → global

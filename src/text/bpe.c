@@ -1,4 +1,4 @@
-/* bpe.c — a byte-level BPE tokenizer (DESIGN decision 174): byte-pair
+/* bpe.c — a byte-level BPE tokenizer: byte-pair
  * encoding (Sennrich et al. 2016) over bytes, the way GPT-2 does it
  * (Radford et al. 2019), so that a tokenizer trained here and GPT-2's own
  * files (vocab.json + merges.txt) work the same way.
@@ -40,6 +40,8 @@ struct nmz_bpe {
     int byte_id[256];     /* token of each single byte                    */
     int n_special;
     int *special;         /* ids of the special tokens                   */
+    int digits;           /* NMZ_BPE_DIGITS_GROUPED (GPT-2), 1 = one by one, N = groups of up to
+                             N, NMZ_BPE_DIGITS_RUNS = whole runs on their own                              */
 };
 
 /* ------------------------------------------------------------ Unicode */
@@ -124,26 +126,11 @@ static int class_of(uint32_t cp) {
  * cls/off (per code point: class and byte offset). */
 typedef int (*piece_fn)(const unsigned char *p, size_t n, void *user);
 
-static nmz_status pretokenize(const unsigned char *s, size_t n, piece_fn fn, void *user) {
-    size_t m = 0, i, cap = n + 1;
-    unsigned char *cls = malloc(cap);
-    size_t *off = malloc((cap + 1) * sizeof *off);
-    uint32_t *cpv = malloc(cap * sizeof *cpv);
-    if (!cls || !off || !cpv) {
-        free(cls), free(off), free(cpv);
-        return nmz__fail(NMZ_ERR_NOMEM, "out of memory (pre-tokenizing %zu bytes)", n);
-    }
-    for (i = 0; i < n;) {
-        int nb;
-        uint32_t cp = next_cp(s, i, n, &nb);
-        off[m] = i;
-        cpv[m] = cp;
-        cls[m] = (unsigned char)class_of(cp);
-        m++;
-        i += (size_t)nb;
-    }
-    off[m] = n;
-    for (i = 0; i < m;) {
+/* GPT-2's pattern over code points [i0, m) of the decoded text */
+static int pattern_pieces(const unsigned char *s, const unsigned char *cls, const size_t *off, const uint32_t *cpv,
+                          size_t i0, size_t m, piece_fn fn, void *user) {
+    size_t i;
+    for (i = i0; i < m;) {
         size_t j = i;
         uint32_t c = cpv[i];
         if (c == '\'' && i + 1 < m) { /* 's 't 're 've 'm 'll 'd */
@@ -172,9 +159,52 @@ static nmz_status pretokenize(const unsigned char *s, size_t n, piece_fn fn, voi
                 else j = e;
             }
         }
-        if (fn(s + off[i], off[j] - off[i], user)) break;
+        if (fn(s + off[i], off[j] - off[i], user)) return 1;
         i = j;
     }
+    return 0;
+}
+
+static nmz_status pretokenize(const unsigned char *s, size_t n, int digits, piece_fn fn, void *user) {
+    size_t m = 0, i, cap = n + 1;
+    unsigned char *cls = malloc(cap);
+    size_t *off = malloc((cap + 1) * sizeof *off);
+    uint32_t *cpv = malloc(cap * sizeof *cpv);
+    if (!cls || !off || !cpv) {
+        free(cls), free(off), free(cpv);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory (pre-tokenizing %zu bytes)", n);
+    }
+    for (i = 0; i < n;) {
+        int nb;
+        uint32_t cp = next_cp(s, i, n, &nb);
+        off[m] = i;
+        cpv[m] = cp;
+        cls[m] = (unsigned char)class_of(cp);
+        m++;
+        i += (size_t)nb;
+    }
+    off[m] = n;
+    if (digits == NMZ_BPE_DIGITS_GROUPED) {
+        pattern_pieces(s, cls, off, cpv, 0, m, fn, user);
+    } else { /* numbers are pieces of their own (in groups of up to `digits`); the pattern runs on
+              * the text between them, each part alone (Hugging Face's Digits pre-tokenizer, then ByteLevel) */
+        for (i = 0; i < m;) {
+            size_t e = i;
+            if (cls[i] == C_NUMBER) {
+                while (e < m && cls[e] == C_NUMBER) e++;
+                while (i < e) {
+                    size_t k = digits == NMZ_BPE_DIGITS_RUNS || (size_t)digits >= e - i ? e : i + (size_t)digits;
+                    if (fn(s + off[i], off[k] - off[i], user)) goto out;
+                    i = k;
+                }
+            } else {
+                while (e < m && cls[e] != C_NUMBER) e++;
+                if (pattern_pieces(s, cls, off, cpv, i, e, fn, user)) goto out;
+                i = e;
+            }
+        }
+    }
+out:
     free(cls);
     free(off);
     free(cpv);
@@ -254,6 +284,16 @@ const unsigned char *nmz_bpe_token(const nmz_bpe *b, int id, size_t *len) {
 }
 
 int nmz_bpe_special_count(const nmz_bpe *b) { return b ? b->n_special : 0; }
+int nmz_bpe_digits(const nmz_bpe *b) { return b ? b->digits : NMZ_BPE_DIGITS_GROUPED; }
+
+nmz_status nmz_bpe_set_digits(nmz_bpe *b, int rule) {
+    if (!b) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (rule < 0 || rule > NMZ_BPE_DIGITS_RUNS)
+        return nmz__fail(NMZ_ERR_ARG, "a digit rule is 0 (grouped), 1 (one by one), 2..%d (groups of up to N) or %d (whole runs)",
+                         NMZ_BPE_DIGITS_RUNS - 1, NMZ_BPE_DIGITS_RUNS);
+    b->digits = rule;
+    return NMZ_OK;
+}
 int nmz_bpe_special_id(const nmz_bpe *b, int i) { return b && i >= 0 && i < b->n_special ? b->special[i] : -1; }
 
 int nmz_bpe_find(const nmz_bpe *b, const char *s) {
@@ -293,14 +333,16 @@ static nmz_status set_token(nmz_bpe *b, int id, const unsigned char *p, size_t n
     return NMZ_OK;
 }
 
-/* checks shared by every way a tokenizer is made: the 256 single bytes are
- * tokens, merges are of existing tokens into their concatenation */
+/* checks shared by every way a tokenizer is made: merges are of existing tokens into their concatenation.
+ * A byte may have no token of its own (SmolLM's vocabulary leaves out bytes no UTF-8 text has,
+ * 0xC0, 0xF5..0xFF, and a few control characters); encoding drops such a byte, as Hugging Face's BPE does
+ * without an unknown token. At least the printable ASCII bytes must be there. */
 static nmz_status finish(nmz_bpe *b) {
     int i, r;
     for (i = 0; i < 256; i++) b->byte_id[i] = -1;
     for (i = 0; i < b->n; i++)
         if (b->len[i] == 1 && b->byte_id[b->tok[i][0]] < 0) b->byte_id[b->tok[i][0]] = i;
-    for (i = 0; i < 256; i++)
+    for (i = 0x20; i < 0x7F; i++)
         if (b->byte_id[i] < 0) return nmz__fail(NMZ_ERR_FORMAT, "the tokenizer has no token for the byte 0x%02X", (unsigned)i);
     for (r = 0; r < b->n_merges; r++) {
         int l = b->ml[r], rr = b->mr[r], m = b->mres[r];
@@ -330,6 +372,7 @@ nmz_status nmz_bpe_copy(nmz_bpe **out, const nmz_bpe *b) {
     memcpy(c->mres, b->mres, (size_t)b->n_merges * sizeof *c->mres);
     c->n_special = b->n_special;
     memcpy(c->special, b->special, (size_t)b->n_special * sizeof *c->special);
+    c->digits = b->digits;
     if ((s = finish(c)) != NMZ_OK) goto fail;
     *out = c;
     return NMZ_OK;
@@ -444,8 +487,9 @@ static int encode_piece(const unsigned char *p, size_t n, void *user) {
         c->tmp = t;
         c->tmp_cap = n;
     }
-    for (k = 0; k < n; k++) c->tmp[k] = c->b->byte_id[p[k]];
-    m = merge_piece(c->b, c->tmp, n);
+    for (k = 0, m = 0; k < n; k++) /* a byte the tokenizer has no token for is dropped */
+        if (c->b->byte_id[p[k]] >= 0) c->tmp[m++] = c->b->byte_id[p[k]];
+    m = merge_piece(c->b, c->tmp, m);
     for (k = 0; k < m; k++)
         if (!ivec_push(&c->out, c->tmp[k])) return c->failed = 1;
     if (n <= 64) {
@@ -509,7 +553,7 @@ nmz_status nmz_bpe_encode(const nmz_bpe *b, const char *text, size_t n, int allo
         size_t at = n;
         int k = allow_special ? next_special(b, s, pos, n, &at) : -1;
         if (k < 0) at = n;
-        if (at > pos && (st = pretokenize(s + pos, at - pos, encode_piece, &c)) != NMZ_OK) break;
+        if (at > pos && (st = pretokenize(s + pos, at - pos, b->digits, encode_piece, &c)) != NMZ_OK) break;
         if (c.failed) break;
         if (k < 0) break;
         if (!ivec_push(&c.out, b->special[k])) {
@@ -797,7 +841,7 @@ nmz_status nmz_bpe_train(nmz_bpe **out, const char *text, size_t n, int vocab_si
                     break;
                 }
             }
-        if (at > pos && (st = pretokenize(s + pos, at - pos, count_piece, &c)) != NMZ_OK) goto done;
+        if (at > pos && (st = pretokenize(s + pos, at - pos, NMZ_BPE_DIGITS_GROUPED, count_piece, &c)) != NMZ_OK) goto done;
         pos = at + L;
     }
     if (c.failed) {
@@ -898,7 +942,7 @@ static void byte_map(uint32_t fwd[256], int inv[324]) {
 static nmz_status read_all(const char *path, char **buf, size_t *len) {
     FILE *f = nmz__fopen(path, "rb");
     long sz;
-    if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open '%s': %s", path, strerror(errno));
+    if (!f) return nmz__open_fail(path, errno);
     if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return nmz__fail(NMZ_ERR_IO, "cannot read '%s'", path);
@@ -1137,6 +1181,103 @@ done:
     return s;
 }
 
+/* the bytes of a token written in GPT-2's byte-to-character map (no quotes, no escapes): 0 = ok */
+static int unmap(const char *s, size_t len, const int *inv, unsigned char *out, size_t cap, size_t *n) {
+    size_t i = 0;
+    *n = 0;
+    while (i < len) {
+        int k;
+        uint32_t cp = next_cp((const unsigned char *)s, i, len, &k);
+        i += (size_t)k;
+        if (cp >= 324 || inv[cp] < 0 || *n >= cap) return -1;
+        out[(*n)++] = (unsigned char)inv[cp];
+    }
+    return 0;
+}
+
+/* a byte-level BPE from lists, as a GGUF file keeps one (tokenizer.ggml.tokens: each token in
+ * GPT-2's byte map, by id; tokenizer.ggml.merges: "A B" in rank order). The same tokenizer as vocab.json +
+ * merges.txt give (nmz_bpe_load_gpt2), special tokens found the same way. */
+nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *const *merges, int n_merges, const char *what) {
+    uint32_t fwd[256];
+    int inv[324], *made = NULL, i, nm = 0;
+    unsigned char tok[1024];
+    nmz_bpe *b = NULL;
+    tmap tm;
+    nmz_status s;
+    if (!out || !tokens || (!merges && n_merges)) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    memset(&tm, 0, sizeof tm);
+    byte_map(fwd, inv);
+    if (n < 256 || n > 10000000 || n_merges < 0) return nmz__fail(NMZ_ERR_FORMAT, "%s: %d tokens is not a byte-level BPE", what, n);
+    if ((s = bpe_alloc(&b, n, n_merges + 1, 16)) != NMZ_OK) return s;
+    b->n = n;
+    for (i = 0; i < n; i++) {
+        size_t len = 0;
+        if (!tokens[i] || unmap(tokens[i], strlen(tokens[i]), inv, tok, sizeof tok, &len)) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: token %d is not in GPT-2's byte-to-character map", what, i);
+            goto done;
+        }
+        if ((s = set_token(b, i, tok, len)) != NMZ_OK) goto done;
+    }
+    tm.cap = 16;
+    while (tm.cap < (size_t)n * 2) tm.cap *= 2;
+    tm.h = calloc(tm.cap, sizeof *tm.h);
+    tm.id = malloc(tm.cap * sizeof *tm.id);
+    made = calloc((size_t)n, sizeof *made);
+    if (!tm.h || !tm.id || !made) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    for (i = 0; i < (int)tm.cap; i++) tm.id[i] = -1;
+    for (i = 0; i < n; i++) {
+        uint64_t h = fnv64(b->tok[i], (size_t)b->len[i]);
+        size_t j = (size_t)h & (tm.cap - 1);
+        if (tmap_find(&tm, b, b->tok[i], (size_t)b->len[i]) >= 0) continue; /* the first id of duplicate bytes */
+        while (tm.id[j] >= 0) j = (j + 1) & (tm.cap - 1);
+        tm.h[j] = h;
+        tm.id[j] = i;
+    }
+    for (i = 0; i < n_merges; i++) {
+        const char *m = merges[i], *sp = m ? strchr(m, ' ') : NULL;
+        unsigned char a[512], bb[512], ab[1024];
+        size_t na = 0, nb2 = 0;
+        int la, lb, lab;
+        if (!sp || unmap(m, (size_t)(sp - m), inv, a, sizeof a, &na) ||
+            unmap(sp + 1, strlen(sp + 1), inv, bb, sizeof bb, &nb2)) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: merge %d is not \"A B\" in GPT-2's byte map", what, i);
+            goto done;
+        }
+        memcpy(ab, a, na);
+        memcpy(ab + na, bb, nb2);
+        la = tmap_find(&tm, b, a, na);
+        lb = tmap_find(&tm, b, bb, nb2);
+        lab = tmap_find(&tm, b, ab, na + nb2);
+        if (la < 0 || lb < 0 || lab < 0) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: merge %d joins tokens the vocabulary does not have", what, i);
+            goto done;
+        }
+        b->ml[nm] = la;
+        b->mr[nm] = lb;
+        b->mres[nm] = lab;
+        made[lab] = 1;
+        nm++;
+    }
+    b->n_merges = nm;
+    for (i = 0; i < n && b->n_special < 16; i++)
+        if (b->len[i] > 1 && !made[i]) b->special[b->n_special++] = i;
+    s = finish(b);
+done:
+    free(tm.h);
+    free(tm.id);
+    free(made);
+    if (s == NMZ_OK)
+        *out = b;
+    else
+        nmz_bpe_free(b);
+    return s;
+}
+
 static void put_mapped(FILE *f, const unsigned char *t, int n, const uint32_t *fwd, int json) {
     int k;
     for (k = 0; k < n; k++) {
@@ -1233,7 +1374,7 @@ nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out) {
  * special tokens, per special u32 id */
 nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t)) {
     int i;
-    nmz_write_u32(w, 1);
+    nmz_write_u32(w, b->digits == NMZ_BPE_DIGITS_GROUPED ? 1 : 2); /* 2: the digit rule follows */
     nmz_write_u32(w, (uint32_t)b->n);
     for (i = 0; i < b->n; i++) {
         nmz_write_u32(w, (uint32_t)b->len[i]);
@@ -1247,6 +1388,7 @@ nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz
     }
     nmz_write_u32(w, (uint32_t)b->n_special);
     for (i = 0; i < b->n_special; i++) nmz_write_u32(w, (uint32_t)b->special[i]);
+    if (b->digits != NMZ_BPE_DIGITS_GROUPED) nmz_write_u32(w, (uint32_t)b->digits);
     return NMZ_OK;
 }
 
@@ -1258,7 +1400,7 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
     *out = NULL;
     nmz_read_u32(r, &version);
     if (nmz_read_u32(r, &n) != NMZ_OK) return nmz__last_status();
-    if (version != 1 || n < 256 || n > 10000000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
+    if ((version != 1 && version != 2) || n < 256 || n > 10000000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
     if ((s = bpe_alloc(&b, (int)n, 1, 64)) != NMZ_OK) return s;
     b->n = (int)n;
     for (i = 0; i < n; i++) {
@@ -1308,6 +1450,13 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
         b->special[i] = (int)v;
     }
     b->n_special = (int)ns;
+    if (version == 2) { /* the digit rule; version 1 is GPT-2's */
+        if (nmz_read_u32(r, &v) != NMZ_OK || v < 1 || v > NMZ_BPE_DIGITS_RUNS) {
+            nmz_bpe_free(b);
+            return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section (digit rule)");
+        }
+        b->digits = (int)v;
+    }
     if ((s = finish(b)) != NMZ_OK) {
         nmz_bpe_free(b);
         return s;

@@ -1,4 +1,4 @@
-/* test_bpe.c — the byte-level BPE tokenizer (bpe.c, decision 174): GPT-2's
+/* test_bpe.c — the byte-level BPE tokenizer (bpe.c): GPT-2's
  * pre-token pieces, training, encode/decode round trips (English, Arabic,
  * invalid UTF-8), special tokens, GPT-2's file format both ways, the model
  * file section, text datasets and generation with a tokenizer. */

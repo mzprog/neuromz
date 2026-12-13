@@ -22,9 +22,9 @@
  * row never depends on how many rows are computed at once, on the block
  * sizes, or on the number of threads. The KV cache relies on this:
  * computing one new position gives the same bits as recomputing the whole
- * window (DESIGN decision 98).
+ * window.
  *
- * The sums are in float (like the im2col convolution, decision 46): a
+ * The sums are in float (like the im2col convolution): a
  * double accumulator would make the loop twice as slow and stop it from
  * being one vector operation per k. The layers that use it keep their
  * other reductions (softmax, LayerNorm statistics, dot products of the
@@ -37,8 +37,7 @@
  * at a time) is shared by columns instead, and with NMZ_MM_TRANS_B it reads
  * B in place: copying Bᵀ first costs more than the product itself when
  * there is one row (GPT-2's 50257 × 768 output embedding is 154 MB). Every
- * c_ij is still one running float sum over increasing k (DESIGN decision
- * 179). */
+ * c_ij is still one running float sum over increasing k. */
 #include "internal.h"
 
 #include <stdlib.h>
@@ -61,15 +60,19 @@
 #define SMALL_M 8 /* up to this many rows: shared by columns, Bᵀ read in place */
 #endif
 
-/* nmz_threads_set's number (decision 214); 0: OpenMP's default. Read without the lock, as the CPU
- * kernels' choice is: an int, set at start-up. */
+#ifdef _OPENMP
+/* nmz_threads_set's number; 0: OpenMP's default. Read without the lock, as the CPU
+ * kernels' choice is: an int, set at start-up. Without OpenMP there is one thread. */
 static int g_threads;
+#endif
 
 nmz_status nmz_threads_set(int n) {
     if (n < 0 || n > 4096) return nmz__fail(NMZ_ERR_ARG, "threads: %d is not 0..4096", n);
+#ifdef _OPENMP
     nmz__lock();
     g_threads = n;
     nmz__unlock();
+#endif
     return NMZ_OK;
 }
 
@@ -190,6 +193,14 @@ static void rows_bt(int M, int jlo, int jhi, int N, int K, const float *A, const
     }
 }
 
+int nmz__matmul_scratch(unsigned flags, int M, int N, int K, size_t *blocks) { /* as nmz_matmul takes them */
+    int n = 0;
+    if ((size_t)M * N == 0 || K <= 0 || M <= SMALL_M) return 0;
+    if (flags & NMZ_MM_TRANS_B) blocks[n++] = (size_t)K * N;
+    if ((flags & NMZ_MM_TRANS_A) && M > 1) blocks[n++] = (size_t)K * M;
+    return n;
+}
+
 nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
     int ta = (flags & NMZ_MM_TRANS_A) != 0, nblocks, ib;
     float *Bt = NULL, *At = NULL;
@@ -219,8 +230,11 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
         /* C = A·Bᵀ: copy Bᵀ once ([N,K] → [K,N]) so the inner loop runs over
          * contiguous rows; the sums are the same as with B read strided */
         int j, k;
-        Bt = malloc((size_t)K * N * sizeof *Bt);
-        if (!Bt) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if (nmz__mem_take((size_t)K * N * sizeof *Bt)) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if (!(Bt = malloc((size_t)K * N * sizeof *Bt))) {
+            nmz__mem_give((size_t)K * N * sizeof *Bt);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
         for (j = 0; j < N; j++)
             for (k = 0; k < K; k++) Bt[(size_t)k * N + j] = B[(size_t)j * K + k];
         Bn = Bt;
@@ -229,8 +243,10 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
         /* C = Aᵀ·B (weight gradients: A = the layer input [rows, M]): copy A
          * once into [M, K] so each row of C reads A contiguously */
         int i, k;
-        At = malloc((size_t)K * M * sizeof *At);
+        if (nmz__mem_take((size_t)K * M * sizeof *At)) At = NULL;
+        else if (!(At = malloc((size_t)K * M * sizeof *At))) nmz__mem_give((size_t)K * M * sizeof *At);
         if (!At) {
+            if (Bt) nmz__mem_give((size_t)K * N * sizeof *Bt);
             free(Bt);
             return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         }
@@ -247,6 +263,8 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
         int i0 = ib * MB, i1 = i0 + MB < M ? i0 + MB : M;
         block_rows(i0, i1, 0, N, M, N, K, A, ta, Bn, C);
     }
+    if (Bt) nmz__mem_give((size_t)K * N * sizeof *Bt);
+    if (At) nmz__mem_give((size_t)K * M * sizeof *At);
     free(Bt);
     free(At);
     return NMZ_OK;
