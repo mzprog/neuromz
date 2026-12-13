@@ -11,7 +11,8 @@
  *         cnn          1x28x28 conv 8 3x3 relu → pool 2 → conv 16 3x3 relu → pool 2 → 64 relu → 10, 3 200, batch 32
  *         lstm         32 steps x 16 features → lstm 64 → last → 1, 3 200, batch 32
  *         transformer  32 x 16 → proj 64 → learned positions → 2 blocks (4 heads, ff 256, gelu) → ln → last → 1
- *       All train with Adam (lr 1e-3). Two times: the updates of an epoch
+ *       All train with Adam (lr 1e-3) from the weights of seed 42 (a run's
+ *       losses are the same every time). Two times: the updates of an epoch
  *       (first batch to last, as PyTorch's loop does them), and the whole
  *       epoch as the library runs it (with its evaluation of the training
  *       set); the first epoch is a warm-up, the best of the others counts.
@@ -197,6 +198,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: bench_cpu gemm|mlp|cnn|lstm|transformer [--kernels reference|fast] [--epochs N]\n");
         return 2;
     }
+    margs[nargs++] = "--seed"; /* the weights of 2.0, which gave such models seed 42; without it each run differs */
+    margs[nargs++] = "42";
     memset(&env, 0, sizeof env);
     TRY(nmz_model_new(nargs, margs, &env, &net));
     /* the data built in place (nmz_dataset_create would copy it: twice the peak memory) */
