@@ -185,10 +185,9 @@ then `from_pretrained` (alone in brackets). Warm file cache.
 
 Generation: greedy, "The capital of France is", 512 and 2,040 new tokens;
 tokens per second after the first, and the first token's time from the
-start of the process. All three give the same text, but PyTorch's GPT-2,
-which agrees for its first 114 characters (a near tie of two tokens, decided
-differently in float32). transformers' GPT-2 cannot go past its 1,024
-positions; NeuroMZ's slides its context.
+start of the process. All three give the same text, on both devices.
+transformers' GPT-2 cannot go past its 1,024 positions; NeuroMZ's slides
+its context.
 
 | model, tokens, device | 2.0.0 | 2.1.0 | PyTorch | 2.1 ÷ PyTorch | first token s 2.0 / 2.1 / PyTorch | peak MiB 2.0 / 2.1 / PyTorch |
 |---|---|---|---|---|---|---|
