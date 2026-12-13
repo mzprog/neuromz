@@ -672,7 +672,9 @@ typedef struct nmz_train_opts {
      * min_lr_fraction in (0, 1]: the cosine schedules end at this fraction of the run's learning_rate.
      * warmup_fraction in (0, 1]: NMZ_SCHED_WARMUP_COSINE warms up over this fraction of the run's updates
      * (max_epochs times the batches of an epoch), at least 10 batches and at most all of them.
-     * Training sets min_lr and warmup_steps from them when it starts (nmz_train_resolve). */
+     * Training sets min_lr and warmup_steps from them when it starts (nmz_train_resolve). A value the caller sets
+     * wins over a share stored with the model: options copied from nmz_net_train_config with warmup_steps (or
+     * min_lr) changed and the fraction left as stored train with that value, as a program written for 2.0 expects. */
     float min_lr_fraction;
     float warmup_fraction;
 } nmz_train_opts;

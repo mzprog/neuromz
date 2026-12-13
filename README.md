@@ -310,7 +310,7 @@ Turing, no tensor cores), Windows 11, MSVC, CUDA 13.5; `bench_device`
 ([`examples/bench_device.c`](examples/bench_device.c)) with NeuroMZ 2.1.0
 on 2026-12-13: the updates of an epoch, and in brackets the whole epoch
 with the evaluation of the training and validation sets the CLI reports
-after every epoch; the CPU with the fast kernels (`--kernels fast`) on six
+after every epoch; the CPU with the fast kernels (its default) on six
 threads; the median of three runs. PyTorch 2.14.1 runs the same models
 (eager, float32); [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has 2.0.0
 beside them.
@@ -326,8 +326,9 @@ beside them.
 ¹ from 3 of the epoch's 32 batches. The largest model is sized to fit
 comfortably: 2.5 GB of the 6 GB (PyTorch's allocator peaks at 1.5 GB: it
 recomputes the attention weights in the backward pass where NeuroMZ keeps
-them). The reference kernels, the library's default, take 2.3–10× the fast
-kernels' time on the CPU (the 25 M Transformer 505 s, the LSTM 4.63 s).
+them). The reference kernels (`--kernels reference`, the library's
+default) take 2.3–10× the fast kernels' time on the CPU (the 25 M
+Transformer 505 s, the LSTM 4.63 s).
 
 Where the GPU does not help: **tiny nets** train *slower* (XOR in 0.15 s
 instead of milliseconds, Iris in 0.42 s instead of 0.01 s, measured with

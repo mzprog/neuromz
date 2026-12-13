@@ -871,6 +871,56 @@ static void test_schedule_of_the_run(void) {
         nmz_dataset_free(ds);
         nmz_net_free(net);
     }
+    { /* a value the caller sets wins over the stored share: a program written for 2.0 copies the stored configuration
+       * and sets warmup_steps or min_lr alone */
+        nmz_net *net = NULL;
+        nmz_dataset *ds = NULL;
+        int in = 2, b;
+        float x[80], y[40], lrs[40];
+        nmz_train_result res;
+        nmz_train_opts p, r;
+        for (b = 0; b < 40; b++) x[2 * b] = (float)(b % 8), x[2 * b + 1] = 1.0f, y[b] = 0.1f * (float)(b % 8);
+        CHECK_OK(nmz_net_create(&net, 1, &in, 5));
+        CHECK_OK(nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_dataset_create(&ds, 40, 2, 1, x, y));
+        o = nmz_train_defaults();
+        o.optimizer = NMZ_OPT_ADAMW;
+        o.schedule = NMZ_SCHED_WARMUP_COSINE;
+        o.learning_rate = 0.01f;
+        o.min_lr = 0.009f;
+        o.warmup_steps = 3;
+        o.min_lr_fraction = 0.5f; /* stored: half the updates, half the rate */
+        o.warmup_fraction = 0.5f;
+        o.batch_size = 2;
+        o.max_epochs = 2;
+        o.target_loss = 0;
+        *nmz_net_train_config(net) = o;
+        p = *nmz_net_train_config(net); /* as stored: the shares */
+        p.on_batch = collect_lr;
+        p.user = lrs;
+        CHECK_OK(nmz_net_train(net, ds, &p, &res));
+        CHECK_NEAR(lrs[0], 0.01 / 20, 1e-9);
+        CHECK(lrs[39] > 0.005 && lrs[39] < 0.0051);
+        p.warmup_steps = 4; /* both set by the caller: both win */
+        p.min_lr = 0.002f;
+        CHECK_OK(nmz_net_train(net, ds, &p, &res));
+        r = p;
+        r.min_lr_fraction = r.warmup_fraction = 0.0f;
+        for (b = 0; b < 40; b++) CHECK_NEAR(lrs[b], nmz_schedule_lr_step(&r, b + 1, 40, 20), 1e-9);
+        CHECK_NEAR(lrs[0], 0.01 / 4, 1e-9);
+        CHECK_NEAR(lrs[3], 0.01, 1e-9);
+        CHECK(lrs[39] > 0.002 && lrs[39] < 0.0021);
+        p = *nmz_net_train_config(net); /* the warm-up alone: the end rate stays a share */
+        p.warmup_steps = 4;
+        p.on_batch = collect_lr;
+        p.user = lrs;
+        CHECK_OK(nmz_net_train(net, ds, &p, &res));
+        CHECK_NEAR(lrs[0], 0.01 / 4, 1e-9);
+        CHECK(lrs[39] > 0.005 && lrs[39] < 0.0051);
+        CHECK(nmz_net_train_config(net)->warmup_fraction == 0.5f && nmz_net_train_config(net)->warmup_steps == 3);
+        nmz_dataset_free(ds);
+        nmz_net_free(net);
+    }
     { /* a file written before the shares were stored (2.0.0's text Transformer: warm-up 10, end rate 0.0001) takes
        * a new model's shares; saving writes them */
         nmz_net *old = NULL, *back = NULL;

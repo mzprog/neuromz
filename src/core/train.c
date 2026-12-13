@@ -1308,6 +1308,17 @@ void nmz__schedule_shares(nmz_schedule schedule, int is_text, int has_blocks, fl
     *warmup_fraction = wc && is_text ? 0.05f : 0.0f;
 }
 
+/* A run's warm-up or end rate set by the caller wins over the share stored with the model: options copied from the
+ * stored configuration with warmup_steps (or min_lr) changed and warmup_fraction (or min_lr_fraction) left as stored
+ * set the share aside for this run. A program written before the shares existed sets the absolute values alone. */
+static void explicit_values_win(const nmz_train_opts *stored, nmz_train_opts *o) {
+    if (o->warmup_fraction > 0.0f && o->warmup_fraction == stored->warmup_fraction &&
+        o->warmup_steps != stored->warmup_steps)
+        o->warmup_fraction = 0.0f;
+    if (o->min_lr_fraction > 0.0f && o->min_lr_fraction == stored->min_lr_fraction && o->min_lr != stored->min_lr)
+        o->min_lr_fraction = 0.0f;
+}
+
 void nmz_train_resolve(nmz_train_opts *o, long updates) {
     if (!o) return;
     if (o->min_lr_fraction > 0.0f) o->min_lr = o->learning_rate * o->min_lr_fraction;
@@ -1354,6 +1365,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     if (!parts || n_parts < 1) return nmz__fail(NMZ_ERR_ARG, "no training data");
     o = opts ? *opts : net->train;
+    explicit_values_win(&net->train, &o);
     if ((s = nmz__train_opts_validate(&o)) != NMZ_OK) return s;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     if ((s = nmz__loss_check_links(net)) != NMZ_OK) return s; /* no sigmoid before a bce or ce head */

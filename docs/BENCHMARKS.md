@@ -138,8 +138,8 @@ updates of an epoch (the whole epoch in brackets):
 | Alice Transformer (213 k) | 3.76 (5.30) | 3.85 (5.49) | | | 2.4470 / 2.4470 | 64 / 63 |
 | Alice Transformer (25.4 M) ¹ | 95.7 | 96.9 | 100.5 | 0.96 | | 3344 / 3344 / 3881 |
 
-¹ from 3 of the epoch's 32 batches. With the reference kernels, the
-library's default, the same rows take 2.3–10× as long (the CNN 13.3 s,
+¹ from 3 of the epoch's 32 batches. With the reference kernels
+(`--kernels reference`, the library's default), the same rows take 2.3–10× as long (the CNN 13.3 s,
 the LSTM 4.63 s, the 25 M Transformer 505 s, on 2.0.0 and 2.1.0 alike).
 
 The GPT (6 blocks of 256, 8 heads, 256 positions, 8192 tokens, batch 32;

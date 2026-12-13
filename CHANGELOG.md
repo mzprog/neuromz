@@ -53,10 +53,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A Transformer text model's schedule is a share of each run: a warm-up
   of 5% of its updates and an end rate of a tenth of its rate, also for
   a model saved by 2.0 (its stored absolute values are not consulted).
-  The shares win over `warmup_steps` and `min_lr`: a program that sets
-  those in `nmz_train_opts` sets `warmup_fraction` and
-  `min_lr_fraction` to 0 as well (the program's `set warmup N` and
-  `set min-lr X` do).
+  A value set for the run wins over the shares: a program that copies
+  the model's configuration and sets `warmup_steps` or `min_lr` trains
+  with that value, as with 2.0, and so does the program's
+  `train --warmup N` or `--min-lr X`; the shares apply only when
+  nothing was set.
 - 2.0 programs and servers can still stall on uploads to a busy disk:
   the fix needs both sides at 2.1.
 - The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
@@ -65,9 +66,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Every change
 
-- **`bench_device --kernels reference|fast`:** the CPU kernels of its runs
-  (the library's default, the reference loops, unless given), so its CPU
-  times can be set against the fast kernels' and PyTorch's.
+- **A value set for the run wins over the schedule's shares:** options
+  copied from `nmz_net_train_config` with `warmup_steps` or `min_lr`
+  changed and the fraction left as stored train with that value (a
+  program written for 2.0 sets the absolute values alone); the shares
+  apply when nothing was set.
+- **`bench_device --kernels fast|reference`:** the CPU kernels of its
+  runs, the fast ones (the program's) unless given, as `bench_cpu`'s; its
+  CPU times are set against PyTorch's as the program trains.
 - **The sanitizer builds at `-O1`, the heavy tests on their small
   models there:** `NMZ_SANITIZE` compiles with `-O1 -g` and the frame
   pointers (it was the Debug build's no optimisation). Under
