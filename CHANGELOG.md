@@ -50,6 +50,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Transformer blocks of width 128 or more written without `heads=` now
   get more heads, one per 64 of the width (256 → 4); the parameter count
   is the same, and stored models keep the heads they were saved with.
+- A Transformer text model's schedule is a share of each run: a warm-up
+  of 5% of its updates and an end rate of a tenth of its rate, also for
+  a model saved by 2.0 (its stored absolute values are not consulted).
+  The shares win over `warmup_steps` and `min_lr`: a program that sets
+  those in `nmz_train_opts` sets `warmup_fraction` and
+  `min_lr_fraction` to 0 as well (the program's `set warmup N` and
+  `set min-lr X` do).
 - 2.0 programs and servers can still stall on uploads to a busy disk:
   the fix needs both sides at 2.1.
 - The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
