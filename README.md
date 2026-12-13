@@ -9,8 +9,9 @@ be *watched*: each layer reports the numbers it computes — `z`, `a`, the
 loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
-This is NeuroMZ 2.1.0-dev, the development of 2.1.0 (2.0.0 was released
-on 2026-12-02), on the `2.1.0-dev` branch. The `v1.0` release of 2017 is the old NeuroMZ 1
+This is NeuroMZ 2.1.0, released on 2026-12-13 (2.0.0 was released on
+2026-12-02; development continues on the `2.1.0-dev` branch). The `v1.0`
+release of 2017 is the old NeuroMZ 1
 ([`legacy/`](legacy/)).
 
 * Dense, Conv2D (naive and im2col), MaxPool2D, Flatten, Dropout; SGD with

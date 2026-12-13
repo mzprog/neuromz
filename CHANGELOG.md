@@ -4,7 +4,7 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 2.1.0 — unreleased
+## 2.1.0 — 2026-12-13
 
 ### Release notes
 
