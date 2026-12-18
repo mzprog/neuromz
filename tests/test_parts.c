@@ -2,6 +2,7 @@
  * normalization groups and fits over parts. */
 #include "test.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -506,7 +507,161 @@ static void test_on_phase(void) {
     nmz_dataset_free(v);
 }
 
+/* plain SGD over the samples in order (no shuffle, no validation): runs that take the same steps end alike */
+static nmz_train_opts sgd_opts(void) {
+    nmz_train_opts o = nmz_train_defaults();
+    o.optimizer = NMZ_OPT_SGD;
+    o.momentum = 0.0f;
+    o.shuffle = 0;
+    o.val_fraction = 0.0f;
+    o.target_loss = 0;
+    o.patience = 0;
+    o.learning_rate = 0.05f;
+    return o;
+}
+
+/* the largest difference between two nets' parameters */
+static double param_diff(nmz_net *a, nmz_net *b) {
+    double m = 0.0;
+    int l, j;
+    size_t i;
+    for (l = 0; l < nmz_net_layer_count(a); l++) {
+        nmz_layer *la = nmz_net_layer(a, l), *lb = nmz_net_layer(b, l);
+        for (j = 0; j < nmz_layer_param_count(la); j++) {
+            const nmz_tensor *ta = nmz_layer_param_value(la, j), *tb = nmz_layer_param_value(lb, j);
+            for (i = 0; i < ta->size && i < tb->size; i++) {
+                double d = fabs((double)ta->data[i] - (double)tb->data[i]);
+                if (d > m) m = d;
+            }
+        }
+    }
+    return m;
+}
+
+typedef struct {
+    float lr[256];
+    int n;
+} lr_log;
+
+static int log_lr(const nmz_batch_info *info, void *user) {
+    lr_log *g = (lr_log *)user;
+    if (g->n < 256) g->lr[g->n++] = info->learning_rate;
+    return 0;
+}
+
+/* --accumulate N: N mini-batches are one update with their mean gradient: plain SGD on 4 x 8 rows takes the steps
+ * of 32-row batches (to rounding); the schedule counts updates, so the 4 mini-batches of an update share its rate */
+static void test_accumulate(void) {
+    nmz_dataset *a = make_ds(64, 5, 0.0f);
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = sgd_opts();
+    nmz_train_result r1, r2;
+    lr_log g;
+    int k;
+    memset(&g, 0, sizeof g);
+    o.max_epochs = 6;
+    o.batch_size = 32;
+    CHECK_OK(nmz_net_train(n1, a, &o, &r1));
+    o.batch_size = 8;
+    o.accumulate = 4;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r2));
+    CHECK_MSG(param_diff(n1, n2) < 1e-5 && fabs(r1.loss - r2.loss) < 1e-5, "accumulated 4 x 8 vs 32: parameters differ "
+              "by %g, losses %g and %g", param_diff(n1, n2), r1.loss, r2.loss);
+    o.schedule = NMZ_SCHED_WARMUP_COSINE;
+    o.warmup_steps = 0;
+    o.warmup_fraction = 0.25f;
+    o.on_batch = log_lr;
+    o.user = &g;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r2));
+    CHECK(g.n == 6 * 8);
+    for (k = 0; k + 1 < g.n; k++) /* 4 mini-batches an update: one rate */
+        if ((k + 1) % 4) CHECK_MSG(g.lr[k] == g.lr[k + 1], "mini-batch %d: rate %g, next %g", k + 1, (double)g.lr[k],
+                                   (double)g.lr[k + 1]);
+    CHECK(g.lr[0] < g.lr[4] && g.lr[4] < g.lr[8]); /* the warmup: a step an update (3 of the 12) */
+    o.accumulate = -1;
+    CHECK_STATUS(nmz_net_train(n2, a, &o, &r2), NMZ_ERR_ARG);
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+}
+
+/* a plan's stages share one schedule: two runs of 2 epochs, each half of it (schedule_from, schedule_span), take the
+ * rates of one run of 4 epochs, its warmup once at the start, and end with its weights */
+static void test_schedule_share(void) {
+    nmz_dataset *a = make_ds(64, 5, 0.0f);
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = sgd_opts();
+    nmz_train_result r;
+    lr_log g1, g2;
+    int k, bad = 0;
+    memset(&g1, 0, sizeof g1);
+    memset(&g2, 0, sizeof g2);
+    o.batch_size = 8; /* 8 updates an epoch */
+    o.schedule = NMZ_SCHED_WARMUP_COSINE;
+    o.warmup_steps = 0;
+    o.warmup_fraction = 0.25f; /* 8 of the 32 updates */
+    o.min_lr_fraction = 0.1f;
+    o.on_batch = log_lr;
+    o.user = &g1;
+    o.max_epochs = 4;
+    CHECK_OK(nmz_net_train(n1, a, &o, &r));
+    o.user = &g2;
+    o.max_epochs = 2;
+    o.schedule_from = 0.0f;
+    o.schedule_span = 0.5f;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r));
+    o.schedule_from = 0.5f;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r));
+    CHECK(g1.n == 32 && g2.n == 32);
+    for (k = 0; k < 32; k++) bad += fabsf(g1.lr[k] - g2.lr[k]) > 1e-7f * g1.lr[k];
+    CHECK_MSG(!bad, "%d of 32 rates differ (update 17: %g and %g)", bad, (double)g1.lr[16], (double)g2.lr[16]);
+    CHECK(g1.lr[0] < g1.lr[7] && g2.lr[16] > g2.lr[31] && g2.lr[16] < g2.lr[8]); /* warmup once, then the decay */
+    CHECK(param_diff(n1, n2) < 1e-6);
+    o.schedule_from = 0.7f; /* past the end */
+    CHECK_STATUS(nmz_net_train(n2, a, &o, &r), NMZ_ERR_ARG);
+    CHECK(nmz_train_schedule_updates(&o, 8) == 32); /* 16 updates, half of it */
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+}
+
+/* a run resumed from where another stopped (its weights, resume_epoch, resume_batch) ends as the run that did not
+ * stop: the same steps at the same rates (the samples in order here) */
+static void test_resume(void) {
+    nmz_dataset *a = make_ds(64, 5, 0.0f);
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = sgd_opts();
+    nmz_train_result r1, r2;
+    stop_at s;
+    o.batch_size = 8;
+    o.schedule = NMZ_SCHED_WARMUP_COSINE;
+    o.warmup_steps = 0;
+    o.warmup_fraction = 0.2f;
+    o.max_epochs = 3;
+    CHECK_OK(nmz_net_train(n1, a, &o, &r1));
+    s.epoch = 2; /* stopped after batch 3 of epoch 2 */
+    s.batch = 3;
+    o.on_batch = stop_at_batch;
+    o.user = &s;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r2));
+    CHECK(r2.stopped);
+    o.on_batch = NULL;
+    o.resume_epoch = 2;
+    o.resume_batch = 3;
+    CHECK_OK(nmz_net_train(n2, a, &o, &r2));
+    CHECK_MSG(same_params(n1, n2) && r1.loss == r2.loss && r2.epochs == 3, "resumed: loss %g vs %g, %d epochs",
+              r2.loss, r1.loss, r2.epochs);
+    o.resume_epoch = 4; /* past the run */
+    CHECK_STATUS(nmz_net_train(n2, a, &o, &r2), NMZ_ERR_ARG);
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+}
+
 const test_case parts_tests[] = {
+    {"accumulate", test_accumulate},
+    {"schedule_share", test_schedule_share},
+    {"resume", test_resume},
     {"best_epoch_kept", test_best_epoch_kept},
     {"best_epoch_mid_stop", test_best_epoch_mid_stop},
     {"on_phase", test_on_phase},

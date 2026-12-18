@@ -224,8 +224,12 @@ static void gemm_direct(int ta, int acc, int M, int N, int K, const float *A, in
  * thin can do, and the columns are split over the threads in fixed chunks
  * (each value is computed the same way at any thread count). */
 #define SKINNY_NB 64
-/* these products are bound by memory, not arithmetic: threads pay off sooner (2^18 multiply-adds ≈ 1 MiB of B) */
-#define FAST_SKINNY_PAR (1 << 18)
+/* these products are bound by memory, not arithmetic, and a generation step is a run of dozens of them, each with
+ * its own fork and barrier: a thread takes 2^20 multiply-adds at least (4 MiB of B), so that its share outlasts the
+ * wait for a thread the system scheduled late. With 2^18 a 512-wide model's every product of a step woke the whole
+ * team; beside other busy programs each barrier then waited for a descheduled thread, and generation on a 4-core
+ * laptop ran at 50 s per 100 characters instead of 3 (2.2.0) */
+#define FAST_SKINNY_PAR (1 << 20)
 
 static void row_nt_c(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
     float acc[SKINNY_NB];

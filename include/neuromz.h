@@ -706,6 +706,22 @@ typedef struct nmz_train_opts {
     float min_lr_fraction;
     float warmup_fraction;
     nmz_phase_fn on_phase; /* since 2.2.0: the passes after each epoch (nmz_phase_info), with user; NULL = none */
+    /* Since 2.2.0: gradient accumulation. Each update of the weights takes the mean gradient of `accumulate`
+     * mini-batches, so it sees batch_size x accumulate samples in the memory of one mini-batch (the last update of
+     * an epoch takes the mini-batches left). 0 or 1: every mini-batch updates. The schedules count updates. */
+    int accumulate;
+    /* Since 2.2.0: this run as a share of a longer schedule (the stages of a plan, each a run): it covers
+     * [schedule_from, schedule_from + schedule_span) of it, as fractions of its updates, so a warm-up happens once,
+     * at the plan's start, and the decay goes on over all the stages; a warm-up or an end rate given as a share is a
+     * share of the whole schedule, a warm-up in batches is counted from its start. schedule_span 0 (the default):
+     * the run is the whole schedule. */
+    float schedule_from, schedule_span;
+    /* Since 2.2.0: a run resumed from a checkpoint. resume_epoch (1-based; 0 = from the start) is the epoch it starts
+     * in, resume_batch the mini-batches of that epoch done before (skipped: the epoch's other ones train, in a new
+     * order). The epochs keep their numbers and the schedule its place; the best epoch is chosen among the epochs
+     * run since. */
+    int resume_epoch;
+    long resume_batch;
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -747,6 +763,10 @@ long nmz_train_batches(const nmz_train_opts *o, const nmz_dataset *const *parts,
  * warmup_fraction turned into min_lr and warmup_steps, the fractions then 0. Training does this when it starts;
  * a program calls it to say exactly what the run will do (nmz_train_describe of the result). Since 2.1.0. */
 void nmz_train_resolve(nmz_train_opts *o, long updates);
+/* Since 2.2.0: the updates of the schedule a run with `batches_per_epoch` mini-batches an epoch is in: its own
+ * (max_epochs times its updates an epoch, accumulate mini-batches each), or the plan's it is a share of
+ * (schedule_span); what nmz_train_resolve takes for this run */
+long nmz_train_schedule_updates(const nmz_train_opts *o, long batches_per_epoch);
 const char *nmz_optimizer_name(nmz_optimizer o);
 const char *nmz_schedule_name(nmz_schedule s);
 nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out);
@@ -1467,6 +1487,11 @@ nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
  * gaussian_nll are regression: NaN. */
 nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy);
+/* Since 2.2.0: the same, with at most `batch` samples a pass (0: as above, up to 64 sequences or 256 rows, or the
+ * training batch): a pass's memory grows with it, so a large model is tested in small batches (the result is the
+ * same, to rounding). head_loss and head_accuracy may be NULL. */
+nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
+                                  double *head_loss, double *head_accuracy);
 
 /* -------------------------------------------------------------- quick mode */
 
@@ -2032,7 +2057,7 @@ int nmz_import_architectures(const char **names, int max);
  * --batch --epochs --target-loss --optimizer --beta1 --beta2 --eps
  * --schedule --step-size --gamma --min-lr --weight-decay --decay-all
  * --warmup --shuffle --no-shuffle --carry --no-carry --val --clip
- * --patience --seq-len. */
+ * --patience --seq-len --accumulate (since 2.2.0). */
 #define NMZ_SET_LR 1u
 #define NMZ_SET_MOMENTUM 2u
 #define NMZ_SET_BATCH 4u
@@ -2049,6 +2074,7 @@ int nmz_import_architectures(const char **names, int max);
 #define NMZ_SET_SEQLEN 8192u
 #define NMZ_SET_DECAY 16384u
 #define NMZ_SET_WARMUP 32768u
+#define NMZ_SET_ACCUMULATE 65536u /* since 2.2.0 */
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask);
 /* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."); a fraction of the run's rate
  * or updates (min_lr_fraction, warmup_fraction) is written as such ("warm-up 5% of the updates"). --warmup and

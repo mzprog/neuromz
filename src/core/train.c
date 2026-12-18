@@ -56,6 +56,12 @@ nmz_status nmz__train_opts_validate(const nmz_train_opts *o) {
     if (!(o->clip_norm >= 0.0f) || !isfinite(o->clip_norm)) return nmz__fail(NMZ_ERR_ARG, "clip norm must be >= 0");
     if (o->seq_len < 0 || o->seq_len > 100000) return nmz__fail(NMZ_ERR_ARG, "sequence length must be 0..100000");
     if (o->patience < 0) return nmz__fail(NMZ_ERR_ARG, "patience must be >= 0");
+    if (o->accumulate < 0 || o->accumulate > 1000000) return nmz__fail(NMZ_ERR_ARG, "accumulate must be 0..1000000");
+    if (!(o->schedule_from >= 0.0f && o->schedule_from < 1.0f && o->schedule_span >= 0.0f &&
+          o->schedule_span <= 1.0f && o->schedule_from + o->schedule_span <= 1.0f + 1e-6f))
+        return nmz__fail(NMZ_ERR_ARG, "a run's share of a schedule is within [0, 1]");
+    if (o->resume_epoch < 0 || o->resume_epoch > o->max_epochs || o->resume_batch < 0)
+        return nmz__fail(NMZ_ERR_ARG, "a run resumes in one of its epochs, after its batches done (>= 0)");
     if (o->schedule == NMZ_SCHED_STEPS) {
         int i;
         if (o->n_lr_steps < 1 || o->n_lr_steps > NMZ_MAX_LR_STEPS)
@@ -588,8 +594,9 @@ static int phase_end(nmz_net *net) {
     return net->phase ? phase_note(net, net->phase->info.total - net->phase->base) : 0;
 }
 
+/* rows > 0: at most that many samples a pass (nmz_net_evaluate_batch); 0: as the backend suits */
 static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, resident *rd, int first, int count, int carry,
-                                    double *loss, double *accuracy, double *head_loss, double *head_acc) {
+                                    int rows, double *loss, double *accuracy, double *head_loss, double *head_acc) {
     nmz_tensor xb = NMZ_TENSOR_EMPTY, tb = NMZ_TENSOR_EMPTY;
     nmz_trace_fn saved_fn = net->trace;
     int saved_carry = net->carry;
@@ -610,6 +617,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
         int bsz = net->train_batch > 0 ? net->train_batch : net->train.batch_size; /* this run's, or the stored one */
         if (bsz > 0 && chunk > bsz) chunk = bsz;
     }
+    if (rows > 0 && !carry) chunk = rows; /* the caller's: a pass's memory grows with it */
     memset(h_sum, 0, sizeof h_sum);
     memset(h_right, 0, sizeof h_right);
     memset(&cg, 0, sizeof cg);
@@ -750,25 +758,31 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
 
 static nmz_status evaluate_range(nmz_net *net, const nmz_dataset *ds, resident *rd, int first, int count, int carry,
                                  double *loss, double *accuracy) {
-    return evaluate_range_ex(net, ds, rd, first, count, carry, loss, accuracy, NULL, NULL);
+    return evaluate_range_ex(net, ds, rd, first, count, carry, 0, loss, accuracy, NULL, NULL);
 }
 
 nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy) {
-    return nmz_net_evaluate_heads(net, ds, loss, accuracy, NULL, NULL);
+    return nmz_net_evaluate_batch(net, ds, 0, loss, accuracy, NULL, NULL);
 }
 
 nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy) {
+    return nmz_net_evaluate_batch(net, ds, 0, loss, accuracy, head_loss, head_accuracy);
+}
+
+nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
+                                  double *head_loss, double *head_accuracy) {
     resident rd;
     nmz_status s;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (batch < 0) return nmz__fail(NMZ_ERR_ARG, "batch must be >= 0");
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     if ((s = nmz__net_check_dataset(net, ds)) != NMZ_OK) return s;
     nmz__net_backend(net);
     resident_load(net, ds, &rd, 0, &s); /* (each pass checks its own memory) */
     if (s != NMZ_OK) return s;
-    s = evaluate_range_ex(net, ds, &rd, 0, ds->n_samples, net->train.carry_state && ds->time_steps > 0, loss, accuracy,
-                          head_loss, head_accuracy);
+    s = evaluate_range_ex(net, ds, &rd, 0, ds->n_samples, net->train.carry_state && ds->time_steps > 0, batch, loss,
+                          accuracy, head_loss, head_accuracy);
     resident_free(&rd);
     if (s == NMZ_ERR_NOMEM) nmz__net_drop_buffers(net);
     return s;
@@ -1108,7 +1122,8 @@ static int graphable(const nmz_net *net, const nmz_train_opts *o, const part *p)
     if (!nmz_cuda_graphs_get() || !be || be->host_memory || !be->graph_begin || !be->graph_end || !be->graph_run ||
         !be->graph_free || !p->rd.x)
         return 0;
-    if (o->clip_norm > 0.0f || o->carry_state || net->trace || NMZ__HOST_LOSS(net->loss)) return 0;
+    if (o->clip_norm > 0.0f || o->carry_state || o->accumulate > 1 || net->trace || NMZ__HOST_LOSS(net->loss))
+        return 0; /* (a graph's step updates the weights: accumulating, the updates come every few steps) */
     for (i = 0; i < net->n_layers; i++) /* dropout draws every step; a host layer moves data */
         if (net->layers[i]->ops == &nmz__dropout_ops || !(net->layers[i]->ops->flags & NMZ_LAYER_BACKEND)) return 0;
     return 1;
@@ -1380,6 +1395,48 @@ static nmz_status part_fail(nmz_status s, int k, int np) {
     return nmz__fail(s, "part %d of %d: %s", k + 1, np, why);
 }
 
+/* where a run's updates are in its schedule: the whole of it, or a share of a plan's (schedule_from, schedule_span).
+ * The plan's updates are counted in this run's: its updates over its share */
+typedef struct {
+    nmz_train_opts o; /* the options the rates come from: the plan's epochs (cosine by epoch) */
+    long per_epoch;   /* updates an epoch of this run */
+    long from, total; /* the updates of the schedule before this run, and all of them */
+    int epochs;       /* the schedule's epochs */
+} sched_place;
+
+long nmz_train_schedule_updates(const nmz_train_opts *o, long batches_per_epoch) {
+    long acc, run, total;
+    if (!o || batches_per_epoch < 1) return 0;
+    acc = o->accumulate > 1 ? o->accumulate : 1;
+    run = (batches_per_epoch + acc - 1) / acc * o->max_epochs;
+    total = o->schedule_span > 0.0f ? lround((double)run / o->schedule_span) : run;
+    return total > run ? total : run;
+}
+
+/* per_epoch: the run's updates an epoch */
+static sched_place schedule_place(const nmz_train_opts *o, long per_epoch) {
+    sched_place p;
+    long run = per_epoch * o->max_epochs;
+    memset(&p, 0, sizeof p);
+    p.per_epoch = per_epoch > 0 ? per_epoch : 1;
+    p.total = run;
+    p.epochs = o->max_epochs;
+    if (o->schedule_span > 0.0f) {
+        p.total = lround((double)run / o->schedule_span);
+        if (p.total < run) p.total = run;
+        p.from = lround((double)o->schedule_from * (double)p.total);
+        if (p.from > p.total - run) p.from = p.total - run;
+        p.epochs = (int)lround((double)o->max_epochs / o->schedule_span);
+        if (p.epochs < o->max_epochs) p.epochs = o->max_epochs;
+    }
+    return p;
+}
+
+/* the rate of the run's update u (1-based) */
+static float place_lr(const sched_place *p, long u) {
+    return nmz_schedule_lr_step(&p->o, p->from + u, p->total, p->per_epoch);
+}
+
 nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
                                const nmz_train_opts *opts, const nmz_parts_opts *po, nmz_train_result *result) {
     nmz_train_opts o;
@@ -1390,6 +1447,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     double *val_auc = NULL; /* each epoch's AUC per output */
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     int mid_epoch = 0; /* stopped inside an epoch: the weights are past the last measured epoch's */
+    int acc;           /* mini-batches an update (accumulate) */
+    sched_place sched; /* where the run's updates are in its schedule */
     size_t reserve = 0; /* on a device: the run's own memory there, kept free of resident data */
     double bl = 0.0, best_val = HUGE_VAL, best_loss = NAN, best_acc = NAN, best_val_acc = NAN;
     nmz__phase ph;
@@ -1497,7 +1556,11 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         p->n_batches = part_batches(&o, p->n, &p->bs, &p->used);
         n_batches += p->n_batches;
     }
-    nmz_train_resolve(&o, (long)n_batches * o.max_epochs); /* the schedule's fractions of this run */
+    acc = o.accumulate > 1 ? o.accumulate : 1;
+    sched = schedule_place(&o, (n_batches + acc - 1) / acc);
+    nmz_train_resolve(&o, sched.total); /* the schedule's fractions: of this run, or of the plan it is a share of */
+    sched.o = o;
+    sched.o.max_epochs = sched.epochs;
     perm = malloc((size_t)max_n * sizeof *perm);
     if (!perm) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -1521,10 +1584,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         net->phase = &ph;
     }
 
-    for (epoch = 1; epoch <= o.max_epochs; epoch++) {
-        int batch = 0, clipped = 0, kk, use_graphs = 0, ids = 0;
-        long seen = 0, total_steps = (long)n_batches * o.max_epochs;
-        float lr = nmz_schedule_lr(&o, epoch);
+    for (epoch = o.resume_epoch > 0 ? o.resume_epoch : 1; epoch <= o.max_epochs; epoch++) {
+        int batch = 0, clipped = 0, kk, use_graphs = 0, ids = 0, in_group = 0, got = 0;
+        long seen = 0, update = 0, skip = epoch == o.resume_epoch ? o.resume_batch : 0;
+        float lr = place_lr(&sched, (long)(epoch - 1) * sched.per_epoch + 1);
         nmz_epoch_info info;
         if (shuffle_parts && epoch >= po->shuffle_from) /* before shuffle_from: the listed order */
             for (i = n_parts - 1; i > 0; i--) { /* Fisher–Yates over the parts */
@@ -1563,11 +1626,18 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             sq.on = use_graphs && steps_queue_ok(net, &o) && net->be->step_reset(net->be) == NMZ_OK;
             sq.used |= sq.on;
             for (start = 0; start < used; start += bs) {
-                int b = used - start < bs ? used - start : bs, ran = 0;
+                int b = used - start < bs ? used - start : bs, ran = 0, last;
                 double gnorm = NAN, scale = 1.0;
-                if (o.schedule == NMZ_SCHED_WARMUP_COSINE) /* per batch */
-                    lr = nmz_schedule_lr_step(&o, (long)(epoch - 1) * n_batches + seen + 1, total_steps, n_batches);
-                seen++;
+                seen++; /* the epoch's mini-batches, this one counted */
+                if (!in_group++) /* an update's first mini-batch: its rate */
+                    lr = place_lr(&sched, (long)(epoch - 1) * sched.per_epoch + ++update);
+                last = in_group == acc || seen == n_batches; /* the update's last mini-batch */
+                if (last) in_group = 0;
+                if (seen <= skip) { /* resumed: done before the checkpoint */
+                    batch++;
+                    if (last) got = 0;
+                    continue;
+                }
                 if (use_graphs && sq.on && !sg.failed && sg.fb && sg.opt && b == bs) { /* queued */
                     if ((s = graph_step_queue(net, &o, lr, &p->rd, start, b, &sg, &sq, ++batch)) != NMZ_OK ||
                         (s = steps_read(net, &sq, sq.next - 1, &o, epoch, n_batches, &res.stopped)) != NMZ_OK)
@@ -1609,7 +1679,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     net->loss_count = counted_targets(ds, perm, start, b);
                     if (net->loss_count <= 0.0) net->loss_count = 1.0; /* nothing counted: zero, not NaN */
                 }
+                net->keep_grads = got > 0; /* accumulating: added to the update's mini-batches before */
                 s = ids ? nmz__net_backward_ids(net, &tb, &bl) : nmz_net_backward(net, &tb, &bl);
+                net->keep_grads = 0;
                 net->loss_count = 0.0;
                 if (s != NMZ_OK) {
                     if (s == NMZ_ERR_NUMERIC)
@@ -1617,11 +1689,16 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                                   epoch, (double)o.learning_rate);
                     goto done;
                 }
-                if (o.clip_norm > 0.0f) {
-                    if ((s = nmz_net_clip_gradients(net, o.clip_norm, &gnorm, &scale)) != NMZ_OK) goto done;
-                    clipped += scale < 1.0;
+                got++;
+                if (last) { /* the update: the mean gradient of its mini-batches */
+                    if (got > 1 && (s = nmz__net_scale_grads(net, 1.0 / got)) != NMZ_OK) goto done;
+                    got = 0;
+                    if (o.clip_norm > 0.0f) {
+                        if ((s = nmz_net_clip_gradients(net, o.clip_norm, &gnorm, &scale)) != NMZ_OK) goto done;
+                        clipped += scale < 1.0;
+                    }
+                    if ((s = nmz_net_optimizer_step(net, &o, lr)) != NMZ_OK) goto done;
                 }
-                if ((s = nmz_net_optimizer_step(net, &o, lr)) != NMZ_OK) goto done;
                 }
                 if (o.on_batch) {
                     nmz_batch_info bi;

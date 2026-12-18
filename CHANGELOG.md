@@ -14,6 +14,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `nmz_train_opts.accumulate` (`--accumulate N`): each update is the mean
+  gradient of N mini-batches, in the memory of one; the schedules count
+  updates.
+- `nmz_train_opts.schedule_from` and `schedule_span`: a run as its share of
+  a longer schedule (the stages of a plan: one warmup, one decay), and
+  `nmz_train_schedule_updates`.
+- `nmz_train_opts.resume_epoch` and `resume_batch`: a run goes on from a
+  checkpoint, its epochs and schedule in place.
+- `nmz_net_evaluate_batch`: evaluation in passes of a chosen size.
 - `nmz_train_opts.on_phase`: the passes that measure an epoch (the training
   data, then the validation set) report their progress.
 - `nmz_gen_opts.on_step` stops a generation at its next step, and
@@ -25,6 +34,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The memory check counts data sets kept on the device: they stay on the
   host when the run would not fit with them.
+- Generation on the CPU no longer wakes every thread for each small product
+  of a step: beside other busy programs a 512-wide model ran at 50 s per 100
+  characters on 4 cores, now 3 s (and 2.2 s instead of 4 s without them).
 
 ## 2.1.0 — 2026-12-13
 

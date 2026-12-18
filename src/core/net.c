@@ -849,7 +849,7 @@ static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *
     nmz_status s;
     int i;
     net->step++;
-    for (i = 0; i < net->n_params; i++)
+    for (i = 0; i < net->n_params && !net->keep_grads; i++)
         if ((s = nmz__zero_on(net->be, layer_param(net->layers[net->param_refs[i].layer], net->param_refs[i].index).grad)) !=
             NMZ_OK)
             return s;
@@ -916,8 +916,8 @@ static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss,
         t = target_on(net, t, &s);
         if (s != NMZ_OK) return s;
         net->step++;
-        /* 1. zero every gradient: layers ADD into them */
-        for (i = 0; i < net->n_params; i++)
+        /* 1. zero every gradient: layers ADD into them (accumulating: they keep what they have) */
+        for (i = 0; i < net->n_params && !net->keep_grads; i++)
             if ((s = nmz__zero_on(net->be, layer_param(net->layers[net->param_refs[i].layer], net->param_refs[i].index)
                                           .grad)) != NMZ_OK)
                 return s;
@@ -1229,32 +1229,55 @@ int nmz_net_optimizer_state(const nmz_net *net, long *t) {
     return net ? net->opt_kind : -1;
 }
 
-nmz_status nmz_net_clip_gradients(nmz_net *net, double max_norm, double *norm, double *scale) {
-    double sq = 0.0, n, f = 1.0;
-    float *stack_p[64], **gp = stack_p;
-    size_t stack_n[64], *gn = stack_n;
-    const nmz_backend *be;
+/* every gradient: its pointer on the backend and its size (*gp, *gn: stack_p, stack_n when 64 do) */
+static nmz_status grads_list(nmz_net *net, const nmz_backend *be, float **stack_p, size_t *stack_n, float ***gp,
+                             size_t **gn) {
     nmz_status s = NMZ_OK;
     int k;
-    if (!net || !(max_norm > 0)) return nmz__fail(NMZ_ERR_ARG, "clip norm must be > 0");
-    if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
-    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
-    be = nmz__net_backend(net);
-    if ((s = nmz__net_grads(net)) != NMZ_OK) return s; /* (zero before a backward pass: nothing to clip) */
+    *gp = stack_p;
+    *gn = stack_n;
     if (net->n_params > 64) {
-        gp = malloc((size_t)net->n_params * sizeof *gp);
-        gn = malloc((size_t)net->n_params * sizeof *gn);
-        if (!gp || !gn) {
-            free(gp == stack_p ? NULL : gp);
-            free(gn == stack_n ? NULL : gn);
+        *gp = malloc((size_t)net->n_params * sizeof **gp);
+        *gn = malloc((size_t)net->n_params * sizeof **gn);
+        if (!*gp || !*gn) {
+            free(*gp);
+            free(*gn);
+            *gp = stack_p;
+            *gn = stack_n;
             return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         }
     }
     for (k = 0; k < net->n_params && s == NMZ_OK; k++) {
         nmz_tensor *g = layer_param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad;
-        gn[k] = g->size;
-        if (!(gp[k] = nmz__u(be, g)) && g->size) s = nmz__op_failed();
+        (*gn)[k] = g->size;
+        if (!((*gp)[k] = nmz__u(be, g)) && g->size) s = nmz__op_failed();
     }
+    return s;
+}
+
+nmz_status nmz__net_scale_grads(nmz_net *net, double f) {
+    float *stack_p[64], **gp;
+    size_t stack_n[64], *gn;
+    const nmz_backend *be = nmz__net_backend(net);
+    nmz_status s = grads_list(net, be, stack_p, stack_n, &gp, &gn);
+    if (s == NMZ_OK) s = be->scale(be, net->n_params, gp, gn, f);
+    if (gp != stack_p) free(gp);
+    if (gn != stack_n) free(gn);
+    return s;
+}
+
+nmz_status nmz_net_clip_gradients(nmz_net *net, double max_norm, double *norm, double *scale) {
+    double sq = 0.0, n, f = 1.0;
+    float *stack_p[64], **gp;
+    size_t stack_n[64], *gn;
+    const nmz_backend *be;
+    nmz_status s = NMZ_OK;
+    if (!net || !(max_norm > 0)) return nmz__fail(NMZ_ERR_ARG, "clip norm must be > 0");
+    if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
+    be = nmz__net_backend(net);
+    if ((s = nmz__net_grads(net)) != NMZ_OK) return s; /* (zero before a backward pass: nothing to clip) */
+    s = grads_list(net, be, stack_p, stack_n, &gp, &gn);
     if (s == NMZ_OK && (s = be->sumsq(be, net->n_params, gp, gn, &sq)) == NMZ_OK) s = be->sync(be);
     n = sqrt(sq);
     if (s == NMZ_OK && n > max_norm) {
