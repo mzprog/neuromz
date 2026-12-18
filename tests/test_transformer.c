@@ -3,8 +3,10 @@
  * by hand, numerical gradient checks of every building block and of a whole
  * multi-block model, the causal mask, weight tying, the KV cache against
  * full recomputation, AdamW and warm-up against hand-computed steps,
- * save/load, an older library's model file (v3_names_en.nmz). */
+ * save/load, an older library's model file (v3_names_en.nmz); the attention
+ * modes (causal, full, prefix). */
 #include "test.h"
+#include "../src/internal.h" /* the attention core; a net's prefix */
 #include "neuromz_layer.h"
 
 #include <math.h>
@@ -1399,6 +1401,250 @@ static void test_gen_session(void) {
     nmz_vocab_free(v2);
 }
 
+/* ------------------------------------------------------- attention modes */
+
+/* the core over the first Tf positions seeing one another: query t's weights are > 0 exactly on keys
+ * 0 … max(Tp + t, Tf − 1) and sum to 1 (causal Tf 0, full Tf Tk, a prefix between, with and without cached
+ * positions); the fast core and the backward equal the reference's */
+static void test_attention_modes_core(void) {
+    static const int cases[][2] = {{0, 0}, {0, 3}, {0, 6}, {2, 4}, {2, 8}, {3, 2}}; /* Tp, Tf */
+    const int B = 2, H = 2, T = 6, d = 4, E = H * d;
+    size_t c;
+    nmz_rng r;
+    nmz_rng_seed(&r, 81, 1);
+    for (c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        const int Tp = cases[c][0], Tf = cases[c][1], Tk = Tp + T;
+        const nmz_attn_dims g = {B, H, 1, T, Tk, Tp, d, (size_t)E, (size_t)2 * E, (size_t)E, (size_t)E, Tf};
+        const size_t nq = (size_t)B * T * E, nkv = (size_t)B * Tk * 2 * E, nP = (size_t)B * H * T * Tk;
+        float *q = malloc(nq * 4), *kv = malloc(nkv * 4), *P1 = malloc(nP * 4), *P2 = malloc(nP * 4);
+        float *c1 = malloc(nq * 4), *c2 = malloc(nq * 4), *dc = malloc(nq * 4), *dP1 = malloc(nP * 4);
+        float *dP2 = malloc(nP * 4), *dq1 = calloc(nq, 4), *dq2 = calloc(nq, 4), *dkv1 = calloc(nkv, 4);
+        float *dkv2 = calloc(nkv, 4);
+        double worst = 0;
+        int b, h, t, j, mask = 1, sums = 1;
+        size_t i;
+        CHECK(q && kv && P1 && P2 && c1 && c2 && dc && dP1 && dP2 && dq1 && dq2 && dkv1 && dkv2);
+        if (!(q && kv && P1 && P2 && c1 && c2 && dc && dP1 && dP2 && dq1 && dq2 && dkv1 && dkv2)) return;
+        for (i = 0; i < nq; i++) q[i] = (float)(2 * nmz_rng_uniform(&r) - 1), dc[i] = (float)(2 * nmz_rng_uniform(&r) - 1);
+        for (i = 0; i < nkv; i++) kv[i] = (float)(2 * nmz_rng_uniform(&r) - 1);
+        nmz__ref_attend(&g, q, kv, P1, NULL, c1);
+        nmz__fast_attend(&g, q, kv, P2, c2);
+        for (b = 0; b < B; b++)
+            for (h = 0; h < H; h++)
+                for (t = 0; t < T; t++) {
+                    const float *p = P1 + (((size_t)b * H + h) * T + t) * Tk;
+                    const int last = Tp + t > Tf - 1 ? Tp + t : Tf - 1;
+                    double sum = 0;
+                    for (j = 0; j < Tk; j++) {
+                        mask &= (p[j] > 0.0f) == (j <= last);
+                        sum += p[j];
+                    }
+                    sums &= fabs(sum - 1.0) < 1e-6;
+                }
+        CHECK_MSG(mask, "Tp %d Tf %d: weights not > 0 exactly on keys 0 ... max(Tp + t, Tf - 1)", Tp, Tf);
+        CHECK_MSG(sums, "Tp %d Tf %d: a row of weights does not sum to 1", Tp, Tf);
+        for (i = 0; i < nP; i++) worst = fmax(worst, fabs(P1[i] - P2[i]));
+        for (i = 0; i < nq; i++) worst = fmax(worst, fabs(c1[i] - c2[i]));
+        CHECK_OK(nmz__ref_attend_back(&g, q, kv, P1, dc, dP1, dq1, dkv1));
+        CHECK_OK(nmz__fast_attend_back(&g, q, kv, P1, dc, dP2, dq2, dkv2));
+        for (i = 0; i < nP; i++) worst = fmax(worst, fabs(dP1[i] - dP2[i]));
+        for (i = 0; i < nq; i++) worst = fmax(worst, fabs(dq1[i] - dq2[i]));
+        for (i = 0; i < nkv; i++) worst = fmax(worst, fabs(dkv1[i] - dkv2[i]));
+        CHECK_MSG(worst < 2e-5, "Tp %d Tf %d: the fast core differs from the reference by %g", Tp, Tf, worst);
+        test_note("Tp %d Tf %d: masks and sums right, fast core within %.1e of the reference", Tp, Tf, worst);
+        free(q), free(kv), free(P1), free(P2), free(c1), free(c2), free(dc), free(dP1), free(dP2), free(dq1);
+        free(dq2), free(dkv1), free(dkv2);
+    }
+}
+
+/* y and dL/dx of a net whose loss is on position tq only (target = output elsewhere): which inputs reach it */
+static void reach(nmz_net *net, const nmz_tensor *x, int tq, int T, int D, int *seen) {
+    nmz_tensor tg = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y, *dx;
+    double L;
+    int t, k;
+    CHECK_OK(nmz_net_forward(net, x, &y));
+    CHECK_OK(nmz_tensor_copy(&tg, y));
+    for (k = 0; k < D; k++) tg.data[tq * D + k] += 1.0f;
+    CHECK_OK(nmz_net_backward(net, &tg, &L));
+    dx = nmz_net_input_grad(net);
+    CHECK(dx != NULL);
+    for (t = 0; t < T; t++) {
+        seen[t] = 0;
+        for (k = 0; dx && k < D; k++) seen[t] |= dx->data[t * D + k] != 0.0f;
+    }
+    nmz_tensor_free(&tg);
+}
+
+/* which positions each one sees, by the gradient of a loss on it: full, every position; prefix (3 positions), a
+ * prefix position the whole prefix and nothing after it, a later position the prefix and those before it; a prefix
+ * mode in a net with no prefix is causal. An attention layer and a block alike; the outputs a perturbation leaves
+ * alone are bit for bit the same. */
+static void test_attention_modes_reach(void) {
+    static const struct {
+        nmz_attn_mode m;
+        int prefix, tq;
+        const char *want; /* 1: the loss at tq reaches x_t */
+    } cases[] = {{NMZ_ATTN_FULL, 0, 0, "111111"},   {NMZ_ATTN_FULL, 0, 4, "111111"},  {NMZ_ATTN_PREFIX, 3, 0, "111000"},
+                 {NMZ_ATTN_PREFIX, 3, 1, "111000"}, {NMZ_ATTN_PREFIX, 3, 4, "111110"}, {NMZ_ATTN_PREFIX, 0, 2, "111000"},
+                 {NMZ_ATTN_PREFIX, 0, 4, "111110"}, {NMZ_ATTN_CAUSAL, 3, 1, "110000"}};
+    const int T = 6, D = 4;
+    size_t c;
+    int variant;
+    for (variant = 0; variant < 2; variant++)
+        for (c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            nmz_net *net = fixed_net(T, D, 90 + c);
+            nmz_layer *l = variant ? nmz_layer_block(2, 0, 8, NMZ_ACT_GELU, 0) : nmz_layer_attention(2, 0);
+            nmz_tensor x = NMZ_TENSOR_EMPTY, y0 = NMZ_TENSOR_EMPTY;
+            const nmz_tensor *y;
+            int xs[3] = {1, 6, 4}, seen[6], t, k, ok = 1, same = 1;
+            char got[8];
+            nmz_rng r;
+            CHECK(net != NULL && l != NULL);
+            if (!net || !l) return;
+            CHECK_OK(nmz_layer_set_attention_mode(l, cases[c].m));
+            CHECK(nmz_layer_attention_mode(l) == (int)cases[c].m);
+            CHECK_OK(nmz_net_add(net, l));
+            CHECK_OK(nmz_net_build(net));
+            net->prefix = cases[c].prefix; /* as a layer flagged NMZ_LAYER_PREFIX makes it */
+            nmz_rng_seed(&r, 91, (uint64_t)c);
+            randomize_params(net, &r, 0.3);
+            CHECK_OK(nmz_tensor_init(&x, 3, xs));
+            fill(&x, &r, -1, 1);
+            reach(net, &x, cases[c].tq, T, D, seen);
+            for (t = 0; t < T; t++) got[t] = (char)('0' + seen[t]);
+            got[T] = '\0';
+            CHECK_MSG(!strcmp(got, cases[c].want), "%s %s prefix %d: the loss at %d reaches %s, not %s",
+                      variant ? "block" : "attention", nmz_attn_mode_name(cases[c].m), cases[c].prefix, cases[c].tq,
+                      got, cases[c].want);
+            /* a change at the last input leaves the outputs of the positions that do not see it as they were */
+            CHECK_OK(nmz_net_forward(net, &x, &y));
+            CHECK_OK(nmz_tensor_copy(&y0, y));
+            for (k = 0; k < D; k++) x.data[(T - 1) * D + k] += k % 2 ? 3.0f : -2.0f; /* not a shift LayerNorm removes */
+            CHECK_OK(nmz_net_forward(net, &x, &y));
+            for (t = 0; t < T - 1; t++) {
+                same = 1;
+                for (k = 0; k < D; k++) same &= y->data[t * D + k] == y0.data[t * D + k];
+                ok &= same != (cases[c].m == NMZ_ATTN_FULL);
+            }
+            CHECK_MSG(ok, "%s %s: outputs before the last position %s", variant ? "block" : "attention",
+                      nmz_attn_mode_name(cases[c].m), cases[c].m == NMZ_ATTN_FULL ? "did not change" : "changed");
+            nmz_tensor_free(&x);
+            nmz_tensor_free(&y0);
+            nmz_net_free(net);
+        }
+    test_note("full: every position; prefix of 3: 0-2 see 0-2, 4 sees 0-4; no prefix: causal");
+}
+
+/* numerical gradients of an attention layer and a block in each mode (a prefix of 2 of 5 positions) */
+static void test_attention_modes_gradcheck(void) {
+    static const nmz_attn_mode ms[] = {NMZ_ATTN_FULL, NMZ_ATTN_PREFIX};
+    size_t m;
+    int variant;
+    for (m = 0; m < 2; m++)
+        for (variant = 0; variant < 2; variant++) {
+            nmz_net *net = fixed_net(5, 4, 70 + m);
+            nmz_layer *l = variant ? nmz_layer_block(2, 0, 12, NMZ_ACT_GELU, 0.0f) : nmz_layer_attention(2, 0);
+            nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+            nmz_gradcheck_result res;
+            int xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
+            char label[64];
+            nmz_rng r;
+            CHECK(net != NULL && l != NULL);
+            if (!net || !l) return;
+            nmz_rng_seed(&r, 72 + m, (uint64_t)variant);
+            CHECK_OK(nmz_layer_set_attention_mode(l, ms[m]));
+            CHECK_OK(nmz_net_add(net, l));
+            CHECK_OK(nmz_net_add(net, nmz_layer_dense(3, NMZ_INIT_AUTO)));
+            CHECK_OK(nmz_net_build(net));
+            net->prefix = 2;
+            randomize_params(net, &r, 0.3);
+            CHECK_OK(nmz_tensor_init(&x, 3, xs));
+            CHECK_OK(nmz_tensor_init(&t, 3, ts));
+            fill(&x, &r, -1, 1);
+            fill(&t, &r, -1, 1);
+            CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, 1e-3, 3e-4, 0, 0, &res));
+            snprintf(label, sizeof label, "%s, attn=%s", variant ? "block" : "attention", nmz_attn_mode_name(ms[m]));
+            report(label, &res);
+            nmz_tensor_free(&x);
+            nmz_tensor_free(&t);
+            nmz_net_free(net);
+        }
+}
+
+/* the mode is saved with the model and shown in its description; a causal block's config is what it was (no mode
+ * written); a model of full blocks cannot run one position at a time (generate), a prefix one with no prefix
+ * generates as the causal one does; grow adds blocks of the last one's mode */
+static void test_attention_modes_model(void) {
+    static const nmz_attn_mode ms[] = {NMZ_ATTN_CAUSAL, NMZ_ATTN_FULL, NMZ_ATTN_PREFIX};
+    nmz_vocab *v = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    int xs[2] = {2, 6}, i;
+    char *causal_text = NULL;
+    size_t m;
+    nmz_rng r;
+    nmz_rng_seed(&r, 84, 0);
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    for (m = 0; m < 3; m++) {
+        nmz_net *net = gpt_with_vocab("abcabcabd\n", 0, 12, &v), *back = NULL;
+        nmz_gen_opts o = nmz_gen_defaults();
+        const nmz_tensor *y;
+        nmz_tensor keep = NMZ_TENSOR_EMPTY;
+        char d[160], line[200], *text = NULL;
+        size_t n = 0;
+        nmz_status s;
+        CHECK(net != NULL);
+        if (!net) break;
+        for (i = 0; i < nmz_net_layer_count(net); i++)
+            if (nmz_layer_attention_mode(nmz_net_layer(net, i)) >= 0)
+                CHECK_OK(nmz_layer_set_attention_mode(nmz_net_layer(net, i), ms[m]));
+        fill_ids(&x, &r, v->size);
+        CHECK_OK(nmz_net_forward(net, &x, &y));
+        CHECK_OK(nmz_tensor_copy(&keep, y));
+        CHECK_OK(nmz_net_save(net, test_path("modes.nmz")));
+        CHECK_OK(nmz_net_load(&back, test_path("modes.nmz")));
+        if (back) {
+            CHECK(nmz_layer_attention_mode(nmz_net_layer(back, 2)) == (int)ms[m]);
+            CHECK_OK(nmz_net_forward(back, &x, &y));
+            CHECK(y->size == keep.size && !memcmp(y->data, keep.data, keep.size * sizeof(float)));
+        }
+        nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+        nmz_net_text_line(net, line, sizeof line);
+        if (ms[m] == NMZ_ATTN_CAUSAL) {
+            CHECK_MSG(!strstr(d, "attn=") && strstr(line, "-> block 8 -> block 8 ->"), "%s / %s", d, line);
+        } else {
+            char want[32];
+            snprintf(want, sizeof want, "block 8 attn=%s (", nmz_attn_mode_name(ms[m]));
+            CHECK_MSG(!strncmp(d, want, strlen(want)), "'%s', not '%s...'", d, want);
+            snprintf(want, sizeof want, "-> block 8 attn=%s ->", nmz_attn_mode_name(ms[m]));
+            CHECK_MSG(strstr(line, want) != NULL, "%s", line);
+        }
+        o.length = 30;
+        o.seed = 5;
+        s = nmz_net_generate(net, &o, &text, &n);
+        if (ms[m] == NMZ_ATTN_FULL) {
+            CHECK(s == NMZ_ERR_STATE && strstr(nmz_last_error(), "attn=full"));
+            test_note("full: generate refused: %s", nmz_last_error());
+            CHECK_OK(nmz_net_grow(net, 1));
+            nmz_layer_describe(nmz_net_layer(net, 4), d, sizeof d);
+            CHECK_MSG(strstr(d, "attn=full") != NULL, "grown: %s", d);
+        } else {
+            CHECK_OK(s);
+            if (ms[m] == NMZ_ATTN_CAUSAL) causal_text = text, text = NULL;
+            else CHECK_MSG(causal_text && text && !strcmp(text, causal_text), "prefix (none) wrote '%s', causal '%s'",
+                           text ? text : "", causal_text ? causal_text : "");
+        }
+        free(text);
+        nmz_tensor_free(&keep);
+        nmz_net_free(back);
+        nmz_net_free(net);
+        nmz_vocab_free(v);
+        v = NULL;
+    }
+    free(causal_text);
+    nmz_tensor_free(&x);
+}
+
 const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/tied_output_without_bias", test_tied_nobias},{"tf/matmul_blocked_equals_naive", test_matmul},
                                        {"tf/layernorm_by_hand", test_layernorm_by_hand},
@@ -1420,4 +1666,8 @@ const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/gen_stops_stream", test_gen_stops_stream},
                                        {"tf/gen_penalty_effect", test_gen_penalty_effect},
                                        {"tf/gen_session", test_gen_session},
+                                       {"tf/attention_modes_core", test_attention_modes_core},
+                                       {"tf/attention_modes_reach", test_attention_modes_reach},
+                                       {"tf/attention_modes_gradcheck", test_attention_modes_gradcheck},
+                                       {"tf/attention_modes_model", test_attention_modes_model},
                                        {NULL, NULL}};

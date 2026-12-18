@@ -57,13 +57,17 @@ new text 320 64:embed 64 64 96:out --length 120 --end "<end>"
             attention H × K wide); neither, one per 64 of width (the most up to W/64 that
             divide W: 256 → 4, 384 → 6, 160 → 2 of 80, 100 → 1; below 128 one head).
             :ff=F (default 4 × width), gelu; :relu :gelu_tanh :dropout=R; it must keep the
-            width it receives
+            width it receives. :attn=causal (the default: each position sees itself and the
+            positions before it) | :attn=full (every position; such a model cannot generate) |
+            :attn=prefix (the sequence's prefix, an image's squares made by `patch`, sees all of
+            itself, a later position the prefix and those before it; with no prefix, causal)
   64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; W:dropout:rate=R between
   96:out    final LayerNorm, then one score per vocabulary entry; must equal the vocabulary size
             (else refused naming it); embed's table unless :untied or the width differs; :nobias
 ```
 
-`nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96`.
+`nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96` (a block whose attention is not causal:
+`block 64 attn=full`).
 
 Time-series models (input `STEPSxFEATURES`):
 
@@ -115,7 +119,7 @@ typedef struct nmz_trace_event {
 | gru | `x`, `h0`, `W_x`, `W_h`, `b`, `gates` (z r h~), `h`; step: `x_t`, `h_prev`, `z`, `r`, `h~`, `h_t` / rnn's + `dL/da`, `dL/dh_direct` (dL/dh ⊙ z) |
 | posenc | `x`, `P` (rows used), `y`; `offset`, `max_len` / `dL/dy`, `dL/dP`, `dL/dx` |
 | layernorm | `x`, `mean`, `rstd`, `x_hat`, `g`, `b`, `y`; `epsilon` / `dL/dy`, `dL/dx_hat`, `dL/dg`, `dL/db`, `dL/dx` |
-| attention | `x`, `W_qkv`, `q`, `k`, `v` (Tk = cached + new), `scores` (0 masked), `weights`, `context`, `W_o`, `y`; `heads`, `head_dim`, `past` / `dL/dy`, `dL/dcontext`, `dL/dscores`, `dL/dq`, `dL/dk`, `dL/dv`, `dL/dx` |
+| attention | `x`, `W_qkv`, `q`, `k`, `v` (Tk = cached + new), `scores` (0 masked), `weights`, `context`, `W_o`, `y`; `heads`, `head_dim`, `past`, `prefix` (the first positions that saw one another: 0 causal, all of them full) / `dL/dy`, `dL/dcontext`, `dL/dscores`, `dL/dq`, `dL/dk`, `dL/dv`, `dL/dx` |
 | ffn | `x`, `W1`, `z`, `a`, `W2`, `y` / `dL/dy`, `dL/da`, `dL/dz`, `dL/dx` |
 | block | `x`, `attn_out` (as added), `h`, `ffn_out`, `y`; `dropout` / `dL/dy`, `dL/dh`, `dL/dx` |
 | tied_output | `x`, `W`, `b`, `z`; `embedding_layer` / `dL/dz`, `dL/dW` (shared so far), `dL/dx` |
@@ -173,7 +177,10 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 
 Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
 bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,
-u32 F, F × f32 running mean, F × f32 running variance; `residual` u32 n, then per part string
+u32 F, F × f32 running mean, F × f32 running variance; `attention` u32 heads, u32 head size (0 = width / heads),
+[u32 mode: 1 full, 2 prefix]; `block` u32 heads, u32 head size, u32 ffn size, u32 activation, f32 dropout,
+[u32 attention mode] (the mode is written only when it is not causal, so a causal layer's config is as before
+2.2.0 and older readers read it; one with a mode they refuse as a config of the wrong length); `residual` u32 n, then per part string
 type, u32 config length, config (the layer record without parameters, nested ≤ 8 levels and
 64 parts; the parts' parameters are its own, prefixed, checked by name and shape;
 `nmz__save_layer_config` / `nmz__load_layer_config`); `tied_output` u32 V, top bit set when

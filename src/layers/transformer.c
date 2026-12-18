@@ -242,6 +242,7 @@ static nmz_param block_param(nmz_layer *l, int i) {
     return none;
 }
 
+/* heads, head size, ffn size, activation, dropout [, attention mode: written when it is not causal] */
 static nmz_status block_save(const nmz_layer *l, nmz_writer *w) {
     const block_layer *k = l->self;
     const ffn_layer *f = k->sub[SUB_FFN]->self;
@@ -251,34 +252,39 @@ static nmz_status block_save(const nmz_layer *l, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)hd_req);
     nmz_write_u32(w, (uint32_t)f->F_req);
     nmz_write_u32(w, (uint32_t)f->act);
-    return nmz_write_f32(w, k->rate);
+    nmz_write_f32(w, k->rate);
+    return nmz__write_attn_mode(w, nmz__attention_mode(k->sub[SUB_ATTN]));
 }
 
 static nmz_status block_load(nmz_layer **out, nmz_reader *r) {
     uint32_t heads = 0, hd = 0, F = 0, act = 0;
     float rate = 0;
+    int mode = 0;
     nmz_read_u32(r, &heads);
     nmz_read_u32(r, &hd);
     nmz_read_u32(r, &F);
     nmz_read_u32(r, &act);
-    if (nmz_read_f32(r, &rate) != NMZ_OK) return r->err;
+    if (nmz_read_f32(r, &rate) != NMZ_OK || nmz__read_attn_mode(r, &mode) != NMZ_OK) return r->err;
     if (heads == 0 || heads > 1024 || hd > 100000 || F > 1000000 || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX ||
         !(rate >= 0.0f && rate < 1.0f))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt block config");
     *out = nmz_layer_block((int)heads, (int)hd, (int)F, (nmz_act)act, rate);
+    if (*out) nmz__attention_set_mode(((block_layer *)(*out)->self)->sub[SUB_ATTN], mode);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
+/* "block 64 (4 heads x 16, ffn 256 gelu)"; a mode other than causal after the width, as `new` writes it: "block 64
+ * attn=full (...)" */
 static void block_describe(const nmz_layer *l, char *buf, size_t n) {
     const block_layer *k = l->self;
     const ffn_layer *f = k->sub[SUB_FFN]->self;
+    const int mode = nmz__attention_mode(k->sub[SUB_ATTN]);
+    char drop[48] = "", attn[32] = "";
     int heads = 0, hd = 0;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, &hd, NULL);
-    if (k->rate > 0.0f)
-        snprintf(buf, n, "block %d (%d heads x %d, ffn %d %s, dropout %g)", f->D, heads, hd, f->F, nmz_act_name(f->act),
-                 (double)k->rate);
-    else
-        snprintf(buf, n, "block %d (%d heads x %d, ffn %d %s)", f->D, heads, hd, f->F, nmz_act_name(f->act));
+    if (k->rate > 0.0f) snprintf(drop, sizeof drop, ", dropout %g", (double)k->rate);
+    if (mode != NMZ_ATTN_CAUSAL) snprintf(attn, sizeof attn, " attn=%s", nmz_attn_mode_name((nmz_attn_mode)mode));
+    snprintf(buf, n, "block %d%s (%d heads x %d, ffn %d %s%s)", f->D, attn, heads, hd, f->F, nmz_act_name(f->act), drop);
 }
 
 static nmz_tensor *block_state(nmz_layer *l) {
@@ -396,7 +402,7 @@ nmz_layer *nmz__block_sub(const nmz_layer *l, int i) {
     return l && l->ops == &nmz__block_ops && i >= 0 && i < N_SUB ? ((const block_layer *)l->self)->sub[i] : NULL;
 }
 
-/* a block made as l is (heads, head size, ffn, activation, dropout), its weights initialised as usual but for the two
+/* a block made as l is (heads, head size, ffn, activation, dropout, attention mode), its weights initialised as usual but for the two
  * that write into the residual stream (attention's W_o, b_o and the ffn's W2, b2): zero, so it passes its input
  * through unchanged until training moves them */
 nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
@@ -407,6 +413,7 @@ nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer
     nmz_layer *b;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
     if (!(b = nmz_layer_block(heads, hd_req, f->F_req, f->act, k->rate))) return NULL;
+    nmz__attention_set_mode(((block_layer *)b->self)->sub[SUB_ATTN], nmz__attention_mode(k->sub[SUB_ATTN]));
     b->in_rank = l->in_rank;
     memcpy(b->in_shape, l->in_shape, sizeof b->in_shape);
     if (b->ops->setup(b, l->in_rank, l->in_shape, &b->out_rank, b->out_shape) != NMZ_OK || block_init(b, rng, next) != NMZ_OK) {
@@ -618,6 +625,28 @@ nmz_layer *nmz_layer_tied_output_nobias(int vocab) {
 int nmz_layer_has_attention(const nmz_layer *l) {
     if (l && l->ops == &nmz__residual_ops) return nmz_layer_has_attention(nmz__residual_stateful(l));
     return l && (l->ops == &nmz__attention_ops || l->ops == &nmz__block_ops || l->ops == &nmz__rope_attention_ops);
+}
+
+/* the attention inside l (an attention layer, a block, a res(...)'s block), or NULL */
+static nmz_layer *attention_of(const nmz_layer *l) {
+    if (l && l->ops == &nmz__residual_ops) return attention_of(nmz__residual_stateful(l));
+    if (l && l->ops == &nmz__block_ops) return ((const block_layer *)l->self)->sub[SUB_ATTN];
+    return l && l->ops == &nmz__attention_ops ? (nmz_layer *)l : NULL;
+}
+
+nmz_status nmz_layer_set_attention_mode(nmz_layer *l, nmz_attn_mode m) {
+    nmz_layer *a = attention_of(l);
+    if (!a || (l->ops != &nmz__attention_ops && l->ops != &nmz__block_ops))
+        return nmz__fail(NMZ_ERR_ARG, "an attention mode is set on an attention layer or a block");
+    if ((int)m < 0 || m >= NMZ_ATTN_MODES) return nmz__fail(NMZ_ERR_ARG, "attention mode %d: causal, full or prefix", (int)m);
+    nmz__attention_set_mode(a, m);
+    return NMZ_OK;
+}
+
+int nmz_layer_attention_mode(const nmz_layer *l) {
+    const nmz_layer *a = attention_of(l);
+    if (a) return nmz__attention_mode(a);
+    return l && l->ops == &nmz__rope_attention_ops ? NMZ_ATTN_CAUSAL : -1;
 }
 
 int nmz__attention_heads(const nmz_layer *l) {

@@ -270,20 +270,23 @@ void attn_stats_print(const nmz_attn_stats *ap, const nmz_net *net) {
 
 /* ------------------------------------------------------------- heatmap */
 
-/* weights [H, T, Tk] of one row b; head h; positions [from, to) on both axes */
+/* weights [H, T, Tk] of one row b; head h; positions [from, to) on both axes. A key right of the diagonal is shown
+ * when the query saw it (attn=full or a prefix: its weight is not 0), else left blank (a causal layer's: the future) */
 void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__units *un, int from, int to) {
     const int H = w->shape[1], T = w->shape[2], Tk = w->shape[3], cw = attn_cell(un);
-    int t, j;
+    int t, j, ahead = 0;
     double mx = 1e-12;
     for (t = from; t < to; t++)
-        for (j = from; j <= t && j < to; j++) {
+        for (j = from; j < to; j++) {
             double a = w->data[(((size_t)b * H + h) * T + t) * Tk + j];
             if (a > mx) mx = a;
+            if (j > t && a > 0) ahead = 1;
         }
     if (cli_explain())
         ex_printf("  rows = query positions (the %s being read), columns = key positions it may look at;\n"
-               "  '%c' = 0 ... '%c' = %s (the largest weight shown); right of the diagonal is masked (the future)\n%s\n",
+               "  '%c' = 0 ... '%c' = %s (the largest weight shown); %s\n%s\n",
                noun(un), heat_char(0, 0, 1), heat_char(1, 0, 1), n3(mx),
+               ahead ? "a blank cell is a key the query does not see" : "right of the diagonal is masked (the future)",
                un->bpe ? "  a row names its token; a column is headed by its token's first character after a leading space\n"
                        : "");
     else
@@ -305,11 +308,8 @@ void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__
         put_cell(un, ids[t], cw);
         ex_printf("   ");
         for (j = from; j < to; j++) {
-            if (j > t) {
-                ex_putchar(' ');
-                continue;
-            }
-            ex_putchar(heat_char(w->data[(((size_t)b * H + h) * T + t) * Tk + j], 0, mx));
+            const float a = w->data[(((size_t)b * H + h) * T + t) * Tk + j];
+            ex_putchar(j > t && !(a > 0) ? ' ' : heat_char(a, 0, mx));
         }
         ex_printf("\n");
     }
@@ -323,12 +323,13 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     const nmz_tensor *q = nmz_trace_find(ev, "q"), *k = nmz_trace_find(ev, "k"), *vv = nmz_trace_find(ev, "v");
     const nmz_tensor *sc = nmz_trace_find(ev, "scores"), *w = nmz_trace_find(ev, "weights"),
                      *cx = nmz_trace_find(ev, "context");
-    double dd = 0, hh = 0, kk = 0;
+    double dd = 0, hh = 0, kk = 0, pf = 0;
     int H, K, kh, d, T, Tk, E, KE, j, shown = 0, *order = NULL, n, best = 0, i;
     const float *qp, *wr, *sr;
     nmz_trace_scalar_get(ev, "head_dim", &dd);
     nmz_trace_scalar_get(ev, "heads", &hh);
     nmz_trace_scalar_get(ev, "kv_heads", &kk);
+    nmz_trace_scalar_get(ev, "prefix", &pf); /* the positions that saw one another (attn=full, a prefix) */
     H = (int)hh;
     K = kk >= 1 ? (int)kk : H; /* shared key | value heads: query head h reads key | value head h / (H / K) */
     kh = h / (H / K);
@@ -340,7 +341,8 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     qp = q->data + (size_t)p * E + (size_t)h * d;
     wr = w->data + ((size_t)h * T + p) * Tk;
     sr = sc->data + ((size_t)h * T + p) * Tk;
-    for (j = 1; j <= p; j++)
+    n = p + 1 > (int)pf ? p + 1 : (int)pf; /* the keys it saw: 0 … n − 1 */
+    for (j = 1; j < n; j++)
         if (wr[j] > wr[best]) best = j;
     ex_printf("  query position %d = ", p);
     put_quoted(un, ids[p]);
@@ -354,10 +356,9 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
         ex_printf("  q = x%sW_q + b_q   (%d numbers per head; head %d's part):  q = ", sym("·", "*"), d, h + 1);
     vec(qp, d, 8);
     ex_printf("\n\n  for every position j <= %d:  score s_j = q%sk_j / %s%d = q%sk_j / %s,  weight a_j = e^s_j / %s e^s_i\n\n",
-           p, sym("·", "."), sym("√", "sqrt "), d, sym("·", "."), n3(sqrt((double)d)), sym("Σ", "sum"));
+           n - 1, sym("·", "."), sym("√", "sqrt "), d, sym("·", "."), n3(sqrt((double)d)), sym("Σ", "sum"));
     ex_printf("     j  %-*s  k_j (first 3)                     score s_j   weight a_j\n", attn_cell(un) > 4 ? attn_cell(un) : 4,
               un->bpe ? "token" : "char");
-    n = p + 1;
     order = malloc((size_t)n * sizeof *order);
     if (!order) return;
     for (j = 0; j < n; j++) order[j] = j;
@@ -392,10 +393,10 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
         ex_printf(j == best ? "  <- largest\n" : "\n");
     }
     if (shown < n) ex_printf("  (%d smaller weights not shown; --full lists all %d positions)\n", n - shown, n);
-    if (p + 1 < T) {
-        ex_printf("  %4d..%-4d masked: ", p + 1, T - 1);
-        for (j = p + 1; j < T && j < p + 21; j++) put_unit(un, ids[j]);
-        ex_printf("%s -> score -%s, weight 0 (a position may not look at the future)\n", T > p + 21 ? "..." : "",
+    if (n < T) {
+        ex_printf("  %4d..%-4d masked: ", n, T - 1);
+        for (j = n; j < T && j < n + 20; j++) put_unit(un, ids[j]);
+        ex_printf("%s -> score -%s, weight 0 (a position may not look at the future)\n", T > n + 20 ? "..." : "",
                sym("∞", "inf"));
     }
     free(order);

@@ -449,14 +449,30 @@ const char *nmz_posenc_name(nmz_posenc k);
  * learnable gain g (starts at 1) and bias b (starts at 0); ε = 1e-5. */
 #define NMZ_LAYERNORM_EPS 1e-5f
 nmz_layer *nmz_layer_layernorm(void);
-/* Causal multi-head self-attention, `heads` heads of `head_dim` numbers
+/* Multi-head self-attention, `heads` heads of `head_dim` numbers
  * (E = heads·head_dim):  [q | k | v] = x·W_qkv + b_qkv   (W_qkv [D, 3E])
- *   per head: weights = softmax(q·kᵀ/√head_dim) over earlier positions only
- *             (the causal mask), context = weights·v
+ *   per head: weights = softmax(q·kᵀ/√head_dim) over the positions each one
+ *             sees (its mode, below; causal: itself and the earlier ones),
+ *             context = weights·v
  *   y = context·W_o + b_o   (W_o [E, D]).
  * head_dim 0 = D/heads. With carry on (generation) the keys and values of
  * earlier forward passes are kept (the KV cache, the layer's state). */
 nmz_layer *nmz_layer_attention(int heads, int head_dim);
+/* Which positions an attention layer's positions see (`W:attn=MODE` on a
+ * block in `new`). CAUSAL: itself and the positions before it (the default:
+ * a text model predicts each next character). FULL: every position (an
+ * image's squares; such a model cannot generate one position at a time).
+ * PREFIX: the sequence's prefix (an image's squares: the positions a layer
+ * flagged NMZ_LAYER_PREFIX makes, nmz_ctx.prefix) sees the whole prefix,
+ * every later position the prefix and the positions before it; with no
+ * prefix it is causal. Saved with the model. Since 2.2.0. */
+typedef enum nmz_attn_mode { NMZ_ATTN_CAUSAL = 0, NMZ_ATTN_FULL, NMZ_ATTN_PREFIX, NMZ_ATTN_MODES } nmz_attn_mode;
+const char *nmz_attn_mode_name(nmz_attn_mode m);              /* "causal", "full", "prefix" */
+nmz_status nmz_attn_mode_parse(const char *s, nmz_attn_mode *out);
+/* the mode of an attention layer or a block (before the net is built) */
+nmz_status nmz_layer_set_attention_mode(nmz_layer *l, nmz_attn_mode m);
+/* an attention layer's or block's mode (a res(...)'s: its block's); -1 without one */
+int nmz_layer_attention_mode(const nmz_layer *l);
 /* Position-wise feed-forward: y = act(x·W1 + b1)·W2 + b2, act gelu, gelu_tanh or relu. */
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act);
 /* Pre-LayerNorm Transformer block (one composite layer):
@@ -1016,6 +1032,10 @@ nmz_gen_opts nmz_gen_defaults(void);
 int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
  * included. *n_chars (may be NULL) = characters generated. */
+/* NMZ_OK when the net can generate: a text model (embedding input, a vocabulary or tokenizer) with no attn=full
+ * block (a position there sees the later ones, so the text cannot be written one position at a time); else the
+ * reason, as nmz_net_generate gives it. Since 2.2.0. */
+nmz_status nmz_net_generate_check(const nmz_net *net);
 nmz_status nmz_net_generate(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars);
 /* `count` texts at once (one forward pass per step for the whole batch).
  * Text r uses seed opts->seed + r and equals nmz_net_generate with that

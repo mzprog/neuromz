@@ -10,7 +10,7 @@
  *   res:     W:res(LAYER,LAYER,...)        y = x + f(x), f = the layers in order; W = the width it keeps
  *   text:    new text LEN D:embed[:pos=learned|sin][:INIT] LAYER... V:out[:untied|:nobias]
  *            (nmz__model_parse_text): LAYER = W[:heads=H][:head_dim=K][:ff=F][:gelu|gelu_tanh|relu]
- *            [:dropout=R] (a block), W:rnn|lstm|gru[:INIT][:forget_bias=F], W:dropout:rate=R
+ *            [:dropout=R][:attn=causal|full|prefix] (a block), W:rnn|lstm|gru[:INIT][:forget_bias=F], W:dropout:rate=R
  *   series:  new STEPSxFEATURES [D:proj[:pos=learned|sin|none][:ACT][:INIT]] LAYER... W:last|W:mean HEAD...
  *            (nmz__model_parse_series): LAYER as in text models, and W:res(...) of them; HEAD = dense layers,
  *            dropout, bn, res
@@ -328,6 +328,12 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
         if (eq && !strcmp(buf, "heads")) return option_int(eq, 1024, &sp->heads, "heads", whole);
         if (eq && !strcmp(buf, "head_dim")) return option_int(eq, 100000, &sp->head_dim, "head_dim", whole);
         if (eq && !strcmp(buf, "ff")) return option_int(eq, 1000000, &sp->ff, "ff", whole);
+        if (eq && !strcmp(buf, "attn")) {
+            if (nmz_attn_mode_parse(eq, &sp->attn) != NMZ_OK)
+                return fail1("attn is causal, full or prefix (e.g. 64:attn=full), in '%s'", whole), 0;
+            sp->attn_set = 1;
+            return 1;
+        }
         if (eq && !strcmp(buf, "dropout")) {
             if (!parse_double(eq, &d) || d < 0 || d >= 1) return fail1("dropout needs a rate in [0, 1) in '%s'", whole), 0;
             sp->rate = (float)d;
@@ -336,7 +342,8 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
         if (!eq && (!strcmp(buf, "gelu") || !strcmp(buf, "gelu_tanh") || !strcmp(buf, "relu")))
             return parse_act(buf, eq, sp, whole, 0);
         nmz__fail(NMZ_ERR_ARG, "'%s' in '%s' is not an option of a Transformer block (heads=H, ff=F, head_dim=K, "
-                               "dropout=R, gelu|gelu_tanh|relu); a recurrent layer is WIDTH:rnn, WIDTH:lstm or WIDTH:gru",
+                               "dropout=R, attn=MODE, gelu|gelu_tanh|relu); a recurrent layer is WIDTH:rnn, WIDTH:lstm or "
+                               "WIDTH:gru",
                   tok, whole);
         return 0;
     case LS_EMBED:
@@ -431,7 +438,7 @@ static int default_heads(int width) {
     return h;
 }
 
-/* a pre-LN Transformer block W[:heads=H][:head_dim=K][:ff=F][:dropout=R][:gelu|gelu_tanh|relu]; it keeps the width it
+/* a pre-LN Transformer block W[:heads=H][:head_dim=K][:ff=F][:dropout=R][:attn=MODE][:gelu|gelu_tanh|relu]; it keeps the width it
  * receives (nmz__model_check_widths). Its heads: H of K as written; heads=H alone, H of W/H; head_dim=K alone, W/K of
  * K; neither, default_heads(W) of W/heads. 1 parsed, 0 error */
 static int parse_block(char **tok, int nt, long n, const char *a, lspec *sp) {

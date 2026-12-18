@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 13 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release) */
+#define NMZ_BACKEND_ABI 14 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -77,15 +77,21 @@ typedef struct nmz_rows {
 } nmz_rows;
 
 /* One call of the attention core (attention_forward/backward, ABI 9): B rows of T new positions after Tp cached
- * ones (Tk = Tp + T visible keys), H query heads of d values over H / G key | value heads (query head h reads
+ * ones (Tk = Tp + T keys), H query heads of d values over H / G key | value heads (query head h reads
  * key | value head h / G). The queries are rows of stride qs (head h at column h·d), the keys | values of every
- * visible position rows of stride kvs (key head j at column j·d, its values vo further), the contexts rows of
+ * position rows of stride kvs (key head j at column j·d, its values vo further), the contexts rows of
  * stride cs; the gradients are laid out as what they are the gradients of. The keys | values may sit in the
- * queries' rows (a projection's [q | k | v]: kv = q + E, kvs = qs) or in a cache of their own. */
+ * queries' rows (a projection's [q | k | v]: kv = q + E, kvs = qs) or in a cache of their own.
+ * The first Tf positions (0 <= Tf <= Tk, ABI 14) see one another: new position t sees keys 0 … max(Tp + t, Tf − 1)
+ * (nmz_attn_last). Tf 0: causal, each position itself and those before it; Tk: every key; between: a prefix. */
 typedef struct nmz_attn_dims {
     int B, H, G, T, Tk, Tp, d;
     size_t qs, kvs, vo, cs;
+    int Tf;
 } nmz_attn_dims;
+
+/* the last key new position t of g sees */
+static inline int nmz_attn_last(const nmz_attn_dims *g, int t) { return g->Tp + t > g->Tf - 1 ? g->Tp + t : g->Tf - 1; }
 
 /* Trace-only per-step values of a recurrent backward pass, each [B, T, H]
  * (da: [B, T, G], G = gates·H). NULL members are not wanted. */
@@ -203,9 +209,9 @@ struct nmz_backend {
     nmz_status (*layernorm_backward)(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
                                      const float *rstd, const float *g, float *dx, float *dg, float *db,
                                      float *dxhat);
-    /* the core of causal multi-head attention for every (row, query head) of g (nmz_attn_dims): query t sees
-     * keys 0 … Tp+t; P [B, H, T, Tk] the weights (0 where masked), S (optional, trace) the raw scores, ctx the
-     * contexts */
+    /* the core of multi-head attention for every (row, query head) of g (nmz_attn_dims): query t sees
+     * keys 0 … nmz_attn_last(g, t); P [B, H, T, Tk] the weights (0 where masked), S (optional, trace) the raw scores,
+     * ctx the contexts */
     nmz_status (*attention_forward)(const nmz_backend *be, const nmz_attn_dims *g, const float *q, const float *kv,
                                     float *P, float *S, float *ctx);
     /* dP = ∂L/∂scores (out); dq and dkv += (zero them first: a key | value head's gradient sums its G query

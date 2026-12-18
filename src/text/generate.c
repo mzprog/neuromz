@@ -62,6 +62,19 @@ nmz_gen_opts nmz_gen_defaults(void) {
     return o;
 }
 
+nmz_status nmz_net_generate_check(const nmz_net *net) {
+    int i;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if ((!net->vocab && !net->bpe) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
+        !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
+        return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary or tokenizer)");
+    for (i = 0; i < net->n_layers; i++)
+        if (nmz_layer_attention_mode(net->layers[i]) == NMZ_ATTN_FULL)
+            return nmz__fail(NMZ_ERR_STATE, "the model has attn=full blocks: each position sees the later ones, so "
+                                                  "it cannot write text one position at a time");
+    return NMZ_OK;
+}
+
 int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
     int i, attn = 0, L, np = 1, *ids = NULL; /* no prime: one token (the end of a text) starts it */
     if (!net || !opts) return 0;
@@ -452,9 +465,7 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     if (ss) ss->reused = 0;
     v = net->vocab;
     bp = net->bpe;
-    if ((!v && !bp) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
-        !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
-        return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary or tokenizer)");
+    if ((s = nmz_net_generate_check(net)) != NMZ_OK) return s;
     VS = bp ? nmz_bpe_size(bp) : v->size;
     if (o.length < 0 || o.length > 10000000) return nmz__fail(NMZ_ERR_ARG, "length must be 0..10000000");
     if (!(o.temperature > 0.0f) || !isfinite(o.temperature)) return nmz__fail(NMZ_ERR_ARG, "temperature must be > 0");

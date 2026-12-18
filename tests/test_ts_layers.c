@@ -996,6 +996,8 @@ static void test_grammar_errors(void) {
         {"1x28x28 8:conv:k=3 64:patch:k=7 64 10", "N:patch is the first layer of an image model"},
         {"1x28x28 64:patch:k=7", "an output layer follows the patches"},
         {"1x28x28 64:patch:k=7 64 64 10:conv:k=3", "the head of a time-series model is dense layers"},
+        {"1x28x28 64:patch:k=7 64:attn=sideways 10", "attn is causal, full or prefix (e.g. 64:attn=full), in '64:attn=sideways'"},
+        {"1x28x28 64:patch:k=7 64:attn 10", "'attn' in '64:attn' is not an option of a Transformer block"},
     };
     size_t i;
     int lines;
@@ -1005,6 +1007,71 @@ static void test_grammar_errors(void) {
                   net ? "(a net)" : nmz_last_error());
         nmz_net_free(net);
     }
+}
+
+/* the attention modes in an image model: the patch layer's squares are the prefix (all of the sequence), so a prefix
+ * block sees as a full one does; --explain says what each block's attention sees; the trace's "prefix" is the
+ * positions that saw one another */
+static void keep_lines(const char *line, void *user) {
+    char *all = user;
+    size_t n = strlen(all);
+    snprintf(all + n, 8192 - n, "%s\n", line);
+}
+
+static void attn_prefix_of(const nmz_trace_event *ev, void *user) {
+    int i, *got = user;
+    if (strcmp(ev->layer_type, "attention")) return;
+    for (i = 0; i < ev->n_scalars; i++)
+        if (!strcmp(ev->scalars[i].name, "prefix")) got[got[0] + 1] = (int)ev->scalars[i].value, got[0]++;
+}
+
+static void test_patches_attention_modes(void) {
+    static char all[8192];
+    char *argv[16], buf[160];
+    int argc = 0, got[8] = {0}, xs[4] = {1, 1, 4, 4}, i;
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    char *p;
+    snprintf(buf, sizeof buf, "1x4x4 8:patch:k=2 8:attn=full 8:attn=prefix 8 2:softmax --seed 3 --normalize none");
+    for (p = strtok(buf, " "); p && argc < 16; p = strtok(NULL, " ")) argv[argc++] = p;
+    memset(&env, 0, sizeof env);
+    all[0] = '\0';
+    env.print = keep_lines;
+    env.user = all;
+    CHECK_OK(nmz_model_new(argc, argv, &env, &net));
+    if (!net) return;
+    { /* the three blocks' attention lines: full and prefix as written, causal by default */
+        const char *want[3][2] = {{"full ", "[yours]"}, {"prefix ", "[yours]"}, {"causal ", "[default]"}};
+        const char *at = all;
+        int k;
+        for (k = 0; k < 3; k++) {
+            const char *eol;
+            at = strstr(at, "    attention ");
+            CHECK_MSG(at != NULL, "attention line %d missing:\n%s", k + 1, all);
+            if (!at) break;
+            eol = strchr(at, '\n');
+            CHECK_MSG(strstr(at, want[k][0]) && strstr(at, want[k][0]) < eol && strstr(at, want[k][1]) < eol,
+                      "attention line %d: %.*s", k + 1, (int)(eol - at), at);
+            at = eol;
+        }
+        CHECK(strstr(all, "the 4 squares (the prefix) see one another") != NULL);
+    }
+    CHECK(net->prefix == 4);
+    for (i = 0; i < nmz_net_layer_count(net); i++) {
+        char d[160];
+        nmz_layer_describe(nmz_net_layer(net, i), d, sizeof d);
+        if (strstr(d, "block")) test_note("%s", d);
+    }
+    CHECK_OK(nmz_tensor_init(&x, 4, xs));
+    for (i = 0; i < 16; i++) x.data[i] = (float)(i % 5) / 5.0f;
+    nmz_net_set_trace(net, attn_prefix_of, got);
+    CHECK_OK(nmz_net_forward(net, &x, NULL));
+    nmz_net_set_trace(net, NULL, NULL);
+    CHECK_MSG(got[0] == 3 && got[1] == 4 && got[2] == 4 && got[3] == 0, "%d events: prefix %d %d %d", got[0], got[1],
+              got[2], got[3]);
+    nmz_tensor_free(&x);
+    nmz_net_free(net);
 }
 
 const test_case ts_layer_tests[] = {
@@ -1023,6 +1090,7 @@ const test_case ts_layer_tests[] = {
     {"tslayers/patches_by_hand", test_patches_by_hand},
     {"tslayers/gradcheck_patches", test_gradcheck_patches},
     {"tslayers/patches_errors_and_file", test_patches_errors_and_file},
+    {"tslayers/patches_attention_modes", test_patches_attention_modes},
     {"tslayers/grammar", test_grammar},
     {"tslayers/grammar_errors", test_grammar_errors},
     {NULL, NULL}};

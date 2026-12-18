@@ -299,9 +299,11 @@ nmz_status nmz__net_finish_build(nmz_net *net) {
                          "cross_entropy requires a softmax output layer (it is computed fused "
                          "with softmax); use --loss mse or make the last activation softmax");
     if (NMZ__HOST_LOSS(net->loss) && (s = nmz__loss_check(net)) != NMZ_OK) return s; /* the heads fit the outputs */
-    for (i = 0; i < net->n_layers; i++) { /* layers that use another layer's parameter (tied weights) */
+    net->prefix = 0;
+    for (i = 0; i < net->n_layers; i++) { /* layers that use another layer's parameter (tied weights); the prefix */
         nmz_layer *l = net->layers[i];
         if (l->ops->bind && (s = l->ops->bind(l, net->layers, net->n_layers, i)) != NMZ_OK) return s;
+        if (l->ops->flags & NMZ_LAYER_PREFIX) net->prefix = l->out_shape[0];
     }
     free_buffers(net);
     net->acts = calloc((size_t)net->n_layers + 1, sizeof *net->acts);
@@ -563,6 +565,7 @@ static nmz_ctx make_ctx_step(nmz_net *net, int layer, int training, long step) {
     c.step = step;
     c.layer_index = layer;
     c.training = training;
+    c.prefix = net->prefix;
     return c;
 }
 
@@ -576,6 +579,7 @@ static nmz_ctx make_ctx(nmz_net *net, int layer, int training) {
     c.step = net->step;
     c.layer_index = layer;
     c.training = training;
+    c.prefix = net->prefix;
     return c;
 }
 
@@ -1475,8 +1479,8 @@ int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; 
 /* ---------------------------------------------- a text model in a line */
 
 /* "text 320 -> embed 64 -> block 64 -> block 64 -> out 96": the length, then the layers as `new text`
- * writes them (positions, dropout and the output's LayerNorm are parts of the others); three or more equal ones in a
- * row as "block 768 x12" */
+ * writes them (positions, dropout and the output's LayerNorm are parts of the others; a block's attention mode when
+ * it is not causal, "block 64 attn=full"); three or more equal ones in a row as "block 768 x12" */
 int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     char items[64][48];
     int ni = 0, i, len, w = 0, k;
@@ -1494,6 +1498,9 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
             (!strcmp(net->layers[i + 1]->ops->type, "tied_output") || !strcmp(net->layers[i + 1]->ops->type, "dense")))
             continue; /* the output's */
         if (!strcmp(t, "embedding")) snprintf(items[ni], sizeof items[ni], "embed %d", last);
+        else if (!strcmp(t, "block") && nmz_layer_attention_mode(l) != NMZ_ATTN_CAUSAL)
+            snprintf(items[ni], sizeof items[ni], "block %d attn=%s", inw,
+                     nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(l)));
         else if (!strcmp(t, "block")) snprintf(items[ni], sizeof items[ni], "block %d", inw);
         else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru")) snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
         else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense"))) snprintf(items[ni], sizeof items[ni], "out %d", last);

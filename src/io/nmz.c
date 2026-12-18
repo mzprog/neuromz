@@ -184,7 +184,26 @@ typedef struct reader_ext {
     size_t opt_at;
     uint32_t opt_len;
     uint32_t opt_crc_before, opt_crc_read, opt_crc;
+    size_t cfg_end; /* the count at the end of the layer config being read (0: none) */
 } reader_ext;
+
+size_t nmz__config_left(nmz_reader *r) {
+    const reader_ext *x = (const reader_ext *)r;
+    return x->cfg_end > x->count ? x->cfg_end - x->count : 0;
+}
+
+/* a layer's config through its load_config, which may read up to cfg_len bytes (nmz__config_left): 1 when it read
+ * them all */
+static nmz_status load_config(nmz_reader *r, const nmz_layer_ops *ops, uint32_t cfg_len, nmz_layer **out, int *whole) {
+    reader_ext *x = (reader_ext *)r;
+    const size_t outer = x->cfg_end, before = x->count;
+    nmz_status s;
+    x->cfg_end = before + cfg_len;
+    s = ops->load_config(out, r);
+    x->cfg_end = outer;
+    *whole = x->count - before == cfg_len;
+    return s;
+}
 
 static nmz_status get_bytes(nmz_reader *r, void *p, size_t n) {
     reader_ext *x = (reader_ext *)r;
@@ -303,7 +322,7 @@ nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out) {
     char *type = NULL;
     const nmz_layer_ops *ops;
     uint32_t cfg_len = 0;
-    size_t before;
+    int whole = 0;
     nmz_status s;
     *out = NULL;
     if (read_str(r, &type) != NMZ_OK) return r->err;
@@ -316,9 +335,8 @@ nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out) {
     }
     free(type);
     if (nmz_read_u32(r, &cfg_len) != NMZ_OK) return r->err;
-    before = ((reader_ext *)r)->count;
-    if ((s = ops->load_config(out, r)) != NMZ_OK) return r->err != NMZ_OK ? r->err : (r->err = s);
-    if (((reader_ext *)r)->count - before != cfg_len) {
+    if ((s = load_config(r, ops, cfg_len, out, &whole)) != NMZ_OK) return r->err != NMZ_OK ? r->err : (r->err = s);
+    if (!whole) {
         nmz_layer_free(*out);
         *out = NULL;
         return r->err = nmz__fail(NMZ_ERR_FORMAT, "a %s inside a composite layer has a config of the wrong length",
@@ -1190,7 +1208,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         const nmz_layer_ops *ops;
         nmz_layer *layer = NULL;
         uint32_t cfg_len = 0, np = 0;
-        size_t before;
+        int whole = 0;
         if (read_str(r, &type) != NMZ_OK) goto fail;
         ops = nmz_layer_ops_find(type);
         if (!ops) {
@@ -1200,12 +1218,11 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         }
         free(type);
         if (nmz_read_u32(r, &cfg_len) != NMZ_OK) goto fail;
-        before = ((reader_ext *)r)->count;
-        if ((s = ops->load_config(&layer, r)) != NMZ_OK) {
+        if ((s = load_config(r, ops, cfg_len, &layer, &whole)) != NMZ_OK) {
             if (r->err == NMZ_OK) r->err = s;
             goto fail;
         }
-        if (((reader_ext *)r)->count - before != cfg_len) {
+        if (!whole) {
             nmz_layer_free(layer);
             nmz__fail(NMZ_ERR_FORMAT, "layer %u config has the wrong length", i);
             goto fail;

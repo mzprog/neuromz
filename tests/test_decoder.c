@@ -872,7 +872,7 @@ static double worst_rel(const float *a, const float *b, size_t n) {
  * gives the same gradients; the fast core gives them within 1e-5 of the largest. */
 static void test_attention_core(void) {
     enum { B = 2, NH = 6, NK = 2, T = 5, Tp = 4, d = 8, Tk = Tp + T, QD = NH * d, KD = NK * d };
-    const nmz_attn_dims g = {B, NH, NH / NK, T, Tk, Tp, d, (size_t)QD, (size_t)2 * KD, (size_t)KD, (size_t)QD};
+    const nmz_attn_dims g = {B, NH, NH / NK, T, Tk, Tp, d, (size_t)QD, (size_t)2 * KD, (size_t)KD, (size_t)QD, 0};
     static float q[B * T * QD], kv[B * Tk * 2 * KD], P[B * NH * T * Tk], ctx[B * T * QD], dc[B * T * QD],
         dP[B * NH * T * Tk], dq[4][B * T * QD], dkv[4][B * Tk * 2 * KD];
     nmz_rng r;

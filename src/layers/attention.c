@@ -1,24 +1,30 @@
-/* attention.c — causal multi-head self-attention. x [B, T, D] → y [B, T, D].
+/* attention.c — multi-head self-attention. x [B, T, D] → y [B, T, D].
  *
  * H heads of d = head_dim numbers, E = H·d. The projections sit side by
  * side in one matrix (as the LSTM gates do):
  *     [q | k | v] = x·W_qkv + b_qkv               W_qkv [D, 3E], b_qkv [3E]
- * For every head h and every query position t (only keys j ≤ t: the causal
- * mask — a position may not look at characters that come after it):
+ * For every head h and every query position t, over the keys j it sees (j ∈ V_t):
  *     s_tj = q_t·k_j / √d                         raw scores
- *     a_tj = exp(s_tj) / Σ_{i≤t} exp(s_ti)        attention weights (softmax)
- *     c_t  = Σ_{j≤t} a_tj · v_j                   context: a weighted sum of values
+ *     a_tj = exp(s_tj) / Σ_{i∈V_t} exp(s_ti)      attention weights (softmax)
+ *     c_t  = Σ_{j∈V_t} a_tj · v_j                 context: a weighted sum of values
+ * The mode (`W:attn=` in `new`) says which keys a position sees, as the first Tf positions seeing one another
+ * (V_t = 0 … max(t, Tf − 1), nmz_attn_dims):
+ *     causal   Tf = 0: itself and the positions before it (the default; a text model may not look at the
+ *              characters it is to predict)
+ *     full     Tf = T: every position (an image's squares, in no order)
+ *     prefix   Tf = the sequence's prefix (ctx->prefix: an image's squares, before a text): the prefix sees all of
+ *              itself, every later position the prefix and the positions before it
  * The heads' contexts are put side by side and projected back:
  *     y_t  = [c_t(head 1) | … | c_t(head H)]·W_o + b_o     W_o [E, D], b_o [D]
  *
- * Backward (per head, ⊙ element-wise, everything for j ≤ t only):
+ * Backward (per head, ⊙ element-wise, everything for j ∈ V_t only):
  *     ∂L/∂c = ∂L/∂y·W_oᵀ                 ∂L/∂W_o += cᵀ·∂L/∂y
  *     ∂L/∂a_tj = ∂L/∂c_t · v_j            ∂L/∂v_j += Σ_t a_tj · ∂L/∂c_t
  *     ∂L/∂s_tj = a_tj (∂L/∂a_tj − Σ_i a_ti ∂L/∂a_ti)    (softmax Jacobian)
  *     ∂L/∂q_t = Σ_j ∂L/∂s_tj · k_j / √d   ∂L/∂k_j += Σ_t ∂L/∂s_tj · q_t / √d
  *     ∂L/∂W_qkv += xᵀ·∂L/∂[q|k|v]        ∂L/∂x = ∂L/∂[q|k|v]·W_qkvᵀ
- * A masked pair (j > t) has a_tj = 0 and gets no gradient, so the output at
- * position t — and a loss on it — never depends on x_j for j > t (tested).
+ * A masked pair (j ∉ V_t) has a_tj = 0 and gets no gradient, so the output at
+ * position t — and a loss on it — never depends on x_j for j ∉ V_t (tested).
  *
  * KV cache (generation): with carry on, the keys and values of every
  * position seen so far are the layer's state [B, Tc, 2E] (k | v per
@@ -28,7 +34,9 @@
  * and weighted sum are computed by the same code with the same operation
  * order as without the cache, so the result is bit-identical (tested).
  * The gradient into cached keys/values is dropped, like the
- * carried state of a recurrent layer; training never carries a cache. */
+ * carried state of a recurrent layer; training never carries a cache.
+ * A full layer cannot run in pieces (the cached positions would need to see the new ones), and a prefix layer only
+ * once its whole prefix is in the first piece: both are refused with a carry otherwise. */
 #include "internal.h"
 
 #include <math.h>
@@ -38,6 +46,8 @@
 
 typedef struct attn_layer {
     int heads, hd, hd_req, E, D;
+    int mode;         /* nmz_attn_mode                                             */
+    int seen;         /* the last forward's Tf: its first Tf positions saw one another */
     nmz_tensor Wqkv, bqkv, Wo, bo, dWqkv, dbqkv, dWo, dbo;
     nmz_tensor qkv;   /* [B, T, 3E] of the last forward                          */
     nmz_tensor kv;    /* [B, Tk, 2E]: keys | values (no cache; the cache's spare)  */
@@ -133,7 +143,7 @@ static void attend(const nmz_attn_dims *g, const float *Q, const float *KV, floa
     const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
     int t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = g->Tp + t; /* keys 0 … last are visible */
+        const int last = nmz_attn_last(g, t); /* keys 0 … last are visible */
         const size_t at = (((size_t)b * H + h0) * T + t) * Tk;
         const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
         float *p0 = P + at, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
@@ -153,7 +163,7 @@ static void attend(const nmz_attn_dims *g, const float *Q, const float *KV, floa
                 p[j] = (float)e;
             }
             for (j = 0; j <= last; j++) p[j] = (float)(p[j] / sum);
-            for (j = last + 1; j < Tk; j++) p[j] = 0.0f; /* masked: the future */
+            for (j = last + 1; j < Tk; j++) p[j] = 0.0f; /* masked */
             for (k = 0; k < d; k++) c[(size_t)i * d + k] = 0.0f;
         }
         for (j = 0; j <= last; j++) {
@@ -197,7 +207,7 @@ static void attend_back(const nmz_attn_dims *g, const float *Q, const float *KV,
     int h, t, j, k;
     for (h = kh * G; h < (kh + 1) * G; h++)
         for (t = 0; t < T; t++) {
-            const int last = g->Tp + t;
+            const int last = nmz_attn_last(g, t);
             const size_t at = (((size_t)b * H + h) * T + t) * Tk;
             const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
             const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
@@ -269,9 +279,16 @@ static nmz_status kv_rows(const nmz_backend *be, int B, int T, int Tk, int Tp, i
 /* the core's dimensions: the keys | values in the projection's rows (in place: rows of 3E) or in kv (rows of 2E) */
 static nmz_attn_dims attn_dims(const attn_layer *a, int B, int T, int Tp) {
     const int E = a->E;
-    const nmz_attn_dims g = {B, a->heads, 1, T, Tp + T, Tp, a->hd, (size_t)3 * E, (size_t)(a->inplace ? 3 : 2) * E,
-                             (size_t)E, (size_t)E};
+    const nmz_attn_dims g = {B,         a->heads,  1,         T,         Tp + T, Tp, a->hd, (size_t)3 * E,
+                             (size_t)(a->inplace ? 3 : 2) * E, (size_t)E, (size_t)E, a->seen};
     return g;
+}
+
+/* the positions that see one another among Tk (nmz_attn_dims.Tf): none (causal), all (full), or the prefix */
+static int seen_first(const attn_layer *a, const nmz_ctx *ctx, int Tk) {
+    if (a->mode == NMZ_ATTN_FULL) return Tk;
+    if (a->mode == NMZ_ATTN_PREFIX) return ctx->prefix < Tk ? ctx->prefix : Tk;
+    return 0;
 }
 
 static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
@@ -288,7 +305,14 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
                                               "keys with no gradient path); train with carry_state = 0");
     if (ctx->carry && a->state.size > 0 && a->state.rank == 3 && a->state.shape[0] == B) Tp = a->state.shape[1];
     Tk = Tp + T;
+    if (ctx->carry && a->mode == NMZ_ATTN_FULL)
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "an attn=full block lets every position see the later ones, so the model "
+                                              "cannot run one position at a time (generate)");
+    if (ctx->carry && a->mode == NMZ_ATTN_PREFIX && Tp < ctx->prefix && (Tp > 0 || Tk < ctx->prefix))
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "an attn=prefix block needs its whole prefix (%d positions) in its first "
+                                              "pass", ctx->prefix);
     a->past = Tp;
+    a->seen = seen_first(a, ctx, Tk);
     /* Without a cache the core reads the keys and values where the projection put them (columns E…3E of qkv,
      * row stride 3E) instead of a copy in kv: one copy fewer each way, and no kv, dkv tensors. */
     a->inplace = Tp == 0 && !ctx->carry && !tracing;
@@ -351,11 +375,11 @@ static nmz_status attn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
             (s = cols3(keys_of(a), E, E, &tp[2])) != NMZ_OK)
             return s;
         {
-            nmz_trace_scalar sc[3] = {{"heads", H}, {"head_dim", a->hd}, {"past", Tp}};
+            nmz_trace_scalar sc[4] = {{"heads", H}, {"head_dim", a->hd}, {"past", Tp}, {"prefix", a->seen}};
             nmz_trace_item it[10] = {{"x", x},           {"W_qkv", &a->Wqkv}, {"q", &tp[0]},      {"k", &tp[1]},
                                      {"v", &tp[2]},      {"scores", &a->S},   {"weights", &a->P}, {"context", &a->cv},
                                      {"W_o", &a->Wo},    {"y", y}};
-            nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "attention", NULL, 3, sc, 10, it);
+            nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "attention", NULL, 4, sc, 10, it);
         }
     }
     return NMZ_OK;
@@ -454,24 +478,29 @@ static nmz_param attn_param(nmz_layer *l, int i) {
     return p;
 }
 
+/* heads, head size [, mode: written when it is not causal, so a causal layer's config is as before] */
 static nmz_status attn_save(const nmz_layer *l, nmz_writer *w) {
     const attn_layer *a = l->self;
     nmz_write_u32(w, (uint32_t)a->heads);
-    return nmz_write_u32(w, (uint32_t)a->hd_req);
+    nmz_write_u32(w, (uint32_t)a->hd_req);
+    return nmz__write_attn_mode(w, a->mode);
 }
 
 static nmz_status attn_load(nmz_layer **out, nmz_reader *r) {
     uint32_t heads = 0, hd = 0;
+    int mode = 0;
     nmz_read_u32(r, &heads);
-    if (nmz_read_u32(r, &hd) != NMZ_OK) return r->err;
+    if (nmz_read_u32(r, &hd) != NMZ_OK || nmz__read_attn_mode(r, &mode) != NMZ_OK) return r->err;
     if (heads == 0 || heads > 1024 || hd > 100000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt attention config");
     *out = nmz_layer_attention((int)heads, (int)hd);
+    if (*out) ((attn_layer *)(*out)->self)->mode = mode;
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
 static void attn_describe(const nmz_layer *l, char *buf, size_t n) {
     const attn_layer *a = l->self;
-    snprintf(buf, n, "attention %d->%d (%d heads x %d, causal)", a->D, a->D, a->heads, a->hd);
+    snprintf(buf, n, "attention %d->%d (%d heads x %d, %s)", a->D, a->D, a->heads, a->hd,
+             nmz_attn_mode_name((nmz_attn_mode)a->mode));
 }
 
 static nmz_tensor *attn_state(nmz_layer *l) { return &((attn_layer *)l->self)->state; }
@@ -594,6 +623,38 @@ nmz_layer *nmz_layer_attention(int heads, int head_dim) {
     if (!l) free(a);
     return l;
 }
+
+/* a mode in a layer's config: nothing for causal (the configs written before there were modes), else a u32 */
+nmz_status nmz__write_attn_mode(nmz_writer *w, int mode) { return mode ? nmz_write_u32(w, (uint32_t)mode) : w->err; }
+
+nmz_status nmz__read_attn_mode(nmz_reader *r, int *mode) {
+    uint32_t m = 0;
+    *mode = NMZ_ATTN_CAUSAL;
+    if (nmz__config_left(r) == 0) return r->err;
+    if (nmz_read_u32(r, &m) != NMZ_OK) return r->err;
+    if (m == NMZ_ATTN_CAUSAL || m >= NMZ_ATTN_MODES) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt attention mode %u", m);
+    *mode = (int)m;
+    return NMZ_OK;
+}
+
+const char *nmz_attn_mode_name(nmz_attn_mode m) {
+    static const char *const names[NMZ_ATTN_MODES] = {"causal", "full", "prefix"};
+    return (int)m >= 0 && m < NMZ_ATTN_MODES ? names[m] : "?";
+}
+
+nmz_status nmz_attn_mode_parse(const char *s, nmz_attn_mode *out) {
+    int m;
+    for (m = 0; s && m < NMZ_ATTN_MODES; m++)
+        if (!strcmp(s, nmz_attn_mode_name((nmz_attn_mode)m))) {
+            *out = (nmz_attn_mode)m;
+            return NMZ_OK;
+        }
+    return nmz__fail(NMZ_ERR_ARG, "attn is causal, full or prefix, not '%s'", s ? s : "");
+}
+
+int nmz__attention_mode(const nmz_layer *l) { return ((const attn_layer *)l->self)->mode; }
+
+void nmz__attention_set_mode(nmz_layer *l, int mode) { ((attn_layer *)l->self)->mode = mode; }
 
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req) {
     const attn_layer *a = l->self;

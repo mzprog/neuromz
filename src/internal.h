@@ -548,6 +548,14 @@ int nmz__batchnorm_running(nmz_layer *l, nmz_tensor **out, int max);
 /* io/nmz.c: a layer's type and config inside a composite layer's config */
 nmz_status nmz__save_layer_config(nmz_writer *w, const nmz_layer *l);
 nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out);
+/* the bytes of the layer config being read that are still to come (0 outside one): a field added to a config is
+ * read only when the file has it */
+size_t nmz__config_left(nmz_reader *r);
+/* an attention mode in a layer's config (attention.c): written only when not causal, read when the config has it */
+nmz_status nmz__write_attn_mode(nmz_writer *w, int mode);
+nmz_status nmz__read_attn_mode(nmz_reader *r, int *mode);
+int nmz__attention_mode(const nmz_layer *attention);
+void nmz__attention_set_mode(nmz_layer *attention, int mode);
 int nmz__recurrent_init_used(const nmz_layer *l);
 /* transformer helpers (attention.c and the Transformer layers: posenc.c, layernorm.c, ffn.c, transformer.c) */
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req);
@@ -752,6 +760,7 @@ struct nmz_net {
     struct nmz__phase *phase; /* a training run's measuring passes (nmz_train_opts.on_phase), else NULL */
 
     int carry;            /* recurrent layers continue from their state */
+    int prefix;           /* the positions of a sequence's prefix (an image's squares; NMZ_LAYER_PREFIX), 0: none */
     nmz_vocab *vocab;     /* text models: the character vocabulary      */
     nmz_bpe *bpe;         /* ... or a byte-level BPE tokenizer (bpe.c)  */
     char *data_path;      /* training data source        */

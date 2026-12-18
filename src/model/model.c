@@ -367,6 +367,41 @@ static int pool_is_2d(const lspec *sp) {
 }
 
 /* a square max pool with a square stride is the maxpool2d layer */
+/* what a block's attention mode does, for --explain, in a net whose layers so far make a prefix of `prefix`
+ * positions (an image's squares, NMZ_LAYER_PREFIX) */
+static void attn_why(nmz_attn_mode m, int prefix, char *b, size_t n) {
+    if (m == NMZ_ATTN_FULL)
+        snprintf(b, n, "each position sees every position (an image's squares); such a model cannot generate text");
+    else if (m == NMZ_ATTN_PREFIX && prefix)
+        snprintf(b, n, "the %d squares (the prefix) see one another; a position after them sees them and the positions "
+                       "before it", prefix);
+    else if (m == NMZ_ATTN_PREFIX)
+        snprintf(b, n, "a prefix (an image's squares) sees all of itself, later positions what comes before them; "
+                       "this model has no prefix: causal");
+    else
+        snprintf(b, n, "each position sees itself and the positions before it (what a model that writes text needs)");
+}
+
+/* the positions the net's layers so far make its prefix (nmz__net_finish_build sets net->prefix the same way) */
+static int prefix_so_far(const nmz_net *net) {
+    int i, p = 0;
+    for (i = 0; i < nmz_net_layer_count(net); i++) {
+        const nmz_layer *l = nmz_net_layer((nmz_net *)net, i);
+        if (l->ops->flags & NMZ_LAYER_PREFIX) p = l->out_shape[0];
+    }
+    return p;
+}
+
+/* a Transformer block as written: its sizes, activation, dropout and attention mode */
+static nmz_layer *make_block(const lspec *sp) {
+    nmz_layer *l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate);
+    if (l && nmz_layer_set_attention_mode(l, sp->attn) != NMZ_OK) {
+        nmz_layer_free(l);
+        return NULL;
+    }
+    return l;
+}
+
 static nmz_layer *make_pool(const lspec *sp) {
     if (!pool_is_2d(sp)) return nmz_layer_maxpool2d(sp->kh, sp->stride);
     return nmz_layer_pool2d(sp->pool_avg ? NMZ_POOL_AVG : NMZ_POOL_MAX, sp->kh, sp->kw, sp->sh, sp->sw);
@@ -387,7 +422,7 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
     case LS_LSTM: l = nmz_layer_lstm(sp->n, sp->init, sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS); break;
     case LS_GRU: l = nmz_layer_gru(sp->n, sp->init); break;
     case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
-    case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
+    case LS_BLOCK: l = make_block(sp); break;
     default: l = make_ext_layer(sp, V); break;
     }
     if (l && (sp->kind == LS_DENSE || sp->kind == LS_CONV || sp->kind == LS_PROJ) && sp->act != NMZ_ACT_LINEAR &&
@@ -1054,7 +1089,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                   : nmz_layer_dense(sp->n, sp->init);
                 break;
             case LS_POS: l = nmz_layer_posenc(sp->posk, sp->n); break;
-            case LS_BLOCK: l = nmz_layer_block(sp->heads, sp->head_dim, sp->ff, sp->act, sp->rate); break;
+            case LS_BLOCK: l = make_block(sp); break;
             case LS_LN: l = nmz_layer_layernorm(); break;
             case LS_CONV: l = nmz_layer_conv2d(sp->n, sp->kh, sp->kw, sp->stride, sp->pad, sp->init); break;
             case LS_POOL: l = make_pool(sp); break;
@@ -1162,8 +1197,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 case LS_BLOCK: {
                     int hd = 0, heads = 0;
                     char d[160];
-                    nmz_layer_describe(l, d, sizeof d); /* the attention's resolved head size */
-                    sscanf(d, "block %*d (%d heads x %d", &heads, &hd);
+                    nmz__attention_dims(nmz__block_sub(l, 1), &heads, &hd, NULL); /* the resolved head size */
                     snprintf(what, sizeof what, "block %s->%s", in, outs);
                     snprintf(val, sizeof val, "%d heads x %d", heads, hd);
                     if (sp->heads_set == (NMZ__HEADS_SET | NMZ__HEAD_DIM_SET))
@@ -1202,6 +1236,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                                      : "feed-forward with relu; hidden size 4D by default",
                              pc, sp->rate > 0 ? "; dropout on both residual branches" : "");
                     explain(ev, "  feed-forward", val, sp->ff || sp->act_set ? "[yours]" : "[default]", fwhy);
+                    attn_why(sp->attn, prefix_so_far(net), fwhy, sizeof fwhy);
+                    explain(ev, "  attention", nmz_attn_mode_name(sp->attn), tag_of(sp->attn_set), fwhy);
                 }
                 if (sp->kind == LS_LSTM) {
                     double fb = sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS;
@@ -1446,12 +1482,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             is_seq ? "step" : "character");
     if (has_tf) {
         int li, heads = 0, hd = 0;
-        for (li = 0; li < nmz_net_layer_count(net); li++) {
-            char d[160];
-            nmz_layer_describe(nmz_net_layer(net, li), d, sizeof d);
-            if (sscanf(d, "block %*d (%d heads x %d", &heads, &hd) == 2 ||
-                sscanf(d, "attention %*d->%*d (%d heads x %d", &heads, &hd) == 2)
-                break;
+        for (li = 0; li < nmz_net_layer_count(net) && !heads; li++) {
+            const nmz_layer *bl = nmz_net_layer(net, li);
+            if (bl->ops == &nmz__block_ops) nmz__attention_dims(nmz__block_sub(bl, 1), &heads, &hd, NULL);
         }
         say(env, "Transformer: context %d %s, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len,
             has_conv ? "squares" : is_seq ? "steps" : bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),

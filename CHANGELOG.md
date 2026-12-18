@@ -21,6 +21,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Attention modes (`nmz_attn_mode`, `W:attn=causal|full|prefix` on a block in
+  `new`, `nmz_layer_set_attention_mode`): causal (the default, as before),
+  full (every position sees every position: an image's squares) and prefix
+  (the sequence's prefix sees all of itself, a later position the prefix and
+  the positions before it). The prefix is the positions of the layer flagged
+  `NMZ_LAYER_PREFIX` (the `patch` layer's squares; `nmz_ctx.prefix`). Saved
+  in the model (a causal block's config is unchanged), shown in its
+  description, in `--explain` and in the text model line; the attention
+  trace event has `prefix`. `nmz_net_generate_check` says whether a model can
+  generate: one with a full block cannot. Every CPU kernel and the CUDA
+  kernels take the bound as `nmz_attn_dims.Tf` (backend ABI 14).
 - `nmz_net_grow`: Transformer blocks added after the last, each made as it
   is and passing its input through (the attention's output projection and
   the feed-forward's last projection start at zero), so the net computes

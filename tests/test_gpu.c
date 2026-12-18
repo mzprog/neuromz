@@ -469,15 +469,19 @@ static void test_ops_layernorm_attention(void) {
     static const int lns[][2] = {{1, 5}, {7, 64}, {300, 129}, {64, 1}, {9, 512}};
     /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]); the
      * gradients start from values of their own, which the backward adds to */
-    static const int attns[][7] = {/* B H T Tp d G in-place */
-                                   {2, 3, 5, 0, 4, 1, 0},    {2, 3, 5, 3, 4, 1, 0},   {1, 2, 1, 7, 16, 1, 0},
-                                   {1, 2, 70, 0, 16, 1, 0},  {3, 4, 33, 0, 8, 1, 0},  {2, 1, 40, 25, 64, 1, 0},
-                                   {5, 2, 20, 4, 8, 1, 0},   {2, 3, 5, 0, 4, 1, 1},   {3, 4, 20, 0, 8, 1, 1},
-                                   {1, 9, 1, 300, 64, 3, 0}, {2, 6, 1, 600, 16, 3, 0}, {1, 4, 3, 5, 8, 4, 0},
-                                   {1, 16, 1, 40, 8, 16, 0}, {1, 20, 2, 290, 8, 10, 0}, {8, 8, 10, 4, 8, 2, 0},
-                                   {3, 4, 33, 0, 8, 2, 0},   {1, 6, 17, 3, 8, 3, 0},  {2, 4, 20, 0, 8, 2, 1},
-                                   {2, 6, 5, 0, 4, 3, 1},   {2, 9, 40, 0, 64, 3, 0}, {2, 9, 24, 8, 64, 3, 0},
-                                   {1, 9, 33, 0, 64, 3, 1}};
+    /* Tf: the first Tf positions see one another (0 causal, Tk full, else a prefix) */
+    static const int attns[][8] = {/* B H T Tp d G in-place Tf */
+                                   {2, 3, 5, 0, 4, 1, 0, 0}, {2, 3, 5, 3, 4, 1, 0, 0}, {1, 2, 1, 7, 16, 1, 0, 0},
+                                   {1, 2, 70, 0, 16, 1, 0, 0}, {3, 4, 33, 0, 8, 1, 0, 0}, {2, 1, 40, 25, 64, 1, 0, 0},
+                                   {5, 2, 20, 4, 8, 1, 0, 0}, {2, 3, 5, 0, 4, 1, 1, 0}, {3, 4, 20, 0, 8, 1, 1, 0},
+                                   {1, 9, 1, 300, 64, 3, 0, 0}, {2, 6, 1, 600, 16, 3, 0, 0}, {1, 4, 3, 5, 8, 4, 0, 0},
+                                   {1, 16, 1, 40, 8, 16, 0, 0}, {1, 20, 2, 290, 8, 10, 0, 0}, {8, 8, 10, 4, 8, 2, 0, 0},
+                                   {3, 4, 33, 0, 8, 2, 0, 0}, {1, 6, 17, 3, 8, 3, 0, 0}, {2, 4, 20, 0, 8, 2, 1, 0},
+                                   {2, 6, 5, 0, 4, 3, 1, 0}, {2, 9, 40, 0, 64, 3, 0, 0}, {2, 9, 24, 8, 64, 3, 0, 0},
+                                   {1, 9, 33, 0, 64, 3, 1, 0}, {2, 3, 5, 0, 4, 1, 0, 5}, {2, 3, 5, 0, 4, 1, 0, 3},
+                                   {2, 3, 5, 0, 4, 1, 1, 2}, {8, 8, 10, 4, 8, 2, 0, 14}, {8, 8, 10, 4, 8, 2, 0, 6},
+                                   {3, 4, 33, 0, 8, 1, 0, 33}, {3, 4, 33, 0, 8, 1, 0, 12}, {3, 4, 33, 0, 8, 2, 0, 33},
+                                   {1, 6, 17, 3, 8, 3, 0, 9}, {3, 4, 20, 0, 8, 1, 1, 20}, {2, 4, 20, 0, 8, 2, 1, 7}};
     nmz_rng r;
     size_t i;
     if (!backends()) return;
@@ -511,9 +515,9 @@ static void test_ops_layernorm_attention(void) {
     }
     for (i = 0; i < sizeof attns / sizeof attns[0]; i++) {
         const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], G = attns[i][5],
-                  in_place = attns[i][6], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
+                  in_place = attns[i][6], Tf = attns[i][7], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
         const nmz_attn_dims g = {B, H, G, T, Tk, Tp, d, (size_t)qs, (size_t)(in_place ? qs : 2 * KD), (size_t)KD,
-                                 (size_t)E};
+                                 (size_t)E, Tf};
         size_t nq = (size_t)B * T * qs, nkv = in_place ? 0 : (size_t)B * Tk * 2 * KD, nP = (size_t)B * H * T * Tk,
                nc = (size_t)B * T * E;
         float *q = hrand(nq, &r, -1, 1), *kv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL, *P = malloc(nP * 4),
@@ -525,7 +529,8 @@ static void test_ops_layernorm_attention(void) {
         const float *kv = in_place ? q + E : kv0, *gkv = in_place ? gq + E : gkv0;
         float *dkv = in_place ? dq + E : dkv0, *gdkv = in_place ? gdq + E : gdkv0;
         char name[96];
-        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d, in_place ? " in place" : "");
+        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d Tf%d%s", B, H, G, T, Tp, d, Tf,
+                 in_place ? " in place" : "");
         CHECK_OK(cpu->attention_forward(cpu, &g, q, kv, P, S, cv));
         CHECK_OK(gpu->attention_forward(gpu, &g, gq, gkv, gP, gS, gcv));
         SAME(name, P, gP, nP, 1e-5, 4);
@@ -533,7 +538,7 @@ static void test_ops_layernorm_attention(void) {
         SAME(name, cv, gcv, nc, 1e-5, 4);
         CHECK_OK(cpu->attention_backward(cpu, &g, q, kv, P, dc, dP, dq, dkv));
         CHECK_OK(gpu->attention_backward(gpu, &g, gq, gkv, gP, gdc, gdP, gdq, gdkv));
-        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d,
+        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d Tf%d%s", B, H, G, T, Tp, d, Tf,
                  in_place ? " in place" : "");
         SAME(name, dP, gdP, nP, 1e-5, 4);
         SAME(name, dq, gdq, nq, 1e-5, 4); /* in place: the keys' and values' gradients too */

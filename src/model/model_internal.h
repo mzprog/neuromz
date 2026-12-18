@@ -83,6 +83,8 @@ typedef struct lspec {
     int init_set;
     int heads, head_dim, ff, tied; /* transformer: block/attn/ffn sizes; vocab:tied */
     int heads_set;                 /* a block's NMZ__HEADS_SET | NMZ__HEAD_DIM_SET: what was written (0: the width's) */
+    nmz_attn_mode attn;            /* a block's attention mode (attn=causal|full|prefix) */
+    int attn_set;                  /* attn= was written */
     nmz_posenc posk;
     /* pool2d, batchnorm, res(...) */
     int pool_avg, sh, sw; /* average pooling; strides (0 = the window) */

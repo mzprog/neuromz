@@ -332,8 +332,19 @@ typedef struct nmz_tensor {
 - **Pre-LN**: the residual path to the embedding is the identity, so gradients reach the first
   block unchanged (post-LN needs careful warm-up, Xiong et al. 2020); hence a final LayerNorm.
 - **Attention**: q, k, v side by side in `W_qkv`, biases everywhere, Glorot, scores / √d;
-  the causal mask is the loop bound `j ≤ t`, so masked weights are exactly 0 and no gradient
-  reaches the future; weights `[B, H, T, T]` are kept for backward and the trace.
+  the mask is the loop bound `j ≤ max(t, Tf − 1)`, so masked weights are exactly 0 and no
+  gradient reaches a key a position does not see; weights `[B, H, T, T]` are kept for backward
+  and the trace.
+- **Three masks as one rule** (`W:attn=` on a block, since 2.2.0): the first Tf positions see
+  one another (`nmz_attn_dims.Tf`, every kernel the same bound). Causal, the default, is Tf 0:
+  the text a model learns to continue. Full is Tf = T: an image's squares have no order. Prefix
+  is Tf = the sequence's prefix, the positions the layer flagged `NMZ_LAYER_PREFIX` makes (the
+  `patch` layer's squares; `nmz_ctx.prefix`, fixed by the model's input, so every pass and
+  every block agrees): the prefix sees all of itself, a later position the prefix and the
+  positions before it, which is the join of an image and its caption. With no prefix it is
+  causal, and in an image model (all squares) full. The cache stays exact for causal and
+  prefix blocks once the prefix is in the first pass; a full block cannot run in pieces, so
+  a carried pass (generation) refuses it and `nmz_net_generate_check` refuses the model.
 - **Positions learned (default) or sinusoidal**; `max_len` is the context
   (`nmz_net_context_length`); longer inputs are an error, generation slides (§11.4).
 - **Tying through `bind`**: `tied_output` uses the nearest earlier embedding's transpose
@@ -1087,7 +1098,7 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   all steps with state in shared memory; backward mirrored), since per-step launches cost
   10–15 µs under WDDM for little work. One thread per gate unit caps it at RNN H ≤ 1024, GRU
   ≤ 512, LSTM ≤ 256; larger layers compose step by step.
-- **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a causal
+- **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a masked
   softmax kernel, P·V; backward four batched GEMMs), one call per head for all rows (or per
   row and place in a group when heads outnumber rows), computing and discarding the masked
   half; shorter blocks use a warp per query row. Fewer than 512 query rows (generation: one

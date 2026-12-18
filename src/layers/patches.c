@@ -187,7 +187,7 @@ static void p_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_pla
 
 const nmz_layer_ops nmz__patches_ops = {"patches", p_setup,  no_init,    p_forward, p_backward, no_params,
                                         no_param,  p_save,   p_load,     p_describe, p_destroy, NULL,
-                                        NMZ_LAYER_BACKEND, NULL, p_buffers, p_memory};
+                                        NMZ_LAYER_BACKEND | NMZ_LAYER_PREFIX, NULL, p_buffers, p_memory};
 
 nmz_layer *nmz_layer_patches(int k) {
     patches_layer *t;
