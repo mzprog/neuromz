@@ -271,7 +271,7 @@ static const nmz_layer_ops *const k_registry[] = {&nmz__dense_ops,     &nmz__act
                                                   &nmz__tied_output_ops,
                                                   /* layers for time series and convolutions */
                                                   &nmz__pool2d_ops,    &nmz__batchnorm_ops, &nmz__residual_ops,
-                                                  &nmz__last_step_ops, &nmz__time_mean_ops,
+                                                  &nmz__last_step_ops, &nmz__time_mean_ops, &nmz__patches_ops,
                                                   /* decoder language models */
                                                   &nmz__rmsnorm_ops,   &nmz__rope_attention_ops, &nmz__glu_ffn_ops};
 

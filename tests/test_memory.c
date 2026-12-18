@@ -8,6 +8,7 @@
 
 #include "memory_cases.h"
 #include "neuromz_layer.h"
+#include "internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -208,7 +209,49 @@ static void test_reclaim(void) {
     nmz_tensor_free(&x2);
 }
 
-const test_case memory_tests[] = {{"memory/estimate", test_estimate},
+/* an evaluation without a batch: passes of the default rows halved until one fits the memory there is, the loss
+ * the same as with a small batch written; a batch written is kept, and refused when it does not fit */
+static void test_evaluate_fits(void) {
+    enum { N = 300, IN = 64, W = 512, OUT = 4 };
+    static float x[N * IN], y[N * OUT];
+    int shape[1] = {IN}, k;
+    nmz_net *net = NULL;
+    nmz_dataset *ds = NULL;
+    nmz__pass ps;
+    size_t dev, need256, need16;
+    double ref, loss, acc;
+    for (k = 0; k < N * IN; k++) x[k] = (float)((k * 29) % 23) / 23.0f - 0.5f;
+    for (k = 0; k < N; k++) y[k * OUT + k % OUT] = 1.0f;
+    CHECK_OK(nmz_dataset_create(&ds, N, IN, OUT, x, y));
+    CHECK_OK(nmz_net_create(&net, 1, shape, 4));
+    if (!net || !ds) goto out;
+    CHECK_OK(nmz_net_add_dense(net, W, NMZ_ACT_RELU, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_add_dense(net, W, NMZ_ACT_RELU, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_add_dense(net, OUT, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY));
+    CHECK_OK(nmz_net_build(net));
+    nmz_net_train_config(net)->batch_size = 256; /* (the fast kernels' passes are no larger) */
+    CHECK_OK(nmz_net_evaluate_batch(net, ds, 16, &ref, &acc, NULL, NULL));
+    memset(&ps, 0, sizeof ps);
+    ps.steps = 1;
+    ps.rows = 256;
+    nmz__view_need(net, &ps, 1, &dev, &need256);
+    ps.rows = 16;
+    nmz__view_need(net, &ps, 1, &dev, &need16);
+    CHECK(need16 < need256 && nmz_net_fitting_rows(net, 256, 1) == 256);
+    nmz_memory_limit(nmz_memory_used() + (need16 + need256) / 2); /* 256 rows a pass do not fit */
+    k = nmz_net_fitting_rows(net, 256, 1);
+    CHECK_MSG(k >= 16 && k < 256, "%d rows", k);
+    CHECK_STATUS(nmz_net_evaluate_batch(net, ds, 256, &loss, &acc, NULL, NULL), NMZ_ERR_NOMEM);
+    CHECK_MSG(nmz_net_evaluate_batch(net, ds, 0, &loss, &acc, NULL, NULL) == NMZ_OK, "%s", nmz_last_error());
+    CHECK_NEAR(loss, ref, 1e-6 * ref);
+    nmz_memory_limit(0);
+out:
+    nmz_net_free(net);
+    nmz_dataset_free(ds);
+}
+
+const test_case memory_tests[] = {{"memory/evaluate_fits", test_evaluate_fits},{"memory/estimate", test_estimate},
                                   {"memory/passes", test_passes},
                                   {"memory/out_of_memory_step", test_out_of_memory_step},
                                   {"memory/reclaim_before_refusal", test_reclaim},

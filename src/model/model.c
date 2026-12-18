@@ -316,7 +316,7 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
 /* ------ building and explaining the layers for time series and convolutions */
 
 #define IS_SEQ_LAYER(k) \
-    (IS_RECURRENT(k) || IS_TF(k) || (k) == LS_PROJ || (k) == LS_LAST || (k) == LS_TMEAN)
+    (IS_RECURRENT(k) || IS_TF(k) || (k) == LS_PROJ || (k) == LS_LAST || (k) == LS_TMEAN || (k) == LS_PATCH)
 
 /* what a list of specs holds, the parts of res(...) included */
 typedef struct spec_scan {
@@ -326,7 +326,7 @@ typedef struct spec_scan {
 static void scan_specs(const lspec *sp, int n, spec_scan *f) {
     int i;
     for (i = 0; i < n; i++) {
-        f->conv |= sp[i].kind == LS_CONV || sp[i].kind == LS_POOL;
+        f->conv |= sp[i].kind == LS_CONV || sp[i].kind == LS_POOL || sp[i].kind == LS_PATCH; /* an image's */
         f->seq |= IS_SEQ_LAYER(sp[i].kind);
         f->rnn |= IS_RECURRENT(sp[i].kind);
         f->tf |= IS_TF(sp[i].kind);
@@ -402,7 +402,8 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
 static nmz_layer *make_ext_layer(const lspec *sp, int V) {
     switch (sp->kind) {
     case LS_BN: return nmz_layer_batchnorm(sp->momentum, sp->eps);
-    case LS_PROJ: return nmz_layer_dense(sp->n, sp->init);
+    case LS_PROJ:
+    case LS_PATCH: return nmz_layer_dense(sp->n, sp->init);
     case LS_LAST: return nmz_layer_last_step();
     case LS_TMEAN: return nmz_layer_time_mean();
     case LS_POOL: return make_pool(sp);
@@ -465,6 +466,11 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
         snprintf(val, vn, "%s", nmz_act_name(sp->act));
         if (!*why) *why = "a dense layer applied to every step on its own: each step's features -> a vector of the model's width";
         break;
+    case LS_PATCH:
+        snprintf(what, wn, "patch %s->%s", in, outs);
+        snprintf(val, vn, "%s", nmz_act_name(sp->act));
+        if (!*why) *why = "a dense layer applied to every square on its own: its pixels -> a vector of the model's width";
+        break;
     case LS_LAST:
         snprintf(what, wn, "last %s->%s", in, outs);
         val[0] = '\0';
@@ -473,7 +479,7 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
     case LS_TMEAN:
         snprintf(what, wn, "mean %s->%s", in, outs);
         val[0] = '\0';
-        if (!*why) *why = "the mean of the steps' vectors: every step counts the same";
+        if (!*why) *why = "the mean of the steps' (an image's squares') vectors: each counts the same";
         break;
     default:
         snprintf(what, wn, "%s", nmz_layer_type(l));
@@ -686,6 +692,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         char from[64] = "embed";
         if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
             if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
+        } else if (input_text && nmz__model_is_patches(pos_args, n_pos)) { /* CxHxW N:patch:k=K ... OUT */
+            int r = 0, sh[NMZ_MAX_RANK];
+            if (!nmz__model_parse_input(input_text, &r, sh) || r != 3) {
+                fail1("N:patch cuts an image: an input like 1x28x28 or 3x32x32 (channels x height x width), got '%s'",
+                      input_text);
+                goto out;
+            }
+            if (!nmz__model_parse_patches(pos_args, n_pos, sh[0], sh[1], sh[2], specs, &n_specs)) goto out;
+            snprintf(from, sizeof from, "the input %s", input_text);
         } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
             int steps = 0, feats = 0;
             if (sscanf(input_text, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
@@ -1021,6 +1036,17 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 snprintf(what, sizeof what, "flatten %s->%d", buf, prev->out_shape[0]);
                 explain(ev, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
             }
+            if (sp->kind == LS_PATCH) { /* the image's squares first, each one row */
+                char pval[32], pwhy[120];
+                if (nmz_net_add(net, nmz_layer_patches(sp->kh)) != NMZ_OK) goto libfail;
+                prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
+                shape_str(buf, sizeof buf, prev, 0);
+                snprintf(what, sizeof what, "patches %s->%dx%d", buf, prev->out_shape[0], prev->out_shape[1]);
+                snprintf(pval, sizeof pval, "%dx%d", sp->kh, sp->kh);
+                snprintf(pwhy, sizeof pwhy, "the image cut into %d squares of %dx%d, each laid out in one row",
+                         prev->out_shape[0], sp->kh, sp->kh);
+                explain(ev, what, pval, "[yours]", pwhy);
+            }
             switch (sp->kind) {
             case LS_DENSE:
                 l = sp->tied == 2 ? nmz_layer_tied_output_nobias(sp->n)
@@ -1257,7 +1283,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     snprintf(buf, sizeof buf, "%g", (double)o.learning_rate);
     explain(env, "learning rate", buf, tag_of(mask & NMZ_SET_LR),
             (mask & NMZ_SET_LR) ? "your step size: each update moves the weights by the rate times the gradient"
-            : has_tf && !is_seq ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
+            : has_tf && is_text ? "0.001: the usual peak rate for small Transformers (reached after the warm-up)"
             : o.optimizer == NMZ_OPT_ADAM
                 ? (is_text && o.learning_rate > 0.0015f ? "a bit above Adam's usual 0.001: fine for a small RNN with clipping"
                                                        : "0.001 is Adam's standard step size")
@@ -1428,7 +1454,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 break;
         }
         say(env, "Transformer: context %d %s, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len,
-            is_seq ? "steps" : bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
+            has_conv ? "squares" : is_seq ? "steps" : bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
             tied ? " (the output shares the embedding)" : "");
     }
     say(env, "Created a network with %zu parameters.\n", nmz_net_param_count(net));

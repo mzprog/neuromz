@@ -22,7 +22,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `nmz_train_schedule_updates`.
 - `nmz_train_opts.resume_epoch` and `resume_batch`: a run goes on from a
   checkpoint, its epochs and schedule in place.
-- `nmz_net_evaluate_batch`: evaluation in passes of a chosen size.
+- `nmz_net_evaluate_batch`: evaluation in passes of a chosen size; without
+  one, passes halved until one fits the memory (`nmz_net_fitting_rows`).
+- The `patch` layer for images (`new 3x32x32 256:patch:k=16 256 256 10`):
+  the image's KxK squares, each a vector, with learned positions, for
+  Transformer blocks; the mean over the squares before the output by
+  default. `nmz_layer_patches(k)` cuts the squares.
 - `nmz_train_opts.on_phase`: the passes that measure an epoch (the training
   data, then the validation set) report their progress.
 - `nmz_gen_opts.on_step` stops a generation at its next step, and

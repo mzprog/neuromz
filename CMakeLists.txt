@@ -92,7 +92,7 @@ set(NMZ_LIB_SOURCES # by directory
     src/core/build_id.c
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
-    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/decoder_parts.c
+    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/decoder_parts.c
     src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c src/backends/cuda/reasons.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c

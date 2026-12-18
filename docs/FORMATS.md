@@ -33,6 +33,19 @@ W:res(LAYER,...)                                    y = x + f(x); f must give W 
 
 A flatten is inserted before a dense layer that follows conv or pool layers.
 
+An image as a sequence of its squares, for Transformer blocks (not mixed with conv or pool):
+
+```
+new 3x32x32 256:patch:k=16 256 256 10:softmax
+  256:patch:k=16  first: the 16x16 squares (H and W multiples of k), each -> 256 numbers, with a
+                  learned position each ([:pos=learned|sin|none] [:ACT] [:INIT], as proj)
+  256             blocks, as in time series; W:rnn|lstm|gru too
+  10:softmax      the output, after the mean over the squares; or write W:mean|W:last, then dense layers
+```
+
+The layers made: `patches` (`[C, H, W] -> [P, C·k·k]`, no weights), a dense layer, the positions, the
+blocks, `time_mean`, the head.
+
 Text models (`new text`):
 
 ```

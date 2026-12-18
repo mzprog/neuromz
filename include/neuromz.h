@@ -530,6 +530,10 @@ nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i); /* part i, or NUL
 nmz_layer *nmz_layer_last_step(void);
 /* [T, H] → [H]: the mean over the time steps. */
 nmz_layer *nmz_layer_time_mean(void);
+/* [C, H, W] → [P, C·k·k]: the image cut into k×k squares (H and W multiples
+ * of k), P = (H/k)·(W/k) in reading order, each square one row; a dense
+ * layer after it maps every square to a vector (`N:patch:k=K`). Since 2.2.0. */
+nmz_layer *nmz_layer_patches(int k);
 /* Free a layer that was NOT added to a net. */
 void nmz_layer_free(nmz_layer *l);
 
@@ -1488,10 +1492,14 @@ nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
 nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy);
 /* Since 2.2.0: the same, with at most `batch` samples a pass (0: as above, up to 64 sequences or 256 rows, or the
- * training batch): a pass's memory grows with it, so a large model is tested in small batches (the result is the
- * same, to rounding). head_loss and head_accuracy may be NULL. */
+ * training batch, halved until a pass fits the memory there is): a pass's memory grows with it, so a large model is
+ * tested in small batches (the result is the same, to rounding). head_loss and head_accuracy may be NULL. */
 nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy);
+/* Since 2.2.0: the most samples, up to `rows`, that one forward pass (no backward; sequences of `steps` positions,
+ * 0 = 1) fits in the memory there is now, on the device the net computes on or the host: `rows` halved until a
+ * pass fits, at least 1. nmz_net_evaluate_batch's passes without a batch. */
+int nmz_net_fitting_rows(nmz_net *net, int rows, int steps);
 
 /* -------------------------------------------------------------- quick mode */
 

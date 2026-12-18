@@ -64,7 +64,8 @@ static inline const char *opt_value(int argc, char *const *argv, int *i) {
 typedef enum {
     LS_DENSE, LS_CONV, LS_POOL, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
     LS_POS, LS_BLOCK, LS_LN,
-    LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN /* time series and convolutions */
+    LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN, /* time series and convolutions */
+    LS_PATCH /* an image's squares, each to a vector (a proj after the patches layer; kh = k) */
 } ls_kind;
 #define IS_RECURRENT(k) ((k) == LS_RNN || (k) == LS_LSTM || (k) == LS_GRU)
 #define IS_TF(k) ((k) >= LS_POS && (k) <= LS_LN)
@@ -104,6 +105,10 @@ int nmz__model_old_form(const char *input, char *const *args, int na);
 /* time series (STEPSxFEATURES): N:proj, blocks, N:rnn|lstm|gru, N:last|N:mean, then the dense head */
 int nmz__model_is_series(char *const *args, int na);
 int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs);
+/* an image cut into squares (CxHxW N:patch:k=K LAYER... [N:mean|N:last HEAD...] OUT): as a series of its squares,
+ * N:patch for N:proj; without N:mean or N:last, the mean over the squares before the output. specs: room for na + 2 */
+int nmz__model_is_patches(char *const *args, int na);
+int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs);
 /* new text LEN D:embed[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
  * embed, pos (when there are blocks), the layers, a LayerNorm and the output (n = VOCAB_UNITS; out_n holds the
  * number written). Returns 1, or 0 with

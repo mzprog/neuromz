@@ -537,6 +537,7 @@ extern const nmz_layer_ops nmz__batchnorm_ops;
 extern const nmz_layer_ops nmz__residual_ops;
 extern const nmz_layer_ops nmz__last_step_ops;
 extern const nmz_layer_ops nmz__time_mean_ops;
+extern const nmz_layer_ops nmz__patches_ops; /* patches.c */
 const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l); /* NULL for average pooling */
 /* gradcheck: the switch pattern of one layer whose input is `in` (relu
  * sides, max-pool winners; recursive inside res) */

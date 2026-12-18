@@ -80,7 +80,7 @@ src/core/       error, tensor, rng (PCG32), net (stack, forward/backward, step),
                 softmax+CE), loss_heads, normalize (+ schedules, names), predict, trace, gradcheck,
                 build_id
 src/layers/     activation, dense, conv2d, pool2d, batchnorm, shape_layers (maxpool2d, flatten,
-                dropout), residual, time_layers, recurrent (embedding, rnn, orthogonal init),
+                dropout), residual, time_layers, patches, recurrent (embedding, rnn, orthogonal init),
                 lstm, gru, attention, posenc, layernorm, ffn, transformer (block, tied output),
                 decoder_parts (rmsnorm, rope_attention, glu_ffn), transformer_parts.h
 src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, cpu/ (backend_cpu.c,
@@ -293,7 +293,9 @@ typedef struct nmz_tensor {
   head per 64 of width; `:heads=H` alone, H of width/H; `:head_dim=K` alone, width/K of K; both as written) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
   the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
   receives) turns the steps into one vector, and dense layers follow; `W:res(...)` takes blocks
-  and recurrent layers in the sequence part. The old words (`proj:D`, `pos:`, `block`, `attn`,
+  and recurrent layers in the sequence part. `D:patch:k=K` first in an image model is a series of the
+  image's squares (a weightless `patches` layer, then the dense layer `proj` is, positions, the blocks; the
+  mean over the squares unless `W:mean|W:last` is written). The old words (`proj:D`, `pos:`, `block`, `attn`,
   `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the new form. T is
   fixed, so these are ordinary fixed-size nets: a CSV row is T·F numbers step by step then
   targets, and `--normalize` is per feature over all steps.

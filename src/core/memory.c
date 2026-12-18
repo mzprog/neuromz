@@ -1014,6 +1014,26 @@ nmz_status nmz__moments_check(nmz_net *net, int optimizer) {
                                                          "weight)");
 }
 
+int nmz_net_fitting_rows(nmz_net *net, int rows, int steps) {
+    nmz__pass ps;
+    size_t dev, host, room;
+    int device = 0;
+    if (rows < 1) return 1;
+    if (!net || nmz_net_build(net) != NMZ_OK) return rows;
+    nmz__net_backend(net);
+    memset(&ps, 0, sizeof ps);
+    ps.steps = steps > 0 ? steps : 1;
+    for (; rows > 1; rows = (rows + 1) / 2) {
+        ps.rows = rows;
+        nmz__view_need(net, &ps, 1, &dev, &host);
+        room = nmz__memory_room(&device);
+        if (device && !net->be->host_memory && dev > room) continue;
+        room = host_room();
+        if (host <= room || (!g_limit && room == 0 && host != SIZE_MAX)) break; /* (0 without a limit: not known) */
+    }
+    return rows;
+}
+
 nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
     int B = x->rank > 0 ? x->shape[0] : 1, T = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
     if (!net->n_layers || !not_on_device(net, NULL, 0, -1)) return NMZ_OK; /* its weights are there: it ran there */

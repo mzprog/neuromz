@@ -14,6 +14,8 @@
  *   series:  new STEPSxFEATURES [D:proj[:pos=learned|sin|none][:ACT][:INIT]] LAYER... W:last|W:mean HEAD...
  *            (nmz__model_parse_series): LAYER as in text models, and W:res(...) of them; HEAD = dense layers,
  *            dropout, bn, res
+ *   patch:   new CxHxW D:patch:k=K[:pos=learned|sin|none][:INIT] LAYER... [W:last|W:mean HEAD...] OUT
+ *            (nmz__model_parse_patches): the image's KxK squares as a series of P = (H/K)(W/K) steps
  * A flatten is inserted automatically before a dense layer that follows conv/pool layers. The last layer must be
  * dense (the output). nmz__model_check_widths compares every number written with the width that reaches the layer;
  * the older forms (conv:8:3, pool:2, dropout:0.1, embed:64, ...) are refused by spec_old.c with the current form. */
@@ -789,6 +791,97 @@ out:
     return ok;
 }
 
+int nmz__model_is_patches(char *const *args, int na) {
+    int i;
+    for (i = 0; i < na; i++)
+        if (series_word(args[i], "patch")) return 1;
+    return 0;
+}
+
+/* the series parser's error about the proj, said of the patch the user wrote */
+static void patch_error(const char *proj, const char *patch) {
+    char msg[512], out[600];
+    const char *at;
+    size_t pl = strlen(proj);
+    snprintf(msg, sizeof msg, "%s", nmz_last_error());
+    if (!(at = strstr(msg, proj)) || at == msg || at[-1] != '\'' || at[pl] != '\'') return;
+    snprintf(out, sizeof out, "%.*s%s%s", (int)(at - msg), msg, patch, at + pl);
+    if ((at = strstr(out, "proj takes pos=")) != NULL) {
+        snprintf(msg, sizeof msg, "%.*spatch takes k=K, pos=%s", (int)(at - out), out, at + strlen("proj takes pos="));
+        snprintf(out, sizeof out, "%s", msg);
+    }
+    nmz__fail(NMZ_ERR_ARG, "%s", out);
+}
+
+/* N:patch:k=K[:OPTIONS] becomes N:proj[:OPTIONS] of a series of the squares, and the output gets the mean over the
+ * squares before it unless N:mean or N:last is written; then the proj is the patch (the patches layer before it) */
+int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs) {
+    char *tok[16], *copy = NULL, **a2 = NULL, proj[200];
+    int i, nt, k = 0, n2 = 0, pooled = 0, ok = 0, w;
+    long n;
+    const char *rest;
+    for (i = 1; i < na; i++) {
+        if (series_word(args[i], "patch"))
+            return fail1("'%s': N:patch is the first layer of an image model (the image's squares, each a vector)",
+                         args[i]),
+                   0;
+        pooled |= series_word(args[i], "mean") || series_word(args[i], "last");
+    }
+    if (!lead_number(args[0], 100000, &n, &rest) || !(copy = split_colons(args[0], tok, &nt)))
+        return not_a_layer(args[0]);
+    snprintf(proj, sizeof proj, "%ld:proj", n);
+    for (i = 2; i < nt; i++) {
+        long v;
+        if (!strncmp(tok[i], "k=", 2)) {
+            if (!parse_int(tok[i] + 2, 1, 4096, &v)) break;
+            k = (int)v;
+        } else if (strlen(proj) + strlen(tok[i]) + 2 < sizeof proj) {
+            strcat(proj, ":");
+            strcat(proj, tok[i]);
+        }
+    }
+    if (i < nt || !k) {
+        fail1("'%s': patch needs k=K, the side of its squares (e.g. 64:patch:k=7 for 28x28 images)", args[0]);
+        goto out;
+    }
+    if (H % k || W % k) {
+        nmz__fail(NMZ_ERR_ARG, "'%s': the image is %dx%d, not a multiple of k=%d", args[0], H, W, k);
+        goto out;
+    }
+    if (na < 2) {
+        fail1("'%s': an output layer follows the patches (e.g. 64:patch:k=7 64 64 10)", args[0]);
+        goto out;
+    }
+    if (!(a2 = calloc((size_t)na + 1, sizeof *a2))) {
+        fail1("out of memory%s", NULL);
+        goto out;
+    }
+    a2[n2++] = proj;
+    for (i = 1; i < na - 1; i++) a2[n2++] = args[i];
+    if (!pooled) a2[n2++] = "1:mean"; /* (its width set below) */
+    a2[n2++] = args[na - 1];
+    if (!nmz__model_parse_series(a2, n2, (H / k) * (W / k), C * k * k, specs, n_specs)) {
+        patch_error(proj, args[0]);
+        goto out;
+    }
+    for (i = 0, w = (int)n; i < *n_specs; i++) { /* the patch, and the mean at the width that reaches it */
+        lspec *s = &specs[i];
+        if (s->kind == LS_PROJ) {
+            s->kind = LS_PATCH;
+            s->kh = s->kw = k;
+        } else if (IS_RECURRENT(s->kind)) {
+            w = s->n;
+        } else if (s->kind == LS_TMEAN && !pooled) {
+            s->n = w;
+        }
+    }
+    ok = 1;
+out:
+    free(a2);
+    free(copy);
+    return ok;
+}
+
 /* ----------------------------------------------------------- widths */
 
 static const char *type_word(ls_kind k) {
@@ -805,6 +898,7 @@ static const char *type_word(ls_kind k) {
     case LS_GRU: return "gru";
     case LS_LAST: return "last";
     case LS_TMEAN: return "mean";
+    case LS_PATCH: return "patch";
     default: return "";
     }
 }
@@ -820,7 +914,7 @@ int nmz__model_check_widths(const lspec *sp, int n, int *w, int *map, char *from
     for (i = 0; i < n; i++) {
         const lspec *s = &sp[i];
         char have[48], want[48];
-        if ((s->kind == LS_DENSE && s->n != VOCAB_UNITS) || s->kind == LS_EMBED || s->kind == LS_PROJ ||
+        if ((s->kind == LS_DENSE && s->n != VOCAB_UNITS) || s->kind == LS_EMBED || s->kind == LS_PROJ || s->kind == LS_PATCH ||
             IS_RECURRENT(s->kind) || s->kind == LS_CONV) { /* these set the width */
             *w = s->n;
             *map = s->kind == LS_CONV;

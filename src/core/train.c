@@ -618,6 +618,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
         if (bsz > 0 && chunk > bsz) chunk = bsz;
     }
     if (rows > 0 && !carry) chunk = rows; /* the caller's: a pass's memory grows with it */
+    else if (!carry) chunk = nmz_net_fitting_rows(net, count > 0 && count < chunk ? count : chunk, T); /* else as many as fit */
     memset(h_sum, 0, sizeof h_sum);
     memset(h_right, 0, sizeof h_right);
     memset(&cg, 0, sizeof cg);

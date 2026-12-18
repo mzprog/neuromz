@@ -1,7 +1,7 @@
 /* test_ts_layers.c — layers for time series and convolutions:
  * pool2d (non-square, strides, average), batchnorm (training and
  * evaluation, per feature / channel / step), res(...) (a composite layer),
- * last_step and time_mean, and the recurrent and Transformer layers on
+ * last_step and time_mean, patches (an image's squares), and the recurrent and Transformer layers on
  * numeric sequences. Hand-computed values, gradient checks, trace events,
  * save/load, errors. */
 #include "test.h"
@@ -714,6 +714,76 @@ static nmz_net *model(const char *args, int *lines) {
 
 static const char *type_at(nmz_net *net, int i) { return nmz_layer_type(nmz_net_layer(net, i)); }
 
+/* ================================================================ patches */
+
+/* y[p][(c·k + i)·k + j] = x[c][py·k + i][px·k + j]; the backward puts every value back */
+static void test_patches_by_hand(void) {
+    nmz_net *net = mknet(3, 2, 4, 6, 1);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    const float *dx;
+    int xs[4] = {2, 2, 4, 6}, i, b, c, r, q, bad = 0;
+    char d[96];
+    CHECK_OK(nmz_net_add(net, nmz_layer_patches(2)));
+    CHECK_OK(nmz_tensor_init(&x, 4, xs));
+    for (i = 0; i < (int)x.size; i++) x.data[i] = (float)i;
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->rank == 3 && y->shape[0] == 2 && y->shape[1] == 6 && y->shape[2] == 8);
+    for (b = 0; b < 2; b++)
+        for (c = 0; c < 2; c++)
+            for (r = 0; r < 4; r++)
+                for (q = 0; q < 6; q++) {
+                    int p = (r / 2) * 3 + q / 2, f = (c * 2 + r % 2) * 2 + q % 2;
+                    bad += y->data[(b * 6 + p) * 8 + f] != x.data[((b * 2 + c) * 4 + r) * 6 + q];
+                }
+    CHECK(bad == 0);
+    CHECK_OK(nmz_tensor_init(&t, 3, y->shape));
+    for (i = 0; i < (int)t.size; i++) t.data[i] = y->data[i] + 2.0f; /* MSE: dy = (y − t)·2/size */
+    CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_MSE));
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK_OK(nmz_net_backward(net, &t, NULL));
+    dx = nmz_net_input_grad(net)->data;
+    for (i = 0, bad = 0; i < (int)x.size; i++) bad += dx[i] != dx[0];
+    CHECK(bad == 0 && dx[0] < 0);
+    nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
+    CHECK(!strcmp(d, "patches 2x4x6->6x8 (6 squares of 2x2)"));
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
+/* conv before the squares: its gradients come back through the patches' backward */
+static void test_gradcheck_patches(void) {
+    nmz_net *net = mknet(3, 2, 4, 6, 7);
+    CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(3, 3, 3, 1, 1, NMZ_INIT_AUTO)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_activation(NMZ_ACT_TANH, 0)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_patches(2)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(5, NMZ_INIT_XAVIER)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_time_mean()));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(3, NMZ_INIT_XAVIER)));
+    check("conv-tanh-patches 2x2-dense-mean-dense", net, 2, 0, 1, 71);
+    nmz_net_free(net);
+}
+
+static void test_patches_errors_and_file(void) {
+    nmz_net *net = mknet(3, 1, 8, 6, 1);
+    CHECK(nmz_layer_patches(0) == NULL && strstr(nmz_last_error(), "patch k=0") != NULL);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_patches(4)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "the image is 8x6, not a multiple of 4") != NULL);
+    nmz_net_free(net);
+    net = mknet(2, 4, 4, 0, 1);
+    CHECK_STATUS(nmz_net_add(net, nmz_layer_patches(2)), NMZ_ERR_SHAPE);
+    CHECK(strstr(nmz_last_error(), "patch needs an image") != NULL);
+    nmz_net_free(net);
+    net = mknet(3, 3, 4, 4, 2);
+    CHECK_OK(nmz_net_add(net, nmz_layer_patches(2)));
+    CHECK_OK(nmz_net_add(net, nmz_layer_dense(4, NMZ_INIT_XAVIER)));
+    head(net, 2);
+    CHECK_OK(nmz_net_build(net));
+    roundtrip(net, 2, "patches.nmz");
+    nmz_net_free(net);
+}
+
 static void test_grammar(void) {
     int lines;
     nmz_net *net;
@@ -825,6 +895,25 @@ static void test_grammar(void) {
     if (net) nmz_layer_describe(nmz_layer_residual_part(nmz_net_layer(net, 2), 0), d, sizeof d);
     CHECK_MSG(strstr(d, "(16 heads x 16") != NULL, "res(256:head_dim=16): %s", d);
     nmz_net_free(net);
+    /* an image's squares: patches, the proj, learned positions, blocks, the mean over the squares by default */
+    net = model("1x8x8 16:patch:k=4 16 16 4:softmax", &lines);
+    CHECK(net && nmz_net_layer_count(net) == 8 && !strcmp(type_at(net, 0), "patches") &&
+          !strcmp(type_at(net, 1), "dense") && !strcmp(type_at(net, 2), "posenc") && !strcmp(type_at(net, 3), "block") &&
+          !strcmp(type_at(net, 5), "time_mean") && nmz_net_param_count(net) == 6964 &&
+          nmz_net_train_config(net)->optimizer == NMZ_OPT_ADAM);
+    if (net) {
+        nmz_layer_describe(nmz_net_layer(net, 2), d, sizeof d);
+        CHECK(strstr(d, "learned (context 4,") != NULL);
+    }
+    nmz_net_free(net);
+    net = model("3x32x32 64:patch:k=16:pos=sin 64 64:mean 32:relu 10", &lines); /* written pooling, a dense head */
+    CHECK(net && nmz_net_layer(net, 0)->out_shape[0] == 4 && nmz_net_layer(net, 0)->out_shape[1] == 768 &&
+          !strcmp(type_at(net, 4), "time_mean") && nmz_net_output_size(net) == 10);
+    nmz_net_free(net);
+    net = model("28x28 32:patch:k=7 16:lstm 10", &lines); /* HxW: one channel; the mean at the lstm's width */
+    CHECK(net && !strcmp(type_at(net, 0), "patches") && !strcmp(type_at(net, 3), "time_mean") &&
+          nmz_net_layer(net, 3)->out_shape[0] == 16);
+    nmz_net_free(net);
     /* HxW without a sequence layer is still a one-channel image */
     net = model("8x8 2:conv:k=3 4", &lines);
     CHECK(net && nmz_net_layer(net, 0)->in_rank == 3 && nmz_net_layer(net, 0)->in_shape[0] == 1);
@@ -898,6 +987,15 @@ static void test_grammar_errors(void) {
         {"64x4 8:lstm 8:last 4 8:dropout:rate=0.1 1", "8:dropout: the layer keeps the width it receives, 4 (from the dense layer 4)"},
         {"64x4 8:proj 8 8:res(4:lstm,8) 8:last 1", "8 (a Transformer block): the layer keeps the width it receives, 4 (from 4:lstm)"},
         {"1x64x4 8:lstm 8:last 1", "takes its input as STEPSxFEATURES"},
+        {"3x32x30 64:patch:k=16 64 10", "'64:patch:k=16': the image is 32x30, not a multiple of k=16"},
+        {"1x28x28 64:patch 64 10", "patch needs k=K, the side of its squares"},
+        {"1x28x28 64:patch:k=7:frob 64 10", "'64:patch:k=7:frob': patch takes k=K, pos=, an activation"},
+        {"1x28x28 64:patch:k=7:pos=sin 64:lstm 10", "'64:patch:k=7:pos=sin': positions are for Transformer blocks"},
+        {"1x28x28 64:patch:k=7 32 10", "32 (a Transformer block): the layer keeps the width it receives, 64 (from 64:patch)"},
+        {"64 8:patch:k=2 10", "N:patch cuts an image: an input like 1x28x28"},
+        {"1x28x28 8:conv:k=3 64:patch:k=7 64 10", "N:patch is the first layer of an image model"},
+        {"1x28x28 64:patch:k=7", "an output layer follows the patches"},
+        {"1x28x28 64:patch:k=7 64 64 10:conv:k=3", "the head of a time-series model is dense layers"},
     };
     size_t i;
     int lines;
@@ -922,6 +1020,9 @@ const test_case ts_layer_tests[] = {
     {"tslayers/last_and_tmean_by_hand", test_last_and_tmean_by_hand},
     {"tslayers/gradcheck_numeric_sequences", test_gradcheck_numeric_sequences},
     {"tslayers/forecaster_trains", test_forecaster_trains},
+    {"tslayers/patches_by_hand", test_patches_by_hand},
+    {"tslayers/gradcheck_patches", test_gradcheck_patches},
+    {"tslayers/patches_errors_and_file", test_patches_errors_and_file},
     {"tslayers/grammar", test_grammar},
     {"tslayers/grammar_errors", test_grammar_errors},
     {NULL, NULL}};
