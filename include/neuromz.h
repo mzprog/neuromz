@@ -596,6 +596,9 @@ typedef struct nmz_epoch_info {
      * targets are all 0 or all 1): val_auc[k] for output k, n_val_auc of them; NULL / 0 otherwise */
     const double *val_auc;
     int n_val_auc;
+    /* Since 2.2.0: with val_auc, each of those outputs' accuracy (p >= 0.5) on the validation split, n_val_auc of
+     * them (NaN for another head's output); val_accuracy is their mean */
+    const double *val_output_accuracy;
 } nmz_epoch_info;
 
 typedef struct nmz_batch_info {
@@ -698,8 +701,8 @@ typedef struct nmz_train_opts {
     nmz_epoch_fn on_epoch;
     nmz_batch_fn on_batch;
     void *user;          /* passed to both callbacks                    */
-    int output_metrics;  /* 1: each epoch's nmz_epoch_info.val_auc (one more pass over the
-                            validation split); 0 (default): none */
+    int output_metrics;  /* 1: each epoch's nmz_epoch_info.val_auc and val_output_accuracy (one more pass
+                            over the validation split); 0 (default): none */
     /* Since 2.1.0: the schedule relative to the run (0, the default: min_lr and warmup_steps as they are).
      * min_lr_fraction in (0, 1]: the cosine schedules end at this fraction of the run's learning_rate.
      * warmup_fraction in (0, 1]: NMZ_SCHED_WARMUP_COSINE warms up over this fraction of the run's updates
@@ -1287,6 +1290,12 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
 #define NMZ_HAVE_CIFAR10 1
 /* Keep only the first n samples (n >= 1). */
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n);
+/* Since 2.2.0: a dataset's class labels matched by name to the model's classes (a file numbers its labels in the
+ * order they first appear in it): its targets are put in the model's order, a column for each of the model's
+ * outputs, and its class names become the model's. A label the model does not know is an error naming it; with
+ * `learn` (training data), a model with fewer class names than outputs (a new one) takes it as its next class.
+ * Nothing changes for data without labels, or (without learn) for a model without class names. */
+nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn);
 
 /* ------------------------------------------------------------------ tables */
 
@@ -1484,8 +1493,10 @@ nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
                             double *accuracy);
 /* The same, and per head (arrays of nmz_net_loss_head_count entries, either
  * may be NULL): head_loss[h] = head h's mean over rows (unweighted; the loss
- * is Σ w_h·head_loss[h]), head_accuracy[h] = the fraction of rows a bce head
- * (every output on the right side of 0.5) or a ce head (arg-max) gets right,
+ * is Σ w_h·head_loss[h]), head_accuracy[h] = for a bce head the mean of its
+ * outputs' accuracies (each output right when p >= 0.5 matches t >= 0.5;
+ * nmz_net_output_accuracy gives them), for a ce head the rows it gets right
+ * (arg-max),
  * NaN for mse, huber and gauss heads. For heads, *accuracy is the mean of
  * the bce and ce heads' accuracies (NaN without one); huber and
  * gaussian_nll are regression: NaN. */
@@ -1583,6 +1594,7 @@ nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y
  * group_of[e] is the group of input value e (-1: in none). */
 nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
                                  int *n_groups);
+struct nmz_importance;
 typedef struct nmz_importance_opts {
     int repeats;   /* permutations per group (default 5) */
     uint64_t seed; /* their generator (nmz_net_importance_set: repeat r's seed is seed + r) */
@@ -1593,10 +1605,14 @@ typedef struct nmz_importance_opts {
     void *user;
     int sample; /* > 0: that many rows drawn at random (from `seed`) instead of all of them
                    (nmz_net_importance_set; after `limit`) */
+    /* Since 2.2.0, nmz_net_importance_set: called when group g has all its repeats; imp's entries for g
+     * (names, size, delta, ci, weight, repeat_delta, target_delta, target_ci) are final, and the earlier
+     * groups' too */
+    void (*on_group)(const struct nmz_importance *imp, int g, void *user);
 } nmz_importance_opts;
 nmz_importance_opts nmz_importance_defaults(void);
 typedef struct nmz_importance {
-    int n_groups;
+    int n_groups; /* stopped: the groups finished, the first n_groups of the set */
     char **names;
     int *size;          /* inputs in each group */
     double base_loss;   /* the loss with nothing permuted */
@@ -1615,7 +1631,7 @@ typedef struct nmz_importance {
     double *target_delta; /* [n_groups × n_targets]: each term's mean increase (they add up to delta) */
     /* nmz_net_importance_set only: */
     double *target_ci; /* [n_groups × n_targets]: each term's 95% half-width over the repeats, NaN with one */
-    int stopped;       /* 1: on_pass stopped the run; the result is the repeats finished before it (`repeats`) */
+    int stopped;       /* 1: on_pass stopped the run; the result is the groups finished before it (n_groups) */
 } nmz_importance;
 /* Permutation importance: for each group and repeat, the rows of the
  * group's columns are shuffled together and the loss over the data set is
@@ -1639,13 +1655,14 @@ void nmz_importance_set_free(nmz_importance_set *set);
 /* Permutation importance over a set: each group is permuted on its own
  * pass. Repeat r draws one row order from seed + r and permutes every
  * group with it, so the groups are compared on the same draws and a
- * repeat can be reproduced alone. The loss here is each target's own term
+ * repeat can be reproduced alone. Since 2.2.0 the groups run one after
+ * the other, each with all its repeats (on_group tells when one is done). The loss here is each target's own term
  * summed (the result's target_base and target_delta), equal to
  * nmz_net_evaluate's loss to rounding. */
 nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *ds, const nmz_importance_set *set,
                                   const nmz_importance_opts *opts, nmz_importance **out);
-/* when on_pass stops the run after at least one whole repeat, nmz_net_importance_set
- * returns NMZ_OK with `stopped` set and the finished repeats' result; before that, an error. */
+/* when on_pass stops the run after at least one whole group, nmz_net_importance_set
+ * returns NMZ_OK with `stopped` set and the finished groups' result; before that, an error. */
 
 /* ---------------------------------------------------------------- file I/O */
 

@@ -249,6 +249,12 @@ static int stop_at(int done, int total, void *user) {
     (void)user;
     return done >= g_stop_at;
 }
+static int g_groups;
+static void count_group(const nmz_importance *imp, int g, void *user) { /* each group final when it is told */
+    (void)user;
+    CHECK(g == g_groups && !isnan(imp->delta[g]) && imp->names[g]);
+    g_groups++;
+}
 
 static void test_importance_set(void) {
     nmz_net *net = NULL;
@@ -319,20 +325,27 @@ static void test_importance_set(void) {
         for (g = 0; g < 3; g++) CHECK(alone->delta[g] == imp->repeat_delta[g * 3 + 2]);
     nmz_importance_free(alone);
     alone = NULL;
-    /* stopped after 2 whole repeats (and one group of the third): their result, flagged */
+    /* a group at a time: stopped after 2 whole groups (and a repeat of the third), those two, final, flagged */
     io.repeats = 3;
     io.seed = 42;
     io.on_pass = stop_at;
+    io.on_group = count_group;
+    g_groups = 0;
     g_stop_at = 1 + 3 * 2 + 1;
     CHECK_OK(nmz_net_importance_set(net, d, set, &io, &alone));
+    CHECK(g_groups == 2);
     if (imp && alone) {
-        CHECK(alone->stopped == 1 && alone->repeats == 2);
-        for (g = 0; g < 3; g++) CHECK_NEAR(alone->delta[g], (imp->repeat_delta[g * 3] + imp->repeat_delta[g * 3 + 1]) / 2.0, 1e-12);
-        CHECK(!isnan(alone->target_ci[0]) && !isnan(imp->target_ci[0]) && imp->target_ci[0] >= 0.0);
+        CHECK(alone->stopped == 1 && alone->n_groups == 2 && alone->repeats == 3 && !strcmp(alone->names[1], "b"));
+        for (g = 0; g < 2; g++) {
+            CHECK(alone->delta[g] == imp->delta[g] && alone->ci[g] == imp->ci[g]);
+            CHECK(alone->target_ci[2 * g] == imp->target_ci[2 * g]);
+        }
+        CHECK(!isnan(imp->target_ci[0]) && imp->target_ci[0] >= 0.0);
     }
     nmz_importance_free(alone);
     alone = NULL;
-    g_stop_at = 2; /* before a whole repeat: an error */
+    io.on_group = NULL;
+    g_stop_at = 3; /* before a whole group: an error */
     CHECK(nmz_net_importance_set(net, d, set, &io, &alone) != NMZ_OK && !alone);
     /* sample: 50 of the 300 rows, at random, the same draw for the same seed */
     io.on_pass = NULL;

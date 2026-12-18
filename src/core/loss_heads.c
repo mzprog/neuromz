@@ -592,7 +592,7 @@ static double auc_of(auc_pt *p, size_t n) {
 }
 
 int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int *first, const int *count, int n,
-                           int chunk, double *auc, int max) {
+                           int chunk, double *auc, double *acc, int max) {
     int cols, tcols, h, k, i, nb = 0, *col = NULL;
     size_t rows = 0, at = 0;
     auc_pt *pts = NULL;
@@ -637,14 +637,20 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
                 }
         }
     }
-    if (s == NMZ_OK && auc) {
+    if (s == NMZ_OK) {
         int j;
-        for (k = 0; k < cols && k < max; k++) auc[k] = NAN;
+        for (k = 0; k < cols && k < max; k++) {
+            if (auc) auc[k] = NAN;
+            if (acc) acc[k] = NAN;
+        }
         for (j = 0; j < nb; j++) {
             const nmz_loss_head *hd = &net->heads[col[j] >> 16];
             int c = hd->first + (col[j] & 0xffff);
-            double a = auc_of(pts + (size_t)j * rows, rows);
-            if (c < max) auc[c] = a;
+            auc_pt *p = pts + (size_t)j * rows;
+            size_t r, right = 0;
+            for (r = 0; r < rows; r++) right += (p[r].s >= 0.5f) == p[r].pos; /* (predict's p, not the logit) */
+            if (c < max && acc) acc[c] = (double)right / (double)rows;
+            if (c < max && auc) auc[c] = auc_of(p, rows); /* (sorts p) */
         }
     }
 out:
@@ -720,7 +726,7 @@ out:
 int nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int max) {
     int first = 0, count = ds ? ds->n_samples : 0;
     if (!ds || count < 1) return 0;
-    return nmz__output_auc_ranges(net, &ds, &first, &count, 1, 256, auc, max);
+    return nmz__output_auc_ranges(net, &ds, &first, &count, 1, 256, auc, NULL, max);
 }
 
 void nmz__heads_correct(const nmz_net *net, size_t rows, const float *y, const float *t, long *correct) {

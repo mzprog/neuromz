@@ -508,6 +508,85 @@ done:
     return s;
 }
 
+/* the model's classes, listed for a message: 'a', 'b', 'c' (the first 12) */
+static const char *class_list(const nmz_net *net, char *buf, size_t n) {
+    size_t w = 0;
+    int k, c = nmz_net_class_count(net);
+    buf[0] = '\0';
+    for (k = 0; k < c && k < 12 && w + 1 < n; k++) {
+        int r = snprintf(buf + w, n - w, "%s'%s'", k ? ", " : "", nmz_net_class_name(net, k));
+        w = r < 0 ? n : w + (size_t)r;
+    }
+    if (c > 12 && w + 6 < n) snprintf(buf + w, n - w, ", ...");
+    return buf;
+}
+
+nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn) {
+    int *map, i, k, width, nc;
+    char lst[400];
+    nmz_status s = NMZ_OK;
+    if (!ds || !net) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    nc = ds->n_classes;
+    if (nc < 1 || !ds->class_names || (!ds->y_index && ds->n_outputs != nc) || !ds->y) return NMZ_OK; /* no labels */
+    if (nmz_net_class_count(net) == 0 && !learn) return NMZ_OK; /* a model without classes: by position, as before */
+    if (!(map = malloc((size_t)nc * sizeof *map))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < nc && s == NMZ_OK; i++) { /* each of the data's labels: the model's class of that name */
+        int have = nmz_net_class_count(net), room = nmz_net_target_size(net);
+        for (k = 0; k < have && strcmp(nmz_net_class_name(net, k), ds->class_names[i]); k++) {}
+        if (k == have && learn && have < room) { /* a model still learning its classes: the next output takes it */
+            char **names = malloc((size_t)(have + 1) * sizeof *names);
+            int q;
+            if (!names) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                break;
+            }
+            for (q = 0; q < have; q++) names[q] = (char *)nmz_net_class_name(net, q);
+            names[have] = ds->class_names[i];
+            s = nmz_net_set_class_names(net, have + 1, (const char *const *)names);
+            free(names);
+        } else if (k == have) {
+            s = nmz__fail(NMZ_ERR_ARG, "class '%s' is not one of the model's %d classes (%s)%s", ds->class_names[i], have,
+                          class_list(net, lst, sizeof lst), learn ? ", and its outputs have no room for another" : "");
+        }
+        map[i] = k;
+    }
+    width = nmz_net_class_count(net) > nmz_net_target_size(net) ? nmz_net_class_count(net) : nmz_net_target_size(net);
+    if (s == NMZ_OK && ds->y_index) { /* class ids (a negative id: not counted) */
+        size_t r, m = (size_t)ds->n_samples * (size_t)(ds->time_steps > 0 ? ds->time_steps : 1);
+        for (r = 0; r < m; r++)
+            if (ds->y[r] >= 0.0f && (int)ds->y[r] < nc) ds->y[r] = (float)map[(int)ds->y[r]];
+    } else if (s == NMZ_OK) { /* one-hot: a column per class of the model, in its order */
+        float *y = calloc((size_t)ds->n_samples * (size_t)width + 1, sizeof *y);
+        size_t r;
+        if (!y) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        } else {
+            for (r = 0; r < (size_t)ds->n_samples; r++)
+                for (i = 0; i < nc; i++) y[r * (size_t)width + (size_t)map[i]] = ds->y[r * (size_t)nc + (size_t)i];
+            free(ds->y);
+            ds->y = y;
+            ds->n_outputs = width;
+        }
+    }
+    if (s == NMZ_OK) { /* the model's names, in its order */
+        char **names = calloc((size_t)nmz_net_class_count(net) + 1, sizeof *names);
+        if (!names) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        for (k = 0; names && k < nmz_net_class_count(net) && s == NMZ_OK; k++)
+            if (!(names[k] = nmz__strdup(nmz_net_class_name(net, k)))) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if (s == NMZ_OK) {
+            for (i = 0; i < nc; i++) free(ds->class_names[i]);
+            free(ds->class_names);
+            ds->class_names = names;
+            ds->n_classes = nmz_net_class_count(net);
+        } else if (names) {
+            for (k = 0; k < nmz_net_class_count(net); k++) free(names[k]);
+            free(names);
+        }
+    }
+    free(map);
+    return s;
+}
+
 /* ------------------------------------------------------------------- IDX */
 
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n) {

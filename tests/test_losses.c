@@ -459,6 +459,56 @@ static void test_bce_auc_per_output(void) {
     nmz_net_free(net);
 }
 
+/* each epoch's validation accuracy per bce output: their mean is the epoch's val_accuracy */
+static int g_epochs_seen, g_epoch_bad;
+static int check_epoch_outputs(const nmz_epoch_info *info, void *user) {
+    double m = 0.0;
+    int k;
+    (void)user;
+    g_epochs_seen++;
+    if (!info->val_output_accuracy || info->n_val_auc != 2) {
+        g_epoch_bad++;
+        return 0;
+    }
+    for (k = 0; k < 2; k++) m += info->val_output_accuracy[k] / 2.0;
+    if (fabs(m - info->val_accuracy) > 1e-6) g_epoch_bad++;
+    return 0;
+}
+
+static void test_bce_val_accuracy_per_output(void) {
+    char *args[] = {"3", "4:relu", "2:linear", "--loss", "bce", "--seed", "2"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *tr = NULL, *va = NULL;
+    nmz_train_opts o = nmz_train_defaults();
+    float x[60 * 3], y[60 * 2];
+    nmz_rng r;
+    int i;
+    nmz_rng_seed(&r, 4, 1);
+    for (i = 0; i < 60; i++) {
+        x[3 * i] = (float)nmz_rng_uniform(&r) * 2 - 1;
+        x[3 * i + 1] = (float)nmz_rng_uniform(&r) * 2 - 1;
+        x[3 * i + 2] = (float)nmz_rng_uniform(&r);
+        y[2 * i] = x[3 * i] > 0;
+        y[2 * i + 1] = x[3 * i + 1] + x[3 * i] > 0.3f;
+    }
+    memset(&env, 0, sizeof env);
+    CHECK_OK(nmz_model_new(7, args, &env, &net));
+    CHECK_OK(nmz_dataset_create(&tr, 40, 3, 2, x, y));
+    CHECK_OK(nmz_dataset_create(&va, 20, 3, 2, x + 40 * 3, y + 40 * 2));
+    if (!net || !tr || !va) goto out;
+    o.max_epochs = 4;
+    o.output_metrics = 1;
+    o.on_epoch = check_epoch_outputs;
+    g_epochs_seen = g_epoch_bad = 0;
+    CHECK_OK(nmz_net_train_val(net, tr, va, &o, NULL));
+    CHECK_MSG(g_epochs_seen > 0 && g_epoch_bad == 0, "%d of %d epochs without their mean", g_epoch_bad, g_epochs_seen);
+out:
+    nmz_dataset_free(tr);
+    nmz_dataset_free(va);
+    nmz_net_free(net);
+}
+
 /* one dead relu unit of two, a constant output, the largest pre-activation */
 static void test_net_health(void) {
     static const float x[6] = {1, 2, 2, 3, 3, 1}, t[3] = {0, 1, 0};
@@ -799,6 +849,7 @@ static void test_model_new(void) {
 const test_case loss_tests[] = {{"loss/values_by_hand", test_values_by_hand},
                                 {"loss/bce_accuracy_per_output", test_bce_accuracy_per_output},
                                 {"loss/bce_auc_per_output", test_bce_auc_per_output},
+                                {"loss/bce_val_accuracy_per_output", test_bce_val_accuracy_per_output},
                                 {"loss/net_health", test_net_health},
                                 {"loss/dataset_concat", test_dataset_concat},
                                 {"loss/gradcheck_each_loss", test_gradcheck_each_loss},

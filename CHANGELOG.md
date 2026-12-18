@@ -11,6 +11,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With a validation set, training keeps the weights of the best validation
   epoch, with or without patience, also when a run is stopped within an
   epoch; `best_epoch` says which.
+- `nmz_net_importance_set` runs the groups one after the other, each with all
+  its repeats (the same numbers): a stopped run keeps the groups finished
+  (`n_groups` of them), each final; before, the repeats finished.
+- Training and evaluation refuse data whose class names are not in the
+  model's order (`nmz_dataset_match_classes` puts them there): a file's
+  labels are numbered as they first appear in it, so another file's order
+  trained or tested the wrong classes without a word.
 
 ### Added
 
@@ -34,6 +41,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `nmz_gen_window` says when a generation goes past the context window.
 - `nmz_backend_thread_release` (backend ABI 13): a thread gives its device
   state back after a job, all of it after a failed one.
+- `nmz_dataset_match_classes`: a dataset's class labels matched by name to
+  the model's classes, a column for each of the model's outputs; an unknown
+  label is an error naming it; training data gives a new model its classes.
+- `nmz_epoch_info.val_output_accuracy`: each bce output's validation
+  accuracy (their mean is `val_accuracy`), with `output_metrics`.
+- `nmz_importance_opts.on_group`: called as each group is finished.
 
 ### Fixed
 

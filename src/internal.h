@@ -635,10 +635,11 @@ int nmz__net_target_cols(const struct nmz_net *net);
 nmz_status nmz__loss_check(struct nmz_net *net);
 nmz_status nmz__loss_check_links(const struct nmz_net *net); /* no sigmoid before bce/ce heads */
 int nmz__head_decisions(const struct nmz_net *net, int h); /* outputs of a bce head, 1 for a ce head */
-/* the AUC of each bce output over the rows [first[i], first[i] + count[i]) of ds[i], i < n;
- * auc[k] for output k (NaN as nmz_net_output_auc), at most max; returns the outputs (0: none) */
+/* the AUC and the accuracy (p >= 0.5) of each bce output over the rows [first[i], first[i] + count[i]) of ds[i],
+ * i < n; auc[k] and acc[k] (either may be NULL) for output k (NaN as nmz_net_output_auc), at most max; returns the
+ * outputs (0: none) */
 int nmz__output_auc_ranges(struct nmz_net *net, const struct nmz_dataset *const *ds, const int *first, const int *count,
-                           int n, int chunk, double *auc, int max); /* chunk: rows per pass, at most 256 (in training:
+                           int n, int chunk, double *auc, double *acc, int max); /* chunk: rows per pass, at most 256 (in training:
                                                                     * the batch, so the buffers keep their size) */
 /* the loss of `rows` rows: *total = Σ w_h L_h, per_head[h] = L_h (may be
  * NULL), g (may be NULL) = ∂total/∂y, rows × out_cols */

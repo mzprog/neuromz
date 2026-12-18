@@ -56,6 +56,7 @@ nmz_importance_opts nmz_importance_defaults(void) {
     o.on_pass = NULL;
     o.user = NULL;
     o.sample = 0;
+    o.on_group = NULL;
     return o;
 }
 
@@ -739,7 +740,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     nmz_importance *imp = NULL;
     nmz_dataset ds;
     float *x = NULL, *saved = NULL, *xsub = NULL, *ysub = NULL;
-    double *w2 = NULL, *terms = NULL, *sq = NULL, *rt = NULL, *tsq = NULL;
+    double *w2 = NULL, *terms = NULL, *rt = NULL, *tsq = NULL;
     nmz__wsrc view;
     int lazy;
     int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes, finished = 0;
@@ -804,10 +805,9 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     terms = malloc((size_t)tcols * sizeof *terms + 1);
-    sq = calloc((size_t)n_groups, sizeof *sq);
-    rt = calloc((size_t)n_groups * tcols + 1, sizeof *rt);  /* this repeat's term increases, kept when it ends */
-    tsq = calloc((size_t)n_groups * tcols + 1, sizeof *tsq); /* their squares over the repeats */
-    if (!imp || !x || !saved || !w2 || !perm || !terms || !sq || !rt || !tsq) {
+    rt = calloc((size_t)tcols + 1, sizeof *rt);  /* the group's term increases over its repeats */
+    tsq = calloc((size_t)tcols + 1, sizeof *tsq); /* their squares */
+    if (!imp || !x || !saved || !w2 || !perm || !terms || !rt || !tsq) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
@@ -855,20 +855,37 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         s = nmz__fail(NMZ_ERR_ARG, "stopped");
         goto done;
     }
-    for (r = 0; r < o.repeats; r++) {
-        nmz_rng rng;
-        imp->seeds[r] = o.seed + (uint64_t)r; /* one seed, one row order per repeat: every group sees the same */
-        nmz_rng_seed(&rng, imp->seeds[r], 0x1a2bu);
-        for (i = 0; i < ds.n_samples; i++) perm[i] = i;
-        for (i = ds.n_samples - 1; i > 0; i--) {
-            int j = (int)nmz_rng_below(&rng, (uint32_t)i + 1u), t = perm[i];
-            perm[i] = perm[j];
-            perm[j] = t;
-        }
+    for (r = 0; r < o.repeats; r++) imp->seeds[r] = o.seed + (uint64_t)r; /* one row order per repeat, every group's */
+    { /* the first layer's weights, and how comparable the inputs' scales are (as nmz_net_importance) */
+        int known = first_weights(net, &ds, w2), fitted = 0, ng = 0;
+        const float *off = NULL, *sc = NULL;
+        double lo = HUGE_VAL, hi = 0.0;
+        nmz_norm kind = nmz_net_normalization(net, &fitted, &ng, &off, &sc);
         for (g = 0; g < n_groups; g++) {
-            const int *cols = set->members + set->start[g];
-            int nc = set->start[g + 1] - set->start[g];
+            double t = 0.0;
+            int c = set->start[g + 1] - set->start[g];
+            for (k = set->start[g]; known && k < set->start[g + 1]; k++) t += w2[set->members[k]];
+            imp->weight[g] = known && c ? sqrt(t / c) : NAN;
+        }
+        if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
+        imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
+    }
+    for (g = 0; g < n_groups && !imp->stopped; g++) { /* a group at a time, all its repeats: then it is final */
+        const int *cols = set->members + set->start[g];
+        int nc = set->start[g + 1] - set->start[g];
+        double sum = 0.0, sq = 0.0;
+        memset(rt, 0, (size_t)tcols * sizeof *rt);
+        memset(tsq, 0, (size_t)tcols * sizeof *tsq);
+        for (r = 0; r < o.repeats; r++) {
+            nmz_rng rng;
             double L = 0.0, d;
+            nmz_rng_seed(&rng, imp->seeds[r], 0x1a2bu); /* repeat r's row order, the same for every group */
+            for (i = 0; i < ds.n_samples; i++) perm[i] = i;
+            for (i = ds.n_samples - 1; i > 0; i--) {
+                int j = (int)nmz_rng_below(&rng, (uint32_t)i + 1u), t = perm[i];
+                perm[i] = perm[j];
+                perm[j] = t;
+            }
             if (lazy) { /* the same values: row i's group columns from row perm[i] */
                 for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 1;
                 view.perm = perm;
@@ -891,68 +908,42 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             if (s != NMZ_OK) goto done;
             d = L - imp->base_loss;
             imp->repeat_delta[(size_t)g * o.repeats + r] = d;
-            for (k = 0; k < tcols; k++) rt[(size_t)g * tcols + k] = terms[k] - imp->target_base[k];
-            if (o.on_pass && g + 1 < n_groups && o.on_pass(++done, total_passes, o.user)) {
-                imp->stopped = 1; /* mid-repeat: this repeat does not count */
-                break;
-            }
-        }
-        if (imp->stopped) break;
-        for (g = 0; g < n_groups; g++) { /* the repeat is whole: it counts */
-            double d = imp->repeat_delta[(size_t)g * o.repeats + r];
-            imp->delta[g] += d;
-            sq[g] += d * d;
+            sum += d;
+            sq += d * d;
             for (k = 0; k < tcols; k++) {
-                double t = rt[(size_t)g * tcols + k];
-                imp->target_delta[(size_t)g * tcols + k] += t;
-                tsq[(size_t)g * tcols + k] += t * t;
+                double t = terms[k] - imp->target_base[k];
+                rt[k] += t;
+                tsq[k] += t * t;
+            }
+            if (o.on_pass && o.on_pass(++done, total_passes, o.user) && done < total_passes) {
+                imp->stopped = 1;
+                if (r + 1 < o.repeats) break; /* mid-group: this group does not count */
             }
         }
-        finished = r + 1;
-        if (o.on_pass && o.on_pass(++done, total_passes, o.user) && r + 1 < o.repeats) {
-            imp->stopped = 1;
-            break;
+        if (r < o.repeats) break;
+        imp->delta[g] = sum / o.repeats;
+        imp->ci[g] = o.repeats > 1 ? t975(o.repeats - 1) * sqrt(fmax((sq - sum * sum / o.repeats) / (o.repeats - 1), 0.0)) /
+                                         sqrt((double)o.repeats)
+                                   : NAN;
+        for (k = 0; k < tcols; k++) {
+            imp->target_delta[(size_t)g * tcols + k] = rt[k] / o.repeats;
+            imp->target_ci[(size_t)g * tcols + k] =
+                o.repeats > 1 ? t975(o.repeats - 1) * sqrt(fmax((tsq[k] - rt[k] * rt[k] / o.repeats) / (o.repeats - 1), 0.0)) /
+                                    sqrt((double)o.repeats)
+                              : NAN;
         }
+        finished = g + 1;
+        if (o.on_group) o.on_group(imp, g, o.user);
     }
     if (imp->stopped && finished < 1) {
-        s = nmz__fail(NMZ_ERR_ARG, "stopped before a whole repeat");
+        s = nmz__fail(NMZ_ERR_ARG, "stopped before a whole group");
         goto done;
     }
-    imp->repeats = finished; /* all of them, or those before the stop */
-    for (g = 0; g < n_groups; g++) {
-        double sum = imp->delta[g];
-        imp->delta[g] = sum / finished;
-        for (k = 0; k < tcols; k++) {
-            double ts = imp->target_delta[(size_t)g * tcols + k];
-            imp->target_delta[(size_t)g * tcols + k] = ts / finished;
-            if (finished > 1) {
-                double v = (tsq[(size_t)g * tcols + k] - ts * ts / finished) / (finished - 1);
-                imp->target_ci[(size_t)g * tcols + k] = t975(finished - 1) * sqrt(v > 0.0 ? v : 0.0) / sqrt((double)finished);
-            } else {
-                imp->target_ci[(size_t)g * tcols + k] = NAN;
-            }
-        }
-        if (finished > 1) {
-            double var = (sq[g] - sum * sum / finished) / (finished - 1);
-            imp->ci[g] = t975(finished - 1) * sqrt(var > 0.0 ? var : 0.0) / sqrt((double)finished);
-        } else {
-            imp->ci[g] = NAN;
-        }
+    for (g = finished; g < n_groups; g++) { /* stopped: the groups finished before it */
+        free(imp->names[g]);
+        imp->names[g] = NULL;
     }
-    { /* the first layer's weights, and how comparable the inputs' scales are (as nmz_net_importance) */
-        int known = first_weights(net, &ds, w2), fitted = 0, ng = 0;
-        const float *off = NULL, *sc = NULL;
-        double lo = HUGE_VAL, hi = 0.0;
-        nmz_norm kind = nmz_net_normalization(net, &fitted, &ng, &off, &sc);
-        for (g = 0; g < n_groups; g++) {
-            double t = 0.0;
-            int c = set->start[g + 1] - set->start[g];
-            for (k = set->start[g]; known && k < set->start[g + 1]; k++) t += w2[set->members[k]];
-            imp->weight[g] = known && c ? sqrt(t / c) : NAN;
-        }
-        if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
-        imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
-    }
+    imp->n_groups = finished;
 done:
     if (s == NMZ_OK) *out = imp;
     else nmz_importance_free(imp);
@@ -961,7 +952,6 @@ done:
     free(w2);
     free(perm);
     free(terms);
-    free(sq);
     free(rt);
     free(tsq);
     free(xsub); /* a sample's rows */

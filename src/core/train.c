@@ -79,6 +79,14 @@ static int steps_of(const nmz_dataset *ds) { return ds->time_steps > 0 ? ds->tim
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds) {
     int T;
     if (!ds || (!ds->x && !ds->lazy) || !ds->y || ds->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "dataset is empty");
+    if (ds->class_names && ds->n_classes > 0 && net->n_classes > 0) { /* labels: in the model's order, never by place */
+        int k; /* (data read before a later file gave the model more classes has the first of them) */
+        for (k = 0; k < ds->n_classes && k < net->n_classes && !strcmp(ds->class_names[k], net->class_names[k]); k++) {}
+        if (k < ds->n_classes)
+            return nmz__fail(NMZ_ERR_SHAPE, "the data's class %d is '%s', the model's '%s': nmz_dataset_match_classes puts "
+                             "the data's classes in the model's order", k + 1, k < ds->n_classes ? ds->class_names[k] : "-",
+                             k < net->n_classes ? net->class_names[k] : "-");
+    }
     T = steps_of(ds);
     if (nmz_net_is_sequence(net) != (ds->time_steps > 0))
         return nmz__fail(NMZ_ERR_SHAPE, nmz_net_is_sequence(net)
@@ -1445,7 +1453,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     nmz_tensor xb = NMZ_TENSOR_EMPTY, tb = NMZ_TENSOR_EMPTY, best = NMZ_TENSOR_EMPTY;
     part *pt = NULL;
     int *perm = NULL, *order = NULL, *counts = NULL, epoch, i, k, max_n = 0, n_val_total = 0, n_total = 0, most = 0;
-    double *val_auc = NULL; /* each epoch's AUC per output */
+    double *val_auc = NULL, *val_acc = NULL; /* each epoch's AUC and accuracy per output */
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     int mid_epoch = 0; /* stopped inside an epoch: the weights are past the last measured epoch's */
     int acc;           /* mini-batches an update (accumulate) */
@@ -1513,12 +1521,13 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                 goto done;
             }
         }
-        if (k > 0 && ds->n_classes != parts[0]->n_classes) {
+        /* a model with classes checked each part's against its own (nmz__net_check_dataset); without, the parts agree */
+        if (k > 0 && net->n_classes == 0 && ds->n_classes != parts[0]->n_classes) {
             s = part_fail(nmz__fail(NMZ_ERR_SHAPE, "%d classes, but the first part has %d", ds->n_classes,
                                     parts[0]->n_classes), k, n_parts);
             goto done;
         }
-        for (i = 0; k > 0 && i < ds->n_classes; i++)
+        for (i = 0; k > 0 && net->n_classes == 0 && i < ds->n_classes; i++)
             if (strcmp(ds->class_names[i], parts[0]->class_names[i])) {
                 s = part_fail(nmz__fail(NMZ_ERR_SHAPE, "class %d is '%s', but '%s' in the first part", i + 1,
                                         ds->class_names[i], parts[0]->class_names[i]), k, n_parts);
@@ -1738,22 +1747,24 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             goto done;
         }
         if (has_val && phase_end(net)) goto stop_measuring;
-        info.val_auc = NULL;
+        info.val_auc = info.val_output_accuracy = NULL;
         info.n_val_auc = 0;
         if (o.output_metrics && has_val && NMZ__HOST_LOSS(net->loss)) { /* the bce outputs' AUC */
             int cols = nmz__net_out_cols(net), nr = val ? 1 : n_parts, q;
             const nmz_dataset **vd = malloc((size_t)nr * sizeof *vd);
             int *vf = malloc((size_t)nr * sizeof *vf), *vc = malloc((size_t)nr * sizeof *vc);
-            double *a = realloc(val_auc, (size_t)cols * sizeof *a);
+            double *a = realloc(val_auc, (size_t)cols * sizeof *a), *c = realloc(val_acc, (size_t)cols * sizeof *c);
             if (a) val_auc = a;
-            if (vd && vf && vc && a) {
+            if (c) val_acc = c;
+            if (vd && vf && vc && a && c) {
                 for (q = 0; q < nr; q++) {
                     vd[q] = val ? val : pt[q].ds;
                     vf[q] = val ? 0 : pt[q].n;
                     vc[q] = val ? val->n_samples : pt[q].n_val;
                 }
-                if (nmz__output_auc_ranges(net, vd, vf, vc, nr, o.batch_size, val_auc, cols) > 0) {
+                if (nmz__output_auc_ranges(net, vd, vf, vc, nr, o.batch_size, val_auc, val_acc, cols) > 0) {
                     info.val_auc = val_auc;
+                    info.val_output_accuracy = val_acc;
                     info.n_val_auc = cols;
                 }
             }
@@ -1832,6 +1843,7 @@ done:
     free(counts);
     free(best_stats);
     free(val_auc);
+    free(val_acc);
     nmz_tensor_free(&best);
     nmz_tensor_free(&xb);
     nmz_tensor_free(&tb);
