@@ -818,6 +818,11 @@ nmz_status nmz_net_set_loss(nmz_net *net, nmz_loss loss);
 nmz_status nmz_net_build(nmz_net *net);
 /* Re-initialise all parameters (new random weights) with a new seed. */
 nmz_status nmz_net_reinit(nmz_net *net, uint64_t seed);
+/* Add `add` Transformer blocks after the last one, made as it is. Each new block passes its input through
+ * unchanged (the weights that write into the residual stream start at zero; the others as a new block's), so the
+ * net computes what it did. The parameters there were keep their optimizer state; the new ones start without
+ * (zero). A net without blocks is refused. */
+nmz_status nmz_net_grow(nmz_net *net, int add);
 /* A seed of its own (the clock, an address and a counter, mixed), below 10^12 so it can be typed back: what
  * nmz_model_new uses without --seed, for new weights each time. */
 uint64_t nmz_random_seed(void);

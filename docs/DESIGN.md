@@ -809,7 +809,7 @@ one BPTT view serves all three.
 All names are `nmz_` / `NMZ_`; `include/neuromz.h` is the reference. Its groups: errors,
 tensors, RNG, names (`nmz_act_name/parse`, `nmz_pool_name`, …), building (layer factories,
 `nmz_net_add[_dense]`, losses, normalization, `nmz_net_build`, `nmz_net_create_quick`,
-`nmz_net_reinit`), inspection (`nmz_net_summary`, `nmz_layer_param_decays`,
+`nmz_net_reinit`, `nmz_net_grow`), inspection (`nmz_net_summary`, `nmz_layer_param_decays`,
 `nmz_layer_batchnorm_stats`, `nmz_layer_residual_count/part`, …), compute, training
 (`nmz_net_fit_normalization`, `nmz_schedule_lr[_step]`, `nmz_net_train_config`, …), text and
 tokens (`nmz_utf8_*`, `nmz_vocab_*`, `nmz_text_normalize`, `nmz_net_set_vocab`,

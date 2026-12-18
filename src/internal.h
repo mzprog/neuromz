@@ -552,6 +552,7 @@ int nmz__recurrent_init_used(const nmz_layer *l);
 /* transformer helpers (attention.c and the Transformer layers: posenc.c, layernorm.c, ffn.c, transformer.c) */
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req);
 nmz_layer *nmz__block_sub(const nmz_layer *l, int i); /* 0 ln1, 1 attention, 2 ln2, 3 ffn */
+nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer *next); /* a new block like l, passing its input through */
 int nmz__tied_embedding(const nmz_layer *l);          /* index of the shared embedding, or -1 */
 size_t nmz__kink_signature(const nmz_layer *l, float *out); /* relu sides inside ffn/block (gradcheck) */
 int nmz__gated_init_used(const nmz_layer *l); /* lstm or gru */

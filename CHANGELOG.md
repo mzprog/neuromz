@@ -21,6 +21,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `nmz_net_grow`: Transformer blocks added after the last, each made as it
+  is and passing its input through (the attention's output projection and
+  the feed-forward's last projection start at zero), so the net computes
+  what it did; the old weights keep their optimizer state, the new ones
+  start without.
 - `nmz_train_opts.accumulate` (`--accumulate N`): each update is the mean
   gradient of N mini-batches, in the memory of one; the schedules count
   updates.

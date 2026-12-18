@@ -369,6 +369,87 @@ nmz_status nmz_net_reinit(nmz_net *net, uint64_t seed) {
     return init_all_params(net);
 }
 
+/* add blocks after the last one, each passing its input through (nmz__block_identity): the net computes what it did.
+ * The parameters there were keep their optimizer state, under their new numbers; the new ones start with none (zero). */
+nmz_status nmz_net_grow(nmz_net *net, int add) {
+    nmz_layer **layers;
+    nmz_tensor *old_m, *old_v;
+    nmz__param_ref *old_refs;
+    nmz_layer **old_layer;
+    int last = -1, old_n, i, j, k, stored;
+    nmz_status s;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (add < 1) return nmz__fail(NMZ_ERR_ARG, "the blocks to add: 1 or more, not %d", add);
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    for (i = 0; i < net->n_layers; i++)
+        if (net->layers[i]->ops == &nmz__block_ops) last = i;
+    if (last < 0) return nmz__fail(NMZ_ERR_ARG, "the model has no Transformer blocks to add to");
+    if (net->n_layers + add > 100000) return nmz__fail(NMZ_ERR_ARG, "too many layers");
+    if ((s = nmz_net_release_device(net)) != NMZ_OK) return s;
+    if (net->opt_file && (s = nmz__net_moments(net, net->opt_kind, 1)) != NMZ_OK) return s; /* the state read now */
+    if (!(layers = malloc((size_t)(net->n_layers + add) * sizeof *layers)) ||
+        !(old_layer = malloc((size_t)(net->n_params + 1) * sizeof *old_layer))) {
+        free(layers);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    memcpy(layers, net->layers, (size_t)(last + 1) * sizeof *layers);
+    for (k = 0; k < add; k++)
+        if (!(layers[last + 1 + k] = nmz__block_identity(net->layers[last], &net->rng,
+                                                          last + 1 < net->n_layers ? net->layers[last + 1] : NULL))) {
+            while (k--) nmz_layer_free(layers[last + 1 + k]);
+            free(layers);
+            free(old_layer);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
+    memcpy(layers + last + 1 + add, net->layers + last + 1, (size_t)(net->n_layers - last - 1) * sizeof *layers);
+    /* the optimizer state, by layer and parameter, taken before the net is built again */
+    old_n = net->n_params;
+    old_m = net->opt_m;
+    old_v = net->opt_v;
+    old_refs = net->param_refs;
+    for (k = 0; k < old_n; k++) old_layer[k] = net->layers[old_refs[k].layer];
+    stored = old_n > 0 && nmz__tensor_stored(&old_m[0]);
+    net->opt_m = net->opt_v = NULL;
+    net->param_refs = NULL;
+    net->n_params = 0;
+    for (i = 0; net->acts && i <= net->n_layers; i++) { /* sized by the layers there were */
+        nmz_tensor_free(&net->acts[i]);
+        nmz_tensor_free(&net->dacts[i]);
+    }
+    free(net->acts);
+    free(net->dacts);
+    net->acts = net->dacts = NULL;
+    free(net->layers);
+    net->layers = layers;
+    net->n_layers += add;
+    net->cap_layers = net->n_layers;
+    s = nmz__net_finish_build(net);
+    for (k = 0, j = 0; s == NMZ_OK && k < net->n_params; k++) {
+        nmz_layer *l = net->layers[net->param_refs[k].layer];
+        if (j < old_n && old_layer[j] == l && old_refs[j].index == net->param_refs[k].index) { /* an old parameter */
+            nmz_tensor_free(&net->opt_m[k]);
+            nmz_tensor_free(&net->opt_v[k]);
+            net->opt_m[k] = old_m[j];
+            net->opt_v[k] = old_v[j];
+            memset(&old_m[j], 0, sizeof old_m[j]);
+            memset(&old_v[j], 0, sizeof old_v[j]);
+            j++;
+        } else if (stored && ((s = nmz__tensor_storage(&net->opt_m[k])) != NMZ_OK ||
+                              (nmz__optimizer_uses_v(net->opt_kind) && (s = nmz__tensor_storage(&net->opt_v[k])) != NMZ_OK))) {
+            break;
+        }
+    }
+    for (k = 0; k < old_n; k++) {
+        nmz_tensor_free(&old_m[k]);
+        nmz_tensor_free(&old_v[k]);
+    }
+    free(old_m);
+    free(old_v);
+    free(old_refs);
+    free(old_layer);
+    return s;
+}
+
 /* ------------------------------------------------------------ accessors */
 
 int nmz_net_layer_count(const nmz_net *net) { return net ? net->n_layers : 0; }

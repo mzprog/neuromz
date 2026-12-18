@@ -1002,6 +1002,97 @@ static void test_gpt_save_load(void) {
     nmz_net_free(net);
 }
 
+/* nmz_net_grow: new blocks after the last pass their input through, so the outputs are the same; the old weights
+ * keep their Adam state (a step moves them as it moves the ungrown net's); saved and read back, the same */
+static void adam_step(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t) {
+    nmz_train_opts o = nmz_train_defaults();
+    o.optimizer = NMZ_OPT_ADAM;
+    CHECK_OK(nmz_net_forward(net, x, NULL));
+    CHECK_OK(nmz_net_backward(net, t, NULL));
+    CHECK_OK(nmz_net_optimizer_step(net, &o, 0.01f));
+}
+
+static void same_params(nmz_net *a, int from_a, nmz_net *b, int from_b, int layers, const char *what) {
+    int i, j;
+    for (i = 0; i < layers; i++)
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(a, from_a + i)); j++) {
+            const nmz_tensor *p = nmz_layer_param_value(nmz_net_layer(a, from_a + i), j);
+            const nmz_tensor *q = nmz_layer_param_value(nmz_net_layer(b, from_b + i), j);
+            CHECK_MSG(p->size == q->size && !memcmp(p->data, q->data, p->size * sizeof(float)), "%s: layer %d param %d",
+                      what, from_a + i, j);
+        }
+}
+
+static void test_grow(void) {
+    nmz_vocab *v = NULL;
+    nmz_net *net = gpt_with_vocab("abcabcabd\n", 0, 12, &v), *ref = NULL, *back = NULL, *dense = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, keep = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    int xs[2] = {2, 6}, ts[3], n0, in = 3, k;
+    size_t p0, blk = 0;
+    char line[200], d0[128], d[128];
+    nmz_rng r;
+    CHECK(net != NULL);
+    if (!net) {
+        nmz_vocab_free(v);
+        return;
+    }
+    ts[0] = 2, ts[1] = 6, ts[2] = v->size;
+    nmz_rng_seed(&r, 5, 5);
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 3, ts));
+    fill_ids(&x, &r, v->size);
+    onehot_targets(&t, &r, 0);
+    adam_step(net, &x, &t);
+    adam_step(net, &x, &t); /* an Adam state */
+    CHECK_OK(nmz_net_save(net, test_path("grow0.nmz")));
+    CHECK_OK(nmz_net_load(&ref, test_path("grow0.nmz")));
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK_OK(nmz_tensor_copy(&keep, y));
+    n0 = nmz_net_layer_count(net);
+    p0 = nmz_net_param_count(net);
+    nmz_layer_describe(nmz_net_layer(net, 3), d0, sizeof d0);
+    for (k = 0; k < nmz_layer_param_count(nmz_net_layer(net, 3)); k++) blk += nmz_layer_param_value(nmz_net_layer(net, 3), k)->size;
+    CHECK(nmz_net_grow(net, 0) == NMZ_ERR_ARG);
+    CHECK_OK(nmz_net_grow(net, 3));
+    CHECK(nmz_net_layer_count(net) == n0 + 3);
+    CHECK(nmz_net_param_count(net) == p0 + 3 * blk);
+    for (k = 4; k < 7; k++) {
+        nmz_layer_describe(nmz_net_layer(net, k), d, sizeof d);
+        CHECK_MSG(!strcmp(d, d0), "block %d: '%s', not '%s'", k, d, d0);
+    }
+    nmz_net_text_line(net, line, sizeof line);
+    CHECK_MSG(strstr(line, "block 8 x5") != NULL, "%s", line);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->size == keep.size && !memcmp(y->data, keep.data, keep.size * sizeof(float)));
+    /* the same step: the old weights move as the ungrown net's (their state kept), the new blocks start to learn */
+    adam_step(net, &x, &t);
+    adam_step(ref, &x, &t);
+    same_params(net, 0, ref, 0, 4, "below");
+    same_params(net, 7, ref, 4, n0 - 4, "above");
+    CHECK(nmz_layer_param_value(nmz_net_layer(net, 5), 4)->data[0] != 0.0f); /* attn.W_o moved */
+    CHECK_OK(nmz_net_save(net, test_path("grow1.nmz")));
+    CHECK_OK(nmz_net_load(&back, test_path("grow1.nmz")));
+    if (back) {
+        CHECK(nmz_net_layer_count(back) == n0 + 3);
+        adam_step(back, &x, &t);
+        adam_step(net, &x, &t);
+        same_params(net, 0, back, 0, n0 + 3, "read back");
+    }
+    CHECK_OK(nmz_net_create(&dense, 1, &in, 1));
+    CHECK_OK(nmz_net_add(dense, nmz_layer_dense(2, NMZ_INIT_AUTO)));
+    CHECK(nmz_net_grow(dense, 1) == NMZ_ERR_ARG);
+    CHECK(strstr(nmz_last_error(), "no Transformer blocks") != NULL);
+    nmz_net_free(dense);
+    nmz_net_free(back);
+    nmz_net_free(ref);
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_tensor_free(&keep);
+    nmz_vocab_free(v);
+}
+
 /* a model written by an older library (commit 348bcaf): embed, lstm,
  * dropout, gru, dense — Adam state included */
 static void test_format3_text_file_loads(void) {
@@ -1322,6 +1413,7 @@ const test_case transformer_tests[] = {{"tf/gelu_tanh", test_gelu_tanh},
                                        {"tf/warmup_cosine", test_warmup_cosine},
                                        {"tf/schedule_of_the_run", test_schedule_of_the_run},
                                        {"tf/save_load", test_gpt_save_load},
+                                       {"tf/grow", test_grow},
                                        {"tf/format3_text_file_loads", test_format3_text_file_loads},
                                        {"tf/attention_trace", test_attention_trace},
                                        {"tf/gen_sampler_by_hand", test_gen_sampler_by_hand},

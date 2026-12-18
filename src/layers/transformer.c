@@ -396,6 +396,30 @@ nmz_layer *nmz__block_sub(const nmz_layer *l, int i) {
     return l && l->ops == &nmz__block_ops && i >= 0 && i < N_SUB ? ((const block_layer *)l->self)->sub[i] : NULL;
 }
 
+/* a block made as l is (heads, head size, ffn, activation, dropout), its weights initialised as usual but for the two
+ * that write into the residual stream (attention's W_o, b_o and the ffn's W2, b2): zero, so it passes its input
+ * through unchanged until training moves them */
+nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
+    const block_layer *k = l->self;
+    const ffn_layer *f = k->sub[SUB_FFN]->self;
+    static const int zero[] = {4, 5, 10, 11};
+    int heads = 0, hd_req = 0, i;
+    nmz_layer *b;
+    nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
+    if (!(b = nmz_layer_block(heads, hd_req, f->F_req, f->act, k->rate))) return NULL;
+    b->in_rank = l->in_rank;
+    memcpy(b->in_shape, l->in_shape, sizeof b->in_shape);
+    if (b->ops->setup(b, l->in_rank, l->in_shape, &b->out_rank, b->out_shape) != NMZ_OK || block_init(b, rng, next) != NMZ_OK) {
+        nmz_layer_free(b);
+        return NULL;
+    }
+    for (i = 0; i < 4; i++) {
+        nmz_tensor *t = block_param(b, zero[i]).value;
+        memset(nmz__hw(t), 0, t->size * sizeof(float));
+    }
+    return b;
+}
+
 /* ========================================================== tied output */
 
 typedef struct tied_layer {
