@@ -992,7 +992,43 @@ static void test_rope_trace(void) {
     nmz_net_free(net);
 }
 
+/* 2.2.0: nmz_gen_window says when a generation goes past the window (the prime's tokens and the length together), and
+ * on_step stops one at its next step, each text as made so far */
+static int stop_after_5(void *user) { return ++*(int *)user > 5; }
+
+static void test_gen_window_and_stop(void) {
+    nmz_net *net = test_long_decoder();
+    CHECK_MSG(net != NULL, "the decoder: %s", nmz_last_error());
+    if (net) {
+        nmz_gen_opts g = nmz_gen_defaults();
+        char *out = NULL, *outs[2] = {NULL, NULL};
+        size_t n = 0, ns[2] = {0, 0};
+        int steps = 0;
+        g.prime = "the cat";
+        g.length = 1024 - 7;
+        CHECK(nmz_gen_window(net, &g) == 0); /* 7 + 1017 = 1024: it fits */
+        g.length++;
+        CHECK(nmz_gen_window(net, &g) == 1024);
+        g.context = 100;
+        CHECK(nmz_gen_window(net, &g) == 100);
+        g.context = 0;
+        g.length = 50;
+        g.on_step = stop_after_5;
+        g.user = &steps;
+        CHECK_OK(nmz_net_generate(net, &g, &out, &n));
+        CHECK_MSG(out && n == 5 && steps == 6, "stopped after %zu characters (%d calls)", n, steps);
+        steps = 0;
+        CHECK_OK(nmz_net_generate_batch(net, &g, 2, outs, ns));
+        CHECK(ns[0] == 5 && ns[1] == 5);
+        free(out);
+        free(outs[0]);
+        free(outs[1]);
+        nmz_net_free(net);
+    }
+}
+
 const test_case decoder_tests[] = {
+    {"decoder/gen_window_and_stop", test_gen_window_and_stop},
     {"decoder/rope_trace", test_rope_trace},
     {"decoder/gradients", test_gradients},
     {"decoder/rmsnorm_by_hand", test_rmsnorm_by_hand},

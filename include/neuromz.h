@@ -217,6 +217,13 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out);
  * NMZ_OK also when the backend keeps nothing or never started.
  * *freed, *held (may be NULL): bytes given back, bytes still held. */
 nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *held);
+/* Since 2.2.0: the calling thread is done with its device for now (a server's worker between jobs). Its
+ * per-thread state there (stream, library handles, work space) goes back to the pool: another thread takes it,
+ * or a memory check that finds the device short gives it back. With give_back non-zero its memory goes at once
+ * (after a job that failed or was stopped, whose buffers may have grown for more than the next one needs). The
+ * thread's next call on the device takes a state again. A long-lived thread that never calls this holds its
+ * state, and the memory of its largest run, for its whole life. No effect on the CPU. */
+void nmz_backend_thread_release(int give_back);
 /* Cap the device memory the library may hold, in bytes (0 = the default:
  * the memory that was free when the device was initialised). Allocations
  * beyond it fail with NMZ_ERR_NOMEM and a message (a smaller batch size)
@@ -603,6 +610,25 @@ typedef struct nmz_batch_info {
 typedef int (*nmz_epoch_fn)(const nmz_epoch_info *info, void *user);
 typedef int (*nmz_batch_fn)(const nmz_batch_info *info, void *user);
 
+/* Since 2.2.0: what a training run is doing. After an epoch's mini-batches (which on_batch reports) it measures
+ * the epoch: a pass over the training data (the epoch's loss), then one over the validation data; with a
+ * validation set it may then go back to the best epoch's weights and measure them again. on_phase reports these
+ * passes as they go, a few times per pass at most every chunk of samples: done of total samples (both 0 when a
+ * pass starts). Return non-zero to stop the run (as from on_batch): the pass ends at once. */
+typedef enum nmz_train_phase {
+    NMZ_PHASE_TRAINING = 0, /* the epoch's mini-batches (reported by on_batch, not on_phase) */
+    NMZ_PHASE_EVALUATING,   /* the loss over the training data                                */
+    NMZ_PHASE_VALIDATING    /* the loss over the validation data                              */
+} nmz_train_phase;
+
+typedef struct nmz_phase_info {
+    int epoch;             /* 1-based                                           */
+    nmz_train_phase phase;
+    long long done, total; /* samples of this pass measured, and all of them     */
+} nmz_phase_info;
+
+typedef int (*nmz_phase_fn)(const nmz_phase_info *info, void *user);
+
 typedef enum nmz_optimizer {
     NMZ_OPT_SGD = 0, /* v ← μ·v − η·g ; w ← w + v                                 */
     NMZ_OPT_ADAM,    /* m ← β1·m + (1−β1)·g ; v ← β2·v + (1−β2)·g²
@@ -650,8 +676,10 @@ typedef struct nmz_train_opts {
                             by the loaders/CLI, stored with the model)   */
     int patience;        /* > 0 with a validation split: stop after this
                             many epochs without a new best validation
-                            loss and restore the best weights (early
-                            stopping); 0 = off                            */
+                            loss (early stopping); 0 = off. With a
+                            validation split the run always ends with
+                            the best validation epoch's weights (since
+                            2.2.0; before, only with patience)           */
     float weight_decay;  /* NMZ_OPT_ADAMW: λ (0 = plain Adam)           */
     int decay_all;       /* AdamW: 1 = decay every parameter; 0 (default) =
                             only weight matrices — not biases, LayerNorm
@@ -677,6 +705,7 @@ typedef struct nmz_train_opts {
      * min_lr) changed and the fraction left as stored train with that value, as a program written for 2.0 expects. */
     float min_lr_fraction;
     float warmup_fraction;
+    nmz_phase_fn on_phase; /* since 2.2.0: the passes after each epoch (nmz_phase_info), with user; NULL = none */
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -687,7 +716,9 @@ typedef struct nmz_train_result {
     int stopped;     /* 1 if the on_epoch callback asked to stop      */
     double val_loss; /* final validation loss (NaN without a split)   */
     double val_accuracy;
-    int best_epoch;  /* epoch whose weights were kept (patience), else 0 */
+    int best_epoch;  /* with a validation split: the epoch whose weights the net has now, the best validation
+                        loss's (since 2.2.0 whether or not patience is set); 0 without one, or when the run
+                        stopped before its first epoch was validated */
     int norm_fit_rows; /* rows the input normalization was fitted on in this
                           run (0 = it was fitted before, or there is none) */
     int early_stopped; /* 1: patience ended the run (that many epochs without a better validation
@@ -940,9 +971,17 @@ typedef struct nmz_gen_opts {
      * a stop text wait until they cannot); a non-zero return ends the output there */
     int (*on_text)(void *user, const char *text, size_t n);
     void *user;
+    /* before each generated position (every text of a batch at once): a non-zero return ends the
+     * generation there, each text as made so far (Ctrl-C, a client gone). Since 2.2.0 */
+    int (*on_step)(void *user);
 } nmz_gen_opts;
 #define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
+/* The window a generation with these options slides past: the context window (opts->context, else the
+ * model's) when the prime's tokens and opts->length together are longer than it, else 0 (they fit, or
+ * the model has no window: a recurrent model). Past the window the model sees only the newest half of
+ * it (the window slides). For a note before generating. Since 2.2.0 */
+int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
  * included. *n_chars (may be NULL) = characters generated. */
 nmz_status nmz_net_generate(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars);

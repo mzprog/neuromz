@@ -592,6 +592,19 @@ static int cu_trim_unheld(const nmz_backend *be) {
     return n;
 }
 
+/* the calling thread lets go of its state (nmz_backend_thread_release): as when it ends (~cu_claim), with
+ * give_back its CUDA objects and buffers torn down first (by this live thread, as teardown wants) */
+static void cu_thread_release(const nmz_backend *be, int give_back) {
+    cu_thread *t = t_claim.t;
+    (void)be;
+    if (!t) return;
+    if (give_back) teardown(t);
+    std::lock_guard<std::mutex> lock(tmu());
+    t->n_pending = 0;
+    t->busy = 0;
+    t_claim.t = NULL;
+}
+
 static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
     size_t before, after;
     cu_thread **all = NULL;
@@ -4099,6 +4112,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->sync = cu_sync;
     b->trim = cu_trim;
     b->trim_unheld = cu_trim_unheld; /* ABI 12 */
+    b->thread_release = cu_thread_release; /* ABI 13 */
     b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 */
     b->pool2d_backward = cu_pool2d_bwd;
     b->batchnorm_forward = cu_bn_fwd;

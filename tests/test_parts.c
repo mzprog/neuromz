@@ -396,7 +396,120 @@ static void test_patience_keeps_bn_stats(void) {
     nmz_dataset_free(v);
 }
 
+/* 2.2.0: with a validation set the best epoch's weights are kept, patience or not. A run of b epochs (b the best of a
+ * longer run) is the longer run's first b epochs, whose best is b too: both end with the same weights and losses */
+static void test_best_epoch_kept(void) {
+    nmz_dataset *a = make_ds(120, 5, 0.0f);
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r1, r2;
+    int seed, earlier = 0;
+    o.target_loss = 0;
+    o.patience = 0;
+    for (seed = 0; seed < 6; seed++) { /* larger steps, which overshoot: runs whose best epoch is before their last */
+        nmz_net *n1 = make_net(), *n2 = make_net();
+        nmz_dataset *v = make_ds(40, 6u + (unsigned)seed, 0.3f);
+        o.learning_rate = 0.1f + 0.15f * (float)seed;
+        o.max_epochs = 12;
+        CHECK_OK(nmz_net_train_val(n1, a, v, &o, &r1));
+        CHECK(r1.best_epoch >= 1 && r1.best_epoch <= r1.epochs && r1.epochs == 12 && !r1.early_stopped);
+        earlier += r1.best_epoch < r1.epochs;
+        o.max_epochs = r1.best_epoch;
+        CHECK_OK(nmz_net_train_val(n2, a, v, &o, &r2));
+        CHECK(r2.best_epoch == r1.best_epoch && same_params(n1, n2) && r1.val_loss == r2.val_loss && r1.loss == r2.loss);
+        nmz_net_free(n1);
+        nmz_net_free(n2);
+        nmz_dataset_free(v);
+    }
+    test_note("best epoch before the last in %d of 6 runs", earlier);
+    CHECK(earlier > 0);
+    nmz_dataset_free(a);
+}
+
+/* a run stopped within an epoch (on_batch) keeps the best epoch's weights too, not the stopped batch's */
+typedef struct {
+    int epoch, batch;
+} stop_at;
+
+static int stop_at_batch(const nmz_batch_info *info, void *user) {
+    const stop_at *s = (const stop_at *)user;
+    return info->epoch == s->epoch && info->batch == s->batch;
+}
+
+static void test_best_epoch_mid_stop(void) {
+    nmz_dataset *a = make_ds(120, 5, 0.0f), *v = make_ds(40, 6, 0.6f);
+    nmz_net *n1 = make_net(), *n2 = make_net();
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r1, r2;
+    stop_at s;
+    o.learning_rate = 0.2f;
+    o.target_loss = 0;
+    o.patience = 0;
+    o.batch_size = 16;
+    o.max_epochs = 10;
+    s.epoch = 4;
+    s.batch = 3;
+    o.on_batch = stop_at_batch;
+    o.user = &s;
+    CHECK_OK(nmz_net_train_val(n1, a, v, &o, &r1));
+    CHECK(r1.stopped && r1.epochs == 3 && r1.best_epoch >= 1 && r1.best_epoch <= 3);
+    o.on_batch = NULL;
+    o.max_epochs = 3; /* the epochs before the stop: the same best epoch, the same weights */
+    CHECK_OK(nmz_net_train_val(n2, a, v, &o, &r2));
+    CHECK(r2.best_epoch == r1.best_epoch && same_params(n1, n2) && r1.val_loss == r2.val_loss);
+    nmz_net_free(n1);
+    nmz_net_free(n2);
+    nmz_dataset_free(a);
+    nmz_dataset_free(v);
+}
+
+/* on_phase: after each epoch's mini-batches the pass over the training data, then the validation set's, each from 0
+ * to all its samples */
+typedef struct {
+    int calls, evaluating, validating, bad;
+    long long last_done;
+    nmz_train_phase last;
+} phases;
+
+static int count_phase(const nmz_phase_info *p, void *user) {
+    phases *ph = (phases *)user;
+    long long want = p->phase == NMZ_PHASE_VALIDATING ? 40 : 120;
+    ph->calls++;
+    if (p->total != want || p->done < 0 || p->done > p->total || p->epoch < 1) ph->bad++;
+    if (p->phase == ph->last && p->done < ph->last_done) ph->bad++; /* within a pass: forward only */
+    if (p->done == p->total) {
+        if (p->phase == NMZ_PHASE_EVALUATING) ph->evaluating++;
+        if (p->phase == NMZ_PHASE_VALIDATING) ph->validating++;
+    }
+    ph->last = p->phase;
+    ph->last_done = p->done;
+    return 0;
+}
+
+static void test_on_phase(void) {
+    nmz_dataset *a = make_ds(120, 5, 0.0f), *v = make_ds(40, 6, 0.0f);
+    nmz_net *net = make_net();
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_train_result r;
+    phases ph;
+    memset(&ph, 0, sizeof ph);
+    ph.last = NMZ_PHASE_TRAINING;
+    o.max_epochs = 3;
+    o.target_loss = 0;
+    o.on_phase = count_phase;
+    o.user = &ph;
+    CHECK_OK(nmz_net_train_val(net, a, v, &o, &r));
+    CHECK_MSG(ph.bad == 0 && ph.evaluating == 3 && ph.validating == 3,
+              "%d calls: %d evaluating and %d validating passes ended, %d wrong", ph.calls, ph.evaluating, ph.validating,
+              ph.bad);
+    nmz_net_free(net);
+    nmz_dataset_free(a);
+    nmz_dataset_free(v);
+}
+
 const test_case parts_tests[] = {
+    {"best_epoch_kept", test_best_epoch_kept},
+    {"best_epoch_mid_stop", test_best_epoch_mid_stop},
+    {"on_phase", test_on_phase},
     {"patience_keeps_bn_stats", test_patience_keeps_bn_stats},
     {"parts_like_concat", test_parts_like_concat},
     {"parts_one_is_train_val", test_parts_one_is_train_val},

@@ -58,7 +58,20 @@ nmz_gen_opts nmz_gen_defaults(void) {
     o.repetition_penalty = 1.0f;
     o.on_text = NULL;
     o.user = NULL;
+    o.on_step = NULL;
     return o;
+}
+
+int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
+    int i, attn = 0, L, np = 1, *ids = NULL; /* no prime: one token (the end of a text) starts it */
+    if (!net || !opts) return 0;
+    for (i = 0; i < net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
+    L = opts->context > 0 ? opts->context : nmz_net_context_length(net);
+    if (!attn || L <= 0) return 0;
+    if (opts->prime && *opts->prime && nmz_net_encode(net, opts->prime, strlen(opts->prime), &ids, &np, NULL) != NMZ_OK)
+        np = 1; /* a prime the model refuses: generation says so */
+    free(ids);
+    return (long long)(np > 0 ? np : 1) + (opts->length > 0 ? opts->length : 0) > L ? L : 0;
 }
 
 /* logits of the last time step of row r of the last forward (softmax
@@ -580,6 +593,7 @@ primed:
     for (r = 0; r < n_act; r++) act[r] = r;
     while (n_act > 0) {
         int n_keep = 0, cancel = 0;
+        if (o.on_step && o.on_step(o.user)) break; /* stopped: each text as it is */
         for (k = 0; k < n_act; k++) {
             gen_row *g = &rows[act[k]];
             const float *z = last_logits(net, k, &V);

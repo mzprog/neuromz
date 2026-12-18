@@ -4,6 +4,28 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased (2.2.0 in development)
+
+### Changed
+
+- With a validation set, training keeps the weights of the best validation
+  epoch, with or without patience, also when a run is stopped within an
+  epoch; `best_epoch` says which.
+
+### Added
+
+- `nmz_train_opts.on_phase`: the passes that measure an epoch (the training
+  data, then the validation set) report their progress.
+- `nmz_gen_opts.on_step` stops a generation at its next step, and
+  `nmz_gen_window` says when a generation goes past the context window.
+- `nmz_backend_thread_release` (backend ABI 13): a thread gives its device
+  state back after a job, all of it after a failed one.
+
+### Fixed
+
+- The memory check counts data sets kept on the device: they stay on the
+  host when the run would not fit with them.
+
 ## 2.1.0 — 2026-12-13
 
 ### Release notes

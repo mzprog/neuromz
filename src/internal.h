@@ -666,6 +666,15 @@ typedef struct nmz__param_ref {
     int index;
 } nmz__param_ref;
 
+/* a training run's measuring passes, reported to nmz_train_opts.on_phase (train.c) */
+typedef struct nmz__phase {
+    nmz_phase_fn fn;
+    void *user;
+    nmz_phase_info info;
+    long long base; /* the samples of this pass measured before the current range */
+    int stop;       /* the callback asked to stop */
+} nmz__phase;
+
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
     int recording;       /* a training step is being recorded as a graph: the loss is queued; the optimizer's
@@ -735,6 +744,7 @@ struct nmz_net {
 
     nmz_trace_fn trace;
     void *trace_user;
+    struct nmz__phase *phase; /* a training run's measuring passes (nmz_train_opts.on_phase), else NULL */
 
     int carry;            /* recurrent layers continue from their state */
     nmz_vocab *vocab;     /* text models: the character vocabulary      */

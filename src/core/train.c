@@ -297,7 +297,16 @@ int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds) {
  * backend, or it does not fit: then batches are copied one at a time). A masked set
  * (padded positions) goes there with class ids, which carry its mask; with one-hot rows each batch's
  * counted targets scale its loss, so those batches are gathered on the host, where they are known. */
-static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_status *s) {
+/* the data set to the device for the whole run when it fits there and leaves `reserve` bytes free (what the run
+ * still makes there: its activations, buffers and state); else it stays on the host, each batch gathered there */
+static int resident_fits(resident *r, size_t reserve) {
+    int device = 0;
+    if (!reserve || nmz__memory_room(&device) >= reserve) return 1;
+    resident_free(r);
+    return 0;
+}
+
+static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_t reserve, nmz_status *s) {
     const nmz_backend *be = net->be;
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
@@ -320,7 +329,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
             resident_free(r);
             return 0;
         }
-        return 1;
+        return resident_fits(r, reserve);
     }
     /* ids are checked once here: a device kernel cannot report a bad one */
     if ((net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
@@ -339,7 +348,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, nmz_s
         resident_free(r); /* too big for the device: gather on the host */
         return 0;
     }
-    return 1;
+    return resident_fits(r, reserve);
 }
 
 /* the epoch's order to the device (floats are exact below 2^24 samples) */
@@ -550,6 +559,35 @@ static nmz_status eval_graph(nmz_net *net, const nmz_dataset *ds, resident *rd, 
  * one stream, one at a time, with the recurrent state carried — the way a
  * model trained with carry_state is meant to run. `rd` (may be NULL): the
  * data set on the device. */
+/* a training run's measuring passes (nmz_train_opts.on_phase): a pass starts (done 0 of total), its samples
+ * measured so far (the current range's done, past the earlier ranges'), a range ends. 1 = the callback asked to
+ * stop: the pass ends, the run with it */
+static int phase_note(nmz_net *net, long long done) {
+    nmz__phase *ph = net->phase;
+    if (!ph || ph->stop) return ph ? ph->stop : 0;
+    ph->info.done = ph->base + done;
+    if (ph->fn(&ph->info, ph->user)) ph->stop = 1;
+    return ph->stop;
+}
+
+static int phase_begin(nmz_net *net, int epoch, nmz_train_phase phase, long long total) {
+    nmz__phase *ph = net->phase;
+    if (!ph) return 0;
+    ph->info.epoch = epoch;
+    ph->info.phase = phase;
+    ph->info.total = total;
+    ph->base = 0;
+    return phase_note(net, 0);
+}
+
+static void phase_range_done(nmz_net *net, long long count) {
+    if (net->phase) net->phase->base += count;
+}
+
+static int phase_end(nmz_net *net) {
+    return net->phase ? phase_note(net, net->phase->info.total - net->phase->base) : 0;
+}
+
 static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, resident *rd, int first, int count, int carry,
                                     double *loss, double *accuracy, double *head_loss, double *head_acc) {
     nmz_tensor xb = NMZ_TENSOR_EMPTY, tb = NMZ_TENSOR_EMPTY;
@@ -590,6 +628,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
         int b = first + count - start < chunk ? first + count - start : chunk, r, k;
         const nmz_tensor *y;
         double L, right = 0.0;
+        if (phase_note(net, start - first)) break; /* asked to stop: the pass ends here (its sums are not used) */
         if ((s = batch_shapes(net, ds, b, ids, &xb, &tb)) != NMZ_OK) break;
         if (host) { /* the losses computed on the host (loss_heads.c), on any backend */
             double per[NMZ_MAX_LOSS_HEADS];
@@ -726,7 +765,7 @@ nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *l
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     if ((s = nmz__net_check_dataset(net, ds)) != NMZ_OK) return s;
     nmz__net_backend(net);
-    resident_load(net, ds, &rd, &s);
+    resident_load(net, ds, &rd, 0, &s); /* (each pass checks its own memory) */
     if (s != NMZ_OK) return s;
     s = evaluate_range_ex(net, ds, &rd, 0, ds->n_samples, net->train.carry_state && ds->time_steps > 0, loss, accuracy,
                           head_loss, head_accuracy);
@@ -1192,6 +1231,8 @@ static nmz_status evaluate_parts(nmz_net *net, part *pt, int np, int val, int ca
         nmz_status s;
         if (count < 1) continue;
         if ((s = evaluate_range(net, pt[k].ds, &pt[k].rd, val ? pt[k].n : 0, count, carry, &L, &A)) != NMZ_OK) return s;
+        phase_range_done(net, count);
+        if (net->phase && net->phase->stop) return NMZ_OK; /* stopped: the sums are not used */
         lt += L * count;
         if (isnan(A)) nan_acc = 1;
         else at += A * count;
@@ -1348,7 +1389,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     int *perm = NULL, *order = NULL, *counts = NULL, epoch, i, k, max_n = 0, n_val_total = 0, n_total = 0, most = 0;
     double *val_auc = NULL; /* each epoch's AUC per output */
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
-    double bl = 0.0, best_val = HUGE_VAL;
+    int mid_epoch = 0; /* stopped inside an epoch: the weights are past the last measured epoch's */
+    size_t reserve = 0; /* on a device: the run's own memory there, kept free of resident data */
+    double bl = 0.0, best_val = HUGE_VAL, best_loss = NAN, best_acc = NAN, best_val_acc = NAN;
+    nmz__phase ph;
     float *best_stats = NULL; /* batchnorm running statistics of the best epoch */
     size_t best_stats_len = 0;
     resident rv;
@@ -1360,6 +1404,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     memset(&sq, 0, sizeof sq);
     memset(&rv, 0, sizeof rv);
     memset(&res, 0, sizeof res);
+    memset(&ph, 0, sizeof ph);
     res.loss = res.accuracy = res.val_loss = res.val_accuracy = NAN;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
@@ -1378,9 +1423,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
         if (parts[k]->n_samples > most) most = parts[k]->n_samples;
     if (val && val->n_samples > most) most = val->n_samples;
-    if ((s = nmz__train_memory_check(net, &o, parts[0], most, o.patience > 0 && (val || o.val_fraction > 0.0f))) !=
-        NMZ_OK)
-        return s; /* before anything is made */
+    if ((s = nmz__train_memory_check(net, &o, parts[0], most, val || o.val_fraction > 0.0f)) != NMZ_OK)
+        return s; /* before anything is made (a validation set: the best epoch's weights kept too) */
     /* the gradients and the optimizer's state, made before the first batch (a model file's state of this optimizer
      * read back: training resumes where it stopped) */
     if ((s = nmz__net_grads(net)) != NMZ_OK ||
@@ -1459,16 +1503,23 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
-    if (o.patience > 0 && has_val) {
+    if (has_val) { /* the best validation epoch's weights are what the run leaves (patience or not) */
         int total = (int)nmz_net_param_count(net) + 1;
         keep_best = 1;
         if ((s = nmz_tensor_reshape(&best, 1, &total)) != NMZ_OK) goto done;
     }
-    /* on a device: the data sets live there for the whole run */
-    for (k = 0; k < n_parts && s == NMZ_OK; k++) resident_load(net, pt[k].ds, &pt[k].rd, &s);
-    if (s == NMZ_OK && val) resident_load(net, val, &rv, &s);
+    /* on a device: the data sets live there for the whole run, as far as they leave the run's own memory free (the
+     * check above counted the device's free memory for the run, not for them) */
+    if (!net->be->host_memory) reserve = nmz__train_need(net, &o, parts[0], most, 0, 1);
+    for (k = 0; k < n_parts && s == NMZ_OK; k++) resident_load(net, pt[k].ds, &pt[k].rd, reserve, &s);
+    if (s == NMZ_OK && val) resident_load(net, val, &rv, reserve, &s);
     if (s != NMZ_OK) goto done;
     if (shuffle_parts) nmz_rng_seed(&prng, po->seed, 0x9a27u); /* its own stream: the net's is untouched */
+    if (o.on_phase) { /* the measuring passes reported (evaluate_range_ex) */
+        ph.fn = o.on_phase;
+        ph.user = o.user;
+        net->phase = &ph;
+    }
 
     for (epoch = 1; epoch <= o.max_epochs; epoch++) {
         int batch = 0, clipped = 0, kk, use_graphs = 0, ids = 0;
@@ -1523,14 +1574,14 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                         goto done;
                     sg.warm++;
                     if (res.stopped) { /* the step queued behind has run: read without its callback */
-                        s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped);
-                        goto done;
+                        if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped)) != NMZ_OK) goto done;
+                        goto stopped;
                     }
                     continue;
                 }
                 if (sq.next > sq.done) { /* a step that waits: the queued ones' losses first, in order */
                     if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped)) != NMZ_OK) goto done;
-                    if (res.stopped) goto done;
+                    if (res.stopped) goto stopped;
                 }
                 if ((s = batch_shapes(net, ds, b, ids, &xb, &tb)) != NMZ_OK) goto done;
                 if (use_graphs && !sg.failed && b == bs && sg.warm >= 1) { /* the graphs */
@@ -1583,20 +1634,23 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     bi.learning_rate = lr;
                     if (o.on_batch(&bi, o.user)) {
                         res.stopped = 1;
-                        s = NMZ_OK;
-                        goto done;
+                        goto stopped;
                     }
                 }
             }
             if (sq.next > sq.done) { /* the part's last queued steps */
                 if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped)) != NMZ_OK) goto done;
-                if (res.stopped) goto done;
+                if (res.stopped) goto stopped;
             }
         }
         net->training = 0;
         net->carry = 0;
         nmz_net_reset_state(net);
+        /* the epoch measured: its loss over the training data, then over the validation data (on_phase sees both) */
+        if (phase_begin(net, epoch, NMZ_PHASE_EVALUATING, n_total)) goto stop_measuring;
         if ((s = evaluate_parts(net, pt, n_parts, 0, o.carry_state, &res.loss, &res.accuracy)) != NMZ_OK) goto done;
+        if (phase_end(net)) goto stop_measuring;
+        if (has_val && phase_begin(net, epoch, NMZ_PHASE_VALIDATING, res.n_val)) goto stop_measuring;
         if (val) {
             if ((s = evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss, &res.val_accuracy)) !=
                 NMZ_OK)
@@ -1605,6 +1659,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                    (s = evaluate_parts(net, pt, n_parts, 1, o.carry_state, &res.val_loss, &res.val_accuracy)) != NMZ_OK) {
             goto done;
         }
+        if (has_val && phase_end(net)) goto stop_measuring;
         info.val_auc = NULL;
         info.n_val_auc = 0;
         if (o.output_metrics && has_val && NMZ__HOST_LOSS(net->loss)) { /* the bce outputs' AUC */
@@ -1645,6 +1700,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if (info.improved) {
             best_val = res.val_loss;
             best_epoch = epoch;
+            best_loss = res.loss; /* the epoch as measured: the same weights give these again */
+            best_acc = res.accuracy;
+            best_val_acc = res.val_accuracy;
             if (keep_best && ((s = params_copy(net, &best, 1)) != NMZ_OK ||
                               (s = stats_copy(net, &best_stats, &best_stats_len, 1)) != NMZ_OK))
                 goto done;
@@ -1653,24 +1711,26 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if (res.loss <= o.target_loss && !(NMZ__HOST_LOSS(net->loss) && o.target_loss == 0)) res.converged = 1;
         if (o.on_epoch && o.on_epoch(&info, o.user)) res.stopped = 1;
         if (res.converged || res.stopped) break;
-        if (keep_best && epoch - best_epoch >= o.patience) { /* early stopping */
+        if (keep_best && o.patience > 0 && epoch - best_epoch >= o.patience) { /* early stopping */
             res.early_stopped = epoch < o.max_epochs;
             break;
         }
     }
-    if (keep_best && best_epoch > 0 && best_epoch != res.epochs) { /* go back to the best weights */
+    goto stopped;
+stop_measuring: /* on_phase asked to stop while an epoch was measured: it is not counted */
+    res.stopped = 1;
+    res.epochs = epoch - 1;
+stopped: /* the run ends (all its epochs, a target, a stop, early stopping): with a validation set, at the best epoch */
+    mid_epoch = res.stopped && res.epochs < epoch && epoch <= o.max_epochs;
+    if (keep_best && best_epoch > 0 && (mid_epoch || best_epoch != res.epochs)) { /* go back to the best weights */
         if ((s = params_copy(net, &best, 0)) != NMZ_OK) goto done;
         if ((s = stats_copy(net, &best_stats, &best_stats_len, 0)) != NMZ_OK) goto done;
-        res.best_epoch = best_epoch;
-        if ((s = evaluate_parts(net, pt, n_parts, 0, o.carry_state, &res.loss, &res.accuracy)) != NMZ_OK) goto done;
-        if (val)
-            s = evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss, &res.val_accuracy);
-        else
-            s = evaluate_parts(net, pt, n_parts, 1, o.carry_state, &res.val_loss, &res.val_accuracy);
-        if (s != NMZ_OK) goto done;
-    } else if (keep_best) {
-        res.best_epoch = best_epoch;
+        res.loss = best_loss; /* as measured at that epoch: no pass again */
+        res.accuracy = best_acc;
+        res.val_loss = best_val;
+        res.val_accuracy = best_val_acc;
     }
+    if (keep_best) res.best_epoch = best_epoch;
     s = NMZ_OK;
 done:
     if (sq.next > sq.done) (void)net->be->sync(net->be); /* (an error) nothing queued runs after the return */
@@ -1678,6 +1738,7 @@ done:
     if (sq.used) (void)net->be->step_reset(net->be);   /* the backend's stop off */
     net->training = 0;
     net->carry = 0;
+    net->phase = NULL;
     nmz_net_reset_state(net);
     graphs_drop(net->be, &sg);
     nmz_tensor_free(&sg.idx);

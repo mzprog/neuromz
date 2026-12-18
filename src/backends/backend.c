@@ -345,6 +345,11 @@ nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *hel
     return be->trim(be, freed, held);
 }
 
+void nmz_backend_thread_release(int give_back) {
+    const nmz_backend *be = nmz_backend_current();
+    if (!be->host_memory && be->thread_release) be->thread_release(be, give_back);
+}
+
 nmz_status nmz_backend_sync(void) {
     const nmz_backend *be = nmz_backend_current();
     return be->sync ? be->sync(be) : NMZ_OK;
