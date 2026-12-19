@@ -59,6 +59,7 @@ nmz_gen_opts nmz_gen_defaults(void) {
     o.on_text = NULL;
     o.user = NULL;
     o.on_step = NULL;
+    o.image = NULL;
     return o;
 }
 
@@ -68,6 +69,8 @@ nmz_status nmz_net_generate_check(const nmz_net *net) {
     if ((!net->vocab && !net->bpe) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
         !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
         return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary or tokenizer)");
+    if (net->layers[0]->ops == &nmz__join_ops && !nmz_net_image_input(net, NULL, NULL, NULL, NULL))
+        return nmz__fail(NMZ_ERR_STATE, "generation writes the text after an image: join( image ... + text ... )");
     for (i = 0; i < net->n_layers; i++)
         if (nmz_layer_attention_mode(net->layers[i]) == NMZ_ATTN_FULL)
             return nmz__fail(NMZ_ERR_STATE, "the model has attn=full blocks: each position sees the later ones, so "
@@ -77,7 +80,7 @@ nmz_status nmz_net_generate_check(const nmz_net *net) {
 
 int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
     int i, attn = 0, L, np = 1, *ids = NULL; /* no prime: one token (the end of a text) starts it */
-    if (!net || !opts) return 0;
+    if (!net || !opts || nmz_net_image_input(net, NULL, NULL, NULL, NULL)) return 0; /* (a text after an image: never) */
     for (i = 0; i < net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
     L = opts->context > 0 ? opts->context : nmz_net_context_length(net);
     if (!attn || L <= 0) return 0;
@@ -342,19 +345,23 @@ struct nmz_gen_session {
 #define GEN_BLOCK 512
 
 /* positions from … to − 1 of rows ids + map[k]·stride (map NULL: row k) into the net, in blocks of at most block
- * positions, each carrying the state of the one before; x holds the last block, whose outputs are the net's */
+ * positions, each carrying the state of the one before; x holds the last block, whose outputs are the net's. From
+ * position 0, the npre values pre (a join's image) go first in every row */
 static nmz_status feed(nmz_net *net, nmz_tensor *x, int rows, const int *map, const int *ids, size_t stride, int from,
-                       int to, int block) {
+                       int to, int block, const float *pre, int npre) {
     nmz_status s = NMZ_OK;
     int at, n, k, j, shape[2];
     for (at = from; at < to && s == NMZ_OK; at += n) {
+        int p = at == 0 ? npre : 0;
         n = to - at < block ? to - at : block;
         shape[0] = rows;
-        shape[1] = n;
+        shape[1] = p + n;
         if ((s = nmz_tensor_reshape(x, 2, shape)) != NMZ_OK) return s;
         for (k = 0; k < rows; k++) {
             const int *row = ids + (size_t)(map ? map[k] : k) * stride + at;
-            for (j = 0; j < n; j++) x->data[(size_t)k * n + j] = (float)row[j];
+            float *xr = x->data + (size_t)k * (size_t)(p + n);
+            if (p) memcpy(xr, pre, (size_t)p * sizeof *xr);
+            for (j = 0; j < n; j++) xr[p + j] = (float)row[j];
         }
         s = nmz__net_forward(net, x, 0, NULL);
     }
@@ -449,7 +456,7 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     uint32_t *pcp = NULL;
     size_t np = 0, bad = 0, i;
     int *ids = NULL, *act = NULL, *keep = NULL, V, id, end_id, r, n_act, k, VS;
-    int attn = 0, L = 0, K = 0, wlen = 0, full = 0, reuse = 0, slid = 0, keep_cache = 0, block;
+    int attn = 0, L = 0, K = 0, wlen = 0, full = 0, reuse = 0, slid = 0, keep_cache = 0, block, npx = 0, ic, ih, iw;
     int *win = NULL; /* Transformers: the last ≤ L ids of every row (row r at win + r·(L+1)) */
     double *probs = NULL;
     gen_pair *pairs = NULL;
@@ -482,6 +489,13 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
         if (o.stops[k] && *o.stops[k]) st.s[st.n++] = o.stops[k];
     for (k = 0; k < st.n; k++) st.len[k] = strlen(st.s[k]);
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    if (nmz_net_image_input(net, &ic, &ih, &iw, NULL) != !!o.image)
+        return nmz__fail(NMZ_ERR_ARG, o.image ? "the model reads no image (it is not a join( image ... + text ... ))"
+                                              : "the model writes text about an image: give one (generate --image FILE)");
+    if (o.image) { /* the text after it starts at a text's start, ends at its end */
+        npx = ic * ih * iw;
+        o.stop_at_end = 1;
+    }
     for (i = 0; i < (size_t)net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
     if (o.context < 0) return nmz__fail(NMZ_ERR_ARG, "context must be >= 0");
     if (attn) {
@@ -496,11 +510,17 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
         int *pt = NULL;
         end_id = nmz_bpe_special_count(bp) > 0 ? nmz_bpe_special_id(bp, 0) : -1;
         if (o.prime && *o.prime && (s = nmz_bpe_encode(bp, o.prime, strlen(o.prime), 1, &pt, &nt)) != NMZ_OK) return s;
-        if (nt == 0) {
+        if (nt == 0 || (npx && end_id >= 0 && pt[0] != end_id)) { /* (after an image: a text's start first) */
+            int *q = malloc((nt + 1) * sizeof *q);
+            if (!q) {
+                free(pt);
+                return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            }
+            q[0] = end_id >= 0 ? end_id : nmz_bpe_find(bp, "\n");
+            if (nt) memcpy(q + 1, pt, nt * sizeof *q);
             free(pt);
-            if (!(pt = malloc(sizeof *pt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-            pt[0] = end_id >= 0 ? end_id : nmz_bpe_find(bp, "\n");
-            nt = 1;
+            pt = q;
+            nt++;
         }
         np = nt;
         ids = malloc(np * (size_t)count * sizeof *ids);
@@ -517,6 +537,17 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     if (o.prime && *o.prime) {
         if ((s = nmz_utf8_decode(o.prime, strlen(o.prime), &pcp, &np, &bad)) != NMZ_OK) return s;
         np = nmz_text_normalize(pcp, np, v->normalize);
+        if (npx && np && pcp[0] != '\n') { /* after an image: a text's start first */
+            uint32_t *q = realloc(pcp, (np + 1) * sizeof *q);
+            if (!q) {
+                free(pcp);
+                return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            }
+            pcp = q;
+            memmove(pcp + 1, pcp, np * sizeof *pcp);
+            pcp[0] = '\n';
+            np++;
+        }
     }
     if (np == 0) {
         /* default: the end-of-item / newline token, else the most frequent character */
@@ -555,6 +586,13 @@ primed:
     if (seen)
         for (r = 0; r < count; r++)
             for (i = 0; i < np; i++) seen[(size_t)r * VS + (size_t)ids[i]] = 1; /* the prime is part of the text */
+    if (npx && L > 0) { /* after an image: the text ends at the model's text length at the latest (as it trained) */
+        if (np >= (size_t)L) {
+            s = nmz__fail(NMZ_ERR_ARG, "the text (%zu positions with its start) fills the model's text length (%d)", np, L);
+            goto done;
+        }
+        if ((size_t)o.length > L - np) o.length = (int)(L - np);
+    }
     if (attn) {
         if (L == 0) L = (int)(np + (size_t)o.length < 100000000u ? np + (size_t)o.length : 100000000u); /* no limit */
         K = L / 2 > 0 ? L / 2 : 1;
@@ -596,8 +634,8 @@ primed:
     if (!reuse) nmz_net_reset_state(net);
     net->carry = 1;
     block = o.no_cache ? INT_MAX : GEN_BLOCK;
-    s = attn ? feed(net, &x, count, NULL, win, (size_t)L + 1, reuse, wlen, block)
-             : feed(net, &x, count, NULL, ids, np, 0, (int)np, block);
+    s = attn ? feed(net, &x, count, NULL, win, (size_t)L + 1, reuse, wlen, block, o.image, npx)
+             : feed(net, &x, count, NULL, ids, np, 0, (int)np, block, o.image, npx);
     if (s != NMZ_OK) goto done;
     /* act[k] = the output row of batch row k; finished rows leave the batch */
     n_act = o.length > 0 ? count : 0;
@@ -630,6 +668,12 @@ primed:
                     continue;
                 }
             } else {
+                if (npx && id == end_id) { /* after an image: the end of its text, not part of it (as BPE's) */
+                    g->made++;
+                    g->done = 1;
+                    cancel |= stream_out(g, &o, &st);
+                    continue;
+                }
                 if ((s = row_append(g, v->codepoints[id])) != NMZ_OK) goto done;
                 if (row_stop(g, &st, 4)) {
                     g->done = 1;
@@ -673,7 +717,7 @@ primed:
         n_act = n_keep;
         if (attn && full) { /* the whole window from position 0 (no cache, or after a slide) */
             nmz_net_reset_state(net);
-            if ((s = feed(net, &x, n_act, act, win, (size_t)L + 1, 0, wlen, block)) != NMZ_OK) goto done;
+            if ((s = feed(net, &x, n_act, act, win, (size_t)L + 1, 0, wlen, block, o.image, npx)) != NMZ_OK) goto done;
         } else {
             int shape[2];
             shape[0] = n_act;

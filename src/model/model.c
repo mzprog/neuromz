@@ -387,7 +387,7 @@ static int prefix_so_far(const nmz_net *net) {
     int i, p = 0;
     for (i = 0; i < nmz_net_layer_count(net); i++) {
         const nmz_layer *l = nmz_net_layer((nmz_net *)net, i);
-        if (l->ops->flags & NMZ_LAYER_PREFIX) p = l->out_shape[0];
+        if (l->ops->flags & NMZ_LAYER_PREFIX) p = nmz__layer_prefix(l);
     }
     return p;
 }
@@ -408,6 +408,7 @@ static nmz_layer *make_pool(const lspec *sp) {
 }
 
 static nmz_layer *make_ext_layer(const lspec *sp, int V);
+static nmz_layer *make_join(const lspec *sp, int V);
 
 /* one part of res(...): the layer, and its activation after it (or NULL) */
 static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
@@ -433,6 +434,39 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
     return l;
 }
 
+/* join( A + B ): every branch's layers (an image's squares first, then their dense; a text's embedding) */
+static nmz_layer *make_join(const lspec *sp, int V) {
+    nmz_join_branch b[8];
+    nmz_layer *parts[8][64];
+    int i, k;
+    memset(b, 0, sizeof b);
+    for (i = 0; i < sp->n_sub; i++) {
+        const lspec *br = &sp->sub[i];
+        b[i].rank = br->in_rank;
+        memcpy(b[i].shape, br->in_shape, sizeof br->in_shape);
+        b[i].layers = parts[i];
+        for (k = 0; k < br->n_sub; k++) {
+            const lspec *p = &br->sub[k];
+            nmz_layer *act = NULL, *l;
+            if (b[i].n_layers + 3 > 64) {
+                fail1("a join branch has too many layers%s", NULL);
+                goto fail;
+            }
+            if (p->kind == LS_PATCH && !(parts[i][b[i].n_layers++] = nmz_layer_patches(p->kh))) goto fail;
+            if (!(l = p->kind == LS_EMBED ? nmz_layer_embedding(V, p->n, p->init) : make_part(p, V, &act))) goto fail;
+            parts[i][b[i].n_layers++] = l;
+            if (!act && p->kind == LS_PATCH && p->act != NMZ_ACT_LINEAR && !(act = nmz_layer_activation(p->act, p->alpha)))
+                goto fail;
+            if (act) parts[i][b[i].n_layers++] = act;
+        }
+    }
+    return nmz_layer_join(sp->n_sub, b);
+fail:
+    for (i = 0; i < sp->n_sub; i++)
+        for (k = 0; k < b[i].n_layers; k++) nmz_layer_free(parts[i][k]);
+    return NULL;
+}
+
 /* the layers for time series and convolutions (pool: make_pool) */
 static nmz_layer *make_ext_layer(const lspec *sp, int V) {
     switch (sp->kind) {
@@ -442,6 +476,7 @@ static nmz_layer *make_ext_layer(const lspec *sp, int V) {
     case LS_LAST: return nmz_layer_last_step();
     case LS_TMEAN: return nmz_layer_time_mean();
     case LS_POOL: return make_pool(sp);
+    case LS_JOIN: return make_join(sp, V);
     case LS_RES: {
         nmz_layer *parts[128];
         int i, k = 0;
@@ -491,6 +526,11 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
                                      : "each feature -> mean 0, variance 1 over the batch, then a learned gain and "
                                        "bias; evaluation uses running averages";
         break;
+    case LS_JOIN:
+        snprintf(what, wn, "join ->%s", outs);
+        snprintf(val, vn, "%d branches", nmz_layer_join_count(l));
+        if (!*why) *why = "the branches' positions one after the other, as written: what comes before the text is the prefix";
+        break;
     case LS_RES:
         snprintf(what, wn, "res %s->%s", in, outs);
         snprintf(val, vn, "%d part%s", nmz_layer_residual_count(l), nmz_layer_residual_count(l) == 1 ? "" : "s");
@@ -533,6 +573,32 @@ static void explain_res_parts(const nmz_model_env *env, const nmz_layer *l, int 
         nmz_layer_describe(p, d, sizeof d);
         explain(env, what, nmz_layer_type(p), "[part]", d);
         if (nmz_layer_residual_count(p)) explain_res_parts(env, p, depth + 1);
+    }
+}
+
+/* one line per branch of a join and per part of it, after its own line; a block's attention */
+static void explain_join_parts(const nmz_model_env *env, const nmz_layer *l) {
+    int i, k;
+    for (i = 0; i < nmz_layer_join_count(l); i++) {
+        const nmz_join_branch *b = nmz_layer_join_branch(l, i);
+        char what[64], d[200];
+        int prefix = 0;
+        if (b->rank == 3) snprintf(d, sizeof d, "image %dx%dx%d (channels x height x width)", b->shape[0], b->shape[1], b->shape[2]);
+        else snprintf(d, sizeof d, "text (its ids)");
+        snprintf(what, sizeof what, "  branch %d", i + 1);
+        explain(env, what, b->rank == 3 ? "image" : "text", "[yours]", d);
+        for (k = 0; k < b->n_layers; k++) {
+            const nmz_layer *p = b->layers[k];
+            nmz_layer_describe(p, d, sizeof d);
+            snprintf(what, sizeof what, "    %s", nmz_layer_type(p));
+            explain(env, what, "", "[part]", d);
+            if (p->ops->flags & NMZ_LAYER_PREFIX) prefix = nmz__layer_prefix(p);
+            if (nmz_layer_attention_mode(p) >= 0) {
+                attn_why((nmz_attn_mode)nmz_layer_attention_mode(p), prefix, d, sizeof d);
+                explain(env, "      attention", nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(p)),
+                        nmz_layer_attention_mode(p) == NMZ_ATTN_CAUSAL ? "[default]" : "[yours]", d);
+            }
+        }
     }
 }
 
@@ -584,7 +650,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     const nmz_layer *prev;
     int is_text = 0, items = -1, items_set = 0, has_rnn = 0, V = 0, items_used = 0, has_tf = 0, ctx_len = 0, n_blocks = 0;
     int vocab_ascii = 0; /* --vocab ascii: printable ASCII and newline, fixed */
-    int has_attn = 0, tied = 0;
+    int has_attn = 0, tied = 0, is_join = 0, gen_auto = 0;
     float min_share = 0.0f, warm_share = 0.0f; /* the schedule's shares of the run (nmz__schedule_shares) */
     int is_seq = 0, seq_linear = 0; /* a numeric sequence STEPSxFEATURES; its linear output */
     const char *data = NULL;
@@ -725,7 +791,14 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     {
         int w = 0, map = 0, check = 1; /* the width reaching the first layer (a text model's: embed's) */
         char from[64] = "embed";
-        if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
+        if (nmz__model_is_join(input_text)) { /* join( image ... + text LEN D:embed ) LAYER... V:out */
+            memmove(pos_args + 1, pos_args, (size_t)n_pos * sizeof *pos_args);
+            pos_args[0] = (char *)input_text;
+            if (!nmz__model_parse_join(pos_args, n_pos + 1, specs, &n_specs, &tl)) goto out;
+            memmove(pos_args, pos_args + 1, (size_t)n_pos * sizeof *pos_args);
+            w = specs[0].n; /* every branch's width */
+            snprintf(from, sizeof from, "the join");
+        } else if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
             if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
         } else if (input_text && nmz__model_is_patches(pos_args, n_pos)) { /* CxHxW N:patch:k=K ... OUT */
             int r = 0, sh[NMZ_MAX_RANK];
@@ -734,7 +807,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                       input_text);
                 goto out;
             }
-            if (!nmz__model_parse_patches(pos_args, n_pos, sh[0], sh[1], sh[2], specs, &n_specs)) goto out;
+            if (!nmz__model_parse_patches(pos_args, n_pos, sh[0], sh[1], sh[2], specs, &n_specs, 0)) goto out;
             snprintf(from, sizeof from, "the input %s", input_text);
         } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
             int steps = 0, feats = 0;
@@ -743,7 +816,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                       input_text);
                 goto out;
             }
-            if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs)) goto out;
+            if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs, 0)) goto out;
             w = feats;
             snprintf(from, sizeof from, "the input's features");
         } else {
@@ -773,7 +846,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                  "or `new --preset mnist-cnn` (see `help new`)%s", NULL);
         goto out;
     }
-    is_text = !strcmp(input_text, "text");
+    is_join = nmz__model_is_join(input_text);
+    is_text = !strcmp(input_text, "text") || is_join; /* a join writes text */
+    if (is_join && norm_set && norm != NMZ_NORM_NONE) {
+        fail1("--normalize: a join model reads its images as values 0..1 and its text as ids, as they are%s", "");
+        goto out;
+    }
     if (gen_set && !is_text) {
         fail1("--length, --temperature, --end, --chat-user and --chat-agent are a text model's generation settings%s", "");
         goto out;
@@ -901,6 +979,13 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
     }
     if (is_text && !tl.blocks) has_tf = has_attn = 0; /* the output's LayerNorm alone is not a Transformer */
+    if (is_join) { /* the blocks of the branches count; the text's length is the context */
+        int b, k;
+        for (b = 0; b < specs[0].n_sub; b++)
+            for (k = 0; k < specs[0].sub[b].n_sub; k++) n_blocks += specs[0].sub[b].sub[k].kind == LS_BLOCK;
+        has_tf = has_attn = n_blocks > 0;
+        ctx_len = tl.length;
+    }
     for (i = 0; i < n_specs; i++) {
         if (specs[i].kind == LS_CONV || specs[i].kind == LS_POOL) has_conv = 1;
         if (specs[i].kind == LS_DENSE) {
@@ -972,6 +1057,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.clip_norm = 1.0f;
         o.weight_decay = 0.1f;
         o.decay_all = 0;
+    }
+    if (is_join) { /* each row an image and its text: nothing carries from one to the next */
+        if ((mask & NMZ_SET_CARRY) && user.carry_state) {
+            fail1("--carry: a join model reads each image with its own text; nothing carries between rows%s", "");
+            goto out;
+        }
+        o.carry_state = 0;
+        o.shuffle = 1;
+        if (!gen_length) gen_length = tl.length - 1, gen_set = gen_auto = 1; /* a caption stops at its end, at the latest here */
     }
     if ((mask & NMZ_SET_CARRY) && user.carry_state && has_attn) {
         fail1("--carry does not apply to attention: a Transformer sees its whole context window in every sequence "
@@ -1050,7 +1144,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             lib_fail("new");
             goto out;
         }
-        if (is_text)
+        if (is_join)
+            say(ev, "Input join   per sample: each branch's input in a row, the text's %s as ids 0..%d\n",
+                bpe ? "BPE tokens" : "characters", V - 1);
+        else if (is_text)
             say(ev, "Input text   %s as ids 0..%d\n", bpe ? "byte-level BPE tokens" : "characters (Unicode code points)", V - 1);
         else if (rank == 3)
             say(ev, "Input %s   %d channel(s) of %dx%d per sample\n", input_text, shape[0], shape[1], shape[2]);
@@ -1223,8 +1320,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     break;
                 default: explain_ext(sp, l, in, outs, what, sizeof what, val, sizeof val, &why); break;
                 }
-                explain(ev, what, val, tag_of(sp->kind == LS_BLOCK ? sp->heads_set : sp->act_set), why);
+                explain(ev, what, val, tag_of(sp->kind == LS_BLOCK ? sp->heads_set : sp->kind == LS_JOIN || sp->act_set), why);
                 if (sp->kind == LS_RES) explain_res_parts(ev, l, 1);
+                if (sp->kind == LS_JOIN) explain_join_parts(ev, l);
                 if (sp->kind == LS_BLOCK) {
                     char fwhy[200];
                     size_t pc = 0;
@@ -1425,10 +1523,21 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                      n_removed);
             explain(env, "text normalization", buf, "[yours]", what);
         }
+        if (is_join)
+            explain(env, "rows", "image,text", "[auto]",
+                    bpe ? "a CSV of image and text columns: each text starts and ends with <|endoftext|>, where "
+                          "generate --image stops; the loss is on the text"
+                        : "a CSV of image and text columns: each text starts and ends with a newline, where generate "
+                          "--image stops; the loss is on the text");
+        else
         explain(env, "items", items_used ? "one per line" : "running text", items_set ? "[yours]" : "[auto]",
                 items_used ? "newline = end of an item: `generate --count N` makes N separate items"
                            : "the text is one long stream");
         snprintf(buf, sizeof buf, "%d", o.seq_len);
+        if (is_join)
+            explain(env, "text length", buf, "[yours]",
+                    "the longest text, with its start and end: the positions after the image's");
+        else
         explain(env, "sequence length", buf, tag_of(mask & NMZ_SET_SEQLEN),
                 has_attn ? (bpe ? "tokens per training sequence = the context window: every position is a prediction"
                                   : "characters per training sequence = the context window: every position is a prediction")
@@ -1440,7 +1549,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                 : "every sequence starts from a zero state; sequences are shuffled");
         snprintf(buf, sizeof buf, "%g%%", 100.0 * o.val_fraction);
         explain(env, "validation", buf, tag_of(mask & NMZ_SET_VAL),
-                items_used ? "that share of the lines, taken at random, is held out: train and validation loss are "
+                is_join ? "that share of the rows, taken at random, is held out: train and validation loss are "
+                          "reported every epoch"
+                : items_used ? "that share of the lines, taken at random, is held out: train and validation loss are "
                              "reported every epoch"
                            : "the last part of the text is held out: train and validation loss are reported every epoch");
         snprintf(buf, sizeof buf, "%g", (double)o.clip_norm);
@@ -1455,15 +1566,19 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (is_text) { /* stored with the model; generate's options override them for one run */
         if (gen_length) snprintf(buf, sizeof buf, "%d", gen_length);
         else snprintf(buf, sizeof buf, "none");
-        explain(env, "output length", buf, gen_length ? "[yours]" : "[default]",
-                gen_length ? (bpe ? "tokens per generate (stored; `set length N` changes it)"
+        explain(env, "output length", buf, gen_auto ? "[auto]" : gen_length ? "[yours]" : "[default]",
+                gen_auto ? "the text's length after its start: a text written after an image stops at its end, at the latest here"
+                : gen_length ? (bpe ? "tokens per generate (stored; `set length N` changes it)"
                                   : "characters per generate (stored; `set length N` changes it)")
                            : "none: give generate --length N, or `set length N` to store one");
         snprintf(buf, sizeof buf, "%g", gen_temp > 0 ? gen_temp : (double)NMZ_GEN_TEMPERATURE);
         explain(env, "temperature", buf, gen_temp > 0 ? "[yours]" : "[default]",
                 "generation samples from p^(1/T): < 1 safer and more repetitive, > 1 wilder");
-        explain(env, "end", gen_end ? gen_end : "none", gen_end ? "[yours]" : "[default]",
-                gen_end ? "generation stops when the model writes this text (not printed)"
+        explain(env, "end", gen_end ? gen_end : is_join ? "the text's" : "none",
+                gen_end ? "[yours]" : is_join ? "[auto]" : "[default]",
+                is_join && !gen_end ? "generate --image stops where the model writes a text's end (as the training "
+                                      "texts end)"
+                : gen_end ? "generation stops when the model writes this text (not printed)"
                         : "generation stops after the length (`set end TEXT` stores an end text)");
         shown_text(buf, sizeof buf, chat_user);
         explain(env, "chat user", buf, chat_user ? "[yours]" : "[default]",

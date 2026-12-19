@@ -92,11 +92,11 @@ set(NMZ_LIB_SOURCES # by directory
     src/core/build_id.c
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
-    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/decoder_parts.c
+    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/join.c src/layers/decoder_parts.c
     src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c src/backends/cuda/reasons.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
-    src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c
+    src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c src/io/png.c
     src/text/text.c src/text/generate.c src/text/bpe.c
     src/model/defaults.c src/model/model.c src/model/spec.c src/model/spec_old.c src/model/train_opts.c src/model/train_settings.c
     src/platform/platform.c)
@@ -253,7 +253,7 @@ if(NMZ_BUILD_TESTS)
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
       tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
-      tests/test_memory.c tests/memory_cases.c)
+      tests/test_memory.c tests/memory_cases.c tests/test_join.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_include_directories(test_neuromz PRIVATE src)
   target_link_libraries(test_neuromz PRIVATE neuromz nmz_warnings)

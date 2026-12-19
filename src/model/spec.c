@@ -655,7 +655,8 @@ static int parse_series_part(const char *s, lspec *sp) {
     return ok;
 }
 
-int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs) {
+int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs,
+                            int seq_out) {
     char *tok[16], *copy = NULL;
     const char *rest;
     int i, k, nt, ns = 0, ok = 0, pooled = 0, blocks = 0, n_layers = 0, pos_set = 0;
@@ -668,10 +669,14 @@ int nmz__model_parse_series(char *const *args, int na, int steps, int features, 
     if (!layers) return fail1("out of memory%s", NULL), 0;
     for (i = 0; i < na && !series_word(args[i], "last") && !series_word(args[i], "mean"); i++) {
     }
-    if (i == na) {
+    if (i == na && !seq_out) {
         fail1("a time-series model turns its steps into one vector before the dense head: N:last (the last step) or "
               "N:mean (the mean over the steps), e.g. new 64x4 32:lstm 32:last 1%s",
               "");
+        goto out;
+    }
+    if (i < na && seq_out) {
+        fail1("'%s': a join's branch ends with its positions (the layers after the join read them all)", args[i]);
         goto out;
     }
     for (i = 0; i < na; i++) {
@@ -773,8 +778,8 @@ int nmz__model_parse_series(char *const *args, int na, int steps, int features, 
         free(copy);
         copy = NULL;
     }
-    if (!pos_set && blocks) pos_kind = NMZ_POS_LEARNED;
-    if (pos_kind >= 0 && !blocks) {
+    if (!pos_set && (blocks || seq_out)) pos_kind = NMZ_POS_LEARNED; /* (a branch's positions: the join's blocks') */
+    if (pos_kind >= 0 && !blocks && !seq_out) {
         fail1("'%s': positions are for Transformer blocks; recurrent layers read the steps in order (leave pos= out)",
               proj_arg);
         goto out;
@@ -822,7 +827,8 @@ static void patch_error(const char *proj, const char *patch) {
 
 /* N:patch:k=K[:OPTIONS] becomes N:proj[:OPTIONS] of a series of the squares, and the output gets the mean over the
  * squares before it unless N:mean or N:last is written; then the proj is the patch (the patches layer before it) */
-int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs) {
+int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs,
+                             int seq_out) {
     char *tok[16], *copy = NULL, **a2 = NULL, proj[200];
     int i, nt, k = 0, n2 = 0, pooled = 0, ok = 0, w;
     long n;
@@ -855,7 +861,7 @@ int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lsp
         nmz__fail(NMZ_ERR_ARG, "'%s': the image is %dx%d, not a multiple of k=%d", args[0], H, W, k);
         goto out;
     }
-    if (na < 2) {
+    if (na < 2 && !seq_out) {
         fail1("'%s': an output layer follows the patches (e.g. 64:patch:k=7 64 64 10)", args[0]);
         goto out;
     }
@@ -864,10 +870,10 @@ int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lsp
         goto out;
     }
     a2[n2++] = proj;
-    for (i = 1; i < na - 1; i++) a2[n2++] = args[i];
-    if (!pooled) a2[n2++] = "1:mean"; /* (its width set below) */
-    a2[n2++] = args[na - 1];
-    if (!nmz__model_parse_series(a2, n2, (H / k) * (W / k), C * k * k, specs, n_specs)) {
+    for (i = 1; i < na - !seq_out; i++) a2[n2++] = args[i];
+    if (!pooled && !seq_out) a2[n2++] = "1:mean"; /* (its width set below) */
+    if (!seq_out) a2[n2++] = args[na - 1];
+    if (!nmz__model_parse_series(a2, n2, (H / k) * (W / k), C * k * k, specs, n_specs, seq_out)) {
         patch_error(proj, args[0]);
         goto out;
     }
@@ -953,4 +959,163 @@ int nmz__model_check_widths(const lspec *sp, int n, int *w, int *map, char *from
         }
     }
     return 1;
+}
+
+/* ------------------------------------------------------------- join */
+
+int nmz__model_is_join(const char *input) { return input && !strncmp(input, "join(", 5); }
+
+/* one branch, its words w[0..n): image CxHxW D:patch:k=K LAYER..., or text LEN D:embed. Its layers into b->sub;
+ * a text branch's LEN and embed in *text_len and *embed (the output after the join needs them). 1, or 0 */
+static int parse_branch(char **w, int n, lspec *b, const char **text_len, const char **embed) {
+    long v;
+    memset(b, 0, sizeof *b);
+    b->kind = LS_BRANCH;
+    if (n >= 3 && !strcmp(w[0], "image")) {
+        int r = 0, sh[NMZ_MAX_RANK];
+        const char *x1 = strchr(w[1], 'x');
+        if (!x1 || !strchr(x1 + 1, 'x') || !nmz__model_parse_input(w[1], &r, sh) || r != 3) /* (1x...: grey) */
+            return fail1("join: an image branch is image CxHxW (channels x height x width, e.g. 3x64x64), got '%s'", w[1]),
+                   0;
+        if (!series_word(w[2], "patch"))
+            return fail1("'%s': an image branch starts with D:patch:k=K (its squares, each a vector of the width D)", w[2]),
+                   0;
+        if (!(b->sub = calloc((size_t)n + 4, sizeof *b->sub))) return fail1("out of memory%s", NULL), 0;
+        b->in_rank = 3;
+        memcpy(b->in_shape, sh, sizeof b->in_shape);
+        return nmz__model_parse_patches(w + 2, n - 2, sh[0], sh[1], sh[2], b->sub, &b->n_sub, 1);
+    }
+    if (n >= 1 && !strcmp(w[0], "text")) {
+        if (n != 3 || !parse_int(w[1], 1, 1000000, &v))
+            return fail1(n > 3 ? "'%s': a text branch is text LEN D:embed; the layers that read the image and the text "
+                                 "come after the join"
+                               : "join: a text branch is text LEN D:embed, LEN its longest text (e.g. text 1024 "
+                                 "512:embed)%s",
+                         n > 3 ? w[3] : ""),
+                   0;
+        b->in_rank = 1;
+        b->in_shape[0] = NMZ_ANY_LENGTH;
+        *text_len = w[1];
+        *embed = w[2];
+        return 1;
+    }
+    return fail1("'%s': a join's branch starts with image CxHxW or text LEN, e.g. join( image 3x64x64 512:patch:k=8 + "
+                 "text 1024 512:embed )",
+                 n ? w[0] : "+"),
+           0;
+}
+
+/* the width a branch's layers end at (the width every block keeps, checked first) */
+static int branch_width(const lspec *b, int *w) {
+    int map = 0;
+    char from[64] = "the image";
+    *w = b->in_shape[0];
+    return nmz__model_check_widths(b->sub, b->n_sub, w, &map, from, sizeof from);
+}
+
+int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs, text_layout *tl) {
+    char **w = NULL, *all = NULL, *c;
+    const char *text_len = NULL, *embed = NULL;
+    int nw = 0, i, close = -1, nb = 0, start = 0, ok = 0, ns = 0, D = 0, width;
+    lspec *b = calloc(9, sizeof *b), *tx = NULL;
+    char **targs = NULL, widths[200] = "";
+    size_t total = 1;
+    for (i = 0; i < na; i++) total += strlen(args[i]) + 1;
+    if (!b || !(all = malloc(total)) || !(w = calloc(total / 2 + 2, sizeof *w))) goto nomem;
+    /* the words, also several in one argument (join( ... ) quoted in a shell); "join(" and ")" may touch the
+     * words next to them; a word's own parentheses (16:res(16:relu,16)) are its own */
+    for (*all = '\0', i = 0; i < na; i++) strcat(strcat(all, i ? " " : ""), i ? args[i] : args[0] + 5);
+    for (c = all; *c;) {
+        char *word;
+        int depth = 0;
+        size_t len;
+        while (*c == ' ' || *c == '\t' || *c == '\n') c++;
+        if (!*c) break;
+        for (word = c; *c && *c != ' ' && *c != '\t' && *c != '\n'; c++) depth += (*c == '(') - (*c == ')');
+        if (*c) *c++ = '\0';
+        len = strlen(word);
+        if (close < 0 && depth < 0) { /* the join's ")" */
+            word[len - 1] = '\0';
+            if (len > 1) w[nw++] = word;
+            close = nw;
+            continue;
+        }
+        w[nw++] = word;
+    }
+    if (close < 0) {
+        fail1("join( ... ) is not closed: write its branches between the parentheses, e.g. join( image 3x64x64 "
+              "512:patch:k=8 + text 1024 512:embed ) 512:attn=prefix 96:out%s", "");
+        goto out;
+    }
+    for (i = 0; i <= close; i++) { /* the branches, split at "+" */
+        if (i < close && strcmp(w[i], "+")) continue;
+        if (nb == 8) {
+            fail1("join reads an image, then its text: join( image CxHxW D:patch:k=K ... + text LEN D:embed )%s", "");
+            goto out;
+        }
+        if (!parse_branch(w + start, i - start, &b[nb], &text_len, &embed)) goto out;
+        nb++;
+        start = i + 1;
+    }
+    if (nb != 2 || b[0].in_rank != 3 || b[1].in_rank != 1) { /* (the layer takes more; the data has these two) */
+        fail1("join reads an image, then its text: join( image CxHxW D:patch:k=K ... + text LEN D:embed )%s", "");
+        goto out;
+    }
+    /* the layers after the join as a text model's after its embed: LEN D:embed LAYER... V:out */
+    if (!(targs = calloc((size_t)(nw - close) + 3, sizeof *targs)) || !(tx = calloc((size_t)(nw - close) + 8, sizeof *tx)))
+        goto nomem;
+    targs[0] = (char *)text_len;
+    targs[1] = (char *)embed;
+    for (i = close; i < nw; i++) targs[2 + i - close] = w[i];
+    if (!nmz__model_parse_text(targs, 2 + nw - close, tx, &ns, tl)) goto out;
+    D = tl->width;
+    for (i = 0; i < nb; i++) { /* every branch ends at the text's width */
+        if (b[i].in_rank == 1) {
+            int p = tx[1].kind == LS_POS; /* the text branch: embed and its positions (always: the join's blocks') */
+            if (!(b[i].sub = calloc(2, sizeof *b[i].sub))) goto nomem;
+            b[i].sub[0] = tx[0];
+            if (p) b[i].sub[1] = tx[1];
+            else b[i].sub[1].kind = LS_POS, b[i].sub[1].posk = (nmz_posenc)tl->pos_kind, b[i].sub[1].n = tl->length;
+            b[i].n_sub = 2;
+            memmove(tx, tx + 1 + p, (size_t)(ns - 1 - p) * sizeof *tx);
+            ns -= 1 + p;
+            tl->ln_index -= 1 + p;
+            tl->out_index -= 1 + p;
+            width = D;
+        } else if (!branch_width(&b[i], &width)) {
+            goto out;
+        }
+        snprintf(widths + strlen(widths), sizeof widths - strlen(widths), "%s%s %d", i ? ", " : "",
+                 b[i].in_rank == 1 ? "text" : "image", width);
+        b[i].n = width;
+    }
+    for (i = 0; i < nb; i++)
+        if (b[i].n != D) {
+            nmz__fail(NMZ_ERR_ARG, "join: the branches end at different widths (%s): each must end at the width of "
+                                   "the layers after the join", widths);
+            goto out;
+        }
+    memset(&specs[0], 0, sizeof specs[0]);
+    specs[0].kind = LS_JOIN;
+    specs[0].n = D;
+    specs[0].sub = b;
+    specs[0].n_sub = nb;
+    b = NULL;
+    for (i = 0; i < ns; i++) specs[1 + i] = tx[i];
+    *n_specs = ns + 1;
+    tl->ln_index++;
+    tl->out_index++;
+    ok = 1;
+    goto out;
+nomem:
+    fail1("out of memory%s", NULL);
+out:
+    if (b)
+        for (i = 0; i < 9; i++) nmz__model_free_spec_parts(&b[i]);
+    free(b);
+    free(tx);
+    free(targs);
+    free(w);
+    free(all);
+    return ok;
 }

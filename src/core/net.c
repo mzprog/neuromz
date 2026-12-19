@@ -303,7 +303,7 @@ nmz_status nmz__net_finish_build(nmz_net *net) {
     for (i = 0; i < net->n_layers; i++) { /* layers that use another layer's parameter (tied weights); the prefix */
         nmz_layer *l = net->layers[i];
         if (l->ops->bind && (s = l->ops->bind(l, net->layers, net->n_layers, i)) != NMZ_OK) return s;
-        if (l->ops->flags & NMZ_LAYER_PREFIX) net->prefix = l->out_shape[0];
+        if (l->ops->flags & NMZ_LAYER_PREFIX) net->prefix = nmz__layer_prefix(l);
     }
     free_buffers(net);
     net->acts = calloc((size_t)net->n_layers + 1, sizeof *net->acts);
@@ -543,6 +543,11 @@ int nmz_layer_param_decays(const nmz_layer *l, int i, int decay_all) {
     const nmz_tensor *v;
     if (!l || i < 0 || i >= nmz_layer_param_count(l)) return 0;
     if (decay_all) return 1;
+    if (l->ops == &nmz__join_ops) { /* its parts' own */
+        int k = 0;
+        const nmz_layer *part = nmz__join_param_part(l, i, &k);
+        return part && nmz_layer_param_decays(part, k, 0);
+    }
     /* embeddings and position tables are looked up, not multiplied: decaying
      * them pulls rarely seen characters/positions towards 0 */
     if (l->ops->flags & (NMZ_LAYER_DISCRETE_INPUT | NMZ_LAYER_NO_DECAY)) return 0;
@@ -581,6 +586,14 @@ static nmz_ctx make_ctx(nmz_net *net, int layer, int training) {
     c.training = training;
     c.prefix = net->prefix;
     return c;
+}
+
+int nmz__net_steps(const nmz_net *net, const nmz_tensor *x) {
+    int i, steps;
+    if (!nmz_net_is_sequence(net) || x->rank < 2) return 1;
+    for (i = 0, steps = x->shape[1]; i < net->n_layers; i++)
+        steps = nmz__layer_out_steps(net->layers[i], x->shape[0], steps, net->carry);
+    return steps;
 }
 
 /* [batch, shape...]; NMZ_ANY_LENGTH dims become `steps` (the actual T). */
@@ -773,7 +786,7 @@ static void layer_params_to_host(nmz_layer *l, int grads) {
 
 nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
                             const nmz_tensor **y) {
-    int i, shape[NMZ_MAX_RANK];
+    int i, steps, shape[NMZ_MAX_RANK];
     nmz_status s;
     if (!net || !x) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (net->structure_only) return nmz__fail(NMZ_ERR_STATE, NMZ__STRUCTURE_ONLY); /* no parameter values */
@@ -786,16 +799,22 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
         return nmz__fail(NMZ_ERR_SHAPE, "input must have shape [batch, %d] (got %d values per sample)",
                          nmz_net_input_size(net), x->rank >= 1 ? (int)(x->size / (size_t)x->shape[0]) : 0);
     }
+    if (nmz__net_steps(net, x) < 1) { /* a join's row: shorter than its image */
+        int c = 0, h = 0, w = 0;
+        nmz_net_image_input(net, &c, &h, &w, NULL);
+        return nmz__fail(NMZ_ERR_SHAPE, "a row of %d values: the model reads its image's %d values, then the text's ids",
+                         x->shape[1], c * h * w);
+    }
     if (training && !net->inference_only) /* a training pass, its step's state too: refused before it allocates */
-        s = nmz__pass_check(net, x->shape[0], nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, 1,
+        s = nmz__pass_check(net, x->shape[0], nmz__net_steps(net, x), 1,
                             (int)net->train.optimizer, 0);
     else /* the first pass on a device: the weights and the pass */
         s = net->be->host_memory ? NMZ_OK : nmz__device_entry_check(net, x);
     if (s != NMZ_OK) return s;
     net->have_forward = net->have_grads = 0;
     if (!net->be->host_memory && !x->dev && (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
-        (s = nmz__check_ids(net->layers[0], x->data, x->size)) != NMZ_OK) /* a device kernel cannot report a bad id */
-        return s;
+        (s = nmz__input_check_ids(net->layers[0], x->data, (size_t)x->shape[0], x->size / (size_t)x->shape[0])) != NMZ_OK)
+        return s; /* a device kernel cannot report a bad id */
     if ((s = nmz_tensor_copy(&net->acts[0], x)) != NMZ_OK) return s;
     if (net->norm != NMZ_NORM_NONE) {
         if (!net->norm_fitted)
@@ -818,12 +837,11 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
             }
         }
     }
-    for (i = 0; i < net->n_layers; i++) {
+    for (i = 0, steps = x->rank > 1 ? x->shape[1] : 1; i < net->n_layers; i++) {
         nmz_layer *l = net->layers[i];
         nmz_ctx ctx = make_ctx_step(net, i, training, net->step + 1);
-        if ((s = shape_with_batch_t(x->shape[0], x->rank > 1 ? x->shape[1] : 1, l->out_rank, l->out_shape, shape)) !=
-            NMZ_OK)
-            return s;
+        steps = nmz__layer_out_steps(l, x->shape[0], steps, ctx.carry); /* (a join's images and text) */
+        if ((s = shape_with_batch_t(x->shape[0], steps, l->out_rank, l->out_shape, shape)) != NMZ_OK) return s;
         if ((s = nmz_tensor_reshape(&net->acts[i + 1], l->out_rank + 1, shape)) != NMZ_OK) return s;
         if (net->be == &nmz__cpu_fast_backend && !net->trace && i + 1 < net->n_layers && l->ops == &nmz__dense_ops &&
             net->layers[i + 1]->ops == &nmz__activation_ops &&
@@ -985,7 +1003,7 @@ static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss,
     { /* the backward's memory checked before it allocates (passed at once after a training pass's check), then the
        * gradients stored: the net's first backward pass */
         const nmz_tensor *x = &net->acts[0];
-        if ((s = nmz__pass_check(net, x->shape[0], nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1, 1, -1,
+        if ((s = nmz__pass_check(net, x->shape[0], nmz__net_steps(net, x), 1, -1,
                                  0)) != NMZ_OK ||
             (s = nmz__net_grads(net)) != NMZ_OK)
             return s;
@@ -1479,11 +1497,12 @@ int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; 
 /* ---------------------------------------------- a text model in a line */
 
 /* "text 320 -> embed 64 -> block 64 -> block 64 -> out 96": the length, then the layers as `new text`
+ * (a join's: "join( image 3x64x64 + text 320 ) 512 -> block 512 attn=prefix x2 -> out 96")
  * writes them (positions, dropout and the output's LayerNorm are parts of the others; a block's attention mode when
  * it is not causal, "block 64 attn=full"); three or more equal ones in a row as "block 768 x12" */
 int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     char items[64][48];
-    int ni = 0, i, len, w = 0, k;
+    int ni = 0, i, len, w = 0, k, c, h, iw;
     if (n) buf[0] = '\0';
     if (!net || (!net->vocab && !net->bpe) || !nmz_net_is_sequence(net)) return 0;
     len = nmz_net_context_length(net);
@@ -1493,7 +1512,7 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
         const char *t = l->ops->type;
         int last = l->out_rank > 0 ? l->out_shape[l->out_rank - 1] : 0, inw = l->in_rank > 0 ? l->in_shape[l->in_rank - 1] : 0;
         int is_last = i == net->n_layers - 1 || (i == net->n_layers - 2 && !strcmp(net->layers[i + 1]->ops->type, "activation"));
-        if (!strcmp(t, "posenc") || !strcmp(t, "dropout") || !strcmp(t, "activation")) continue;
+        if (!strcmp(t, "posenc") || !strcmp(t, "dropout") || !strcmp(t, "activation") || !strcmp(t, "join")) continue;
         if ((!strcmp(t, "layernorm") || !strcmp(t, "rmsnorm")) && i + 1 < net->n_layers &&
             (!strcmp(net->layers[i + 1]->ops->type, "tied_output") || !strcmp(net->layers[i + 1]->ops->type, "dense")))
             continue; /* the output's */
@@ -1507,7 +1526,10 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
         else snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
         ni++;
     }
-    w = snprintf(buf, n, "text %d", len);
+    if (nmz_net_image_input(net, &c, &h, &iw, NULL))
+        w = snprintf(buf, n, "join( image %dx%dx%d + text %d ) %d", c, h, iw, len, net->layers[0]->out_shape[1]);
+    else
+        w = snprintf(buf, n, "text %d", len);
     for (i = 0; i < ni; i = k) {
         for (k = i + 1; k < ni && !strcmp(items[k], items[i]); k++) {
         }

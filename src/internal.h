@@ -538,6 +538,25 @@ extern const nmz_layer_ops nmz__residual_ops;
 extern const nmz_layer_ops nmz__last_step_ops;
 extern const nmz_layer_ops nmz__time_mean_ops;
 extern const nmz_layer_ops nmz__patches_ops; /* patches.c */
+/* join.c: several inputs made one sequence. The positions a layer outputs for an input of `steps` positions in rows
+ * of B (a join: its images' and its text's; carry: a row continuing its text gives the text's alone), the input that
+ * gives `steps` outputs, the prefix a NMZ_LAYER_PREFIX layer makes */
+extern const nmz_layer_ops nmz__join_ops;
+int nmz__layer_out_steps(const nmz_layer *l, int B, int steps, int carry);
+int nmz__net_steps(const nmz_net *net, const nmz_tensor *x); /* a pass's positions on x (after a join), 1: no sequence */
+int nmz__layer_in_steps(const nmz_layer *l, int steps);
+int nmz__layer_prefix(const nmz_layer *l);
+int nmz__join_out_steps(const nmz_layer *l, int B, int steps, int carry);
+int nmz__join_in_steps(const nmz_layer *l, int steps);
+int nmz__join_prefix(const nmz_layer *l);
+nmz_layer *nmz__join_text_layer(const nmz_layer *l, const nmz_layer_ops *ops); /* its text branch's layer of ops */
+const nmz_layer *nmz__join_param_part(const nmz_layer *l, int i, int *index);   /* the part of parameter i */
+nmz_status nmz__join_check_ids(const nmz_layer *l, const float *x, size_t rows, size_t width);
+size_t nmz__join_kinks(const nmz_layer *l, float *out);
+/* the ids of a net's input rows (an embedding's, a join's text), checked on the host */
+nmz_status nmz__input_check_ids(const nmz_layer *first, const float *x, size_t rows, size_t width);
+/* the embedding of a layer: itself, or a join's text branch's (NULL: none) */
+nmz_layer *nmz__layer_embedding(nmz_layer *l);
 const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l); /* NULL for average pooling */
 /* gradcheck: the switch pattern of one layer whose input is `in` (relu
  * sides, max-pool winners; recursive inside res) */

@@ -171,7 +171,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
         nmz__pass ps;
         memset(&ps, 0, sizeof ps);
         ps.rows = x->rank > 0 ? x->shape[0] : 1;
-        ps.steps = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+        ps.steps = nmz__net_steps(net, x);
         ps.backward = 1;
         ps.optimizer = -1;
         ps.host = nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), nmz__mul_sat(x->size, 2)), sizeof(float));

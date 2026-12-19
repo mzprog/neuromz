@@ -21,6 +21,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Text about an image: the `join` layer (`join( image CxHxW D:patch:k=K
+  LAYER... + text LEN D:embed ) LAYER... V:out`): the image's squares, then
+  the text, in one sequence whose prefix is the squares (for `attn=prefix`);
+  every branch ends at the same width; saved in the .nmz, shown in the
+  summary, the text line and `--explain`; trains, tests, generates and
+  traces. Its data: a CSV of `image` and `text` columns (`nmz_text_opts`
+  `image`, `image_file`), the image a PNG path from the CSV's folder; the
+  text between two ends of a text, the loss on the text alone; an image of
+  another size refused, grey and RGB converted. `nmz_gen_opts.image`: the
+  text written about an image, stopped at its end and at the model's text
+  length. PNG reading (`nmz_image_load`, `nmz_image_decode`: every colour
+  type and depth, palettes, interlacing), `nmz_image_path`,
+  `nmz_net_image_input`, `nmz_csv_column`, `nmz_csv_replace_column`.
 - Attention modes (`nmz_attn_mode`, `W:attn=causal|full|prefix` on a block in
   `new`, `nmz_layer_set_attention_mode`): causal (the default, as before),
   full (every position sees every position: an image's squares) and prefix

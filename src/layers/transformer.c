@@ -454,14 +454,15 @@ static nmz_status tied_bind(nmz_layer *l, nmz_layer *const *layers, int n_layers
     int i;
     (void)n_layers;
     for (i = self_index - 1; i >= 0; i--)
-        if (layers[i]->ops == &nmz__embedding_ops) {
-            nmz_tensor *W = nmz__param(layers[i], 0).value;
+        if (nmz__layer_embedding(layers[i])) {
+            const nmz_layer *e = nmz__layer_embedding(layers[i]);
+            nmz_tensor *W = nmz__param(e, 0).value;
             if (!W || W->rank != 2 || W->shape[0] != t->V || W->shape[1] != t->D)
                 return nmz__fail(NMZ_ERR_SHAPE, "tied output: the embedding is %dx%d, the output needs %dx%d (vocabulary "
                                                 "x features)",
                                  W ? W->shape[0] : 0, W ? W->shape[1] : 0, t->V, t->D);
             t->E = W;
-            t->dE = nmz__param(layers[i], 0).grad;
+            t->dE = nmz__param(e, 0).grad;
             t->emb_index = i;
             return NMZ_OK;
         }
@@ -680,6 +681,7 @@ int nmz_net_context_length(const nmz_net *net) {
         const nmz_layer *l = net->layers[i];
         int m = 0;
         if (l->ops == &nmz__residual_ops) l = nmz__residual_stateful(l);
+        if (l && l->ops == &nmz__join_ops) l = nmz__join_text_layer(l, &nmz__posenc_ops); /* its text's positions */
         if (l && l->ops == &nmz__posenc_ops) m = ((const pos_layer *)l->self)->max_len;
         else if (l && l->ops == &nmz__rope_attention_ops) m = nmz__rope_max_len(l); /* rotary attention's maximum length */
         if (m > 0 && (best == 0 || m < best)) best = m;

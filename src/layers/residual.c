@@ -455,6 +455,7 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
             if (out) out[e] = a[e];
         return am->size;
     }
+    if (l->ops == &nmz__join_ops) return nmz__join_kinks(l, out);
     if (l->ops == &nmz__residual_ops) {
         const res_layer *r = l->self;
         for (i = 0; i < r->n; i++)

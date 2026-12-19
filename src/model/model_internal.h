@@ -65,7 +65,9 @@ typedef enum {
     LS_DENSE, LS_CONV, LS_POOL, LS_DROPOUT, LS_EMBED, LS_RNN, LS_LSTM, LS_GRU,
     LS_POS, LS_BLOCK, LS_LN,
     LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN, /* time series and convolutions */
-    LS_PATCH /* an image's squares, each to a vector (a proj after the patches layer; kh = k) */
+    LS_PATCH, /* an image's squares, each to a vector (a proj after the patches layer; kh = k) */
+    LS_JOIN,  /* join( A + B ): its branches in sub */
+    LS_BRANCH /* one branch of a join: its input (in_rank, in_shape) and its layers in sub */
 } ls_kind;
 #define IS_RECURRENT(k) ((k) == LS_RNN || (k) == LS_LSTM || (k) == LS_GRU)
 #define IS_TF(k) ((k) >= LS_POS && (k) <= LS_LN)
@@ -89,8 +91,9 @@ typedef struct lspec {
     /* pool2d, batchnorm, res(...) */
     int pool_avg, sh, sw; /* average pooling; strides (0 = the window) */
     float momentum, eps;  /* batchnorm (0 = the defaults) */
-    int n_sub;            /* res: the parts of f */
+    int n_sub;            /* res: the parts of f; join: its branches; a branch: its layers */
     struct lspec *sub;
+    int in_rank, in_shape[3]; /* a join's branch: its input (an image CxHxW, or a text of any length) */
 } lspec;
 
 
@@ -106,11 +109,14 @@ int nmz__model_check_widths(const lspec *sp, int n, int *w, int *map, char *from
 int nmz__model_old_form(const char *input, char *const *args, int na);
 /* time series (STEPSxFEATURES): N:proj, blocks, N:rnn|lstm|gru, N:last|N:mean, then the dense head */
 int nmz__model_is_series(char *const *args, int na);
-int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs);
+int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs,
+                            int seq_out);
 /* an image cut into squares (CxHxW N:patch:k=K LAYER... [N:mean|N:last HEAD...] OUT): as a series of its squares,
  * N:patch for N:proj; without N:mean or N:last, the mean over the squares before the output. specs: room for na + 2 */
 int nmz__model_is_patches(char *const *args, int na);
-int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs);
+int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs,
+                             int seq_out);
+/* seq_out (a join's branch): the layers end with the sequence (no N:last or N:mean, no head), with positions */
 /* new text LEN D:embed[:pos=learned|sin] LAYER... V:out[:untied], into specs (room for na + 2):
  * embed, pos (when there are blocks), the layers, a LayerNorm and the output (n = VOCAB_UNITS; out_n holds the
  * number written). Returns 1, or 0 with
@@ -122,5 +128,10 @@ typedef struct text_layout {
 } text_layout;
 int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                           text_layout *tl);
+/* join( image CxHxW D:patch:k=K LAYER... + text LEN D:embed ) LAYER... V:out (the args from "join(" on): specs (room
+ * for na + 4) = the join (its branches in sub), the layers after it, a LayerNorm and the output; tl as for a text
+ * model (its length and width the text branch's). 1, or 0 with the error set */
+int nmz__model_is_join(const char *input);
+int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs, text_layout *tl);
 
 #endif

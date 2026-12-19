@@ -117,6 +117,7 @@ int nmz__view_kind(const nmz_net *net) {
     const nmz__units u = nmz__net_units(net);
     int i;
     if (!nmz_net_is_sequence(net) || !nmz__units_count(&u)) return NMZ__VIEW_ALL;
+    if (nmz_net_image_input(net, NULL, NULL, NULL, NULL)) return NMZ__VIEW_ALL; /* (its input is not the text alone) */
     for (i = 0; i < nmz_net_layer_count(net); i++)
         if (nmz_layer_has_attention(nmz_net_layer((nmz_net *)net, i))) return NMZ__VIEW_ATTN;
     return NMZ__VIEW_SEQ;

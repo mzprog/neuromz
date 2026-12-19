@@ -69,6 +69,25 @@ new text 320 64:embed 64 64 96:out --length 120 --end "<end>"
 `nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96` (a block whose attention is not causal:
 `block 64 attn=full`).
 
+Text about an image (`join`):
+
+```
+new join( image 3x64x64 512:patch:k=8 512:attn=full + text 1024 512:embed ) 512:attn=prefix 96:out
+  join( ... + ... )   one branch per input, in the order of the sequence: the image's squares, then
+                      the text; every branch ends at the same width (else refused, naming the widths)
+  image 3x64x64       channels x height x width (1x...: grey), then D:patch:k=K (with positions) and
+                      blocks that read the image alone
+  text 1024 512:embed the text's length (with its start and end) and its embedding
+  512:attn=prefix     blocks reading both: the prefix is the squares (blocks stay causal unless written)
+  96:out              the text's next character, embed's table read backwards
+```
+
+One `join` layer holds the branches. A row is the image's C·H·W values (0..1), then the text's ids; its
+output is `[P + T, D]`, P the squares, which are the prefix. Data: a CSV of `image` (a PNG path, relative
+to the CSV's folder, or absolute) and `text`; the text between two ends of a text (`\n` or the tokenizer's
+first special token), the loss on the text alone. `nmz_net_text_line`: `join( image 3x64x64 + text 1024 )
+512 -> block 512 attn=prefix -> out 96`.
+
 Time-series models (input `STEPSxFEATURES`):
 
 ```

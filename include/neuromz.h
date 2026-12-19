@@ -550,6 +550,21 @@ nmz_layer *nmz_layer_time_mean(void);
  * of k), P = (H/k)·(W/k) in reading order, each square one row; a dense
  * layer after it maps every square to a vector (`N:patch:k=K`). Since 2.2.0. */
 nmz_layer *nmz_layer_patches(int k);
+/* join( A + B + ... ): several inputs made one sequence (since 2.2.0). Each branch is its input's shape — an image
+ * [C, H, W], or a text {NMZ_ANY_LENGTH} (exactly one branch) — and its layers, which turn it into a sequence
+ * [L, D]; every branch ends at the same width D. A sample is the branches' inputs one after the other in one row
+ * (an image's C·H·W values, then the text's ids); the output is their sequences one after the other, [ΣL, D]. The
+ * positions before the text are the prefix an attn=prefix block lets see one another. The join takes the layers
+ * over (also when it fails). */
+typedef struct nmz_join_branch {
+    int rank;
+    int shape[NMZ_MAX_RANK];
+    int n_layers;
+    nmz_layer **layers;
+} nmz_join_branch;
+nmz_layer *nmz_layer_join(int n, const nmz_join_branch *branches);
+int nmz_layer_join_count(const nmz_layer *l);                               /* its branches, 0 for another layer */
+const nmz_join_branch *nmz_layer_join_branch(const nmz_layer *l, int i);    /* branch i, or NULL */
 /* Free a layer that was NOT added to a net. */
 void nmz_layer_free(nmz_layer *l);
 
@@ -945,6 +960,9 @@ int nmz_net_is_sequence(const nmz_net *net);
 /* Context window (positions) of a Transformer: the smallest max_len of its
  * position-encoding layers; 0 if it has none (no limit). */
 int nmz_net_context_length(const nmz_net *net);
+/* a join model's image (its first image branch): C, H, W, and the positions before the text (the image's squares).
+ * 1, or 0 for a model without one */
+int nmz_net_image_input(const nmz_net *net, int *c, int *h, int *w, int *prefix);
 /* A net kept between uses (a server's model cache). Neither
  * computes; call them only while no thread computes on the net.
  * nmz_net_release_device: the net's device memory back (its parameters
@@ -1022,12 +1040,17 @@ typedef struct nmz_gen_opts {
     /* before each generated position (every text of a batch at once): a non-zero return ends the
      * generation there, each text as made so far (Ctrl-C, a client gone). Since 2.2.0 */
     int (*on_step)(void *user);
+    /* a join model's image (nmz_net_image_input's C x H x W values, e.g. from nmz_image_load): the text is
+     * written after it, from a text's start (then the prime), and ends at a text's end (stop_at_end; the end
+     * is not part of the output). Since 2.2.0 */
+    const float *image;
 } nmz_gen_opts;
 #define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
 /* The window a generation with these options slides past: the context window (opts->context, else the
  * model's) when the prime's tokens and opts->length together are longer than it, else 0 (they fit, or
- * the model has no window: a recurrent model). Past the window the model sees only the newest half of
+ * the model has no window: a recurrent model; or it writes about an image: its text ends at the model's
+ * text length at the latest). Past the window the model sees only the newest half of
  * it (the window slides). For a note before generating. Since 2.2.0 */
 int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
@@ -1256,6 +1279,15 @@ typedef struct nmz_text_opts {
                                characters (its special tokens are allowed in
                                the text); the dataset then has no vocabulary
                                and n_outputs = the tokenizer's size */
+    int image[3];           /* a CSV of image,text rows (a join model's): the
+                               images' channels, height and width; 0: none.
+                               Since 2.2.0 */
+    int image_steps;        /* the positions an image makes before the text
+                               (the model's prefix, nmz_net_image_input) */
+    /* where an image a CSV row names is (NULL: a path relative to the CSV's
+     * folder, or absolute): 0, or 1 with the reason in err */
+    int (*image_file)(const char *value, char *path, size_t n, char *err, size_t errn, void *user);
+    void *image_user;
 } nmz_text_opts;
 
 nmz_text_opts nmz_text_defaults(void);
@@ -1275,6 +1307,27 @@ nmz_status nmz_dataset_load_text(nmz_dataset **out, const char *path, const nmz_
  * with an empty input or output, is refused with its row number. Fields
  * may be quoted ("a ""b"", c") and hold newlines. */
 nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts);
+/* With opts->image set, the CSV's rows are image,text (the columns opts->input_column and output_column, default
+ * "image" and "text"): an image's file (PNG, nmz_image_load) and its text, which starts and ends with the end of a
+ * text ('\n', or a BPE tokenizer's <|endoftext|>), as generation stops at it. A row is the image's C·H·W values,
+ * then the text's ids; its targets are opts->image_steps uncounted ones (the image's positions), then the text's
+ * next ids: the loss is on the text alone. A missing image, one of another size, a CSV without either column is
+ * refused with the row. */
+
+/* PNG images (every colour type and bit depth; an alpha channel dropped; grey to RGB repeated, RGB to grey by
+ * luminance) as C x H x W floats in [0, 1], C 1 or 3; another size than H x W is refused. Since 2.2.0. */
+nmz_status nmz_image_load(const char *path, int C, int H, int W, float *out);
+nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, float *out);
+/* the file an image,text CSV's value names: a path relative to the CSV's folder, or absolute (a data: URI is
+ * refused) */
+nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n);
+/* a CSV's column (by its header's name): every row's value, as written (free with nmz_strings_free) */
+nmz_status nmz_csv_column(const char *path, const char *name, char ***values, size_t *n);
+void nmz_strings_free(char **v, size_t n);
+/* the CSV with that column's values replaced (values[r] for row r, as nmz_csv_column lists them), quoted where they
+ * need it; *out is malloc'd */
+nmz_status nmz_csv_replace_column(const char *path, const char *name, const char *const *values, char **out,
+                                  size_t *len);
 
 typedef struct nmz_csv_opts {
     int n_targets;   /* trailing columns that are targets (default 1)       */

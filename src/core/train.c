@@ -92,9 +92,13 @@ nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds) {
         return nmz__fail(NMZ_ERR_SHAPE, nmz_net_is_sequence(net)
                                             ? "this is a sequence network: train it on text (sequence) data"
                                             : "sequence (text) data needs a sequence network (input shape any-length)");
-    if (ds->n_inputs != nmz_net_input_size(net) * T)
+    if (ds->n_inputs != nmz_net_input_size(net) * nmz__layer_in_steps(net->layers[0], T)) {
+        if (net->layers[0]->ops == &nmz__join_ops)
+            return nmz__fail(NMZ_ERR_SHAPE, "the data's rows hold %d values for %d positions; the model reads %d (its "
+                                            "images and the text)", ds->n_inputs, T, nmz__layer_in_steps(net->layers[0], T));
         return nmz__fail(NMZ_ERR_SHAPE, "dataset has %d input column(s) but the network expects %d",
                          ds->n_inputs / T, nmz_net_input_size(net));
+    }
     if (NMZ__HOST_LOSS(net->loss)) { /* the loss reads nmz_net_target_size targets */
         if (ds->y_index)
             return nmz__fail(NMZ_ERR_SHAPE, "text (class id) data trains with cross_entropy, not %s",
@@ -119,7 +123,8 @@ static nmz_status batch_shapes(const nmz_net *net, const nmz_dataset *ds, int b,
     nmz_status s;
     const nmz_layer *last = net->layers[net->n_layers - 1];
     shape[0] = b;
-    for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i] == NMZ_ANY_LENGTH ? T : net->in_shape[i];
+    for (i = 0; i < net->in_rank; i++) /* a sequence's input positions (a join's: its images' values and the text) */
+        shape[i + 1] = net->in_shape[i] == NMZ_ANY_LENGTH ? nmz__layer_in_steps(net->layers[0], T) : net->in_shape[i];
     if ((s = nmz_tensor_reshape(xb, net->in_rank + 1, shape)) != NMZ_OK) return s;
     if (ids) {
         shape[1] = T;
@@ -347,7 +352,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     }
     /* ids are checked once here: a device kernel cannot report a bad one */
     if ((net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
-        (*s = nmz__check_ids(net->layers[0], ds->x, nx)) != NMZ_OK)
+        (*s = nmz__input_check_ids(net->layers[0], ds->x, (size_t)ds->n_samples, (size_t)ds->n_inputs)) != NMZ_OK)
         return 0;
     r->be = be;
     r->n = ds->n_samples;
