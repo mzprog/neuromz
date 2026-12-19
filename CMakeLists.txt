@@ -18,13 +18,13 @@
 # CMake 3.21 is the minimum: it is the first version that passes C11/C17
 # to MSVC (/std:c11).
 cmake_minimum_required(VERSION 3.21)
-project(neuromz VERSION 2.1.0 DESCRIPTION "Neural network manager system in C" LANGUAGES C)
+project(neuromz VERSION 2.2.0 DESCRIPTION "Neural network manager system in C" LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
 # (X.Y.Z-dev between releases; 2.0.0-dev until the first release) is here and in
 # include/neuromz.h (NMZ_VERSION_STRING, NMZ_VERSION_MAJOR/MINOR/PATCH); they
 # must agree with each other and with the VERSION above.
-set(NMZ_VERSION_STRING "2.1.0")
+set(NMZ_VERSION_STRING "2.2.0-dev")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/neuromz.h" _nmz_h REGEX "^#define NMZ_VERSION_(STRING|MAJOR|MINOR|PATCH) ")
 if(NOT _nmz_h STREQUAL "#define NMZ_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZ_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZ_VERSION_PATCH ${PROJECT_VERSION_PATCH};#define NMZ_VERSION_STRING \"${NMZ_VERSION_STRING}\""
    OR NOT NMZ_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")

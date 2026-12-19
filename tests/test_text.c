@@ -281,6 +281,24 @@ static void test_text_csv_rows(void) {
     nmz_dataset_free(ds);
 }
 
+/* every field of nmz_text_defaults() is set, whatever the stack held before (image_resize was not, in b79885d) */
+static void dirty_stack(void) {
+    volatile unsigned char junk[4096];
+    memset((void *)junk, 0x5a, sizeof junk);
+}
+
+static nmz_text_opts defaults_after_dirt(void) {
+    dirty_stack();
+    return nmz_text_defaults();
+}
+
+static void test_text_defaults_set(void) {
+    nmz_text_opts o = defaults_after_dirt();
+    CHECK(o.image[0] == 0 && o.image[1] == 0 && o.image[2] == 0);
+    CHECK_MSG(o.image_resize == 0, "image_resize = %d", o.image_resize);
+    CHECK(o.image_steps == 0 && o.image_file == NULL && o.image_user == NULL);
+}
+
 const test_case text_tests[] = {
     {"text/utf8_arabic_and_invalid", test_utf8},
     {"text/vocab_codepoints", test_vocab},
@@ -290,4 +308,5 @@ const test_case text_tests[] = {
     {"text/last_piece_kept", test_text_last_piece},
     {"text/items_too_long", test_text_items_too_long},
     {"text/csv_rows", test_text_csv_rows},
+    {"text/defaults_every_field", test_text_defaults_set},
     {NULL, NULL}};

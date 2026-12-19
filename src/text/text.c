@@ -196,6 +196,7 @@ nmz_text_opts nmz_text_defaults(void) {
     o.input_column = NULL;
     o.output_column = NULL;
     o.image[0] = o.image[1] = o.image[2] = 0;
+    o.image_resize = 0; /* an image of another size is refused unless the caller asks for it */
     o.image_steps = 0;
     o.image_file = NULL;
     o.image_user = NULL;

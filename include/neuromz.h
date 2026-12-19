@@ -36,9 +36,9 @@ extern "C" {
  * one MAJOR, a program tests the NMZ_HAVE_* macros below for a feature,
  * not the version numbers. */
 #define NMZ_VERSION_MAJOR 2
-#define NMZ_VERSION_MINOR 1
+#define NMZ_VERSION_MINOR 2
 #define NMZ_VERSION_PATCH 0
-#define NMZ_VERSION_STRING "2.1.0"
+#define NMZ_VERSION_STRING "2.2.0-dev"
 /* the build of the library linked in: "SHA DATE", the git short SHA of its
  * source (with "-dirty" when the tree differed from it) and the build date
  * (UTC), e.g. "a8828e3 2026-11-30"; "unknown DATE" outside a git checkout */
