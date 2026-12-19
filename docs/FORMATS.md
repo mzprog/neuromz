@@ -83,10 +83,11 @@ new join( image 3x64x64 512:patch:k=8 512:attn=full + text 1024 512:embed ) 512:
 ```
 
 One `join` layer holds the branches. A row is the image's C·H·W values (0..1), then the text's ids; its
-output is `[P + T, D]`, P the squares, which are the prefix. Data: a CSV of `image` (a PNG path, relative
-to the CSV's folder, or absolute) and `text`; the text between two ends of a text (`\n` or the tokenizer's
-first special token), the loss on the text alone. `nmz_net_text_line`: `join( image 3x64x64 + text 1024 )
-512 -> block 512 attn=prefix -> out 96`.
+output is `[P + T, D]`, P the squares, which are the prefix. Data: a CSV of `image` (a PNG path, relative to
+the CSV's folder, or absolute) and `text`; the text between two ends of a text (`\n` or the tokenizer's
+first special token), the loss on the text alone; an image of another size is refused, or with
+`image_resize` fitted (aspect ratio kept, the rest its edge colour). `nmz_net_text_line`: `join( image
+3x64x64 + text 1024 ) 512 -> block 512 attn=prefix -> out 96`.
 
 Time-series models (input `STEPSxFEATURES`):
 

@@ -1282,6 +1282,7 @@ typedef struct nmz_text_opts {
     int image[3];           /* a CSV of image,text rows (a join model's): the
                                images' channels, height and width; 0: none.
                                Since 2.2.0 */
+    int image_resize;       /* an image of another size: fitted (nmz_image_load), not refused */
     int image_steps;        /* the positions an image makes before the text
                                (the model's prefix, nmz_net_image_input) */
     /* where an image a CSV row names is (NULL: a path relative to the CSV's
@@ -1311,13 +1312,15 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
  * "image" and "text"): an image's file (PNG, nmz_image_load) and its text, which starts and ends with the end of a
  * text ('\n', or a BPE tokenizer's <|endoftext|>), as generation stops at it. A row is the image's C·H·W values,
  * then the text's ids; its targets are opts->image_steps uncounted ones (the image's positions), then the text's
- * next ids: the loss is on the text alone. A missing image, one of another size, a CSV without either column is
- * refused with the row. */
+ * next ids: the loss is on the text alone. A missing image, one of another size (without opts->image_resize), a CSV
+ * without either column is refused with the row. */
 
 /* PNG images (every colour type and bit depth; an alpha channel dropped; grey to RGB repeated, RGB to grey by
- * luminance) as C x H x W floats in [0, 1], C 1 or 3; another size than H x W is refused. Since 2.2.0. */
-nmz_status nmz_image_load(const char *path, int C, int H, int W, float *out);
-nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, float *out);
+ * luminance) as C x H x W floats in [0, 1], C 1 or 3. Another size than H x W is refused, or with resize fitted:
+ * scaled (a triangle filter, every pixel counting when it shrinks) to fit H x W with its aspect ratio kept,
+ * centred, the rest the mean of its edge pixels. Since 2.2.0. */
+nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, float *out);
+nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int resize, float *out);
 /* the file an image,text CSV's value names: a path relative to the CSV's folder, or absolute (a data: URI is
  * refused) */
 nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n);

@@ -733,7 +733,7 @@ static nmz_status row_image(const nmz_text_opts *o, const char *path, const char
         if (!o->image_file) snprintf(err, sizeof err, "%s", nmz_last_error());
         return nmz__fail(NMZ_ERR_FORMAT, "%s, row %zu (line %ld): %s", abs, row, line, err);
     }
-    if ((s = nmz_image_load(file, o->image[0], o->image[1], o->image[2], px)) == NMZ_OK) return s;
+    if ((s = nmz_image_load(file, o->image[0], o->image[1], o->image[2], o->image_resize, px)) == NMZ_OK) return s;
     snprintf(msg, sizeof msg, "%s", nmz_last_error());
     return nmz__fail(s, "%s, row %zu (line %ld), image '%s': %s", abs, row, line, value, msg);
 }

@@ -29,7 +29,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   traces. Its data: a CSV of `image` and `text` columns (`nmz_text_opts`
   `image`, `image_file`), the image a PNG path from the CSV's folder; the
   text between two ends of a text, the loss on the text alone; an image of
-  another size refused, grey and RGB converted. `nmz_gen_opts.image`: the
+  another size refused, or with `image_resize` fitted (scaled by a triangle
+  filter, aspect ratio kept, centred, the rest the mean of its edge pixels;
+  the `resize` argument of `nmz_image_load` and `nmz_image_decode`); grey
+  and RGB converted. `nmz_gen_opts.image`: the
   text written about an image, stopped at its end and at the model's text
   length. PNG reading (`nmz_image_load`, `nmz_image_decode`: every colour
   type and depth, palettes, interlacing), `nmz_image_path`,

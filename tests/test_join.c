@@ -22,17 +22,17 @@ static void test_png_formats(void) {
     int f, c, y, x, bad;
     for (f = 0; f < 4; f++) {
         snprintf(path, sizeof path, "tests/data/png/%s.png", files[f]);
-        CHECK_OK(nmz_image_load(path, 3, 12, 16, px));
+        CHECK_OK(nmz_image_load(path, 3, 12, 16, 0, px));
         for (bad = 0, c = 0; c < 3; c++)
             for (y = 0; y < 12; y++)
                 for (x = 0; x < 16; x++) bad += fabsf(px[(c * 12 + y) * 16 + x] - rgb_at(c, y, x)) > 1e-6f;
         CHECK_MSG(bad == 0, "%s: %d values differ", files[f], bad);
     }
     /* RGB to grey: luminance */
-    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 1, 12, 16, g));
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 1, 12, 16, 0, g));
     CHECK_NEAR(g[5 * 16 + 3], 0.299f * rgb_at(0, 5, 3) + 0.587f * rgb_at(1, 5, 3) + 0.114f * rgb_at(2, 5, 3), 1e-5);
     /* 16-bit grey, and grey to RGB: the same value in every channel */
-    CHECK_OK(nmz_image_load("tests/data/png/grey16.png", 3, 12, 16, px));
+    CHECK_OK(nmz_image_load("tests/data/png/grey16.png", 3, 12, 16, 0, px));
     for (bad = 0, c = 0; c < 3; c++)
         for (y = 0; y < 12; y++)
             for (x = 0; x < 16; x++)
@@ -43,23 +43,58 @@ static void test_png_formats(void) {
 static void test_png_errors(void) {
     float px[3 * 16 * 16];
     unsigned char junk[64] = "not a png";
-    CHECK(nmz_image_load("tests/data/png/rgb.png", 3, 16, 16, px) != NMZ_OK);
+    CHECK(nmz_image_load("tests/data/png/rgb.png", 3, 16, 16, 0, px) != NMZ_OK);
     CHECK_MSG(strstr(nmz_last_error(), "16x12") != NULL && strstr(nmz_last_error(), "16x16") != NULL, "%s",
               nmz_last_error());
-    CHECK(nmz_image_load("tests/data/png/none.png", 3, 12, 16, px) != NMZ_OK);
+    CHECK(nmz_image_load("tests/data/png/none.png", 3, 12, 16, 0, px) != NMZ_OK);
     CHECK(strstr(nmz_last_error(), "none.png") != NULL);
-    CHECK(nmz_image_decode(junk, sizeof junk, 3, 12, 16, px) != NMZ_OK);
-    CHECK(nmz_image_load("tests/data/png/rgb.png", 2, 12, 16, px) != NMZ_OK);
+    CHECK(nmz_image_decode(junk, sizeof junk, 3, 12, 16, 0, px) != NMZ_OK);
+    CHECK(nmz_image_load("tests/data/png/rgb.png", 2, 12, 16, 0, px) != NMZ_OK);
     { /* a truncated file and a damaged checksum are refused */
         FILE *f = fopen("tests/data/png/rgb.png", "rb");
         unsigned char buf[512];
         size_t n = f ? fread(buf, 1, sizeof buf, f) : 0;
         if (f) fclose(f);
         CHECK(n > 100);
-        CHECK(nmz_image_decode(buf, n - 20, 3, 12, 16, px) != NMZ_OK);
+        CHECK(nmz_image_decode(buf, n - 20, 3, 12, 16, 0, px) != NMZ_OK);
         buf[40] ^= 1;
-        CHECK(nmz_image_decode(buf, n, 3, 12, 16, px) != NMZ_OK);
+        CHECK(nmz_image_decode(buf, n, 3, 12, 16, 0, px) != NMZ_OK);
     }
+}
+
+/* --resize: an image of another size fitted (aspect kept, centred, the rest its edge colour); without it refused */
+static void test_png_resize(void) {
+    static float px[3 * 12 * 16], big[3 * 24 * 32], small[3 * 6 * 8], sq[3 * 16 * 16], same[3 * 12 * 16];
+    double m = 0, mb = 0, ms = 0, edge[3] = {0, 0, 0};
+    int c, y, x, bad = 0;
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 12, 16, 0, px));
+    CHECK(nmz_image_load("tests/data/png/rgb.png", 3, 24, 32, 0, big) != NMZ_OK); /* larger: refused */
+    CHECK(strstr(nmz_last_error(), "--resize") != NULL);
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 24, 32, 1, big));      /* ... or fitted */
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 6, 8, 1, small));      /* smaller */
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 12, 16, 1, same));     /* the same size: itself */
+    for (c = 0; c < 3 * 12 * 16; c++) bad += same[c] != px[c];
+    CHECK_MSG(bad == 0, "%d values changed", bad);
+    for (c = 0; c < 3 * 12 * 16; c++) m += px[c] / (3 * 12 * 16);
+    for (c = 0; c < 3 * 24 * 32; c++) mb += big[c] / (3 * 24 * 32);
+    for (c = 0; c < 3 * 6 * 8; c++) ms += small[c] / (3 * 6 * 8);
+    CHECK_MSG(fabs(mb - m) < 0.01 && fabs(ms - m) < 0.01, "means %g %g %g", m, mb, ms); /* the same picture */
+    CHECK_NEAR(small[(1 * 6 + 2) * 8 + 3], (px[(1 * 12 + 4) * 16 + 6] + px[(1 * 12 + 4) * 16 + 7] +
+                                            px[(1 * 12 + 5) * 16 + 6] + px[(1 * 12 + 5) * 16 + 7]) / 4, 0.03);
+    /* another aspect ratio: 16x12 in 16x16, rows 2..13 the image, two rows above and below its edge colour */
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 16, 16, 1, sq));
+    for (c = 0; c < 3; c++) {
+        for (x = 0; x < 16; x++) edge[c] += px[(c * 12) * 16 + x] + px[(c * 12 + 11) * 16 + x];
+        for (y = 0; y < 12; y++) edge[c] += px[(c * 12 + y) * 16] + px[(c * 12 + y) * 16 + 15];
+        edge[c] /= 56;
+    }
+    for (bad = 0, c = 0; c < 3; c++)
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++) {
+                float want = y < 2 || y >= 14 ? (float)edge[c] : px[(c * 12 + y - 2) * 16 + x];
+                bad += fabsf(sq[(c * 16 + y) * 16 + x] - want) > 1e-5f;
+            }
+    CHECK_MSG(bad == 0, "%d values differ", bad);
 }
 
 /* ------------------------------------------------------------------ join */
@@ -288,6 +323,10 @@ static void test_image_csv(void) {
     write_text(csv, "image,text\na.png,ab\n");
     CHECK(nmz_dataset_load_text_csv(&ds, csv, &o) != NMZ_OK && strstr(nmz_last_error(), "16x12"));
     CHECK(ds == NULL);
+    o.image_resize = 1; /* ... or fitted */
+    CHECK_OK(nmz_dataset_load_text_csv(&ds, csv, &o));
+    CHECK(ds && ds->n_inputs == 3 * 16 * 16 + 3); /* the image, then \n a b */
+    nmz_dataset_free(ds);
     remove(csv);
     remove(img);
     nmz_net_free(net);
@@ -329,7 +368,7 @@ static void test_generate_after_image(void) {
     char *a = NULL, *b = NULL;
     CHECK(net != NULL);
     if (!net) return;
-    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 12, 16, px));
+    CHECK_OK(nmz_image_load("tests/data/png/rgb.png", 3, 12, 16, 0, px));
     g.length = 7;
     g.seed = 9;
     CHECK(nmz_net_generate(net, &g, &a, NULL) != NMZ_OK && strstr(nmz_last_error(), "--image"));
@@ -366,6 +405,7 @@ static void test_generate_after_image(void) {
 const test_case join_tests[] = {
     {"join/png_formats", test_png_formats},
     {"join/png_errors", test_png_errors},
+    {"join/png_resize", test_png_resize},
     {"join/grammar", test_join_grammar},
     {"join/errors", test_join_errors},
     {"join/gradcheck", test_join_gradcheck},
