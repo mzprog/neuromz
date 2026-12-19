@@ -74,6 +74,18 @@ static void test_values_by_hand(void) {
         CHECK_NEAR(g[1], 1.0, 1e-7);
         nmz_net_free(net);
     }
+    { /* l1: a row's mean |e|, the rows' mean; its gradient sign(e) / outputs / rows (0 at e = 0) */
+        const float y[4] = {0.5f, -0.25f, 0.125f, 0.5f}, t[4] = {0, 0, 0.5f, 0.5f};
+        net = identity_net(2, "l1");
+        CHECK(nmz_net_loss_kind(net) == NMZ_LOSS_L1 && nmz_net_target_size(net) == 2);
+        L = loss_and_grad(net, 2, 2, 2, y, t, g);
+        CHECK_NEAR(L, ((0.5 + 0.25) / 2 + 0.375 / 2) / 2, 1e-7);
+        CHECK_NEAR(g[0], 0.25, 1e-7);
+        CHECK_NEAR(g[1], -0.25, 1e-7);
+        CHECK_NEAR(g[2], -0.25, 1e-7);
+        CHECK_NEAR(g[3], 0.0, 1e-7);
+        nmz_net_free(net);
+    }
     { /* gauss, K = 1: (μ, s) = (1, 0), t = 2 → ½(0 + 1) ; (0, ln 4), t = 3 → ½(ln 4 + 9/4) */
         const float y[4] = {1.0f, 0.0f, 0.0f, (float)log(4.0)}, t[2] = {2.0f, 3.0f};
         double s2 = (double)(float)log(4.0);
@@ -186,6 +198,7 @@ static size_t gradcheck_spec(const char *spec, int n_out) {
 
 static void test_gradcheck_each_loss(void) {
     gradcheck_spec("huber", 2);
+    gradcheck_spec("l1", 3);
     gradcheck_spec("huber:delta=0.3", 3);
     gradcheck_spec("gauss", 4);
     gradcheck_spec("bce", 2);
@@ -616,12 +629,12 @@ static int files_equal(const char *a, const char *b) {
 }
 
 static void test_save_load_round_trip(void) {
-    const char *specs[4] = {"huber:delta=0.25", "gauss", "mse:0,bce:1:w=0.5,ce:2-4,gauss:5-6", "bce"};
-    const int outs[4] = {1, 2, 7, 3};
+    const char *specs[5] = {"huber:delta=0.25", "gauss", "mse:0,bce:1:w=0.5,ce:2-4,gauss:5-6", "bce", "l1"};
+    const int outs[5] = {1, 2, 7, 3, 1};
     int k;
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k < 5; k++) {
         nmz_net *net = forecast_net(specs[k], outs[k]), *back = NULL;
-        nmz_dataset *ds = forecast_data(64, k == 0 ? 0 : k == 1 ? 1 : 2);
+        nmz_dataset *ds = forecast_data(64, k == 0 || k == 4 ? 0 : k == 1 ? 1 : 2);
         float x[2] = {0.3f, 0.6f}, a[7], b[7], ra[7], rb[7];
         char s1[256], s2[256];
         first_last fl;

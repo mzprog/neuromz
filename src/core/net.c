@@ -469,6 +469,15 @@ int nmz_net_output_size(const nmz_net *net) {
     return nmz_layer_output_size(net->layers[net->n_layers - 1]);
 }
 
+int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w) {
+    const nmz_layer *l = net && net->n_layers ? net->layers[net->n_layers - 1] : NULL;
+    if (!l || l->out_rank != 3 || nmz_net_is_sequence(net)) return 0; /* (a dense output has rank 1, a text's 2) */
+    if (c) *c = l->out_shape[0];
+    if (h) *h = l->out_shape[1];
+    if (w) *w = l->out_shape[2];
+    return 1;
+}
+
 nmz_loss nmz_net_loss_kind(const nmz_net *net) { return net ? net->loss : NMZ_LOSS_MSE; }
 int nmz_net_is_built(const nmz_net *net) { return net ? net->built : 0; }
 long nmz_net_step(const nmz_net *net) { return net ? net->step : 0; }

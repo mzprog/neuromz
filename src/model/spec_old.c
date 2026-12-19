@@ -1,4 +1,4 @@
-/* spec_old.c — the older ways of writing layers (conv:8:3, pool:2, dropout:0.1, bn, res(...), flatten, dense:N,
+/* spec_old.c — the older ways of writing layers (conv:8:3, pool:2, dropout:0.1, bn, res(A,B), W:res(A,B), flatten, dense:N,
  * embed:64, proj:32, lstm:64, block, last, vocab, ...). They are refused with the whole command written in the
  * current form, every layer NUMBER:type:option=value. Nothing here builds a layer: the parsers in spec.c know only
  * the current form. */
@@ -26,10 +26,23 @@ static int word_is(const char *a, const char *w) {
     return !strncmp(a, w, n) && (a[n] == '\0' || a[n] == ':' || a[n] == '(');
 }
 
+/* res(A,B) or W:res(A,B): its parts separated by commas (res( A B ) separates them by spaces) */
+static int old_res(const char *a) {
+    size_t nd = strspn(a, "0123456789");
+    int depth = 0;
+    if (nd && !strncmp(a + nd, ":res(", 5)) return 1;
+    if (strncmp(a, "res(", 4)) return 0;
+    for (a += 3; *a; a++) {
+        depth += (*a == '(') - (*a == ')');
+        if (*a == ',' && depth == 1) return 1;
+    }
+    return 0;
+}
+
 /* an argument in an older form: by its first word, or a part of its res(...) */
 static int is_old(const char *a) {
     const char *p = strchr(a, '(');
-    if (old_word(a)) return 1;
+    if (old_res(a) || (old_word(a) && strncmp(a, "res(", 4))) return 1;
     if (!p) return 0;
     for (p++; *p; p++)
         if ((p[-1] == '(' || p[-1] == ',') && old_word(p)) return 1;
@@ -62,13 +75,12 @@ typedef struct tr_state {
 
 static void new_form(const char *a, tr_state *t, char *out, size_t n);
 
-/* res(PART,...) or N:res(PART,...): the parts one by one, from the width that reaches res */
+/* res(PART,...) or N:res(PART,...): res( PART ... ), the parts one by one from the width that reaches res */
 static void res_new_form(const char *a, tr_state *t, char *out, size_t n) {
     char part[200], conv[300];
     int keep = t->w;
     const char *p = strchr(a, '(') + 1;
-    size_t w = (size_t)snprintf(out, n, "%d:res(", keep);
-    int first = 1;
+    size_t w = (size_t)snprintf(out, n, "res(");
     while (*p && w < n) {
         int depth = 0;
         size_t m = 0;
@@ -79,14 +91,11 @@ static void res_new_form(const char *a, tr_state *t, char *out, size_t n) {
         }
         snprintf(part, sizeof part, "%.*s", (int)m, p);
         new_form(part, t, conv, sizeof conv);
-        if (conv[0]) {
-            w += (size_t)snprintf(out + w, w < n ? n - w : 0, "%s%s", first ? "" : ",", conv);
-            first = 0;
-        }
+        if (conv[0]) w += (size_t)snprintf(out + w, w < n ? n - w : 0, " %s", conv);
         if (p[m] != ',') break;
         p += m + 1;
     }
-    if (w < n) snprintf(out + w, n - w, ")");
+    if (w < n) snprintf(out + w, n - w, " )");
     t->w = keep; /* y = x + f(x) keeps the width */
 }
 
@@ -110,9 +119,17 @@ static void new_form(const char *a, tr_state *t, char *out, size_t n) {
         snprintf(out, n, "%d%s", t->w, after_fields(a, 2));
     } else if (word_is(a, "conv")) {
         const char *k = strchr(a, ':') ? strchr(strchr(a, ':') + 1, ':') : NULL;
+        int kl = k ? (int)strcspn(k + 1, ":") : 1;
+        const char *st = strstr(after_fields(a, 3), "stride=");
         t->w = field_int(a, t->w);
         snprintf(opts, sizeof opts, "%s", after_fields(a, 3));
-        snprintf(out, n, "%d:conv:k=%.*s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K", opts);
+        /* no padding then: written, where a conv now pads by default (stride 1, an odd K x K) */
+        snprintf(out, n, "%d:conv:k=%.*s%s%s", t->w, kl, k ? k + 1 : "K",
+                 k && !strstr(opts, "pad=") && (!st || atoi(st + 7) == 1) && !memchr(k + 1, 'x', (size_t)kl) &&
+                         atoi(k + 1) % 2
+                     ? ":pad=0"
+                     : "",
+                 opts);
     } else if (word_is(a, "pool") || word_is(a, "maxpool") || word_is(a, "avgpool")) {
         const char *k = strchr(a, ':');
         snprintf(out, n, "%d:pool:k=%.*s%s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K",

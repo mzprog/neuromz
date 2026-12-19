@@ -17,21 +17,28 @@ layer's units, filters or width; for a layer that keeps the width it receives (a
 dropout, res, last, mean) it must equal that width, and a mismatch is refused naming the width and
 the layer that set it (`16:pool: the layer keeps the channels it receives, 8 (from 8:conv); write
 8:pool`). Older forms (`conv:8:3`, `pool:2`, `dropout:0.1`, `bn`, `res(...)`, `flatten`,
-`dense:N`, `embed:64`, `proj:32`, `lstm:64`, `block`, `last`, `vocab`, ...) are refused with the
-whole command in the current form.
+`dense:N`, `embed:64`, `proj:32`, `lstm:64`, `block`, `last`, `vocab`, `W:res(LAYER,...)`, ...) are
+refused with the whole command in the current form.
 
 Numeric and image models (inputs `N`, `CxHxW`, or `HxW` = `1xHxW`):
 
 ```
 N[:ACT][:INIT]                                      dense: N units (leaky_relu=ALPHA)
-F:conv:k=K|KxL[:stride=S][:pad=P|same][:ACT][:INIT]  F filters, the channels it outputs
+F:conv:k=K|KxL[:stride=S][:pad=P|same][:ACT][:INIT]  F filters, the channels it outputs; pad=same
+                                                    by default for stride 1 and an odd KxK (zeros
+                                                    around: H and W kept), else 0; pad=0 shrinks
 C:pool:k=K|KxL[:stride=S|SxT][:avg|:max]             C = the channels it receives; stride: the window
 W:bn[:momentum=M][:eps=E]                           W = the width (channels) it receives
 W:dropout:rate=R
-W:res(LAYER,...)                                    y = x + f(x); f must give W back
+res( LAYER LAYER ... )                              y = x + f(x), f the layers in series; f must give
+                                                    x's shape back; the last layer linear by default
+C:out                                               last: an image output, the CxHxW the layer before
+                                                    gives (C its channels; no weights), loss l1
 ```
 
-A flatten is inserted before a dense layer that follows conv or pool layers.
+A flatten is inserted before a dense layer that follows conv or pool layers. An image output's model
+trains with `--noise N` on a CSV of images: e.g. `new 3x64x64 res( 64:conv:k=3 64:conv:k=3 64:conv:k=3
+3:conv:k=3 ) 3:out`.
 
 An image as a sequence of its squares, for Transformer blocks (not mixed with conv or pool):
 
@@ -98,9 +105,9 @@ new 64x4 32:proj 32 32:heads=4 32:last 16:relu 1:linear
             by default with blocks; refused without blocks) [:ACT] [:INIT]; needed by blocks
   32        a pre-LN block of that width, as in text models; it keeps the width it receives
   32:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]: they read the features directly
-  W:dropout:rate=R and W:res(PART,...) (blocks and recurrent layers) between them
+  W:dropout:rate=R and res( PART ... ) (blocks and recurrent layers) between them
   32:last   the last step (N:mean: the mean of the steps); N is the width it receives
-  1:linear  then the dense head: N[:ACT][:INIT], W:dropout:rate=R, W:bn, W:res(...)
+  1:linear  then the dense head: N[:ACT][:INIT], W:dropout:rate=R, W:bn, res( ... )
 ```
 
 ## Trace events

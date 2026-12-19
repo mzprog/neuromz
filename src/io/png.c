@@ -445,3 +445,103 @@ nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, flo
     snprintf(msg, sizeof msg, "%s", nmz_last_error());
     return nmz__fail(s, "%s: %s", nmz__abspath(path, abs, sizeof abs), msg);
 }
+
+/* ------------------------------------------------------------- writing
+ * 8-bit grey or RGB, filter 0 on every row, the zlib stream in stored blocks (no compression: the images a model
+ * writes are small, and a stored block needs no encoder) */
+
+static void put32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+/* a chunk at p: length, type, data (already at p + 8), CRC; returns its whole size */
+static size_t chunk(unsigned char *p, const char *type, size_t len) {
+    put32(p, (uint32_t)len);
+    memcpy(p + 4, type, 4);
+    put32(p + 8 + len, nmz__crc32(0, p + 4, len + 4));
+    return len + 12;
+}
+
+nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char **png, size_t *n) {
+    size_t stride, raw_n, blocks, z_n, total, at = 8, i, r;
+    unsigned char *b, *z, *raw;
+    uint32_t a1 = 1, a2 = 0;
+    int x, y, c;
+    if (!px || !png || !n) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *png = NULL;
+    *n = 0;
+    if ((C != 1 && C != 3) || H < 1 || W < 1 || H > 65535 || W > 65535)
+        return nmz__fail(NMZ_ERR_ARG, "a PNG is written from 1 or 3 channels, at most 65535 x 65535 (got %dx%dx%d)", C, H,
+                         W);
+    stride = (size_t)W * C + 1;
+    raw_n = stride * H;
+    blocks = raw_n / 65535 + 1;
+    z_n = 2 + raw_n + blocks * 5 + 4;
+    total = 8 + (12 + 13) + (12 + z_n) + 12;
+    if (!(b = malloc(total + raw_n))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    raw = b + total;
+    for (y = 0; y < H; y++) { /* the rows, each after its filter byte 0; values clipped to 0..1 and rounded */
+        unsigned char *row = raw + (size_t)y * stride;
+        row[0] = 0;
+        for (x = 0; x < W; x++)
+            for (c = 0; c < C; c++) {
+                float v = px[((size_t)c * H + y) * W + x];
+                v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; /* (NaN to 0) */
+                row[1 + (size_t)x * C + c] = (unsigned char)(v * 255.0f + 0.5f);
+            }
+    }
+    memcpy(b, "\x89PNG\r\n\x1a\n", 8);
+    put32(b + at + 8, (uint32_t)W);
+    put32(b + at + 12, (uint32_t)H);
+    b[at + 16] = 8;               /* bit depth */
+    b[at + 17] = C == 3 ? 2 : 0;  /* RGB or grey */
+    b[at + 18] = b[at + 19] = b[at + 20] = 0;
+    at += chunk(b + at, "IHDR", 13);
+    z = b + at + 8;
+    z[0] = 0x78;
+    z[1] = 0x01;
+    for (i = 0, r = 2; i < raw_n || i == 0; ) { /* stored blocks of at most 65535 bytes */
+        size_t m = raw_n - i < 65535 ? raw_n - i : 65535;
+        z[r] = i + m == raw_n;
+        z[r + 1] = (unsigned char)m;
+        z[r + 2] = (unsigned char)(m >> 8);
+        z[r + 3] = (unsigned char)~m;
+        z[r + 4] = (unsigned char)(~m >> 8);
+        memcpy(z + r + 5, raw + i, m);
+        r += 5 + m;
+        i += m;
+        if (i == raw_n) break;
+    }
+    for (i = 0; i < raw_n; i++) { /* Adler-32 */
+        a1 = (a1 + raw[i]) % 65521;
+        a2 = (a2 + a1) % 65521;
+    }
+    put32(z + r, a2 << 16 | a1);
+    at += chunk(b + at, "IDAT", r + 4);
+    at += chunk(b + at, "IEND", 0);
+    *png = b;
+    *n = at;
+    return NMZ_OK;
+}
+
+nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W) {
+    unsigned char *png;
+    size_t n;
+    char abs[1100];
+    FILE *f;
+    nmz_status s;
+    int ok;
+    if (!path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if ((s = nmz_image_encode(px, C, H, W, &png, &n)) != NMZ_OK) return s;
+    if (!(f = nmz__fopen(path, "wb"))) {
+        free(png);
+        return nmz__open_fail(path, errno);
+    }
+    ok = fwrite(png, 1, n, f) == n;
+    ok &= fclose(f) == 0;
+    free(png);
+    return ok ? NMZ_OK : nmz__fail(NMZ_ERR_IO, "%s: could not write the image", nmz__abspath(path, abs, sizeof abs));
+}

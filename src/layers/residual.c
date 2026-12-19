@@ -136,8 +136,8 @@ static nmz_status res_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
         shape_text(a, sizeof a, in_rank, in_shape);
         shape_text(b, sizeof b, rank, shape);
         return nmz__fail(NMZ_ERR_SHAPE,
-                         "res: f turns the input %s into %s, but y = x + f(x) needs f(x) shaped like x (make the last "
-                         "part of res(...) give %s)",
+                         "res( ... ) turns the input %s into %s, but y = x + f(x) needs f(x) shaped like x (its last "
+                         "layer must give %s)",
                          a, b, a);
     }
     *out_rank = in_rank;

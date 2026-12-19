@@ -330,7 +330,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
-    if (be->host_memory) return 0;
+    if (be->host_memory || ds->noise) return 0; /* (noise: added on the host as the rows are read) */
     if (ds->masked && !nmz__class_ids(net, ds)) return 0;
     if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
@@ -608,8 +608,29 @@ static int phase_end(nmz_net *net) {
 }
 
 /* rows > 0: at most that many samples a pass (nmz_net_evaluate_batch); 0: as the backend suits */
+/* the PSNR (dB) of values 0..1 from their summed squared error over n values */
+static double psnr_of(double se, double n) { return n > 0 ? (se > 0 ? 10.0 * log10(n / se) : INFINITY) : NAN; }
+
+/* an image output's squared errors of the chunk: its outputs clipped to 0..1 (*se), and the inputs (*in_se) when
+ * they are as many as the targets */
+static void image_errors(const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *t, double *se, double *in_se) {
+    const float *py = nmz__hr(y), *pt = nmz__hr(t), *px = nmz__hr(x);
+    size_t i, n = t->size;
+    double a = 0.0, b = 0.0;
+    for (i = 0; i < n; i++) {
+        double v = py[i] < 0.0f ? 0.0 : py[i] > 1.0f ? 1.0 : py[i], e = v - pt[i];
+        a += e * e;
+    }
+    if (x->size == n)
+        for (i = 0; i < n; i++) b += ((double)px[i] - pt[i]) * ((double)px[i] - pt[i]);
+    *se += a;
+    *in_se += b;
+}
+
+/* psnr (may be NULL): an image output's PSNR of its outputs, then of its inputs (NaN when they differ in size) */
 static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, resident *rd, int first, int count, int carry,
-                                    int rows, double *loss, double *accuracy, double *head_loss, double *head_acc) {
+                                    int rows, double *loss, double *accuracy, double *head_loss, double *head_acc,
+                                    double *psnr) {
     nmz_tensor xb = NMZ_TENSOR_EMPTY, tb = NMZ_TENSOR_EMPTY;
     nmz_trace_fn saved_fn = net->trace;
     int saved_carry = net->carry;
@@ -619,7 +640,8 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     long correct = 0;
     double h_sum[NMZ_MAX_LOSS_HEADS]; /* huber, gaussian_nll, heads: each head's loss × samples, rows right */
     long h_right[NMZ_MAX_LOSS_HEADS];
-    int host = NMZ__HOST_LOSS(net->loss);
+    double se = 0.0, in_se = 0.0; /* an image output's squared errors */
+    int host = NMZ__HOST_LOSS(net->loss), image = nmz_net_image_output(net, NULL, NULL, NULL);
     int start, mode = accuracy_mode(net, ds), T = steps_of(ds), c = 0, ids, kp = 0;
     int chunk = carry ? 1 : ds->time_steps > 0 ? 64 : 256;
     chunk_graph cg;
@@ -666,6 +688,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
             total += L * b;
             for (h = 0; h < net->n_heads; h++) h_sum[h] += per[h] * b;
             nmz__heads_correct(net, nmz_tensor_rows(y), py, pt, h_right);
+            if (image) image_errors(&xb, y, &tb, &se, &in_se);
             continue;
         }
         if (rd && rd->x) { /* nothing waits for the device until the end (or a full result queue) */
@@ -746,6 +769,11 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     nmz_tensor_free(&xb);
     nmz_tensor_free(&tb);
     if (s != NMZ_OK) return s;
+    if (psnr) {
+        double n = image ? (double)count * nmz_net_output_size(net) : 0.0;
+        psnr[0] = psnr_of(se, n);
+        psnr[1] = image && ds->n_inputs == ds->n_outputs ? psnr_of(in_se, n) : NAN;
+    }
     if (loss) *loss = ds->masked ? (counted > 0 ? total / counted : NAN) : total / count;
     if (host) { /* accuracy: the mean of the bce and ce heads' (NaN without one) */
         double acc_sum = 0.0;
@@ -771,8 +799,8 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
 }
 
 static nmz_status evaluate_range(nmz_net *net, const nmz_dataset *ds, resident *rd, int first, int count, int carry,
-                                 double *loss, double *accuracy) {
-    return evaluate_range_ex(net, ds, rd, first, count, carry, 0, loss, accuracy, NULL, NULL);
+                                 double *loss, double *accuracy, double *psnr) {
+    return evaluate_range_ex(net, ds, rd, first, count, carry, 0, loss, accuracy, NULL, NULL, psnr);
 }
 
 nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy) {
@@ -784,8 +812,8 @@ nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *l
     return nmz_net_evaluate_batch(net, ds, 0, loss, accuracy, head_loss, head_accuracy);
 }
 
-nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
-                                  double *head_loss, double *head_accuracy) {
+static nmz_status evaluate_all(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
+                               double *head_loss, double *head_accuracy, double *psnr) {
     resident rd;
     nmz_status s;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
@@ -796,9 +824,26 @@ nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch
     resident_load(net, ds, &rd, 0, &s); /* (each pass checks its own memory) */
     if (s != NMZ_OK) return s;
     s = evaluate_range_ex(net, ds, &rd, 0, ds->n_samples, net->train.carry_state && ds->time_steps > 0, batch, loss,
-                          accuracy, head_loss, head_accuracy);
+                          accuracy, head_loss, head_accuracy, psnr);
     resident_free(&rd);
     if (s == NMZ_ERR_NOMEM) nmz__net_drop_buffers(net);
+    return s;
+}
+
+nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
+                                  double *head_loss, double *head_accuracy) {
+    return evaluate_all(net, ds, batch, loss, accuracy, head_loss, head_accuracy, NULL);
+}
+
+nmz_status nmz_net_evaluate_image(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *psnr,
+                                  double *input_psnr) {
+    double p[2] = {NAN, NAN};
+    nmz_status s;
+    if (net && !nmz_net_image_output(net, NULL, NULL, NULL))
+        return nmz__fail(NMZ_ERR_ARG, "nmz_net_evaluate_image: the model's output is not an image");
+    s = evaluate_all(net, ds, batch, loss, NULL, NULL, NULL, p);
+    if (psnr) *psnr = p[0];
+    if (input_psnr) *input_psnr = p[1];
     return s;
 }
 
@@ -872,7 +917,7 @@ nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y
     nmz__net_backend(net);
     be = net->be;
     memset(&rd, 0, sizeof rd);
-    if (!be->host_memory && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) && ds->n_samples > 0) {
+    if (!be->host_memory && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) && ds->n_samples > 0 && !ds->noise) {
         rd.be = be;
         rd.n = ds->n_samples;
         if (ds->lazy) {
@@ -1248,18 +1293,25 @@ static nmz_status graph_step_queue(nmz_net *net, const nmz_train_opts *o, float 
 
 /* the loss and accuracy over the parts' training (val 0) or validation (1)
  * samples, weighted by their counts; one part is evaluate_range itself */
-static nmz_status evaluate_parts(nmz_net *net, part *pt, int np, int val, int carry, double *loss, double *accuracy) {
-    double lt = 0.0, at = 0.0, cnt = 0.0;
+/* psnr: an image output's (the parts' mean squared error) */
+static nmz_status evaluate_parts(nmz_net *net, part *pt, int np, int val, int carry, double *loss, double *accuracy,
+                                 double *psnr) {
+    double lt = 0.0, at = 0.0, cnt = 0.0, mse = 0.0, p[2];
     int k, nan_acc = 0;
-    if (np == 1)
-        return evaluate_range(net, pt[0].ds, &pt[0].rd, val ? pt[0].n : 0, val ? pt[0].n_val : pt[0].n, carry, loss,
-                              accuracy);
+    if (np == 1) {
+        nmz_status s = evaluate_range(net, pt[0].ds, &pt[0].rd, val ? pt[0].n : 0, val ? pt[0].n_val : pt[0].n, carry,
+                                      loss, accuracy, p);
+        *psnr = p[0];
+        return s;
+    }
     for (k = 0; k < np; k++) {
         int count = val ? pt[k].n_val : pt[k].n;
         double L = 0.0, A = NAN;
         nmz_status s;
         if (count < 1) continue;
-        if ((s = evaluate_range(net, pt[k].ds, &pt[k].rd, val ? pt[k].n : 0, count, carry, &L, &A)) != NMZ_OK) return s;
+        if ((s = evaluate_range(net, pt[k].ds, &pt[k].rd, val ? pt[k].n : 0, count, carry, &L, &A, p)) != NMZ_OK)
+            return s;
+        mse += pow(10.0, -p[0] / 10.0) * count;
         phase_range_done(net, count);
         if (net->phase && net->phase->stop) return NMZ_OK; /* stopped: the sums are not used */
         lt += L * count;
@@ -1269,6 +1321,7 @@ static nmz_status evaluate_parts(nmz_net *net, part *pt, int np, int val, int ca
     }
     if (loss) *loss = cnt > 0 ? lt / cnt : NAN;
     if (accuracy) *accuracy = nan_acc || cnt <= 0 ? NAN : at / cnt;
+    *psnr = cnt > 0 ? -10.0 * log10(mse / cnt) : NAN; /* (NaN stays NaN: not an image output) */
     return NMZ_OK;
 }
 
@@ -1464,7 +1517,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     int acc;           /* mini-batches an update (accumulate) */
     sched_place sched; /* where the run's updates are in its schedule */
     size_t reserve = 0; /* on a device: the run's own memory there, kept free of resident data */
-    double bl = 0.0, best_val = HUGE_VAL, best_loss = NAN, best_acc = NAN, best_val_acc = NAN;
+    double bl = 0.0, best_val = HUGE_VAL, best_loss = NAN, best_acc = NAN, best_val_acc = NAN, best_psnr[2] = {NAN, NAN};
     nmz__phase ph;
     float *best_stats = NULL; /* batchnorm running statistics of the best epoch */
     size_t best_stats_len = 0;
@@ -1478,7 +1531,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     memset(&rv, 0, sizeof rv);
     memset(&res, 0, sizeof res);
     memset(&ph, 0, sizeof ph);
-    res.loss = res.accuracy = res.val_loss = res.val_accuracy = NAN;
+    res.loss = res.accuracy = res.val_loss = res.val_accuracy = res.psnr = res.val_psnr = NAN;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
     if (!parts || n_parts < 1) return nmz__fail(NMZ_ERR_ARG, "no training data");
@@ -1740,15 +1793,19 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         nmz_net_reset_state(net);
         /* the epoch measured: its loss over the training data, then over the validation data (on_phase sees both) */
         if (phase_begin(net, epoch, NMZ_PHASE_EVALUATING, n_total)) goto stop_measuring;
-        if ((s = evaluate_parts(net, pt, n_parts, 0, o.carry_state, &res.loss, &res.accuracy)) != NMZ_OK) goto done;
+        if ((s = evaluate_parts(net, pt, n_parts, 0, o.carry_state, &res.loss, &res.accuracy, &res.psnr)) != NMZ_OK)
+            goto done;
         if (phase_end(net)) goto stop_measuring;
         if (has_val && phase_begin(net, epoch, NMZ_PHASE_VALIDATING, res.n_val)) goto stop_measuring;
         if (val) {
-            if ((s = evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss, &res.val_accuracy)) !=
-                NMZ_OK)
+            double p[2];
+            if ((s = evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss, &res.val_accuracy,
+                                    p)) != NMZ_OK)
                 goto done;
+            res.val_psnr = p[0];
         } else if (n_val_total &&
-                   (s = evaluate_parts(net, pt, n_parts, 1, o.carry_state, &res.val_loss, &res.val_accuracy)) != NMZ_OK) {
+                   (s = evaluate_parts(net, pt, n_parts, 1, o.carry_state, &res.val_loss, &res.val_accuracy,
+                                       &res.val_psnr)) != NMZ_OK) {
             goto done;
         }
         if (has_val && phase_end(net)) goto stop_measuring;
@@ -1789,6 +1846,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         info.accuracy = res.accuracy;
         info.val_loss = res.val_loss;
         info.val_accuracy = res.val_accuracy;
+        info.psnr = res.psnr;
+        info.val_psnr = res.val_psnr;
         info.clipped_batches = clipped;
         info.improved = has_val && res.val_loss < best_val;
         if (info.improved) {
@@ -1797,6 +1856,8 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             best_loss = res.loss; /* the epoch as measured: the same weights give these again */
             best_acc = res.accuracy;
             best_val_acc = res.val_accuracy;
+            best_psnr[0] = res.psnr;
+            best_psnr[1] = res.val_psnr;
             if (keep_best && ((s = params_copy(net, &best, 1)) != NMZ_OK ||
                               (s = stats_copy(net, &best_stats, &best_stats_len, 1)) != NMZ_OK))
                 goto done;
@@ -1823,6 +1884,8 @@ stopped: /* the run ends (all its epochs, a target, a stop, early stopping): wit
         res.accuracy = best_acc;
         res.val_loss = best_val;
         res.val_accuracy = best_val_acc;
+        res.psnr = best_psnr[0];
+        res.val_psnr = best_psnr[1];
     }
     if (keep_best) res.best_epoch = best_epoch;
     s = NMZ_OK;

@@ -738,6 +738,73 @@ static nmz_status row_image(const nmz_text_opts *o, const char *path, const char
     return nmz__fail(s, "%s, row %zu (line %ld), image '%s': %s", abs, row, line, value, msg);
 }
 
+nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
+    nmz_text_opts o = opts ? *opts : nmz_text_defaults();
+    const size_t npx = (size_t)(o.image[0] > 0 ? o.image[0] : 0) * (size_t)o.image[1] * (size_t)o.image[2];
+    const char *in_name = o.input_column && *o.input_column ? o.input_column : "image";
+    char *bytes = NULL, abs[1100];
+    size_t nbytes = 0, r, n_rows = 0;
+    float *px = NULL;
+    nmz_dataset *ds = NULL;
+    csv_doc d;
+    nmz_status s;
+    int ci;
+    if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (!npx) return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_load_images: opts->image gives the images' C x H x W");
+    nmz__abspath(path, abs, sizeof abs);
+    if ((s = read_file(path, &bytes, &nbytes)) != NMZ_OK) return s;
+    s = csv_parse(bytes, nbytes, &d, path);
+    free(bytes);
+    if (s != NMZ_OK) return s;
+    if (d.n_rec < 2 || (ci = column_of(&d, in_name)) < 0) {
+        s = nmz__fail(NMZ_ERR_FORMAT, d.n_rec < 2 ? "%s: a header and at least one row are needed"
+                                                  : "%s: no column '%s' (an image model's CSV names its PNG files in it)",
+                      abs, in_name);
+        csv_free(&d);
+        return s;
+    }
+    if ((s = nmz__dataset_memory_check(2 * d.n_rec, npx, 0)) != NMZ_OK || !(px = malloc(d.n_rec * npx * sizeof *px))) {
+        csv_free(&d);
+        return s != NMZ_OK ? s : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (r = 1; r < d.n_rec; r++) {
+        size_t nf = d.rec[r + 1] - d.rec[r];
+        const csv_field *fi;
+        char value[1024];
+        if (nf == 1 && d.f[d.rec[r]].len == 0) continue; /* an empty line */
+        if ((size_t)ci >= nf || !(fi = &d.f[d.rec[r] + (size_t)ci])->len) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s, row %zu (line %ld): no %s", abs, n_rows + 1, d.line[r], in_name);
+            goto done;
+        }
+        snprintf(value, sizeof value, "%.*s", (int)fi->len, d.text + fi->at);
+        if ((s = row_image(&o, path, abs, n_rows + 1, d.line[r], value, px + n_rows * npx)) != NMZ_OK) goto done;
+        n_rows++;
+    }
+    if (!n_rows) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no rows", abs);
+        goto done;
+    }
+    if (!(ds = calloc(1, sizeof *ds)) || !(ds->y = malloc(n_rows * npx * sizeof *ds->y))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    memcpy(ds->y, px, n_rows * npx * sizeof *px); /* the targets: the images as they are */
+    ds->x = px;
+    px = NULL;
+    ds->n_samples = (int)n_rows;
+    ds->n_inputs = ds->n_outputs = (int)npx;
+    ds->sample_rank = 3;
+    memcpy(ds->sample_shape, o.image, sizeof o.image);
+    *out = ds;
+    ds = NULL;
+done:
+    nmz_dataset_free(ds);
+    free(px);
+    csv_free(&d);
+    return s;
+}
+
 nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
     nmz_text_opts o = opts ? *opts : nmz_text_defaults();
     const int img = o.image[0] > 0;

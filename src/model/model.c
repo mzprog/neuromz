@@ -662,7 +662,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     unsigned tnorm = 0;
     char data_file[1024];
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
-    int n_pos = 0;
+    char **keep = NULL;     /* each res( ... ) made one argument */
+    int n_pos = 0, n_keep = 0, img_out = 0; /* img_out: C of an image output, C:out */
     text_layout tl;
     int gen_length = 0, gen_set = 0, data_flag = 0;
     double gen_temp = 0;
@@ -676,7 +677,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     specs = calloc((size_t)argc + 16, sizeof *specs);
     dense_sizes = calloc((size_t)argc + 16, sizeof *dense_sizes);
     pos_args = calloc((size_t)argc + 20, sizeof *pos_args);
-    if (!specs || !dense_sizes || !pos_args) {
+    keep = calloc((size_t)argc + 1, sizeof *keep);
+    if (!specs || !dense_sizes || !pos_args || !keep) {
         fail1("out of memory%s", NULL);
         goto out;
     }
@@ -787,6 +789,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         nmz__fail(NMZ_ERR_STATE, "%s", "");
         goto out;
     }
+    if (!nmz__model_group_res(pos_args, &n_pos, keep, &n_keep)) goto out;
     if (nmz__model_old_form(input_text, pos_args, n_pos)) goto out; /* said in the current form */
     {
         int w = 0, map = 0, check = 1; /* the width reaching the first layer (a text model's: embed's) */
@@ -821,7 +824,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             snprintf(from, sizeof from, "the input's features");
         } else {
             int r = 0, sh[NMZ_MAX_RANK];
-            for (i = 0; i < n_pos; i++) {
+            const char *last = n_pos ? pos_args[n_pos - 1] : "";
+            size_t nd = strspn(last, "0123456789");
+            if (nd && !strcmp(last + nd, ":out")) img_out = atoi(last); /* C:out: the image the last layer gives */
+            for (i = 0; i < n_pos - (img_out > 0); i++) {
                 if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
                 n_specs++;
             }
@@ -833,6 +839,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             }
         }
         if (check && !nmz__model_check_widths(specs, n_specs, &w, &map, from, sizeof from)) goto out;
+        if (img_out && (!map || w != img_out)) {
+            if (!map)
+                nmz__fail(NMZ_ERR_ARG, "'%s': an image output follows image layers (conv, pool, bn, res( ... )), not %s",
+                          pos_args[n_pos - 1], from);
+            else
+                nmz__fail(NMZ_ERR_ARG, "'%s': the image reaching it has %d channels (from %s); write %d:out",
+                          pos_args[n_pos - 1], w, from, w);
+            goto out;
+        }
     }
     if (data_flag) {
         fail1("--data is not needed by new: a text model's vocabulary is printable ASCII and newline by default "
@@ -993,7 +1008,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             dense_sizes[++n_dense] = specs[i].n;
         }
     }
-    if (last_dense != n_specs - 1) {
+    if (!img_out && last_dense != n_specs - 1) {
         fail1("the last layer must be a dense layer (the output), e.g. 10:softmax%s", NULL);
         goto out;
     }
@@ -1005,6 +1020,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     /* defaults */
     dense_sizes[0] = 1;
     for (i = 0; i < rank; i++) dense_sizes[0] *= shape[i] ? shape[i] : V;
+    if (img_out) dense_sizes[++n_dense] = dense_sizes[0]; /* (the defaults' "output": an image's values) */
     if (nmz_quick_defaults(n_dense + 1, dense_sizes, &q) != NMZ_OK) {
         lib_fail("new");
         goto out;
@@ -1017,15 +1033,30 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             specs[i].act = i == last_dense ? (seq_linear ? NMZ_ACT_LINEAR : q.output_act)
                                            : (has_conv || has_rnn || is_seq ? NMZ_ACT_RELU : q.hidden_act);
     }
-    if (!loss_set) loss = specs[last_dense].act == NMZ_ACT_SOFTMAX ? NMZ_LOSS_CROSS_ENTROPY : NMZ_LOSS_MSE;
-    if (NMZ__HOST_LOSS(loss) && forecast_loss_layers(is_text, &specs[last_dense], loss_spec)) goto out;
+    if (img_out ? loss_set && loss != NMZ_LOSS_L1 : loss == NMZ_LOSS_L1) {
+        fail1(img_out ? "--loss: an image output trains with l1 (the mean absolute error of its pixels)%s"
+                      : "--loss l1 is for an image output, e.g. new 3x64x64 res( 64:conv:k=3 3:conv:k=3 ) 3:out%s",
+              "");
+        goto out;
+    }
+    if (img_out) {
+        loss = NMZ_LOSS_L1;
+        loss_spec = "l1";
+        if (norm_set && norm != NMZ_NORM_NONE) {
+            fail1("--normalize: an image output's model reads and writes pixels 0..1 as they are%s", "");
+            goto out;
+        }
+    } else {
+        if (!loss_set) loss = specs[last_dense].act == NMZ_ACT_SOFTMAX ? NMZ_LOSS_CROSS_ENTROPY : NMZ_LOSS_MSE;
+        if (NMZ__HOST_LOSS(loss) && forecast_loss_layers(is_text, &specs[last_dense], loss_spec)) goto out;
+    }
     nmz_quick_train_defaults(loss, &qt);
     o = qt.train;
     if (has_conv) {
         o.optimizer = NMZ_OPT_ADAM;
         o.learning_rate = 0.001f;
         o.max_epochs = 10;
-        if (!norm_set) norm = NMZ_NORM_ZSCORE;
+        if (!norm_set && !img_out) norm = NMZ_NORM_ZSCORE;
     } else if (is_text) {
         o.optimizer = NMZ_OPT_ADAM;
         o.learning_rate = 0.003f;
@@ -1392,7 +1423,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         explain(env, "  init (transformer)", "glorot", "[auto]",
                 "q/k/v/output and feed-forward matrices Glorot uniform (He before relu); LayerNorm g = 1, b = 0; "
                 "learned positions N(0, 0.02^2)");
-    if (NMZ__HOST_LOSS(loss))
+    if (img_out) {
+        int c = 0, h = 0, w = 0;
+        nmz_net_image_output(net, &c, &h, &w);
+        snprintf(buf, sizeof buf, "image %dx%dx%d", c, h, w);
+        explain(env, "out", buf, "[yours]", "the image the last layer gives (C:out has no weights)");
+    }
+    if (img_out)
+        explain(env, "loss", "l1", tag_of(loss_set), "the mean |y-t| of the output's pixels (0..1): sharper images "
+                                                    "than squared error");
+    else if (NMZ__HOST_LOSS(loss))
         explain_forecast_loss(env, net);
     else
         explain(env, "loss", nmz_loss_name(loss), tag_of(loss_set),
@@ -1485,6 +1525,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     explain(env, "target loss", buf, tag_of(mask & NMZ_SET_TARGET),
             (mask & NMZ_SET_TARGET) ? what
             : is_text && !(mask & NMZ_SET_TARGET) ? "0 = no loss target; the validation loss decides (patience)"
+            : img_out                             ? "0 = no loss target: training runs its epochs"
                                                   : qt.why_target_loss);
     explain(env, "shuffle", o.shuffle ? "on" : "off", tag_of(mask & NMZ_SET_SHUFFLE),
             o.shuffle ? "visit samples in a new random order every epoch"
@@ -1621,6 +1662,8 @@ out:
     free(specs);
     free(dense_sizes);
     free(pos_args);
+    for (i = 0; i < n_keep; i++) free(keep[i]);
+    free(keep);
     if (rc == 0) return NMZ_OK;
     return nmz__last_status() != NMZ_OK ? nmz__last_status() : NMZ_ERR_ARG;
 }

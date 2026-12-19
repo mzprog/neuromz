@@ -433,7 +433,7 @@ static void test_res_by_hand_and_errors(void) {
     parts[0] = nmz_layer_dense(8, NMZ_INIT_AUTO);
     parts[1] = nmz_layer_activation(NMZ_ACT_RELU, 0);
     CHECK_STATUS(nmz_net_add(net, nmz_layer_residual(2, parts)), NMZ_ERR_SHAPE);
-    CHECK(strstr(nmz_last_error(), "res: f turns the input 4 into 8") != NULL);
+    CHECK(strstr(nmz_last_error(), "res( ... ) turns the input 4 into 8") != NULL);
     /* a part's own error names the part */
     parts[0] = nmz_layer_dense(4, NMZ_INIT_AUTO);
     parts[1] = nmz_layer_maxpool2d(2, 0);
@@ -818,7 +818,7 @@ static void test_grammar(void) {
     }
     nmz_net_free(net);
     /* res: a dense part relu by default, the last part linear */
-    net = model("16 16:res(16:tanh,16) 16:res(16,16:res(16),16) 3:softmax", &lines);
+    net = model("16 res( 16:tanh 16 ) res( 16 res( 16 ) 16 ) 3:softmax", &lines);
     CHECK(net && !strcmp(type_at(net, 0), "residual") && nmz_layer_residual_count(nmz_net_layer(net, 0)) == 3 &&
           nmz_layer_residual_count(nmz_net_layer(net, 1)) == 4);
     if (net) {
@@ -883,14 +883,14 @@ static void test_grammar(void) {
     net = model("30x2 8:gru 8:rnn 8:mean 4 2:softmax", &lines);
     CHECK(net && !strcmp(type_at(net, 2), "time_mean") && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY);
     nmz_net_free(net);
-    net = model("16x3 8:lstm 8:res(8:lstm) 8:dropout:rate=0.1 8:last 4:relu 4:dropout:rate=0.2 1", &lines);
+    net = model("16x3 8:lstm res( 8:lstm ) 8:dropout:rate=0.1 8:last 4:relu 4:dropout:rate=0.2 1", &lines);
     CHECK(net && !strcmp(type_at(net, 1), "residual") && !strcmp(type_at(net, 2), "dropout") &&
           !strcmp(type_at(net, 3), "last_step"));
     nmz_net_free(net);
-    net = model("16x3 8:proj 8 8:res(8:heads=2) 8:last 1", &lines);
+    net = model("16x3 8:proj 8 res( 8:heads=2 ) 8:last 1", &lines);
     CHECK(net && !strcmp(type_at(net, 3), "residual"));
     nmz_net_free(net);
-    net = model("64x4 256:proj 256:res(256:head_dim=16) 256:last 1", &lines); /* a block in res(...): the same rule */
+    net = model("64x4 256:proj res( 256:head_dim=16 ) 256:last 1", &lines); /* a block in res(...): the same rule */
     d[0] = '\0';
     if (net) nmz_layer_describe(nmz_layer_residual_part(nmz_net_layer(net, 2), 0), d, sizeof d);
     CHECK_MSG(strstr(d, "(16 heads x 16") != NULL, "res(256:head_dim=16): %s", d);
@@ -923,6 +923,77 @@ static void test_grammar(void) {
     nmz_net_free(net);
 }
 
+/* the conv layers' output shapes of a model, in order: "CxHxW CxHxW ..." */
+static void conv_shapes(nmz_net *net, char *out, size_t n) {
+    int i;
+    out[0] = '\0';
+    for (i = 0; net && i < nmz_net_layer_count(net); i++) {
+        const nmz_layer *l = nmz_net_layer(net, i);
+        if (strcmp(nmz_layer_type(l), "conv2d")) continue;
+        snprintf(out + strlen(out), n - strlen(out), "%s%dx%dx%d", out[0] ? " " : "", l->out_shape[0], l->out_shape[1],
+                 l->out_shape[2]);
+    }
+}
+
+/* conv's padding (same by default for stride 1 and an odd square kernel, zeros around the image), res( ... ) written
+ * as its parts, an image output C:out with the l1 loss */
+static void test_image_models(void) {
+    nmz_net *net;
+    char d[256];
+    int lines, c = 0, h = 0, w = 0;
+    net = model("3x9x7 4:conv:k=3 2:conv:k=5 4:conv:k=3:pad=0 4:conv:k=2 4:conv:k=3x1 4:conv:k=1 2:conv:k=3:stride=2 3",
+                &lines);
+    conv_shapes(net, d, sizeof d);
+    CHECK_MSG(!strcmp(d, "4x9x7 2x9x7 4x7x5 4x6x4 4x4x4 4x4x4 2x1x1"), "%s (%s)", d, net ? "" : nmz_last_error());
+    nmz_net_free(net);
+    net = model("1x6x6 2:conv:k=3:pad=same 2:conv:k=3:pad=1 2:conv:k=3:pad=0 3", &lines);
+    conv_shapes(net, d, sizeof d);
+    CHECK_MSG(!strcmp(d, "2x6x6 2x6x6 2x4x4"), "%s", d);
+    nmz_net_free(net);
+    { /* the padding is zeros: a 3x3 sum of ones on a 3x3 image of ones counts 4 at a corner, 6 at an edge, 9 inside */
+        nmz_tensor x = NMZ_TENSOR_EMPTY;
+        const nmz_tensor *y;
+        int xs[4] = {1, 1, 3, 3}, i;
+        net = mknet(3, 1, 3, 3, 1);
+        CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(1, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO)));
+        CHECK_OK(nmz_net_build(net));
+        for (i = 0; i < 9; i++) nmz_layer_param_value(nmz_net_layer(net, 0), 0)->data[i] = 1.0f;
+        nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 0), 1));
+        CHECK_OK(nmz_tensor_init(&x, 4, xs));
+        for (i = 0; i < 9; i++) x.data[i] = 1.0f;
+        CHECK_OK(nmz_net_forward(net, &x, &y));
+        CHECK(y->data[0] == 4.0f && y->data[1] == 6.0f && y->data[4] == 9.0f && y->data[8] == 4.0f);
+        nmz_tensor_free(&x);
+        nmz_net_free(net);
+    }
+    /* res( ... ): the parts in series, the shape kept; a conv part relu by default, the last one linear */
+    net = model("3x8x8 res( 8:conv:k=3 8:conv:k=3 3:conv:k=3 ) 3:out", &lines);
+    CHECK_MSG(net != NULL, "%s", nmz_last_error());
+    if (net) {
+        nmz_layer *r = nmz_net_layer(net, 0);
+        CHECK(nmz_net_layer_count(net) == 1 && !strcmp(nmz_layer_type(r), "residual") &&
+              nmz_layer_residual_count(r) == 5 && !strcmp(nmz_layer_type(nmz_layer_residual_part(r, 4)), "conv2d"));
+        CHECK(nmz_net_image_output(net, &c, &h, &w) && c == 3 && h == 8 && w == 8);
+        CHECK(nmz_net_loss_kind(net) == NMZ_LOSS_L1 && nmz_net_output_size(net) == 192);
+        CHECK(nmz_net_normalization(net, NULL, NULL, NULL, NULL) == NMZ_NORM_NONE);
+    }
+    nmz_net_free(net);
+    net = model("3x8x8 res( 8:conv:k=3 3:conv:k=3:linear ) 3:out --loss l1", &lines); /* written as the defaults */
+    CHECK_MSG(net && nmz_layer_residual_count(nmz_net_layer(net, 0)) == 3, "%s", nmz_last_error());
+    nmz_net_free(net);
+    net = model("12 res( 12:relu 12 ) res( 12 res( 12:tanh ) 12 ) 3", &lines); /* dense, nested */
+    CHECK_MSG(net && nmz_layer_residual_count(nmz_net_layer(net, 1)) == 4 && !nmz_net_image_output(net, NULL, NULL, NULL),
+              "%s", nmz_last_error());
+    nmz_net_free(net);
+    /* numeric gradients: res( conv conv ) as written, and an image output with its l1 loss */
+    net = model("1x5x5 res( 3:conv:k=3:tanh 1:conv:k=3 ) 2 --normalize none", &lines);
+    if (net) check("res( 3:conv:k=3:tanh 1:conv:k=3 ) -> 2", net, 2, 0, 1, 57);
+    nmz_net_free(net);
+    net = model("2x4x4 res( 3:conv:k=3:tanh 2:conv:k=3 ) 2:out", &lines);
+    if (net) check("res( ... ) 2:out, l1", net, 2, 0, 1, 58);
+    nmz_net_free(net);
+}
+
 static void test_grammar_errors(void) {
     static const struct {
         const char *args, *msg;
@@ -942,23 +1013,26 @@ static void test_grammar_errors(void) {
         {"4 8:dropout:rate=0.1 3", "8:dropout: the layer keeps the width it receives, 4 (from the input 4); write 4:dropout"},
         {"4 4:frob 3", "'frob' in '4:frob' is not an activation or init of a dense layer"},
         {"4 relu 3", "'relu' is not a layer: every layer is written NUMBER:type:option=value"},
-        {"16 16:res(16:relu,8) 3", "16:res(...): f ends with a width of 8 (from the dense layer 8), but y = x + f(x) needs the 16"},
-        {"16 8:res(8:relu,8) 3", "8:res(...): the layer keeps the width it receives, 16 (from the input 16); write 16:res(...)"},
-        {"16 16:res(16:relu,,8) 3", "an empty part"},
-        {"16 16:res(16 3", "unbalanced parentheses"},
-        {"16 16:res() 3", "needs its layers between the parentheses"},
-        {"16 16:res(17:frob) 3", "in res(17:frob): 'frob' in '17:frob' is not an activation"},
-        {"16 16:res(4:embed) 3", "in res(4:embed): 'embed' in '4:embed' is not an activation or init"},
+        {"16 res( 16:relu 8 ) 3", "res( ... ): f ends with a width of 8 (from the dense layer 8), but y = x + f(x) needs the 16"},
+        {"1x8x8 res( 4:conv:k=3 1:conv:k=3:stride=2 ) 3", "res( ... ) turns the input 1x8x8 into 1x3x3, but y = x + f(x)"},
+        {"16 res( 16 3", "res( ... ) is not closed"},
+        {"16 res( 16 ) ) 3", "')' is not a layer"},
+        {"16 res( ) 3", "needs its layers between the parentheses"},
+        {"16 res() 3", "needs its layers between the parentheses"},
+        {"16 res( 17:frob ) 3", "'frob' in '17:frob' is not an activation"},
+        {"16 res( 4:embed ) 3", "'embed' in '4:embed' is not an activation or init"},
         {"64x4 256:proj 256:head_dim=48 256:last 1", "'256:head_dim=48': head_dim=48 does not divide the width 256"},
-        {"64x4 256:proj 256:res(256:head_dim=48) 256:last 1", "in res(256:head_dim=48): '256:head_dim=48': head_dim=48"},
+        {"64x4 256:proj res( 256:head_dim=48 ) 256:last 1", "'256:head_dim=48': head_dim=48 does not divide"},
         {"64x4 4096:proj 4096:head_dim=2 4096:last 1", "'4096:head_dim=2': width / head_dim = 2048 heads, more than 1024"},
         {"64x4 256:proj 256:heads=3 256:last 1", "3 heads do not split the width 256 evenly"},
         /* older forms: the whole command in the current form */
         {"1x28x28 conv:8:3:relu pool:2 flatten dropout:0.25 dense:10:softmax",
-         "\n       new 1x28x28 8:conv:k=3:relu 8:pool:k=2 8:dropout:rate=0.25 10:softmax\n"},
+         "\n       new 1x28x28 8:conv:k=3:pad=0:relu 8:pool:k=2 8:dropout:rate=0.25 10:softmax\n"},
         {"3x32x32 conv:8:3x5:stride=2 avgpool:2x1:stride=1 maxpool:2 bn batchnorm:epsilon=1e-4 10",
          "new 3x32x32 8:conv:k=3x5:stride=2 8:pool:k=2x1:avg:stride=1 8:pool:k=2 8:bn 8:bn:eps=1e-4 10\n"},
-        {"16 res(16:relu,res(16),16) 3", "new 16 16:res(16:relu,16:res(16),16) 3\n"},
+        {"16 res(16:relu,res(16),16) 3", "new 16 res( 16:relu res( 16 ) 16 ) 3\n"},
+        {"16 16:res(16:relu,8) 3", "new 16 res( 16:relu 8 ) 3\n"},
+        {"1x8x8 1:res(4:conv:k=3,1:conv:k=3) 3", "new 1x8x8 res( 4:conv:k=3 1:conv:k=3 ) 3\n"},
         {"16 res(lstm:16) 3", "'res(lstm:16)' is an older form of a sequence layer"},
         {"16 last 1", "'last' is an older form of a sequence layer: a time-series model takes STEPSxFEATURES"},
         {"16 proj:4 1", "'proj:4' is an older form"},
@@ -966,9 +1040,9 @@ static void test_grammar_errors(void) {
         {"4 block 2", "'block' is an older form"},
         {"64x4 proj:32 pos:learned:64 block:heads=2 last 3:linear", "\n       new 64x4 32:proj 32:heads=2 32:last 3:linear\n"},
         {"64x4 proj:8 pos:sin:64 block ln ffn tmean 1", "new 64x4 8:proj:pos=sin 8:heads=4 8:mean 1\n"},
-        {"64x4 lstm:8 res(lstm:8,gru:8) dropout:0.1 last 1", "new 64x4 8:lstm 8:res(8:lstm,8:gru) 8:dropout:rate=0.1 8:last 1\n"},
+        {"64x4 lstm:8 res(lstm:8,gru:8) dropout:0.1 last 1", "new 64x4 8:lstm res( 8:lstm 8:gru ) 8:dropout:rate=0.1 8:last 1\n"},
         {"64x4 proj:8 lstm:8 last 1", "new 64x4 8:proj 8:lstm 8:last 1\n"},
-        {"64x4 8:lstm 8:res(8:lstm,8:gru) 8:last 1", "both carry state"},
+        {"64x4 8:lstm res( 8:lstm 8:gru ) 8:last 1", "both carry state"},
         {"64x4 4:last:x 1", "last and mean take no options"},
         {"64x4 4:embed 4:lstm 4:last 1", "'4:embed' is not a layer of a time-series model"},
         {"64x4 4:lstm 4:last frob", "'frob' is not a layer"},
@@ -985,7 +1059,7 @@ static void test_grammar_errors(void) {
         {"64x4 8:lstm 8:last 8:lstm 1", "'8:lstm' after the pooling"},
         {"64x4 8:lstm 8:last 2:conv:k=3 1", "the head of a time-series model is dense layers"},
         {"64x4 8:lstm 8:last 4 8:dropout:rate=0.1 1", "8:dropout: the layer keeps the width it receives, 4 (from the dense layer 4)"},
-        {"64x4 8:proj 8 8:res(4:lstm,8) 8:last 1", "8 (a Transformer block): the layer keeps the width it receives, 4 (from 4:lstm)"},
+        {"64x4 8:proj 8 res( 4:lstm 8 ) 8:last 1", "8 (a Transformer block): the layer keeps the width it receives, 4 (from 4:lstm)"},
         {"1x64x4 8:lstm 8:last 1", "takes its input as STEPSxFEATURES"},
         {"3x32x30 64:patch:k=16 64 10", "'64:patch:k=16': the image is 32x30, not a multiple of k=16"},
         {"1x28x28 64:patch 64 10", "patch needs k=K, the side of its squares"},
@@ -998,6 +1072,13 @@ static void test_grammar_errors(void) {
         {"1x28x28 64:patch:k=7 64 64 10:conv:k=3", "the head of a time-series model is dense layers"},
         {"1x28x28 64:patch:k=7 64:attn=sideways 10", "attn is causal, full or prefix (e.g. 64:attn=full), in '64:attn=sideways'"},
         {"1x28x28 64:patch:k=7 64:attn 10", "'attn' in '64:attn' is not an option of a Transformer block"},
+        /* an image output, C:out */
+        {"1x8x8 4:conv:k=3 2:out", "'2:out': the image reaching it has 4 channels (from 4:conv); write 4:out"},
+        {"8 4 2:out", "'2:out': an image output follows image layers"},
+        {"1x8x8 4:conv:k=3 4 2:out", "an image output follows image layers"},
+        {"1x8x8 4:conv:k=3 4:out --loss mse", "--loss: an image output trains with l1"},
+        {"1x8x8 4:conv:k=3 4:out --normalize zscore", "--normalize: an image output's model reads and writes pixels"},
+        {"8 4 2 --loss l1", "--loss l1 is for an image output"},
     };
     size_t i;
     int lines;
@@ -1093,4 +1174,5 @@ const test_case ts_layer_tests[] = {
     {"tslayers/patches_attention_modes", test_patches_attention_modes},
     {"tslayers/grammar", test_grammar},
     {"tslayers/grammar_errors", test_grammar_errors},
+    {"tslayers/image_models", test_image_models},
     {NULL, NULL}};

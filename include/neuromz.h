@@ -328,6 +328,8 @@ typedef enum nmz_loss {
                                ½·log(2π) per target is left out              */
     NMZ_LOSS_HEADS,         /* one loss per range of outputs ("heads"), weighted:
                                L = Σ_h w_h · (head h's mean over rows)          */
+    NMZ_LOSS_L1,            /* since 2.2.0, an image output's: the mean |y − t| over every
+                               value (pixels 0..1)                                */
     NMZ_LOSS_COUNT
 } nmz_loss;
 
@@ -355,9 +357,10 @@ typedef enum nmz_head_kind {
                          max(z,0) − z·t + log(1 + e^−|z|) per output (= −t log p − (1−t) log(1−p)) */
     NMZ_HEAD_CE,      /* logits z, p = softmax over the head: −Σ t log p, one-hot targets */
     NMZ_HEAD_GAUSS,   /* 2K outputs (K means, K log-variances), K targets          */
+    NMZ_HEAD_L1,      /* since 2.2.0: the mean |y − t| of the outputs (NMZ_LOSS_L1's one head) */
     NMZ_HEAD_COUNT
 } nmz_head_kind;
-const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss" */
+const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss", "l1" */
 typedef struct nmz_loss_head {
     nmz_head_kind kind;
     int first;        /* first output of the head                                   */
@@ -368,7 +371,7 @@ typedef struct nmz_loss_head {
     int target_count; /* (outputs, or K for gauss); targets follow the outputs' order */
 } nmz_loss_head;
 /* Parse a loss as `--loss` spells it:
- *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce
+ *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce | l1
  *   | HEAD,HEAD,...   HEAD = KIND:N[-M][:w=W][:delta=D], KIND = mse huber bce ce gauss
  * heads (may be NULL) receives up to max_heads heads, *n_heads (may be NULL)
  * their number (0 for mse and cross_entropy). Syntax only: whether the heads
@@ -630,6 +633,9 @@ typedef struct nmz_epoch_info {
     /* Since 2.2.0: with val_auc, each of those outputs' accuracy (p >= 0.5) on the validation split, n_val_auc of
      * them (NaN for another head's output); val_accuracy is their mean */
     const double *val_output_accuracy;
+    /* Since 2.2.0: an image-output model's PSNR (dB) of its outputs clipped to 0..1 against the targets, on the
+     * training and the validation data (NaN otherwise) */
+    double psnr, val_psnr;
 } nmz_epoch_info;
 
 typedef struct nmz_batch_info {
@@ -781,6 +787,7 @@ typedef struct nmz_train_result {
     int n_train, n_val; /* samples that trained and that validated (all parts) */
     int val_random;     /* 1: the validation samples were taken at random (items), not the
                            end of the data */
+    double psnr, val_psnr; /* since 2.2.0: an image output's (nmz_epoch_info), the kept epoch's; NaN otherwise */
 } nmz_train_result;
 
 /* Library defaults (not tuned for any dataset). */
@@ -963,6 +970,9 @@ int nmz_net_context_length(const nmz_net *net);
 /* a join model's image (its first image branch): C, H, W, and the positions before the text (the image's squares).
  * 1, or 0 for a model without one */
 int nmz_net_image_input(const nmz_net *net, int *c, int *h, int *w, int *prefix);
+/* Since 2.2.0: an image-output model's output (C:out after image layers): 1 with its channels, height and width
+ * (any may be NULL), else 0 */
+int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w);
 /* A net kept between uses (a server's model cache). Neither
  * computes; call them only while no thread computes on the net.
  * nmz_net_release_device: the net's device memory back (its parameters
@@ -1260,6 +1270,8 @@ typedef struct nmz_dataset {
     /* 1: some target ids are -1, not counted in the loss or the accuracy (the padding of items or of the
      * last piece of a text, a CSV row's input); the loss is a mean over the counted targets */
     int masked;
+    /* since 2.2.0: the noise added to the inputs as they are read (nmz_dataset_set_noise), or NULL */
+    void *noise;
 } nmz_dataset;
 
 typedef struct nmz_text_opts {
@@ -1321,6 +1333,18 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
  * centred, the rest the mean of its edge pixels. Since 2.2.0. */
 nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, float *out);
 nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int resize, float *out);
+/* Since 2.2.0: C x H x W values (clipped to 0..1, C 1 or 3) as an 8-bit grey or RGB PNG: in *png (free it), or a
+ * file */
+nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char **png, size_t *n);
+nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W);
+/* Since 2.2.0: a CSV of images for an image-output model: its column opts->input_column (default "image") names PNG
+ * files, read as nmz_dataset_load_text_csv reads an image (opts->image, image_resize, image_file); every row's inputs
+ * are the image's C·H·W values, and its targets the same values (nmz_dataset_set_noise makes the inputs noisy) */
+nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nmz_text_opts *opts);
+/* Since 2.2.0: Gaussian noise of sigma (on the 0..255 scale) added to the inputs every time they are read
+ * (training, validation, evaluation), each value clipped to 0..1; the targets stay clean. Drawn from seed, a row at
+ * a time (the same seed and reads: the same noise). sigma 0: none. Not for windows or text. */
+nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed);
 /* the file an image,text CSV's value names: a path relative to the CSV's folder, or absolute (a data: URI is
  * refused) */
 nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n);
@@ -1586,6 +1610,11 @@ nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *l
 /* Since 2.2.0: the same, with at most `batch` samples a pass (0: as above, up to 64 sequences or 256 rows, or the
  * training batch, halved until a pass fits the memory there is): a pass's memory grows with it, so a large model is
  * tested in small batches (the result is the same, to rounding). head_loss and head_accuracy may be NULL. */
+/* Since 2.2.0: an image-output model's evaluation (as nmz_net_evaluate_batch): its loss, the PSNR (dB) of its
+ * outputs clipped to 0..1 against the targets, and that of the inputs as read (with the noise) when they have the
+ * output's shape (else NaN): the gain the model makes. Any may be NULL. */
+nmz_status nmz_net_evaluate_image(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *psnr,
+                                  double *input_psnr);
 nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy);
 /* Since 2.2.0: the most samples, up to `rows`, that one forward pass (no backward; sequences of `steps` positions,

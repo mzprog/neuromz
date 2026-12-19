@@ -3,6 +3,7 @@
 #include "test.h"
 #include "internal.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -147,7 +148,7 @@ static void test_join_grammar(void) {
     CHECK_MSG(net != NULL, "%s", nmz_last_error());
     nmz_net_free(net);
     { /* the join in one argument (quoted in a shell); a layer's own parentheses are not its end */
-        char *argv[] = {"join( image 1x4x4 8:res(8:relu,8) 8:patch:k=2 + text 6 8:embed )", "8:attn=prefix", "96:out"};
+        char *argv[] = {"join( image 1x4x4 res( 8:relu 8 ) 8:patch:k=2 + text 6 8:embed )", "8:attn=prefix", "96:out"};
         nmz_model_env env;
         memset(&env, 0, sizeof env);
         env.print = quiet;
@@ -255,6 +256,171 @@ static void test_join_file(void) {
     nmz_tensor_free(&t);
     nmz_net_free(back);
     nmz_net_free(net);
+}
+
+/* ------------------------------------------------- an image output's files */
+
+static void write_text(const char *path, const char *text);
+
+/* the PNG written: 8 bits a channel, the values clipped to 0..1 and rounded; read back the same */
+static void test_png_write(void) {
+    float px[3 * 4 * 5], back[3 * 4 * 5], g[4 * 5], gb[4 * 5];
+    unsigned char *png = NULL;
+    size_t n = 0;
+    int i, same = 1;
+    for (i = 0; i < 60; i++) px[i] = (float)((i * 37) % 256) / 255.0f;
+    px[0] = -0.5f; /* clipped */
+    px[1] = 1.7f;
+    CHECK_OK(nmz_image_save(test_path("w.png"), px, 3, 4, 5));
+    CHECK_OK(nmz_image_load(test_path("w.png"), 3, 4, 5, 0, back));
+    px[0] = 0.0f;
+    px[1] = 1.0f;
+    for (i = 0; i < 60; i++) same &= back[i] == px[i];
+    CHECK(same);
+    CHECK_OK(nmz_image_encode(px, 3, 4, 5, &png, &n));
+    CHECK(png && n > 8 && !memcmp(png, "\x89PNG\r\n\x1a\n", 8));
+    CHECK_OK(nmz_image_decode(png, n, 3, 4, 5, 0, back));
+    for (i = 0, same = 1; i < 60; i++) same &= back[i] == px[i];
+    CHECK(same);
+    free(png);
+    for (i = 0; i < 20; i++) g[i] = (float)(i * 12) / 255.0f; /* grey */
+    CHECK_OK(nmz_image_save(test_path("g.png"), g, 1, 4, 5));
+    CHECK_OK(nmz_image_load(test_path("g.png"), 1, 4, 5, 0, gb));
+    for (i = 0, same = 1; i < 20; i++) same &= fabsf(gb[i] - g[i]) < 1e-6f; /* (read as the luminance of R = G = B) */
+    CHECK(same);
+    CHECK(nmz_image_save(test_path("none/x.png"), g, 1, 4, 5) != NMZ_OK);
+    remove(test_path("w.png"));
+    remove(test_path("g.png"));
+}
+
+/* an image output's data: a CSV of images, each the input and the target; with noise the input gets fresh noise each
+ * time it is read, the same draws again from the same seed */
+static void test_image_dataset_noise(void) {
+    char csv[512];
+    float px[3 * 4 * 5], r1[2 * 60], r2[2 * 60], r3[2 * 60], r4[2 * 60];
+    nmz_text_opts o = nmz_text_defaults();
+    nmz_dataset *a = NULL, *b = NULL, *c = NULL;
+    const nmz_dataset *both[2];
+    double diff = 0;
+    int i, same = 1, in_range = 1;
+    for (i = 0; i < 60; i++) px[i] = (float)((i * 53) % 256) / 255.0f;
+    CHECK_OK(nmz_image_save(test_path("n1.png"), px, 3, 4, 5));
+    for (i = 0; i < 60; i++) px[i] = 1.0f - px[i];
+    CHECK_OK(nmz_image_save(test_path("n2.png"), px, 3, 4, 5));
+    snprintf(csv, sizeof csv, "%s", test_path("noisy.csv"));
+    write_text(csv, "image\nn1.png\n\nn2.png\n");
+    o.image[0] = 3;
+    o.image[1] = 4;
+    o.image[2] = 5;
+    CHECK_OK(nmz_dataset_load_images(&a, csv, &o));
+    CHECK_OK(nmz_dataset_load_images(&b, csv, &o));
+    if (!a || !b) goto out;
+    CHECK(a->n_samples == 2 && a->n_inputs == 60 && a->n_outputs == 60 && !memcmp(a->x, a->y, sizeof(float) * 120));
+    CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r1)); /* no noise: the image */
+    CHECK(!memcmp(r1, a->x, sizeof r1));
+    CHECK_OK(nmz_dataset_set_noise(a, 25, 7));
+    CHECK_OK(nmz_dataset_set_noise(b, 25, 7));
+    CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r1));
+    CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r2)); /* fresh noise */
+    CHECK_OK(nmz_dataset_inputs(b, NULL, 0, 2, r3)); /* the same seed: the same draws */
+    CHECK_OK(nmz_dataset_inputs(b, NULL, 0, 2, r4));
+    CHECK(!memcmp(r1, r3, sizeof r1) && !memcmp(r2, r4, sizeof r2) && memcmp(r1, r2, sizeof r1));
+    for (i = 0; i < 120; i++) {
+        diff += fabs(r1[i] - a->x[i]);
+        in_range &= r1[i] >= 0.0f && r1[i] <= 1.0f;
+    }
+    CHECK(in_range);
+    CHECK_MSG(diff / 120 > 0.03 && diff / 120 < 0.12, "mean |noise| %g", diff / 120); /* ~0.8 sigma, less where clipped */
+    CHECK(!memcmp(a->y, a->x, sizeof(float) * 120)); /* the targets stay clean */
+    CHECK_OK(nmz_dataset_set_noise(b, 25, 8)); /* another seed: other draws */
+    CHECK_OK(nmz_dataset_inputs(b, NULL, 0, 2, r3));
+    CHECK(memcmp(r1, r3, sizeof r1));
+    both[0] = a; /* joined: the first's noise, from its seed */
+    both[1] = b;
+    CHECK_OK(nmz_dataset_concat(&c, both, 2));
+    CHECK_OK(nmz_dataset_set_noise(b, 25, 7));
+    if (c) {
+        CHECK_OK(nmz_dataset_inputs(c, NULL, 0, 2, r2));
+        CHECK_OK(nmz_dataset_inputs(b, NULL, 0, 2, r3));
+        CHECK(!memcmp(r2, r3, sizeof r2));
+    }
+    for (i = 0; i < 120; i++) same &= r2[i] == r3[i];
+    CHECK(same);
+    CHECK(nmz_dataset_set_noise(a, 300, 1) != NMZ_OK);
+    CHECK_OK(nmz_dataset_set_noise(a, 0, 1)); /* none again */
+    CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r1));
+    CHECK(!memcmp(r1, a->x, sizeof r1));
+    write_text(csv, "picture\nn1.png\n");
+    nmz_dataset_free(c);
+    c = NULL;
+    CHECK(nmz_dataset_load_images(&c, csv, &o) != NMZ_OK && strstr(nmz_last_error(), "no column 'image'"));
+out:
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+    remove(csv);
+    remove(test_path("n1.png"));
+    remove(test_path("n2.png"));
+}
+
+/* an image output trains on noisy images: its l1 falls, PSNR above the noisy input's (evaluate_image) */
+static void test_image_output_trains(void) {
+    char csv[512], *argv[] = {"1x8x8", "res(", "8:conv:k=3", "1:conv:k=3", ")", "1:out", "--seed", "3"};
+    float px[64];
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_train_result res;
+    nmz_train_opts to;
+    double l0, p0, in0, l1, p1, in1;
+    int i, k;
+    snprintf(csv, sizeof csv, "%s", test_path("smooth.csv"));
+    {
+        FILE *f = fopen(csv, "w");
+        CHECK(f != NULL);
+        if (!f) return;
+        fprintf(f, "image\n");
+        for (k = 0; k < 16; k++) { /* smooth gradients: noise is what stands out */
+            char name[32];
+            for (i = 0; i < 64; i++) px[i] = (float)(0.2 + 0.6 * ((i % 8) * (k % 4 + 1) + (i / 8) * (k / 4 + 1)) / 70.0);
+            snprintf(name, sizeof name, "s%d.png", k);
+            CHECK_OK(nmz_image_save(test_path(name), px, 1, 8, 8));
+            fprintf(f, "%s\n", name);
+        }
+        fclose(f);
+    }
+    memset(&env, 0, sizeof env);
+    env.print = quiet;
+    CHECK_OK(nmz_model_new(8, argv, &env, &net));
+    if (!net) return;
+    {
+        nmz_text_opts o = nmz_text_defaults();
+        o.image[0] = 1;
+        o.image[1] = o.image[2] = 8;
+        CHECK_OK(nmz_dataset_load_images(&ds, csv, &o));
+    }
+    if (ds) {
+        CHECK_OK(nmz_dataset_set_noise(ds, 25, 1));
+        CHECK_OK(nmz_net_evaluate_image(net, ds, 0, &l0, &p0, &in0));
+        to = *nmz_net_train_config(net);
+        to.max_epochs = 40;
+        to.batch_size = 4;
+        to.learning_rate = 0.005f;
+        CHECK_OK(nmz_net_train_val(net, ds, NULL, &to, &res));
+        CHECK_OK(nmz_net_evaluate_image(net, ds, 0, &l1, &p1, &in1));
+        CHECK_MSG(l1 < l0 && p1 > p0 && p1 > in1 && isfinite(res.psnr) && fabs(in1 - in0) < 1.0,
+                  "l1 %g -> %g, PSNR %g -> %g (noisy input %g, %g)", l0, l1, p0, p1, in0, in1);
+        test_note("l1 %.4f -> %.4f, PSNR %.2f -> %.2f dB (the noisy input %.2f dB)", l0, l1, p0, p1, in1);
+    }
+    CHECK(nmz_net_evaluate_image(net, NULL, 0, &l1, &p1, &in1) != NMZ_OK);
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+    for (k = 0; k < 16; k++) {
+        char name[32];
+        snprintf(name, sizeof name, "s%d.png", k);
+        remove(test_path(name));
+    }
+    remove(csv);
 }
 
 /* ------------------------------------------------------ the image,text CSV */
@@ -410,6 +576,9 @@ const test_case join_tests[] = {
     {"join/errors", test_join_errors},
     {"join/gradcheck", test_join_gradcheck},
     {"join/file", test_join_file},
+    {"join/png_write", test_png_write},
+    {"join/image_dataset_noise", test_image_dataset_noise},
+    {"join/image_output_trains", test_image_output_trains},
     {"join/image_csv", test_image_csv},
     {"join/csv_column", test_csv_column},
     {"join/image_path", test_image_path},

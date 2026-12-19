@@ -277,8 +277,11 @@ typedef struct nmz_tensor {
 
 ### 6.3 Residual and time layers
 
-- **`res(...)` is a composite like `block`**: f must keep x's shape (a projection shortcut
-  would be a second branch; "f turns the input 16 into 8"); parameters `f<i>.<name>`
+- **`res( LAYER ... )` is a composite like `block`**: written as its parts in series, separated by
+  spaces like `join( ... )`, with no width of its own (it takes the width and shape it receives); the
+  last part is linear unless written. f must keep x's shape (a projection shortcut would be a second
+  branch; "res( ... ) turns the input 3x64x64 into 3x31x31"); the older `W:res(LAYER,...)` is refused
+  with the command in this form. Parameters `f<i>.<name>`
   (nested `f2.f0.W`); part events carry `detail` `f<i>` or `f<i>.<own detail>` (`f1.relu`);
   at most one part carries state; no embedding or tied output inside; gradcheck's kink
   detector looks in. Its config nests its parts' layer records (§16), at most 8 levels and
@@ -292,7 +295,7 @@ typedef struct nmz_tensor {
   `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (as in text models: one
   head per 64 of width; `:heads=H` alone, H of width/H; `:head_dim=K` alone, width/K of K; both as written) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
   the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
-  receives) turns the steps into one vector, and dense layers follow; `W:res(...)` takes blocks
+  receives) turns the steps into one vector, and dense layers follow; `res( ... )` takes blocks
   and recurrent layers in the sequence part. `D:patch:k=K` first in an image model is a series of the
   image's squares (a weightless `patches` layer, then the dense layer `proj` is, positions, the blocks; the
   mean over the squares unless `W:mean|W:last` is written). The old words (`proj:D`, `pos:`, `block`, `attn`,

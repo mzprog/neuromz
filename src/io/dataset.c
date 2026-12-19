@@ -24,6 +24,54 @@ nmz_csv_opts nmz_csv_defaults(void) {
     return o;
 }
 
+/* nmz_dataset_set_noise: sigma on the 0..255 scale, its seed, the rows drawn so far */
+typedef struct nmz__noise {
+    double sigma;
+    uint64_t seed, drawn;
+} nmz__noise;
+
+nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed) {
+    nmz__noise *nz;
+    if (!ds || !(sigma >= 0.0 && sigma <= 255.0)) return nmz__fail(NMZ_ERR_ARG, "the noise's sigma is 0..255");
+    if (ds->lazy || ds->time_steps > 0) return nmz__fail(NMZ_ERR_ARG, "noise is added to images, not to windows or text");
+    free(ds->noise);
+    ds->noise = NULL;
+    if (sigma == 0.0) return NMZ_OK;
+    if (!(nz = malloc(sizeof *nz))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    nz->sigma = sigma;
+    nz->seed = seed;
+    nz->drawn = 0;
+    ds->noise = nz;
+    return NMZ_OK;
+}
+
+/* rows out[0..n) get their noise: row i the (drawn + i)-th of the dataset's generator, whichever thread draws it */
+static void add_noise(nmz__noise *nz, float *out, int n, size_t ni) {
+    const uint64_t base = nz->drawn;
+    const double scale = nz->sigma / 255.0;
+    int i;
+    nz->drawn += (uint64_t)n;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)n * (double)ni > 1e5)
+#endif
+    for (i = 0; i < n; i++) {
+        nmz_rng r;
+        float *o = out + (size_t)i * ni;
+        size_t e;
+        nmz_rng_seed(&r, nz->seed, base + (uint64_t)i);
+        for (e = 0; e < ni; e += 2) { /* Box-Muller: two normal numbers from two uniform ones */
+            double u1 = ((double)nmz_rng_u32(&r) + 1.0) / 4294967296.0, u2 = (double)nmz_rng_u32(&r) / 4294967296.0;
+            double m = sqrt(-2.0 * log(u1)) * scale, v;
+            v = o[e] + m * cos(6.283185307179586 * u2);
+            o[e] = (float)(v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v);
+            if (e + 1 < ni) {
+                v = o[e + 1] + m * sin(6.283185307179586 * u2);
+                o[e + 1] = (float)(v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v);
+            }
+        }
+    }
+}
+
 nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *out) {
     size_t ni = (size_t)ds->n_inputs;
     const nmz__wsrc *w = ds->lazy;
@@ -34,6 +82,7 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
             int k = idx ? idx[first + i] : first + i;
             memcpy(out + (size_t)i * ni, ds->x + (size_t)k * ni, ni * sizeof(float));
         }
+        if (ds->noise) add_noise((nmz__noise *)ds->noise, out, n, ni);
         return NMZ_OK;
     }
     if (!w->perm) {
@@ -84,6 +133,7 @@ void nmz_dataset_free(nmz_dataset *ds) {
     int i;
     if (!ds) return;
     nmz__wsrc_free(ds->lazy);
+    free(ds->noise);
     free(ds->x);
     free(ds->y);
     for (i = 0; i < ds->n_classes; i++) free(ds->class_names ? ds->class_names[i] : NULL);
@@ -129,6 +179,7 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
     d->input_names = NULL;
     d->n_input_names = 0;
     d->vocab = NULL;
+    d->noise = NULL; /* the first's, its own (below) */
     d->n_tokens = d->invalid_utf8 = d->n_removed = 0;
     d->masked = 0;
     d->n_samples = (int)total;
@@ -167,6 +218,8 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
             if (a->input_names[k] && !(d->input_names[k] = nmz__strdup(a->input_names[k]))) goto nomem;
     }
     if (a->vocab && nmz_vocab_copy(&d->vocab, a->vocab) != NMZ_OK) goto nomem;
+    if (a->noise && nmz_dataset_set_noise(d, ((const nmz__noise *)a->noise)->sigma, ((const nmz__noise *)a->noise)->seed) != NMZ_OK)
+        goto nomem;
     *out = d;
     return NMZ_OK;
 nomem:

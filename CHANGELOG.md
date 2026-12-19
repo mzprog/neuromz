@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- A stride-1 conv with an odd square kernel pads by default (`pad=same`, zeros:
+  the height and width kept); `pad=0` gives the old size. Saved models keep
+  their padding; the older `conv:F:K` form converts to `:pad=0`.
+- A residual is written `res( LAYER LAYER ... )`: its parts in series,
+  separated by spaces, with no width of its own; the last part is linear
+  unless written. The older `W:res(LAYER,...)` is refused with the command in
+  the new form. The layer and its file record are unchanged.
 - With a validation set, training keeps the weights of the best validation
   epoch, with or without patience, also when a run is stopped within an
   epoch; `best_epoch` says which.
@@ -21,6 +28,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Image outputs (denoising): `C:out` last, the image the layer before gives
+  (no weights; C checked against its channels); the `l1` loss (the mean
+  absolute error, `NMZ_LOSS_L1`), its only loss, stored in the model;
+  `nmz_dataset_load_images` (a CSV's image column, input and target) and
+  `nmz_dataset_set_noise` (Gaussian noise of sigma N on 0..255 drawn anew each
+  time an image is used, clipped, reproducible from a seed); PSNR in
+  `nmz_epoch_info` and `nmz_train_result` (`psnr`, `val_psnr`) and
+  `nmz_net_evaluate_image` (the model's and the noisy input's PSNR); the PNG
+  writer `nmz_image_encode` / `nmz_image_save` (8-bit grey or RGB).
 - Text about an image: the `join` layer (`join( image CxHxW D:patch:k=K
   LAYER... + text LEN D:embed ) LAYER... V:out`): the image's squares, then
   the text, in one sequence whose prefix is the squares (for `attn=prefix`);
