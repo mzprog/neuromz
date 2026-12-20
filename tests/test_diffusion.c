@@ -426,6 +426,104 @@ static void test_diffusion_trains(void) {
     nmz_net_free(net);
 }
 
+/* the 8 rows of ds as a training (train 1) or an evaluation read makes them, into x and y */
+static void read_rows(const nmz_dataset *ds, float *x, float *y, int train) {
+    memcpy(x, ds->x, sizeof(float) * (size_t)ds->n_inputs * 8);
+    memcpy(y, ds->y, sizeof(float) * (size_t)ds->n_outputs * 8);
+    CHECK_OK(nmz__diffusion_rows(ds, NULL, 0, 8, x, y, train));
+}
+
+/* training on several files (parts of a run): each part draws its own noise (a diffusion model's t and ε, --noise's),
+ * reproducibly; part 0's draws are a run of one file's, and evaluation's are not changed */
+static void test_parts_draw_apart(void) {
+    char csv[512];
+    nmz_net *net = model(TINY, NULL);
+    nmz_dataset *a = NULL, *b = NULL, *c = NULL, *na = NULL, *nb = NULL;
+    size_t xs, ys;
+    float *xa, *ya, *xb, *yb;
+    if (!net) return;
+    snprintf(csv, sizeof csv, "%s", test_path("diffp.csv"));
+    write_shapes(csv);
+    CHECK_OK(nmz_dataset_load_diffusion(&a, csv, net, NULL, 9));
+    CHECK_OK(nmz_dataset_load_diffusion(&b, csv, net, NULL, 9));
+    CHECK_OK(nmz_dataset_load_diffusion(&c, csv, net, NULL, 9));
+    if (!a || !b || !c) goto out;
+    xs = (size_t)a->n_inputs * 8;
+    ys = (size_t)a->n_outputs * 8;
+    xa = malloc(xs * sizeof *xa), ya = malloc(ys * sizeof *ya), xb = malloc(xs * sizeof *xb), yb = malloc(ys * sizeof *yb);
+    read_rows(a, xa, ya, 1); /* a run of one file: part 0 */
+    nmz__dataset_set_part(b, 0);
+    read_rows(b, xb, yb, 1);
+    CHECK(!memcmp(xa, xb, xs * sizeof *xa) && !memcmp(ya, yb, ys * sizeof *ya));
+    nmz__dataset_set_part(c, 1); /* the second file of a run: its first read, draws of its own */
+    read_rows(c, xb, yb, 1);
+    CHECK(memcmp(ya, yb, ys * sizeof *ya) != 0);
+    nmz_dataset_free(b); /* reproducible: the same file again, as the second part */
+    b = NULL;
+    CHECK_OK(nmz_dataset_load_diffusion(&b, csv, net, NULL, 9));
+    if (!b) goto out;
+    nmz__dataset_set_part(b, 1);
+    read_rows(b, xa, ya, 1);
+    CHECK(!memcmp(xa, xb, xs * sizeof *xa) && !memcmp(ya, yb, ys * sizeof *ya));
+    read_rows(a, xa, ya, 0); /* evaluation: the same in every part */
+    read_rows(b, xb, yb, 0);
+    CHECK(!memcmp(xa, xb, xs * sizeof *xa) && !memcmp(ya, yb, ys * sizeof *ya));
+    { /* nmz_net_train_parts gives each part its stream: two copies of one file draw apart */
+        nmz_train_opts to = *nmz_net_train_config(net);
+        nmz_train_result res;
+        const nmz_dataset *parts[2];
+        nmz_dataset *p0 = NULL, *p1 = NULL;
+        CHECK_OK(nmz_dataset_load_diffusion(&p0, csv, net, NULL, 9));
+        CHECK_OK(nmz_dataset_load_diffusion(&p1, csv, net, NULL, 9));
+        if (p0 && p1) {
+            parts[0] = p0;
+            parts[1] = p1;
+            to.max_epochs = 1;
+            to.batch_size = 8;
+            to.val_fraction = 0.0f;
+            CHECK_OK(nmz_net_train_parts(net, parts, 2, NULL, &to, NULL, &res));
+            memcpy(xa, p0->x, xs * sizeof *xa), memcpy(ya, p0->y, ys * sizeof *ya);
+            memcpy(xb, p1->x, xs * sizeof *xb), memcpy(yb, p1->y, ys * sizeof *yb);
+            CHECK_OK(nmz__diffusion_rows(p0, NULL, 0, 8, xa, ya, 1)); /* both read as many rows: the same count */
+            CHECK_OK(nmz__diffusion_rows(p1, NULL, 0, 8, xb, yb, 1));
+            CHECK_MSG(memcmp(ya, yb, ys * sizeof *ya) != 0, "two files of a run drew the same noise");
+        }
+        nmz_dataset_free(p0);
+        nmz_dataset_free(p1);
+    }
+    { /* --noise: the same rule */
+        float row[16], r0[16], r1[16], t1 = 0.0f;
+        int k;
+        for (k = 0; k < 16; k++) row[k] = 0.5f;
+        CHECK_OK(nmz_dataset_create(&na, 1, 16, 1, row, &t1));
+        CHECK_OK(nmz_dataset_create(&nb, 1, 16, 1, row, &t1));
+        if (na && nb) {
+            CHECK_OK(nmz_dataset_set_noise(na, 25, 3));
+            CHECK_OK(nmz_dataset_set_noise(nb, 25, 3));
+            nmz__dataset_set_part(nb, 0);
+            CHECK_OK(nmz__dataset_rows(na, NULL, 0, 1, r0));
+            CHECK_OK(nmz__dataset_rows(nb, NULL, 0, 1, r1));
+            CHECK(!memcmp(r0, r1, sizeof r0)); /* part 0: one file's */
+            nmz__dataset_set_part(nb, 1);
+            CHECK_OK(nmz__dataset_rows(na, NULL, 0, 1, r0));
+            CHECK_OK(nmz__dataset_rows(nb, NULL, 0, 1, r1));
+            CHECK(memcmp(r0, r1, sizeof r0) != 0);
+        }
+    }
+    free(xa);
+    free(ya);
+    free(xb);
+    free(yb);
+out:
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+    nmz_dataset_free(na);
+    nmz_dataset_free(nb);
+    remove_shapes(csv);
+    nmz_net_free(net);
+}
+
 static void test_ddim(void) {
     nmz_net *net = model(TINY, NULL);
     nmz_diffuse_opts o = nmz_diffuse_defaults();
@@ -483,4 +581,5 @@ const test_case diffusion_tests[] = {
     {"diffusion/rows", test_diffusion_rows},
     {"diffusion/trains", test_diffusion_trains},
     {"diffusion/ddim", test_ddim},
+    {"diffusion/parts_draw_apart", test_parts_draw_apart},
     {NULL, NULL}};

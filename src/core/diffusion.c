@@ -150,7 +150,7 @@ typedef struct diff_rows {
     nmz_diffusion d;
     layout ly;
     double *ab;
-    uint64_t seed, drawn;
+    uint64_t seed, drawn, stream; /* stream: training's draws, the part of a run the data is (nmz__dataset_set_part) */
 } diff_rows;
 
 static void rows_free(diff_rows *r) {
@@ -173,6 +173,7 @@ nmz_status nmz__diffusion_attach(nmz_dataset *ds, const nmz_net *net, uint64_t s
     r->d = net->diff;
     alpha_bars(&r->d, r->ab);
     r->seed = seed;
+    r->stream = 0;
     rows_free(ds->diffusion);
     ds->diffusion = r;
     return NMZ_OK;
@@ -190,6 +191,10 @@ nmz_status nmz__diffusion_copy(nmz_dataset *dst, const nmz_dataset *src) {
     r->drawn = 0;
     dst->diffusion = r;
     return NMZ_OK;
+}
+
+void nmz__diffusion_set_part(const nmz_dataset *ds, int part) {
+    if (ds->diffusion) ((diff_rows *)ds->diffusion)->stream = NMZ__PART_STREAM(part);
 }
 
 void nmz__diffusion_free(nmz_dataset *ds) {
@@ -224,7 +229,8 @@ static void noisy(nmz_rng *r, double ab, const float *x0, float *xt, float *eps,
 }
 
 /* rows x[0..n) (their clean inputs) and y (their images) become x_t with t, and ε; row i is sample idx[first + i]
- * (or first + i). Training: the (drawn + i)-th draw of the data's generator, whichever thread makes it, the text
+ * (or first + i). Training: the (drawn + i)-th draw of the data's generator in its stream (the part of the run the data
+ * is), whichever thread makes it, the text
  * dropped for a text_drop share; evaluation: the sample's own draw, the same every time */
 nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train) {
     diff_rows *dr = ds->diffusion;
@@ -241,7 +247,8 @@ nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first,
         float *xr = x + (size_t)i * ni, *yr = y + (size_t)i * no;
         nmz_rng r;
         int t, k;
-        nmz_rng_seed(&r, dr->seed, train ? base + (uint64_t)i : EVAL_STREAM + (uint64_t)(idx ? idx[first + i] : first + i));
+        nmz_rng_seed(&r, dr->seed,
+                     train ? dr->stream + base + (uint64_t)i : EVAL_STREAM + (uint64_t)(idx ? idx[first + i] : first + i));
         t = (int)(nmz_rng_u32(&r) % (uint32_t)dr->d.timesteps);
         if (train && nmz_rng_uniform(&r) < dr->d.text_drop)
             for (k = 0; k < ly->text_len; k++) xr[ly->text_at + k] = (float)ly->end;

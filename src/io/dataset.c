@@ -24,10 +24,11 @@ nmz_csv_opts nmz_csv_defaults(void) {
     return o;
 }
 
-/* nmz_dataset_set_noise: sigma on the 0..255 scale, its seed, the rows drawn so far */
+/* nmz_dataset_set_noise: sigma on the 0..255 scale, its seed, the rows drawn so far, and the stream of its draws
+ * (nmz__dataset_set_part: the part of a run it is) */
 typedef struct nmz__noise {
     double sigma;
-    uint64_t seed, drawn;
+    uint64_t seed, drawn, stream;
 } nmz__noise;
 
 nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed) {
@@ -41,11 +42,18 @@ nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed) {
     nz->sigma = sigma;
     nz->seed = seed;
     nz->drawn = 0;
+    nz->stream = 0;
     ds->noise = nz;
     return NMZ_OK;
 }
 
-/* rows out[0..n) get their noise: row i the (drawn + i)-th of the dataset's generator, whichever thread draws it */
+void nmz__dataset_set_part(const nmz_dataset *ds, int part) {
+    if (ds->noise) ((nmz__noise *)ds->noise)->stream = NMZ__PART_STREAM(part);
+    nmz__diffusion_set_part(ds, part);
+}
+
+/* rows out[0..n) get their noise: row i the (drawn + i)-th of the dataset's generator in its stream, whichever thread
+ * draws it */
 static void add_noise(nmz__noise *nz, float *out, int n, size_t ni) {
     const uint64_t base = nz->drawn;
     const double scale = nz->sigma / 255.0;
@@ -58,7 +66,7 @@ static void add_noise(nmz__noise *nz, float *out, int n, size_t ni) {
         nmz_rng r;
         float *o = out + (size_t)i * ni;
         size_t e;
-        nmz_rng_seed(&r, nz->seed, base + (uint64_t)i);
+        nmz_rng_seed(&r, nz->seed, nz->stream + base + (uint64_t)i);
         for (e = 0; e < ni; e += 2) { /* Box-Muller: two normal numbers from two uniform ones */
             double u1 = ((double)nmz_rng_u32(&r) + 1.0) / 4294967296.0, u2 = (double)nmz_rng_u32(&r) / 4294967296.0;
             double m = sqrt(-2.0 * log(u1)) * scale, v;

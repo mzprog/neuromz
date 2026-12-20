@@ -441,6 +441,7 @@ void nmz__view_last_need(size_t *host, size_t *dev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
+int nmz__nvidia_driver_found(void);                      /* NVIDIA's driver library is there (not loaded) */
 void *nmz__lib_load(const char *path, char *why, size_t n); /* a shared library by path, or NULL and why */
 void nmz__lib_free(void *lib);
 /* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN) and where
@@ -717,6 +718,12 @@ nmz_status nmz__diffusion_layout(const nmz_net *net, nmz__diff_layout *ly);
 /* ... and its data, each row made x_t, t and ε as it is read */
 nmz_status nmz__diffusion_attach(nmz_dataset *ds, const nmz_net *net, uint64_t seed);
 nmz_status nmz__diffusion_copy(nmz_dataset *dst, const nmz_dataset *src);
+/* The k-th part of a training run (nmz_net_train_parts): its training draws (--noise, a diffusion model's t and noise)
+ * come from a stream of their own, so several files never share draws; part 0's are those of a run of one file.
+ * Evaluation's draws are not changed. */
+#define NMZ__PART_STREAM(k) ((uint64_t)(k) << 40)
+void nmz__dataset_set_part(const nmz_dataset *ds, int part);
+void nmz__diffusion_set_part(const nmz_dataset *ds, int part);
 void nmz__diffusion_free(nmz_dataset *ds);
 nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train);
 

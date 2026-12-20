@@ -859,6 +859,35 @@ static void test_model_new(void) {
     CHECK(!net && strstr(nmz_last_error(), "odd width 3"));
 }
 
+/* l1 has a kink where a residual is 0: a step of ±eps that turns a residual's sign is counted at the kink, not as a
+ * failure; away from it, and for the other losses, nothing changes */
+static void test_gradcheck_l1_kink(void) {
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result r;
+    int xs[2] = {1, 2};
+    const char *specs[2] = {"l1", "mse"};
+    int k;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, xs));
+    x.data[0] = 0.3f;
+    x.data[1] = -0.2f;
+    for (k = 0; k < 2; k++) {
+        nmz_net *net = identity_net(2, specs[k]);
+        t.data[0] = 0.3f - 1e-4f; /* residual 1e-4: inside the ±eps step of the bias */
+        t.data[1] = 0.5f;
+        CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &r));
+        if (k == 0) CHECK_MSG(r.kinks > 0 && r.failures == 0, "l1: kinks %zu failures %zu", r.kinks, r.failures);
+        else CHECK_MSG(r.kinks == 0 && r.failures == 0, "mse: kinks %zu failures %zu", r.kinks, r.failures);
+        t.data[0] = -0.4f; /* every residual far from 0: no kink */
+        CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &r));
+        CHECK_MSG(r.kinks == 0 && r.failures == 0 && r.checked == 8, "%s far: kinks %zu failures %zu checked %zu",
+                  specs[k], r.kinks, r.failures, r.checked);
+        nmz_net_free(net);
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
 const test_case loss_tests[] = {{"loss/values_by_hand", test_values_by_hand},
                                 {"loss/bce_accuracy_per_output", test_bce_accuracy_per_output},
                                 {"loss/bce_auc_per_output", test_bce_auc_per_output},
@@ -867,6 +896,7 @@ const test_case loss_tests[] = {{"loss/values_by_hand", test_values_by_hand},
                                 {"loss/dataset_concat", test_dataset_concat},
                                 {"loss/gradcheck_each_loss", test_gradcheck_each_loss},
                                 {"loss/gradcheck_mixed_heads", test_gradcheck_mixed_heads},
+                                {"loss/gradcheck_l1_kink", test_gradcheck_l1_kink},
                                 {"loss/huber_large_delta_is_mse", test_huber_large_delta_is_mse},
                                 {"loss/training_lowers_the_loss", test_training_lowers_the_loss},
                                 {"loss/predict_links", test_predict_links},

@@ -1548,6 +1548,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if (val && (s = missing_values(val, -1, 1)) != NMZ_OK) return s;
     for (k = 0; k < n_parts; k++)
         if ((s = nmz__net_check_dataset(net, parts[k])) != NMZ_OK) return part_fail(s, k, n_parts);
+    for (k = 0; k < n_parts; k++) nmz__dataset_set_part(parts[k], k); /* each file its own draws */
     nmz__net_backend(net);
     for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
         if (parts[k]->n_samples > most) most = parts[k]->n_samples;

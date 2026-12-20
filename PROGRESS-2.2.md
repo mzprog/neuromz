@@ -287,6 +287,31 @@ protocol ctest 4/4 (6157 checks, fuzz 2M in clang-san), library ctest 8/8 (261 t
 114930), server ctest 5/5 (unit 178, integration 529, accounts 111 checks), conformance 50 passed, 1 skipped,
 CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the sanitizer builds), 0 failures.
 
+## Release preparation 2.2.0 (2026-12-20, laptop + CI; no tag)
+
+Commits on `2.2.0-dev`: COMMITS. Pre-release: PRERELEASE. Report: reports/release-prep-2.2.0.md (outside the
+repositories).
+
+| item | what | status |
+|---|---|---|
+| 1 | gradcheck: an entry whose ±ε step turns an `l1` head's residual (y − t) to the other sign counts at the kink (`kinks`, the CLI's "skipped N check(s) at kinks (a relu, a max-pool or an l1 residual switching within +-e)"), not as a failure; other losses unchanged | done; lib loss/gradcheck_l1_kink (fails on the old check) |
+| 2 | `jobs cancel A B` on the same model: a job already cancelled (by A's cascade) is reported "Job B has already cancelled" and counts as cancelled; exit non-zero only if a job given is still queued or running afterwards (or not found) | done; smoke (remote) |
+| 3 | `jobs retry` and `batch show|cancel` take several ids like `jobs cancel`: each reported, "N of M job(s) retried", "N of M batch(es) shown|cancelled", non-zero if any failed; `--json` counts; local mode refuses as before | done; smoke local and remote |
+| 4 | several training files draw apart: each part of `nmz_net_train_parts` has its own stream of training draws (`--noise`, a diffusion model's t and noise), part k at k·2^40 past the seed's draws; part 0 (a run of one file) unchanged; evaluation unchanged; covers the CLI and the server | done; lib diffusion/parts_draw_apart |
+| 5 | server `[limits] max_generate_count` (default 64, 1..10000): `models.generate` with a larger `count` (text or images) refused at once, `invalid_argument` "count N is more than this server allows (max_generate_count 64): use a smaller --count"; server.conf.example, SERVER.md, PROTOCOL.md; generate as a job is for 2.3 | done; srv integration (65 texts, 65 images) |
+| 6 | two packages per system, both with neuromz and neuromz-server: `neuromz-2.2.0-linux-x64.tar.gz` / `-windows-x64.zip` (CPU) and `...-cuda.tar.gz` / `...-cuda.zip` (module, cuBLAS, NVIDIA EULA); package-linux.sh stages both from one build; check-linux-package.sh and test-package.sh per package (NMZ_PKG_NO_CUDA=1 for the CPU one); packages.yml tests image x package; package-windows.sh makes both zips, test-package-windows.sh tells them by name | done (Windows: prepared, to run in the Windows round) |
+| 7 | NVIDIA's driver library present (libcuda.so.1 on LD_LIBRARY_PATH or the usual folders; nvcuda.dll in the system folder or PATH; only the file is looked at) and no CUDA module: "cuda"'s reason and "auto"'s note `NVIDIA driver found, but this package is CPU-only: download neuromz-VERSION-PLATFORM-cuda.(tar.gz|zip) to use the GPU` | done; lib cuda_fallback_cpu_package (a fake empty driver library), test_backend; test-package.sh (CPU package) |
+| 8 | versions 2.2.0, protocol 1.2.0, handshake 1.2 (`NMZP_PROTOCOL`, vectors rewritten); pins moved to the final commits | done |
+| 9 | README and INSTALL guides: the two packages in two lines; final 2.2.0 CHANGELOG sections (Release notes, Every change) in the four repos; dist/RELEASE-NOTES-2.2.0.md (draft, not published) in neuromz-cli | done |
+
+Tests on the laptop (2026-12-20/21): `linux-check` in full passed (gcc and clang, plain and sanitizers: protocol
+4/4 with 2M fuzz runs, library 9/9 and 9/9 with OpenMP, server 5/5, conformance, CLI 12/12 with cli_smoke's remote
+section against a laptop server). The CPU package `neuromz-2.2.0-linux-x64.tar.gz` built locally passed
+check-linux-package.sh and test-package.sh (31/31) in ubuntu:22.04 and debian:bookworm without network, including
+its note on a machine with NVIDIA's driver (a fake empty libcuda.so.1). CI: CIRESULTS
+
+Generate as a job (asynchronous, beyond max_generate_count) is for 2.3.
+
 ## Decisions I took
 
 - A2: the server's `jobs.train` gains `output_model` (copied at submission, the job trains the copy; `conflict`
@@ -534,6 +559,11 @@ CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the s
   dense layer on a host-made embedding), the image mse loss and its gradient on the device, and the diffusion
   training step on the GPU (rows made on the host each batch) giving the CPU's losses; `generate --device cuda` of a
   diffusion model, locally and on a server, giving the CPU's images (test_gpu `gpu/diffusion`).
+
+- Release preparation: the CPU packages on a machine with NVIDIA's driver (Linux tar.gz, Windows zip): auto's
+  note and `show device` say "NVIDIA driver found, but this package is CPU-only" and name the -cuda package
+  (test-package-windows.sh checks it on the GPU machine with the CPU zip); the -cuda packages on the GPU
+  (test-package.sh with NMZ_PKG_EXPECT_GPU=1, test-package-windows.sh with the -cuda zip).
 
 ## Notes
 

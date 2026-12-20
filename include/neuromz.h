@@ -38,7 +38,7 @@ extern "C" {
 #define NMZ_VERSION_MAJOR 2
 #define NMZ_VERSION_MINOR 2
 #define NMZ_VERSION_PATCH 0
-#define NMZ_VERSION_STRING "2.2.0-dev"
+#define NMZ_VERSION_STRING "2.2.0"
 /* the build of the library linked in: "SHA DATE", the git short SHA of its
  * source (with "-dirty" when the tree differed from it) and the build date
  * (UTC), e.g. "a8828e3 2026-11-30"; "unknown DATE" outside a git checkout */
@@ -2028,10 +2028,12 @@ typedef struct nmz_gradcheck_result {
     double worst_analytic;
     double worst_numeric;
     size_t failures;     /* scalars with |a−n| > atol + rtol·max(|a|,|n|) */
-    size_t kinks;        /* checks skipped: a relu changed side or a max-pool
-                            winner changed within ±eps, so the loss has no
-                            derivative there and the difference quotient is
-                            meaningless (not counted in `checked`)        */
+    size_t kinks;        /* checks skipped, at a kink: a relu changed side, a
+                            max-pool winner changed or (since 2.2.0) an l1
+                            residual y − t changed sign within ±eps, so the
+                            loss has no derivative there and the difference
+                            quotient is meaningless (not counted in
+                            `checked` nor in `failures`)                  */
 } nmz_gradcheck_result;
 
 /* Compare backprop gradients (all params and the input) with central

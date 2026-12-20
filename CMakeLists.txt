@@ -24,7 +24,7 @@ project(neuromz VERSION 2.2.0 DESCRIPTION "Neural network manager system in C" L
 # (X.Y.Z-dev between releases; 2.0.0-dev until the first release) is here and in
 # include/neuromz.h (NMZ_VERSION_STRING, NMZ_VERSION_MAJOR/MINOR/PATCH); they
 # must agree with each other and with the VERSION above.
-set(NMZ_VERSION_STRING "2.2.0-dev")
+set(NMZ_VERSION_STRING "2.2.0")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/neuromz.h" _nmz_h REGEX "^#define NMZ_VERSION_(STRING|MAJOR|MINOR|PATCH) ")
 if(NOT _nmz_h STREQUAL "#define NMZ_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZ_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZ_VERSION_PATCH ${PROJECT_VERSION_PATCH};#define NMZ_VERSION_STRING \"${NMZ_VERSION_STRING}\""
    OR NOT NMZ_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
@@ -295,6 +295,19 @@ if(NMZ_BUILD_TESTS)
     set_tests_properties(cuda_fallback_${_case} PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
                          "NMZ_FAKE_CUDA_CASE=${_case}")
   endforeach()
+  # the CPU-only package where NVIDIA's driver is: no module, an empty driver library on the loader's path (only
+  # its presence is looked at)
+  if(WIN32)
+    set(_nmz_driver_file nvcuda.dll)
+    set(_nmz_driver_path PATH)
+  else()
+    set(_nmz_driver_file libcuda.so.1)
+    set(_nmz_driver_path LD_LIBRARY_PATH)
+  endif()
+  file(WRITE ${CMAKE_BINARY_DIR}/fake-driver/${_nmz_driver_file} "")
+  add_test(NAME cuda_fallback_cpu_package COMMAND test_cuda_fallback ${CMAKE_BINARY_DIR}/fake-driver/no-module cpu_package)
+  set_tests_properties(cuda_fallback_cpu_package PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT_MODIFICATION
+                       "${_nmz_driver_path}=path_list_prepend:${CMAKE_BINARY_DIR}/fake-driver")
   add_test(NAME unit COMMAND test_neuromz WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(unit PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
                        "NMZ_TEST_DIR=${CMAKE_BINARY_DIR};NMZ_TEST_FAKE_MODULE=$<TARGET_FILE:nmz_fake_cuda_module>")

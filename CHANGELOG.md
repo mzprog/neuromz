@@ -4,10 +4,87 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased (2.2.0 in development)
+## 2.2.0 — 2026-12-20
 
-### Changed
+### Release notes
 
+**New**
+
+- Text to image: diffusion models (DiT-style) with the `unpatch` layer,
+  the timestep added to the join, the cosine schedule, and DDIM sampling
+  with classifier-free guidance and a seed (`nmz_net_diffuse`).
+- Image outputs (denoising): `C:out` last, the `l1` loss (or `mse`),
+  Gaussian noise drawn anew each time an image is used, PSNR, and a PNG
+  writer.
+- Text about an image: the `join` layer (an image's squares, then the
+  text, in one sequence), the `patch` layer, and PNG reading, with an
+  image of another size fitted on request.
+- Attention modes for a block: causal (the default), full and prefix.
+- `nmz_net_grow`: Transformer blocks added that pass their input
+  through, so the net computes what it did.
+- Gradient accumulation, a run as its share of a longer schedule (the
+  stages of a plan), a run resumed from a checkpoint, evaluation in
+  passes that fit the memory, the phases of an epoch reported, and a
+  generation stopped at its next step.
+- `nmz_dataset_match_classes`, each bce output's validation accuracy,
+  and importance groups reported as they finish.
+
+**Changed**
+
+- A stride-1 conv with an odd square kernel pads by default (`pad=same`);
+  `pad=0` gives the old size.
+- A residual is written `res( LAYER LAYER ... )`.
+- With a validation set, training keeps the weights of the best
+  validation epoch (`best_epoch`).
+- Training and evaluation refuse data whose class names are not in the
+  model's order.
+- Each file of a run of several files draws its own noise; a run of one
+  file draws as before.
+- Importance runs one group at a time: a stopped run keeps the groups
+  finished.
+- Where NVIDIA's driver is installed but the CUDA module is not, "auto"'s
+  note says the package is CPU-only and names the -cuda package to
+  download.
+
+**Fixed**
+
+- Generation on the CPU no longer wakes every thread for each small
+  product of a step: beside other busy programs a 512-wide model ran at
+  50 s per 100 characters on 4 cores, now 3 s.
+- The gradient check counts an `l1` residual switching sign within ±ε as
+  a kink, not a failure; the memory check counts data sets kept on the
+  device.
+
+**Upgrading**
+
+- A new model's stride-1 conv with an odd square kernel keeps the height
+  and width (`pad=same`); write `pad=0` for the old size. Saved models
+  keep their padding, and the older `conv:F:K` form converts to `:pad=0`.
+- A residual is written `res( LAYER LAYER ... )`; the older
+  `W:res(LAYER,...)` is refused with the command in the new form. The
+  layer and its file record are unchanged.
+- Data whose class names are not in the model's order is refused:
+  `nmz_dataset_match_classes` puts them there.
+- A run of several files draws other noise than 2.1 did after its first
+  file; the first file's draws are unchanged.
+- A CUDA module of 2.1 does not load: the backend ABI is 14.
+
+### Every change
+
+#### Changed
+
+- A run of several files (`nmz_net_train_parts`) gives each file its own
+  training draws (`nmz_dataset_set_noise`'s noise, a diffusion model's step
+  and noise), still reproducible from the seed: the files drew the same
+  noise before. The first file's draws, and so a run of one file, are
+  unchanged; evaluation's draws are not changed.
+- Where NVIDIA's driver is installed (its library is there; it is not
+  loaded) but the CUDA module is not, "cuda"'s reason and "auto"'s note say
+  that this package is CPU-only and name the -cuda package of the version to
+  download (`NVIDIA driver found, but this package is CPU-only: download
+  neuromz-2.2.0-linux-x64-cuda.tar.gz to use the GPU`); before, the short
+  "no usable GPU" note of a machine without one. Without the driver, as
+  before. The no-module reason names "the NeuroMZ CUDA package".
 - A stride-1 conv with an odd square kernel pads by default (`pad=same`, zeros:
   the height and width kept); `pad=0` gives the old size. Saved models keep
   their padding; the older `conv:F:K` form converts to `:pad=0`.
@@ -26,7 +103,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   labels are numbered as they first appear in it, so another file's order
   trained or tested the wrong classes without a word.
 
-### Added
+#### Added
 
 - Text to image (diffusion, DiT-style): `C:unpatch:k=K C:out` after a join
   (the `unpatch` layer, `nmz_layer_unpatch`: the join's image positions laid
@@ -111,8 +188,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   accuracy (their mean is `val_accuracy`), with `output_metrics`.
 - `nmz_importance_opts.on_group`: called as each group is finished.
 
-### Fixed
+#### Fixed
 
+- The gradient check counts an entry whose ±ε step turns an `l1` head's
+  residual (output − target) to the other side of 0 as at a kink (`kinks`),
+  as it does a relu or a max-pool switching, not as a failure: l1 has no
+  derivative there. Other losses are checked as before.
 - The memory check counts data sets kept on the device: they stay on the
   host when the run would not fit with them.
 - The gradient check of an image output with its l1 loss
