@@ -500,7 +500,7 @@ static void test_image_csv(void) {
 
 static void test_csv_column(void) {
     char csv[512], **v = NULL, *out = NULL;
-    const char *repl[2] = {"x,1", "y"};
+    const char *repl[2] = {"x,1", "y"}, *want = "text,image\n\"a, b\",\"x,1\"\nc,y\n";
     size_t n = 0, len = 0;
     snprintf(csv, sizeof csv, "%s", test_path("columns.csv"));
     write_text(csv, "text,image\n\"a, b\",one.png\n\nc,two.png\n");
@@ -508,7 +508,7 @@ static void test_csv_column(void) {
     CHECK(n == 2 && v && !strcmp(v[0], "one.png") && !strcmp(v[1], "two.png"));
     nmz_strings_free(v, n);
     CHECK_OK(nmz_csv_replace_column(csv, "image", repl, &out, &len));
-    CHECK_MSG(out && len == strlen(out) && !strcmp(out, "text,image\n\"a, b\",\"x,1\"\nc,y\n"), "%s", out ? out : "");
+    CHECK_MSG(out && len == strlen(want) && !memcmp(out, want, len), "%.*s", out ? (int)len : 0, out ? out : ""); /* text, no NUL */
     free(out);
     CHECK(nmz_csv_column(csv, "nope", &v, &n) != NMZ_OK && strstr(nmz_last_error(), "no column 'nope'"));
     remove(csv);

@@ -100,6 +100,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The memory check counts data sets kept on the device: they stay on the
   host when the run would not fit with them.
+- The gradient check of an image output with its l1 loss
+  (`tslayers/image_models`) failed in about 1 run in 16: the test's models
+  took a new seed from the clock every run, and when an output came within
+  the ±ε step of its target the numeric gradient crossed l1's kink at 0. The
+  test's models are made with `--seed 1` and its targets kept 0.05 from the
+  outputs. `join/csv_column` compared text without a NUL with `strcmp`
+  (AddressSanitizer: a read past its end); it compares the length given.
 - Generation on the CPU no longer wakes every thread for each small product
   of a step: beside other busy programs a 512-wide model ran at 50 s per 100
   characters on 4 cores, now 3 s (and 2.2 s instead of 4 s without them).

@@ -8,6 +8,7 @@
 #include "neuromz_layer.h"
 #include "internal.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,6 +54,7 @@ static void check(const char *label, nmz_net *net, int batch, int distinct_input
     nmz_gradcheck_result res;
     const nmz_tensor *y;
     nmz_rng r;
+    size_t k;
     int i, j;
     memset(&res, 0, sizeof res);
     nmz_rng_seed(&r, seed, 9);
@@ -75,6 +77,10 @@ static void check(const char *label, nmz_net *net, int batch, int distinct_input
     CHECK_OK(nmz_net_forward(net, &x, &y));
     CHECK_OK(nmz_tensor_init(&t, y->rank, y->shape));
     fill(&t, &r, 0.0, 1.0);
+    for (k = 0; k < t.size; k++) { /* every target at least 0.05 from its output: an l1 loss has no derivative where */
+        double e = (double)y->data[k] - t.data[k]; /* they meet, and a ±eps step across it is no gradient */
+        if (fabs(e) < 0.05) t.data[k] = (float)(y->data[k] + (e < 0 ? 0.05 : -0.05));
+    }
     CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, 1e-3, 0, 0, training, &res));
     CHECK_MSG(res.failures == 0 && res.checked > 0,
               "%s: %zu/%zu mismatches; worst layer %d %s[%zu]: analytic %.6g numeric %.6g", label, res.failures,
@@ -696,14 +702,17 @@ static void quiet(const char *line, void *user) {
     ++*(int *)user;
 }
 
-/* build `new ARGS...` from one string (split at spaces); NULL on failure */
+/* build `new ARGS... --seed 1` from one string (split at spaces); NULL on failure. The seed: the same weights every
+ * run (without it a new model's seed comes from the clock) */
 static nmz_net *model(const char *args, int *lines) {
-    char buf[512], *argv[32], *p;
+    char buf[512], *argv[34], *p;
     int argc = 0;
     nmz_model_env env;
     nmz_net *net = NULL;
     snprintf(buf, sizeof buf, "%s", args);
     for (p = strtok(buf, " "); p && argc < 32; p = strtok(NULL, " ")) argv[argc++] = p;
+    argv[argc++] = "--seed";
+    argv[argc++] = "1";
     memset(&env, 0, sizeof env);
     env.print = quiet;
     env.user = lines;
