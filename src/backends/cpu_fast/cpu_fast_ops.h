@@ -604,7 +604,7 @@ static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV
     const float *keys = KV + (size_t)b * Tk * g->kvs + (size_t)kh * d, *vals = keys + g->vo;
     int t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = g->Tp + t;
+        const int last = nmz_attn_last(g, t);
         const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
         float *p0 = P + (((size_t)b * H + h0) * T + t) * Tk, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
         const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
@@ -649,7 +649,7 @@ static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const floa
     int h, t, j;
     for (h = kh * G; h < (kh + 1) * G; h++)
         for (t = 0; t < T; t++) {
-            const int last = g->Tp + t;
+            const int last = nmz_attn_last(g, t);
             const size_t at = (((size_t)b * H + h) * T + t) * Tk;
             const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
             const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;

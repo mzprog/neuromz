@@ -36,9 +36,9 @@ extern "C" {
  * one MAJOR, a program tests the NMZ_HAVE_* macros below for a feature,
  * not the version numbers. */
 #define NMZ_VERSION_MAJOR 2
-#define NMZ_VERSION_MINOR 1
+#define NMZ_VERSION_MINOR 2
 #define NMZ_VERSION_PATCH 0
-#define NMZ_VERSION_STRING "2.1.0"
+#define NMZ_VERSION_STRING "2.2.0"
 /* the build of the library linked in: "SHA DATE", the git short SHA of its
  * source (with "-dirty" when the tree differed from it) and the build date
  * (UTC), e.g. "a8828e3 2026-11-30"; "unknown DATE" outside a git checkout */
@@ -217,6 +217,13 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out);
  * NMZ_OK also when the backend keeps nothing or never started.
  * *freed, *held (may be NULL): bytes given back, bytes still held. */
 nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *held);
+/* Since 2.2.0: the calling thread is done with its device for now (a server's worker between jobs). Its
+ * per-thread state there (stream, library handles, work space) goes back to the pool: another thread takes it,
+ * or a memory check that finds the device short gives it back. With give_back non-zero its memory goes at once
+ * (after a job that failed or was stopped, whose buffers may have grown for more than the next one needs). The
+ * thread's next call on the device takes a state again. A long-lived thread that never calls this holds its
+ * state, and the memory of its largest run, for its whole life. No effect on the CPU. */
+void nmz_backend_thread_release(int give_back);
 /* Cap the device memory the library may hold, in bytes (0 = the default:
  * the memory that was free when the device was initialised). Allocations
  * beyond it fail with NMZ_ERR_NOMEM and a message (a smaller batch size)
@@ -321,6 +328,11 @@ typedef enum nmz_loss {
                                ½·log(2π) per target is left out              */
     NMZ_LOSS_HEADS,         /* one loss per range of outputs ("heads"), weighted:
                                L = Σ_h w_h · (head h's mean over rows)          */
+    NMZ_LOSS_L1,            /* since 2.2.0, an image output's: the mean |y − t| over every
+                               value (pixels 0..1)                                */
+    NMZ_LOSS_IMAGE_MSE,     /* since 2.2.0, an image output's "mse": the mean (y − t)² over
+                               every value (nmz_net_set_loss makes NMZ_LOSS_MSE this on an
+                               image output)                                      */
     NMZ_LOSS_COUNT
 } nmz_loss;
 
@@ -348,9 +360,11 @@ typedef enum nmz_head_kind {
                          max(z,0) − z·t + log(1 + e^−|z|) per output (= −t log p − (1−t) log(1−p)) */
     NMZ_HEAD_CE,      /* logits z, p = softmax over the head: −Σ t log p, one-hot targets */
     NMZ_HEAD_GAUSS,   /* 2K outputs (K means, K log-variances), K targets          */
+    NMZ_HEAD_L1,      /* since 2.2.0: the mean |y − t| of the outputs (NMZ_LOSS_L1's one head) */
+    NMZ_HEAD_IMAGE_MSE, /* since 2.2.0: the mean (y − t)² of the outputs (NMZ_LOSS_IMAGE_MSE's one head) */
     NMZ_HEAD_COUNT
 } nmz_head_kind;
-const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss" */
+const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss", "l1" */
 typedef struct nmz_loss_head {
     nmz_head_kind kind;
     int first;        /* first output of the head                                   */
@@ -361,7 +375,7 @@ typedef struct nmz_loss_head {
     int target_count; /* (outputs, or K for gauss); targets follow the outputs' order */
 } nmz_loss_head;
 /* Parse a loss as `--loss` spells it:
- *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce
+ *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce | l1
  *   | HEAD,HEAD,...   HEAD = KIND:N[-M][:w=W][:delta=D], KIND = mse huber bce ce gauss
  * heads (may be NULL) receives up to max_heads heads, *n_heads (may be NULL)
  * their number (0 for mse and cross_entropy). Syntax only: whether the heads
@@ -442,14 +456,30 @@ const char *nmz_posenc_name(nmz_posenc k);
  * learnable gain g (starts at 1) and bias b (starts at 0); ε = 1e-5. */
 #define NMZ_LAYERNORM_EPS 1e-5f
 nmz_layer *nmz_layer_layernorm(void);
-/* Causal multi-head self-attention, `heads` heads of `head_dim` numbers
+/* Multi-head self-attention, `heads` heads of `head_dim` numbers
  * (E = heads·head_dim):  [q | k | v] = x·W_qkv + b_qkv   (W_qkv [D, 3E])
- *   per head: weights = softmax(q·kᵀ/√head_dim) over earlier positions only
- *             (the causal mask), context = weights·v
+ *   per head: weights = softmax(q·kᵀ/√head_dim) over the positions each one
+ *             sees (its mode, below; causal: itself and the earlier ones),
+ *             context = weights·v
  *   y = context·W_o + b_o   (W_o [E, D]).
  * head_dim 0 = D/heads. With carry on (generation) the keys and values of
  * earlier forward passes are kept (the KV cache, the layer's state). */
 nmz_layer *nmz_layer_attention(int heads, int head_dim);
+/* Which positions an attention layer's positions see (`W:attn=MODE` on a
+ * block in `new`). CAUSAL: itself and the positions before it (the default:
+ * a text model predicts each next character). FULL: every position (an
+ * image's squares; such a model cannot generate one position at a time).
+ * PREFIX: the sequence's prefix (an image's squares: the positions a layer
+ * flagged NMZ_LAYER_PREFIX makes, nmz_ctx.prefix) sees the whole prefix,
+ * every later position the prefix and the positions before it; with no
+ * prefix it is causal. Saved with the model. Since 2.2.0. */
+typedef enum nmz_attn_mode { NMZ_ATTN_CAUSAL = 0, NMZ_ATTN_FULL, NMZ_ATTN_PREFIX, NMZ_ATTN_MODES } nmz_attn_mode;
+const char *nmz_attn_mode_name(nmz_attn_mode m);              /* "causal", "full", "prefix" */
+nmz_status nmz_attn_mode_parse(const char *s, nmz_attn_mode *out);
+/* the mode of an attention layer or a block (before the net is built) */
+nmz_status nmz_layer_set_attention_mode(nmz_layer *l, nmz_attn_mode m);
+/* an attention layer's or block's mode (a res(...)'s: its block's); -1 without one */
+int nmz_layer_attention_mode(const nmz_layer *l);
 /* Position-wise feed-forward: y = act(x·W1 + b1)·W2 + b2, act gelu, gelu_tanh or relu. */
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act);
 /* Pre-LayerNorm Transformer block (one composite layer):
@@ -523,6 +553,29 @@ nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i); /* part i, or NUL
 nmz_layer *nmz_layer_last_step(void);
 /* [T, H] → [H]: the mean over the time steps. */
 nmz_layer *nmz_layer_time_mean(void);
+/* [C, H, W] → [P, C·k·k]: the image cut into k×k squares (H and W multiples
+ * of k), P = (H/k)·(W/k) in reading order, each square one row; a dense
+ * layer after it maps every square to a vector (`N:patch:k=K`). Since 2.2.0. */
+nmz_layer *nmz_layer_patches(int k);
+/* [L, C·k·k] → [C, H, W]: a join's image positions laid back out as the image (the inverse of patches, H and W
+ * multiples of k): the P = (H/k)·(W/k) squares from position `at` on (at < 0: L + at, counted from the end), the
+ * other positions dropped (`C:unpatch:k=K`, after a dense layer to C·k·k on every position). Since 2.2.0. */
+nmz_layer *nmz_layer_unpatch(int k, int C, int H, int W, int at);
+/* join( A + B + ... ): several inputs made one sequence (since 2.2.0). Each branch is its input's shape — an image
+ * [C, H, W], or a text {NMZ_ANY_LENGTH} (exactly one branch) — and its layers, which turn it into a sequence
+ * [L, D]; every branch ends at the same width D. A sample is the branches' inputs one after the other in one row
+ * (an image's C·H·W values, then the text's ids); the output is their sequences one after the other, [ΣL, D]. The
+ * positions before the text are the prefix an attn=prefix block lets see one another. The join takes the layers
+ * over (also when it fails). */
+typedef struct nmz_join_branch {
+    int rank;
+    int shape[NMZ_MAX_RANK];
+    int n_layers;
+    nmz_layer **layers;
+} nmz_join_branch;
+nmz_layer *nmz_layer_join(int n, const nmz_join_branch *branches);
+int nmz_layer_join_count(const nmz_layer *l);                               /* its branches, 0 for another layer */
+const nmz_join_branch *nmz_layer_join_branch(const nmz_layer *l, int i);    /* branch i, or NULL */
 /* Free a layer that was NOT added to a net. */
 void nmz_layer_free(nmz_layer *l);
 
@@ -585,6 +638,12 @@ typedef struct nmz_epoch_info {
      * targets are all 0 or all 1): val_auc[k] for output k, n_val_auc of them; NULL / 0 otherwise */
     const double *val_auc;
     int n_val_auc;
+    /* Since 2.2.0: with val_auc, each of those outputs' accuracy (p >= 0.5) on the validation split, n_val_auc of
+     * them (NaN for another head's output); val_accuracy is their mean */
+    const double *val_output_accuracy;
+    /* Since 2.2.0: an image-output model's PSNR (dB) of its outputs clipped to 0..1 against the targets, on the
+     * training and the validation data (NaN otherwise) */
+    double psnr, val_psnr;
 } nmz_epoch_info;
 
 typedef struct nmz_batch_info {
@@ -602,6 +661,25 @@ typedef struct nmz_batch_info {
  * queued behind that batch (applied, without a callback of its own). */
 typedef int (*nmz_epoch_fn)(const nmz_epoch_info *info, void *user);
 typedef int (*nmz_batch_fn)(const nmz_batch_info *info, void *user);
+
+/* Since 2.2.0: what a training run is doing. After an epoch's mini-batches (which on_batch reports) it measures
+ * the epoch: a pass over the training data (the epoch's loss), then one over the validation data; with a
+ * validation set it may then go back to the best epoch's weights and measure them again. on_phase reports these
+ * passes as they go, a few times per pass at most every chunk of samples: done of total samples (both 0 when a
+ * pass starts). Return non-zero to stop the run (as from on_batch): the pass ends at once. */
+typedef enum nmz_train_phase {
+    NMZ_PHASE_TRAINING = 0, /* the epoch's mini-batches (reported by on_batch, not on_phase) */
+    NMZ_PHASE_EVALUATING,   /* the loss over the training data                                */
+    NMZ_PHASE_VALIDATING    /* the loss over the validation data                              */
+} nmz_train_phase;
+
+typedef struct nmz_phase_info {
+    int epoch;             /* 1-based                                           */
+    nmz_train_phase phase;
+    long long done, total; /* samples of this pass measured, and all of them     */
+} nmz_phase_info;
+
+typedef int (*nmz_phase_fn)(const nmz_phase_info *info, void *user);
 
 typedef enum nmz_optimizer {
     NMZ_OPT_SGD = 0, /* v ← μ·v − η·g ; w ← w + v                                 */
@@ -650,8 +728,10 @@ typedef struct nmz_train_opts {
                             by the loaders/CLI, stored with the model)   */
     int patience;        /* > 0 with a validation split: stop after this
                             many epochs without a new best validation
-                            loss and restore the best weights (early
-                            stopping); 0 = off                            */
+                            loss (early stopping); 0 = off. With a
+                            validation split the run always ends with
+                            the best validation epoch's weights (since
+                            2.2.0; before, only with patience)           */
     float weight_decay;  /* NMZ_OPT_ADAMW: λ (0 = plain Adam)           */
     int decay_all;       /* AdamW: 1 = decay every parameter; 0 (default) =
                             only weight matrices — not biases, LayerNorm
@@ -666,8 +746,8 @@ typedef struct nmz_train_opts {
     nmz_epoch_fn on_epoch;
     nmz_batch_fn on_batch;
     void *user;          /* passed to both callbacks                    */
-    int output_metrics;  /* 1: each epoch's nmz_epoch_info.val_auc (one more pass over the
-                            validation split); 0 (default): none */
+    int output_metrics;  /* 1: each epoch's nmz_epoch_info.val_auc and val_output_accuracy (one more pass
+                            over the validation split); 0 (default): none */
     /* Since 2.1.0: the schedule relative to the run (0, the default: min_lr and warmup_steps as they are).
      * min_lr_fraction in (0, 1]: the cosine schedules end at this fraction of the run's learning_rate.
      * warmup_fraction in (0, 1]: NMZ_SCHED_WARMUP_COSINE warms up over this fraction of the run's updates
@@ -677,6 +757,23 @@ typedef struct nmz_train_opts {
      * min_lr) changed and the fraction left as stored train with that value, as a program written for 2.0 expects. */
     float min_lr_fraction;
     float warmup_fraction;
+    nmz_phase_fn on_phase; /* since 2.2.0: the passes after each epoch (nmz_phase_info), with user; NULL = none */
+    /* Since 2.2.0: gradient accumulation. Each update of the weights takes the mean gradient of `accumulate`
+     * mini-batches, so it sees batch_size x accumulate samples in the memory of one mini-batch (the last update of
+     * an epoch takes the mini-batches left). 0 or 1: every mini-batch updates. The schedules count updates. */
+    int accumulate;
+    /* Since 2.2.0: this run as a share of a longer schedule (the stages of a plan, each a run): it covers
+     * [schedule_from, schedule_from + schedule_span) of it, as fractions of its updates, so a warm-up happens once,
+     * at the plan's start, and the decay goes on over all the stages; a warm-up or an end rate given as a share is a
+     * share of the whole schedule, a warm-up in batches is counted from its start. schedule_span 0 (the default):
+     * the run is the whole schedule. */
+    float schedule_from, schedule_span;
+    /* Since 2.2.0: a run resumed from a checkpoint. resume_epoch (1-based; 0 = from the start) is the epoch it starts
+     * in, resume_batch the mini-batches of that epoch done before (skipped: the epoch's other ones train, in a new
+     * order). The epochs keep their numbers and the schedule its place; the best epoch is chosen among the epochs
+     * run since. */
+    int resume_epoch;
+    long resume_batch;
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -687,7 +784,9 @@ typedef struct nmz_train_result {
     int stopped;     /* 1 if the on_epoch callback asked to stop      */
     double val_loss; /* final validation loss (NaN without a split)   */
     double val_accuracy;
-    int best_epoch;  /* epoch whose weights were kept (patience), else 0 */
+    int best_epoch;  /* with a validation split: the epoch whose weights the net has now, the best validation
+                        loss's (since 2.2.0 whether or not patience is set); 0 without one, or when the run
+                        stopped before its first epoch was validated */
     int norm_fit_rows; /* rows the input normalization was fitted on in this
                           run (0 = it was fitted before, or there is none) */
     int early_stopped; /* 1: patience ended the run (that many epochs without a better validation
@@ -696,6 +795,7 @@ typedef struct nmz_train_result {
     int n_train, n_val; /* samples that trained and that validated (all parts) */
     int val_random;     /* 1: the validation samples were taken at random (items), not the
                            end of the data */
+    double psnr, val_psnr; /* since 2.2.0: an image output's (nmz_epoch_info), the kept epoch's; NaN otherwise */
 } nmz_train_result;
 
 /* Library defaults (not tuned for any dataset). */
@@ -716,6 +816,10 @@ long nmz_train_batches(const nmz_train_opts *o, const nmz_dataset *const *parts,
  * warmup_fraction turned into min_lr and warmup_steps, the fractions then 0. Training does this when it starts;
  * a program calls it to say exactly what the run will do (nmz_train_describe of the result). Since 2.1.0. */
 void nmz_train_resolve(nmz_train_opts *o, long updates);
+/* Since 2.2.0: the updates of the schedule a run with `batches_per_epoch` mini-batches an epoch is in: its own
+ * (max_epochs times its updates an epoch, accumulate mini-batches each), or the plan's it is a share of
+ * (schedule_span); what nmz_train_resolve takes for this run */
+long nmz_train_schedule_updates(const nmz_train_opts *o, long batches_per_epoch);
 const char *nmz_optimizer_name(nmz_optimizer o);
 const char *nmz_schedule_name(nmz_schedule s);
 nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out);
@@ -760,6 +864,11 @@ nmz_status nmz_net_set_loss(nmz_net *net, nmz_loss loss);
 nmz_status nmz_net_build(nmz_net *net);
 /* Re-initialise all parameters (new random weights) with a new seed. */
 nmz_status nmz_net_reinit(nmz_net *net, uint64_t seed);
+/* Add `add` Transformer blocks after the last one, made as it is. Each new block passes its input through
+ * unchanged (the weights that write into the residual stream start at zero; the others as a new block's), so the
+ * net computes what it did. The parameters there were keep their optimizer state; the new ones start without
+ * (zero). A net without blocks is refused. */
+nmz_status nmz_net_grow(nmz_net *net, int add);
 /* A seed of its own (the clock, an address and a counter, mixed), below 10^12 so it can be typed back: what
  * nmz_model_new uses without --seed, for new weights each time. */
 uint64_t nmz_random_seed(void);
@@ -866,6 +975,12 @@ int nmz_net_is_sequence(const nmz_net *net);
 /* Context window (positions) of a Transformer: the smallest max_len of its
  * position-encoding layers; 0 if it has none (no limit). */
 int nmz_net_context_length(const nmz_net *net);
+/* a join model's image (its first image branch): C, H, W, and the positions before the text (the image's squares).
+ * 1, or 0 for a model without one */
+int nmz_net_image_input(const nmz_net *net, int *c, int *h, int *w, int *prefix);
+/* Since 2.2.0: an image-output model's output (C:out after image layers): 1 with its channels, height and width
+ * (any may be NULL), else 0 */
+int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w);
 /* A net kept between uses (a server's model cache). Neither
  * computes; call them only while no thread computes on the net.
  * nmz_net_release_device: the net's device memory back (its parameters
@@ -940,11 +1055,28 @@ typedef struct nmz_gen_opts {
      * a stop text wait until they cannot); a non-zero return ends the output there */
     int (*on_text)(void *user, const char *text, size_t n);
     void *user;
+    /* before each generated position (every text of a batch at once): a non-zero return ends the
+     * generation there, each text as made so far (Ctrl-C, a client gone). Since 2.2.0 */
+    int (*on_step)(void *user);
+    /* a join model's image (nmz_net_image_input's C x H x W values, e.g. from nmz_image_load): the text is
+     * written after it, from a text's start (then the prime), and ends at a text's end (stop_at_end; the end
+     * is not part of the output). Since 2.2.0 */
+    const float *image;
 } nmz_gen_opts;
 #define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
+/* The window a generation with these options slides past: the context window (opts->context, else the
+ * model's) when the prime's tokens and opts->length together are longer than it, else 0 (they fit, or
+ * the model has no window: a recurrent model; or it writes about an image: its text ends at the model's
+ * text length at the latest). Past the window the model sees only the newest half of
+ * it (the window slides). For a note before generating. Since 2.2.0 */
+int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts);
 /* *out receives malloc'd UTF-8 (free with free()); the prime is not
  * included. *n_chars (may be NULL) = characters generated. */
+/* NMZ_OK when the net can generate: a text model (embedding input, a vocabulary or tokenizer) with no attn=full
+ * block (a position there sees the later ones, so the text cannot be written one position at a time); else the
+ * reason, as nmz_net_generate gives it. Since 2.2.0. */
+nmz_status nmz_net_generate_check(const nmz_net *net);
 nmz_status nmz_net_generate(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars);
 /* `count` texts at once (one forward pass per step for the whole batch).
  * Text r uses seed opts->seed + r and equals nmz_net_generate with that
@@ -1146,6 +1278,10 @@ typedef struct nmz_dataset {
     /* 1: some target ids are -1, not counted in the loss or the accuracy (the padding of items or of the
      * last piece of a text, a CSV row's input); the loss is a mean over the counted targets */
     int masked;
+    /* since 2.2.0: the noise added to the inputs as they are read (nmz_dataset_set_noise), or NULL */
+    void *noise;
+    /* since 2.2.0: a diffusion model's rows, each read with its timestep and noise (nmz_dataset_load_diffusion) */
+    void *diffusion;
 } nmz_dataset;
 
 typedef struct nmz_text_opts {
@@ -1165,6 +1301,16 @@ typedef struct nmz_text_opts {
                                characters (its special tokens are allowed in
                                the text); the dataset then has no vocabulary
                                and n_outputs = the tokenizer's size */
+    int image[3];           /* a CSV of image,text rows (a join model's): the
+                               images' channels, height and width; 0: none.
+                               Since 2.2.0 */
+    int image_resize;       /* an image of another size: fitted (nmz_image_load), not refused */
+    int image_steps;        /* the positions an image makes before the text
+                               (the model's prefix, nmz_net_image_input) */
+    /* where an image a CSV row names is (NULL: a path relative to the CSV's
+     * folder, or absolute): 0, or 1 with the reason in err */
+    int (*image_file)(const char *value, char *path, size_t n, char *err, size_t errn, void *user);
+    void *image_user;
 } nmz_text_opts;
 
 nmz_text_opts nmz_text_defaults(void);
@@ -1184,6 +1330,87 @@ nmz_status nmz_dataset_load_text(nmz_dataset **out, const char *path, const nmz_
  * with an empty input or output, is refused with its row number. Fields
  * may be quoted ("a ""b"", c") and hold newlines. */
 nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts);
+/* With opts->image set, the CSV's rows are image,text (the columns opts->input_column and output_column, default
+ * "image" and "text"): an image's file (PNG, nmz_image_load) and its text, which starts and ends with the end of a
+ * text ('\n', or a BPE tokenizer's <|endoftext|>), as generation stops at it. A row is the image's C·H·W values,
+ * then the text's ids; its targets are opts->image_steps uncounted ones (the image's positions), then the text's
+ * next ids: the loss is on the text alone. A missing image, one of another size (without opts->image_resize), a CSV
+ * without either column is refused with the row. */
+
+/* PNG images (every colour type and bit depth; an alpha channel dropped; grey to RGB repeated, RGB to grey by
+ * luminance) as C x H x W floats in [0, 1], C 1 or 3. Another size than H x W is refused, or with resize fitted:
+ * scaled (a triangle filter, every pixel counting when it shrinks) to fit H x W with its aspect ratio kept,
+ * centred, the rest the mean of its edge pixels. Since 2.2.0. */
+nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, float *out);
+nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int resize, float *out);
+/* Since 2.2.0: C x H x W values (clipped to 0..1, C 1 or 3) as an 8-bit grey or RGB PNG: in *png (free it), or a
+ * file */
+nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char **png, size_t *n);
+nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W);
+/* Since 2.2.0: a CSV of images for an image-output model: its column opts->input_column (default "image") names PNG
+ * files, read as nmz_dataset_load_text_csv reads an image (opts->image, image_resize, image_file); every row's inputs
+ * are the image's C·H·W values, and its targets the same values (nmz_dataset_set_noise makes the inputs noisy) */
+nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nmz_text_opts *opts);
+/* Since 2.2.0: Gaussian noise of sigma (on the 0..255 scale) added to the inputs every time they are read
+ * (training, validation, evaluation), each value clipped to 0..1; the targets stay clean. Drawn from seed, a row at
+ * a time (the same seed and reads: the same noise). sigma 0: none. Not for windows or text. */
+nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed);
+
+/* ---- text to image: diffusion models (since 2.2.0). `new join( text LEN D:embed + image CxHxW D:patch:k=K )
+ * LAYER... C:unpatch:k=K C:out --diffusion`: the join gets a third input, the timestep (its sinusoidal embedding of
+ * NMZ_TIMESTEP_FEATURES values, then a dense layer to the width); the model reads a text, a noisy image x_t and
+ * its timestep t, and predicts the noise ε in x_t = √ᾱ_t·x0 + √(1 − ᾱ_t)·ε, the image x0 scaled to −1..1. */
+#define NMZ_TIMESTEP_FEATURES 256
+typedef enum nmz_noise_schedule {
+    NMZ_NOISE_COSINE = 0, /* Nichol & Dhariwal: ᾱ(s) = cos²((s + 0.008)/1.008·π/2), β_t = min(1 − ᾱ((t+1)/T)/ᾱ(t/T),
+                             0.999), ᾱ_t = Π_{i ≤ t} (1 − β_i) */
+    NMZ_NOISE_SCHEDULE_COUNT
+} nmz_noise_schedule;
+typedef struct nmz_diffusion {
+    int timesteps;               /* T: training draws t from 0..T−1 (1000) */
+    nmz_noise_schedule schedule; /* (cosine) */
+    int predicts;                /* 0: the noise ε (the only kind so far) */
+    float text_drop;             /* the share of training rows that read the empty text (classifier-free guidance; 0.1) */
+} nmz_diffusion;
+nmz_diffusion nmz_diffusion_defaults(void);
+/* 1 with its settings (out may be NULL) for a diffusion model, else 0 */
+int nmz_net_diffusion(const nmz_net *net, nmz_diffusion *out);
+/* make a built net a diffusion model (NULL: an ordinary one again): its first layer a join of a text, an image
+ * [C, H, W] and the timestep [1, NMZ_TIMESTEP_FEATURES], its output an image of the image's shape */
+nmz_status nmz_net_set_diffusion(nmz_net *net, const nmz_diffusion *d);
+/* ᾱ_t of the schedule, t in 0..T−1 (NaN outside) */
+double nmz_diffusion_alpha_bar(const nmz_diffusion *d, int t);
+/* the sinusoidal embedding of timestep t in n values (n even): cos(t·f_i) for i < n/2, then sin(t·f_i),
+ * f_i = 10000^(−i/(n/2)) */
+void nmz_timestep_embedding(double t, int n, float *out);
+/* A CSV of image,text rows (the columns opts->input_column and output_column, default "image" and "text") for a
+ * diffusion model, the images and texts read as nmz_dataset_load_text_csv reads a join model's (opts: the columns,
+ * image_resize, image_file; the model's vocabulary or tokenizer, image size and text length). A row holds the
+ * join's inputs in its order: the text's ids (its end, the text, its end, padded with the end to the model's text
+ * length), the image's values, the timestep's; its targets are the image. Every read of a row draws its timestep t
+ * and noise ε from seed and makes the inputs x_t and t, the targets ε: in training anew each time, the text dropped
+ * for the model's text_drop share of the rows; in evaluation the same for the same row every time. */
+nmz_status nmz_dataset_load_diffusion(nmz_dataset **out, const char *path, const nmz_net *net,
+                                      const nmz_text_opts *opts, uint64_t seed);
+typedef struct nmz_diffuse_opts {
+    int steps;       /* DDIM's steps (50), 1..the model's timesteps */
+    double guidance; /* classifier-free guidance: ε(∅) + g·(ε(text) − ε(∅)); 1 = the text's pass alone (3) */
+    uint64_t seed;   /* image i's starting noise: from (seed, i) */
+} nmz_diffuse_opts;
+nmz_diffuse_opts nmz_diffuse_defaults(void);
+/* count images of a diffusion model for one text by DDIM (η = 0: the same seed, the same images), each C·H·W values
+ * 0..1 in out (count·C·H·W floats) */
+nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_diffuse_opts *o, float *out);
+/* the file an image,text CSV's value names: a path relative to the CSV's folder, or absolute (a data: URI is
+ * refused) */
+nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n);
+/* a CSV's column (by its header's name): every row's value, as written (free with nmz_strings_free) */
+nmz_status nmz_csv_column(const char *path, const char *name, char ***values, size_t *n);
+void nmz_strings_free(char **v, size_t n);
+/* the CSV with that column's values replaced (values[r] for row r, as nmz_csv_column lists them), quoted where they
+ * need it; *out is malloc'd */
+nmz_status nmz_csv_replace_column(const char *path, const char *name, const char *const *values, char **out,
+                                  size_t *len);
 
 typedef struct nmz_csv_opts {
     int n_targets;   /* trailing columns that are targets (default 1)       */
@@ -1224,6 +1451,12 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
 #define NMZ_HAVE_CIFAR10 1
 /* Keep only the first n samples (n >= 1). */
 nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n);
+/* Since 2.2.0: a dataset's class labels matched by name to the model's classes (a file numbers its labels in the
+ * order they first appear in it): its targets are put in the model's order, a column for each of the model's
+ * outputs, and its class names become the model's. A label the model does not know is an error naming it; with
+ * `learn` (training data), a model with fewer class names than outputs (a new one) takes it as its next class.
+ * Nothing changes for data without labels, or (without learn) for a model without class names. */
+nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn);
 
 /* ------------------------------------------------------------------ tables */
 
@@ -1421,13 +1654,29 @@ nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss,
                             double *accuracy);
 /* The same, and per head (arrays of nmz_net_loss_head_count entries, either
  * may be NULL): head_loss[h] = head h's mean over rows (unweighted; the loss
- * is Σ w_h·head_loss[h]), head_accuracy[h] = the fraction of rows a bce head
- * (every output on the right side of 0.5) or a ce head (arg-max) gets right,
+ * is Σ w_h·head_loss[h]), head_accuracy[h] = for a bce head the mean of its
+ * outputs' accuracies (each output right when p >= 0.5 matches t >= 0.5;
+ * nmz_net_output_accuracy gives them), for a ce head the rows it gets right
+ * (arg-max),
  * NaN for mse, huber and gauss heads. For heads, *accuracy is the mean of
  * the bce and ce heads' accuracies (NaN without one); huber and
  * gaussian_nll are regression: NaN. */
 nmz_status nmz_net_evaluate_heads(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy,
                                   double *head_loss, double *head_accuracy);
+/* Since 2.2.0: the same, with at most `batch` samples a pass (0: as above, up to 64 sequences or 256 rows, or the
+ * training batch, halved until a pass fits the memory there is): a pass's memory grows with it, so a large model is
+ * tested in small batches (the result is the same, to rounding). head_loss and head_accuracy may be NULL. */
+/* Since 2.2.0: an image-output model's evaluation (as nmz_net_evaluate_batch): its loss, the PSNR (dB) of its
+ * outputs clipped to 0..1 against the targets, and that of the inputs as read (with the noise) when they have the
+ * output's shape (else NaN): the gain the model makes. Any may be NULL. */
+nmz_status nmz_net_evaluate_image(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *psnr,
+                                  double *input_psnr);
+nmz_status nmz_net_evaluate_batch(nmz_net *net, const nmz_dataset *ds, int batch, double *loss, double *accuracy,
+                                  double *head_loss, double *head_accuracy);
+/* Since 2.2.0: the most samples, up to `rows`, that one forward pass (no backward; sequences of `steps` positions,
+ * 0 = 1) fits in the memory there is now, on the device the net computes on or the host: `rows` halved until a
+ * pass fits, at least 1. nmz_net_evaluate_batch's passes without a batch. */
+int nmz_net_fitting_rows(nmz_net *net, int rows, int steps);
 
 /* -------------------------------------------------------------- quick mode */
 
@@ -1511,6 +1760,7 @@ nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y
  * group_of[e] is the group of input value e (-1: in none). */
 nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
                                  int *n_groups);
+struct nmz_importance;
 typedef struct nmz_importance_opts {
     int repeats;   /* permutations per group (default 5) */
     uint64_t seed; /* their generator (nmz_net_importance_set: repeat r's seed is seed + r) */
@@ -1521,10 +1771,14 @@ typedef struct nmz_importance_opts {
     void *user;
     int sample; /* > 0: that many rows drawn at random (from `seed`) instead of all of them
                    (nmz_net_importance_set; after `limit`) */
+    /* Since 2.2.0, nmz_net_importance_set: called when group g has all its repeats; imp's entries for g
+     * (names, size, delta, ci, weight, repeat_delta, target_delta, target_ci) are final, and the earlier
+     * groups' too */
+    void (*on_group)(const struct nmz_importance *imp, int g, void *user);
 } nmz_importance_opts;
 nmz_importance_opts nmz_importance_defaults(void);
 typedef struct nmz_importance {
-    int n_groups;
+    int n_groups; /* stopped: the groups finished, the first n_groups of the set */
     char **names;
     int *size;          /* inputs in each group */
     double base_loss;   /* the loss with nothing permuted */
@@ -1543,7 +1797,7 @@ typedef struct nmz_importance {
     double *target_delta; /* [n_groups × n_targets]: each term's mean increase (they add up to delta) */
     /* nmz_net_importance_set only: */
     double *target_ci; /* [n_groups × n_targets]: each term's 95% half-width over the repeats, NaN with one */
-    int stopped;       /* 1: on_pass stopped the run; the result is the repeats finished before it (`repeats`) */
+    int stopped;       /* 1: on_pass stopped the run; the result is the groups finished before it (n_groups) */
 } nmz_importance;
 /* Permutation importance: for each group and repeat, the rows of the
  * group's columns are shuffled together and the loss over the data set is
@@ -1567,13 +1821,14 @@ void nmz_importance_set_free(nmz_importance_set *set);
 /* Permutation importance over a set: each group is permuted on its own
  * pass. Repeat r draws one row order from seed + r and permutes every
  * group with it, so the groups are compared on the same draws and a
- * repeat can be reproduced alone. The loss here is each target's own term
+ * repeat can be reproduced alone. Since 2.2.0 the groups run one after
+ * the other, each with all its repeats (on_group tells when one is done). The loss here is each target's own term
  * summed (the result's target_base and target_delta), equal to
  * nmz_net_evaluate's loss to rounding. */
 nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *ds, const nmz_importance_set *set,
                                   const nmz_importance_opts *opts, nmz_importance **out);
-/* when on_pass stops the run after at least one whole repeat, nmz_net_importance_set
- * returns NMZ_OK with `stopped` set and the finished repeats' result; before that, an error. */
+/* when on_pass stops the run after at least one whole group, nmz_net_importance_set
+ * returns NMZ_OK with `stopped` set and the finished groups' result; before that, an error. */
 
 /* ---------------------------------------------------------------- file I/O */
 
@@ -1773,10 +2028,12 @@ typedef struct nmz_gradcheck_result {
     double worst_analytic;
     double worst_numeric;
     size_t failures;     /* scalars with |a−n| > atol + rtol·max(|a|,|n|) */
-    size_t kinks;        /* checks skipped: a relu changed side or a max-pool
-                            winner changed within ±eps, so the loss has no
-                            derivative there and the difference quotient is
-                            meaningless (not counted in `checked`)        */
+    size_t kinks;        /* checks skipped, at a kink: a relu changed side, a
+                            max-pool winner changed or (since 2.2.0) an l1
+                            residual y − t changed sign within ±eps, so the
+                            loss has no derivative there and the difference
+                            quotient is meaningless (not counted in
+                            `checked` nor in `failures`)                  */
 } nmz_gradcheck_result;
 
 /* Compare backprop gradients (all params and the input) with central
@@ -1993,7 +2250,7 @@ int nmz_import_architectures(const char **names, int max);
  * --batch --epochs --target-loss --optimizer --beta1 --beta2 --eps
  * --schedule --step-size --gamma --min-lr --weight-decay --decay-all
  * --warmup --shuffle --no-shuffle --carry --no-carry --val --clip
- * --patience --seq-len. */
+ * --patience --seq-len --accumulate (since 2.2.0). */
 #define NMZ_SET_LR 1u
 #define NMZ_SET_MOMENTUM 2u
 #define NMZ_SET_BATCH 4u
@@ -2010,6 +2267,7 @@ int nmz_import_architectures(const char **names, int max);
 #define NMZ_SET_SEQLEN 8192u
 #define NMZ_SET_DECAY 16384u
 #define NMZ_SET_WARMUP 32768u
+#define NMZ_SET_ACCUMULATE 65536u /* since 2.2.0 */
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask);
 /* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."); a fraction of the run's rate
  * or updates (min_lr_fraction, warmup_fraction) is written as such ("warm-up 5% of the updates"). --warmup and

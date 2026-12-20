@@ -330,7 +330,7 @@ static nmz_tensor *rope_keys(rope_layer *a) { return a->cached ? &a->state : &a-
 static nmz_attn_dims rope_dims(const rope_layer *a, int B, int T, int Tp) {
     const int HD = a->H * a->d, KD = a->K * a->d;
     const nmz_attn_dims g = {B, a->H, a->H / a->K, T, Tp + T, Tp, a->d, (size_t)HD, (size_t)2 * KD, (size_t)KD,
-                             (size_t)HD};
+                             (size_t)HD, 0}; /* causal */
     return g;
 }
 

@@ -267,6 +267,10 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
             sl->be->info(sl->be, &di);
             *out = sl->be;
             snprintf(note, n, "auto: CUDA device found (%s)", di.device);
+        } else if (nmz__cuda_cpu_package(sl->why)) {
+            /* NVIDIA's driver, but no module: the package to download (show device adds where it was looked for) */
+            snprintf(note, n, "auto: ");
+            nmz__cuda_why_cpu_package(note + 6, n - 6, NMZ_VERSION_STRING);
         } else if (nmz__cuda_no_gpu_here(sl->why)) {
             /* no module, no driver or no device: a machine without a GPU to use, where every training prints this
              * line; the slot's note (show device) says which and how to add it */
@@ -343,6 +347,11 @@ nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *hel
     if (!sl) return nmz__fail(NMZ_ERR_ARG, "no backend named '%s'", name);
     if (!be || be->host_memory || !be->trim) return NMZ_OK;
     return be->trim(be, freed, held);
+}
+
+void nmz_backend_thread_release(int give_back) {
+    const nmz_backend *be = nmz_backend_current();
+    if (!be->host_memory && be->thread_release) be->thread_release(be, give_back);
 }
 
 nmz_status nmz_backend_sync(void) {

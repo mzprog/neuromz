@@ -121,10 +121,18 @@ const nmz_backend *nmz__cuda_module_load(char *why, size_t n) {
         module_path(conf, file, sizeof file);
         if (nmz__is_file(file)) return nmz__cuda_module_open(file, why, n);
     }
-    snprintf(why, n,
-             NMZ_CUDA_WHY_NO_MODULE ": %s is not next to the program (%s)%s%s%s; the NeuroMZ package has it there "
-             "(from source: configure with -DNMZ_CUDA=ON)%s",
-             NMZ_CUDA_MODULE_FILE, have_dir ? dir : "?", conf[0] ? " nor in cuda_module (" : "", conf[0] ? conf : "",
-             conf[0] ? ")" : "", conf[0] ? "" : ", or set cuda_module to its folder");
+    if (nmz__nvidia_driver_found()) { /* a GPU here: the package to download, then where the module was sought */
+        size_t k;
+        nmz__cuda_why_cpu_package(why, n, NMZ_VERSION_STRING);
+        k = strlen(why);
+        if (k + 1 < n)
+            snprintf(why + k, n - k, " (%s is not next to the program: %s)", NMZ_CUDA_MODULE_FILE, have_dir ? dir : "?");
+    } else {
+        snprintf(why, n,
+                 NMZ_CUDA_WHY_NO_MODULE ": %s is not next to the program (%s)%s%s%s; the NeuroMZ CUDA package has it "
+                 "there (from source: configure with -DNMZ_CUDA=ON)%s",
+                 NMZ_CUDA_MODULE_FILE, have_dir ? dir : "?", conf[0] ? " nor in cuda_module (" : "", conf[0] ? conf : "",
+                 conf[0] ? ")" : "", conf[0] ? "" : ", or set cuda_module to its folder");
+    }
     return NULL;
 }

@@ -14,6 +14,20 @@ int nmz__cuda_no_gpu_here(const char *why) {
     return 0;
 }
 
+#if defined(_WIN32)
+#define CUDA_PACKAGE "windows-x64-cuda.zip"
+#else
+#define CUDA_PACKAGE "linux-x64-cuda.tar.gz"
+#endif
+
+void nmz__cuda_why_cpu_package(char *why, size_t n, const char *version) {
+    snprintf(why, n, NMZ_CUDA_WHY_CPU_PACKAGE ": download neuromz-%s-" CUDA_PACKAGE " to use the GPU", version);
+}
+
+int nmz__cuda_cpu_package(const char *why) {
+    return why && !strncmp(why, NMZ_CUDA_WHY_CPU_PACKAGE, strlen(NMZ_CUDA_WHY_CPU_PACKAGE));
+}
+
 void nmz__cuda_why_driver(char *why, size_t n, int driver, int runtime) {
     if (driver <= 0)
         snprintf(why, n, NMZ_CUDA_WHY_NO_DRIVER ": install NVIDIA's driver for CUDA %d or later", runtime / 1000);

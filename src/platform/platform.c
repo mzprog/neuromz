@@ -207,6 +207,45 @@ int nmz__exe_dir(char *out, size_t n) {
     return 0;
 }
 
+/* NVIDIA's driver is installed: its library (Windows nvcuda.dll, Linux libcuda.so.1) is in a folder the system
+ * loader searches (Windows: the system folder, then PATH; Linux: LD_LIBRARY_PATH, then the usual library folders,
+ * WSL's and NVIDIA's container one). Only the file is looked for: nothing of it is loaded. */
+int nmz__nvidia_driver_found(void) {
+#if defined(_WIN32)
+    static const char k_file[] = "nvcuda.dll", k_sep = ';', k_list[] = "PATH";
+    static const char *const k_dirs[] = {NULL};
+    char sys[1024];
+    wchar_t w[1024];
+    UINT k = GetSystemDirectoryW(w, 1024);
+    if (k > 0 && k < 1024 && WideCharToMultiByte(CP_UTF8, 0, w, -1, sys, (int)sizeof sys, NULL, NULL) > 0) {
+        char file[1100];
+        snprintf(file, sizeof file, "%s\\%s", sys, k_file);
+        if (nmz__is_file(file)) return 1;
+    }
+#else
+    static const char k_file[] = "libcuda.so.1", k_sep = ':', k_list[] = "LD_LIBRARY_PATH";
+    static const char *const k_dirs[] = {"/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64",
+                                         "/usr/lib", "/usr/lib/wsl/lib", "/usr/local/nvidia/lib64", NULL};
+#endif
+    char list[8192], file[1100];
+    const char *p, *q;
+    int i;
+    nmz__env_utf8(k_list, list, sizeof list);
+    for (p = list; *p; p = *q ? q + 1 : q) {
+        size_t len;
+        for (q = p; *q && *q != k_sep; q++) {}
+        len = (size_t)(q - p);
+        if (len == 0 || len >= 1024) continue;
+        snprintf(file, sizeof file, "%.*s/%s", (int)len, p, k_file);
+        if (nmz__is_file(file)) return 1;
+    }
+    for (i = 0; k_dirs[i]; i++) {
+        snprintf(file, sizeof file, "%s/%s", k_dirs[i], k_file);
+        if (nmz__is_file(file)) return 1;
+    }
+    return 0;
+}
+
 #if defined(_WIN32)
 /* LoadLibraryEx without Windows' error box: a file that is no DLL ("Bad Image") or a damaged one makes the
  * loader show a dialog besides failing, which a server or a test run has no one to answer. The reason comes

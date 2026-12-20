@@ -195,6 +195,11 @@ nmz_text_opts nmz_text_defaults(void) {
     o.max_len = 0;
     o.input_column = NULL;
     o.output_column = NULL;
+    o.image[0] = o.image[1] = o.image[2] = 0;
+    o.image_resize = 0; /* an image of another size is refused unless the caller asks for it */
+    o.image_steps = 0;
+    o.image_file = NULL;
+    o.image_user = NULL;
     return o;
 }
 
@@ -282,22 +287,30 @@ typedef struct seqref {
     size_t first; /* the first position whose target counts */
 } seqref;
 
-static nmz_status build_rows(nmz_dataset *ds, const seqref *sq, size_t ns, int T) {
-    size_t i, t;
+/* every row: its pre_x values (an image, from pre) and its T ids; the targets: pre_y uncounted (the image's
+ * positions), then the T next ids */
+static nmz_status build_rows(nmz_dataset *ds, const seqref *sq, size_t ns, int T, const float *pre, int pre_x,
+                             int pre_y) {
+    size_t i, t, wx = (size_t)pre_x + (size_t)T, wy = (size_t)pre_y + (size_t)T;
     if (ns > 100000000u) return nmz__fail(NMZ_ERR_FORMAT, "too many sequences");
+    if (nmz__dataset_memory_check(ns, wx, wy) != NMZ_OK) return nmz__last_status();
     ds->n_samples = (int)ns;
-    ds->n_inputs = T;
-    ds->time_steps = T;
+    ds->n_inputs = (int)wx;
+    ds->time_steps = (int)wy;
     ds->y_index = 1;
     ds->sample_rank = 1;
-    ds->sample_shape[0] = T;
-    ds->x = malloc((ns ? ns : 1) * (size_t)T * sizeof(float));
-    ds->y = malloc((ns ? ns : 1) * (size_t)T * sizeof(float));
+    ds->sample_shape[0] = (int)wx;
+    ds->x = malloc((ns ? ns : 1) * wx * sizeof(float));
+    ds->y = malloc((ns ? ns : 1) * wy * sizeof(float));
     if (!ds->x || !ds->y) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    ds->masked = 0;
+    ds->masked = pre_y > 0;
     for (i = 0; i < ns; i++) {
-        float *x = ds->x + i * (size_t)T, *y = ds->y + i * (size_t)T;
+        float *x = ds->x + i * wx, *y = ds->y + i * wy;
         size_t len = sq[i].n - 1; /* positions */
+        if (pre_x) memcpy(x, pre + i * (size_t)pre_x, (size_t)pre_x * sizeof(float));
+        for (t = 0; t < (size_t)pre_y; t++) y[t] = -1.0f;
+        x += pre_x;
+        y += pre_y;
         for (t = 0; t < (size_t)T; t++) {
             if (t < len) {
                 x[t] = (float)sq[i].ids[t];
@@ -489,7 +502,7 @@ windows:
             a = b;
         }
         ds->items = 1;
-        s = build_rows(ds, sq, k, (int)longest);
+        s = build_rows(ds, sq, k, (int)longest, NULL, 0, 0);
         goto done;
     }
     /* running text: windows of seq_len; the last, shorter piece too, its padding not counted */
@@ -504,7 +517,7 @@ windows:
         sq[i].n = left < (size_t)o.seq_len + 1 ? left : (size_t)o.seq_len + 1;
         sq[i].first = 0;
     }
-    s = build_rows(ds, sq, n_seq, o.seq_len);
+    s = build_rows(ds, sq, n_seq, o.seq_len, NULL, 0, 0);
 done:
     free(cps);
     free(ids);
@@ -689,15 +702,153 @@ static int column_of(const csv_doc *d, const char *name) {
     return -1;
 }
 
-nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
+/* the end of a text (a caption starts and ends with it): '\n', or a tokenizer's first special token; in ids as
+ * field_ids writes them (a code point without a vocabulary). -1: the model has none */
+static int text_end_id(const nmz_text_opts *o, const nmz_vocab *v) {
+    if (o->bpe) return nmz_bpe_special_count(o->bpe) > 0 ? nmz_bpe_special_id(o->bpe, 0) : -1;
+    return v ? nmz_vocab_index(v, '\n') : '\n';
+}
+
+nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n) {
+    size_t d = 0, i;
+    if (!csv || !value || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (!*value) return nmz__fail(NMZ_ERR_FORMAT, "an empty image path");
+    if (!strncmp(value, "data:", 5))
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "a data: URI: not read yet (give the image's file path)");
+    for (i = 0; csv[i]; i++)
+        if (csv[i] == '/' || csv[i] == '\\') d = i + 1;
+    if (value[0] == '/' || value[0] == '\\' || (value[0] && value[1] == ':')) d = 0; /* absolute */
+    if (d + strlen(value) + 1 > n) return nmz__fail(NMZ_ERR_ARG, "the image path is too long: %.80s", value);
+    memcpy(out, csv, d);
+    strcpy(out + d, value);
+    return NMZ_OK;
+}
+
+/* row r's image into px (C·H·W floats): its file as opts->image_file or nmz_image_path finds it */
+static nmz_status row_image(const nmz_text_opts *o, const char *path, const char *abs, size_t row, long line,
+                            const char *value, float *px) {
+    char file[1100], err[400] = "", msg[600];
+    nmz_status s;
+    if (o->image_file ? o->image_file(value, file, sizeof file, err, sizeof err, o->image_user) != 0
+                      : nmz_image_path(path, value, file, sizeof file) != NMZ_OK) {
+        if (!o->image_file) snprintf(err, sizeof err, "%s", nmz_last_error());
+        return nmz__fail(NMZ_ERR_FORMAT, "%s, row %zu (line %ld): %s", abs, row, line, err);
+    }
+    if ((s = nmz_image_load(file, o->image[0], o->image[1], o->image[2], o->image_resize, px)) == NMZ_OK) return s;
+    snprintf(msg, sizeof msg, "%s", nmz_last_error());
+    return nmz__fail(s, "%s, row %zu (line %ld), image '%s': %s", abs, row, line, value, msg);
+}
+
+nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
     nmz_text_opts o = opts ? *opts : nmz_text_defaults();
-    const char *in_name = o.input_column && *o.input_column ? o.input_column : "input";
-    const char *out_name = o.output_column && *o.output_column ? o.output_column : "output";
+    const size_t npx = (size_t)(o.image[0] > 0 ? o.image[0] : 0) * (size_t)o.image[1] * (size_t)o.image[2];
+    const char *in_name = o.input_column && *o.input_column ? o.input_column : "image";
+    char *bytes = NULL, abs[1100];
+    size_t nbytes = 0, r, n_rows = 0;
+    float *px = NULL;
+    nmz_dataset *ds = NULL;
+    csv_doc d;
+    nmz_status s;
+    int ci;
+    if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (!npx) return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_load_images: opts->image gives the images' C x H x W");
+    nmz__abspath(path, abs, sizeof abs);
+    if ((s = read_file(path, &bytes, &nbytes)) != NMZ_OK) return s;
+    s = csv_parse(bytes, nbytes, &d, path);
+    free(bytes);
+    if (s != NMZ_OK) return s;
+    if (d.n_rec < 2 || (ci = column_of(&d, in_name)) < 0) {
+        s = nmz__fail(NMZ_ERR_FORMAT, d.n_rec < 2 ? "%s: a header and at least one row are needed"
+                                                  : "%s: no column '%s' (an image model's CSV names its PNG files in it)",
+                      abs, in_name);
+        csv_free(&d);
+        return s;
+    }
+    if ((s = nmz__dataset_memory_check(2 * d.n_rec, npx, 0)) != NMZ_OK || !(px = malloc(d.n_rec * npx * sizeof *px))) {
+        csv_free(&d);
+        return s != NMZ_OK ? s : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (r = 1; r < d.n_rec; r++) {
+        size_t nf = d.rec[r + 1] - d.rec[r];
+        const csv_field *fi;
+        char value[1024];
+        if (nf == 1 && d.f[d.rec[r]].len == 0) continue; /* an empty line */
+        if ((size_t)ci >= nf || !(fi = &d.f[d.rec[r] + (size_t)ci])->len) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s, row %zu (line %ld): no %s", abs, n_rows + 1, d.line[r], in_name);
+            goto done;
+        }
+        snprintf(value, sizeof value, "%.*s", (int)fi->len, d.text + fi->at);
+        if ((s = row_image(&o, path, abs, n_rows + 1, d.line[r], value, px + n_rows * npx)) != NMZ_OK) goto done;
+        n_rows++;
+    }
+    if (!n_rows) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no rows", abs);
+        goto done;
+    }
+    if (!(ds = calloc(1, sizeof *ds)) || !(ds->y = malloc(n_rows * npx * sizeof *ds->y))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    memcpy(ds->y, px, n_rows * npx * sizeof *px); /* the targets: the images as they are */
+    ds->x = px;
+    px = NULL;
+    ds->n_samples = (int)n_rows;
+    ds->n_inputs = ds->n_outputs = (int)npx;
+    ds->sample_rank = 3;
+    memcpy(ds->sample_shape, o.image, sizeof o.image);
+    *out = ds;
+    ds = NULL;
+done:
+    nmz_dataset_free(ds);
+    free(px);
+    csv_free(&d);
+    return s;
+}
+
+/* a diffusion model's rows: the join's inputs in its order (the text's ids padded with its end, the image, the
+ * timestep's values, made as the row is read), the image as the targets */
+static nmz_status diffusion_rows(nmz_dataset *ds, const seqref *sq, size_t ns, const float *px, size_t npx,
+                                 const nmz_net *net, uint64_t seed) {
+    nmz__diff_layout ly;
+    size_t i, k, w;
+    nmz_status s;
+    if ((s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
+    if ((size_t)ly.npx != npx) return nmz__fail(NMZ_ERR_SHAPE, "the images are not the model's");
+    w = (size_t)ly.text_len + npx + NMZ_TIMESTEP_FEATURES;
+    if (nmz__dataset_memory_check(ns, w, npx) != NMZ_OK) return nmz__last_status();
+    ds->n_samples = (int)ns;
+    ds->n_inputs = (int)w;
+    ds->n_outputs = (int)npx;
+    ds->time_steps = nmz__layer_out_steps(nmz_net_layer((nmz_net *)net, 0), 1, (int)w, 0); /* the join's positions */
+    ds->sample_rank = 1;
+    ds->sample_shape[0] = (int)w;
+    ds->x = calloc((ns ? ns : 1) * w, sizeof(float));
+    ds->y = malloc((ns ? ns : 1) * npx * sizeof(float));
+    if (!ds->x || !ds->y) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < ns; i++) {
+        float *x = ds->x + i * w;
+        for (k = 0; k < (size_t)ly.text_len; k++) x[ly.text_at + k] = k < sq[i].n ? (float)sq[i].ids[k] : (float)ly.end;
+        memcpy(x + ly.img_at, px + i * npx, npx * sizeof(float));
+        memcpy(ds->y + i * npx, px + i * npx, npx * sizeof(float));
+    }
+    return nmz__diffusion_attach(ds, net, seed);
+}
+
+/* the CSV of a join model (diff NULL), or of a diffusion model's (its rows from seed) */
+static nmz_status load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts, const nmz_net *diff,
+                                uint64_t seed) {
+    nmz_text_opts o = opts ? *opts : nmz_text_defaults();
+    const int img = o.image[0] > 0;
+    const size_t npx = img ? (size_t)o.image[0] * (size_t)o.image[1] * (size_t)o.image[2] : 0;
+    const char *in_name = o.input_column && *o.input_column ? o.input_column : img ? "image" : "input";
+    const char *out_name = o.output_column && *o.output_column ? o.output_column : img ? "text" : "output";
     char *bytes = NULL, abs[1100];
     size_t nbytes = 0, r, n_ids = 0, cap = 0, bad_utf8 = 0, longest = 0, n_rows = 0;
     size_t *start = NULL, *in_len = NULL;
     long *row_line = NULL;
-    int *ids = NULL, ci, co;
+    int *ids = NULL, ci, co, end = -1;
+    float *px = NULL;
     nmz_vocab *v = NULL;
     nmz_dataset *ds = NULL;
     seqref *sq = NULL;
@@ -722,21 +873,31 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
         for (j = d.rec[0]; j < d.rec[1] && strlen(cols) < sizeof cols - 80; j++)
             snprintf(cols + strlen(cols), sizeof cols - strlen(cols), "%s%.*s", j > d.rec[0] ? ", " : "",
                      (int)(d.f[j].len < 60 ? d.f[j].len : 60), d.text + d.f[j].at);
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no column '%s' (its columns: %s)", abs, ci < 0 ? in_name : out_name, cols);
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no column '%s' (its columns: %s)%s", abs, ci < 0 ? in_name : out_name, cols,
+                      img ? "; an image model's CSV has an image column (the files) and a text column" : "");
         csv_free(&d);
         return s;
     }
     if (o.vocab) {
         if ((s = nmz_vocab_copy(&v, o.vocab)) != NMZ_OK) goto done;
     }
+    if (img && (end = text_end_id(&o, v)) < 0) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: the model's %s, which ends every text", abs,
+                      o.bpe ? "tokenizer has no <|endoftext|>" : "vocabulary has no newline");
+        goto done;
+    }
     start = malloc(d.n_rec * sizeof *start);
     in_len = malloc(d.n_rec * sizeof *in_len);
     row_line = malloc(d.n_rec * sizeof *row_line);
+    if (img && (nmz__dataset_memory_check(d.n_rec, npx, 0) != NMZ_OK || !(px = malloc(d.n_rec * npx * sizeof *px)))) {
+        s = nmz__last_status() != NMZ_OK ? nmz__last_status() : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
     if (!start || !in_len || !row_line) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
-    for (r = 1; r < d.n_rec; r++) { /* the rows: input + output, one after the other in ids */
+    for (r = 1; r < d.n_rec; r++) { /* the rows: input + output (an image's text: end + text + end) in ids */
         size_t nf = d.rec[r + 1] - d.rec[r], a = n_ids;
         uint32_t bad_cp = 0;
         const csv_field *fi, *fo;
@@ -753,7 +914,21 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
                           !fi->len ? in_name : out_name);
             goto done;
         }
-        if ((s = field_ids(&d, fi, &o, v, &ids, &n_ids, &cap, &bad_cp, &bad_utf8)) == NMZ_OK) {
+        if (img) {
+            char value[1024];
+            snprintf(value, sizeof value, "%.*s", (int)fi->len, d.text + fi->at);
+            if ((s = row_image(&o, path, abs, n_rows + 1, d.line[r], value, px + n_rows * npx)) != NMZ_OK) goto done;
+            if (!ids_room(&ids, &cap, n_ids + 1)) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            ids[n_ids++] = end;
+            in_len[n_rows] = 1;
+            if ((s = field_ids(&d, fo, &o, v, &ids, &n_ids, &cap, &bad_cp, &bad_utf8)) == NMZ_OK) {
+                if (ids_room(&ids, &cap, n_ids + 1)) ids[n_ids++] = end;
+                else s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            }
+        } else if ((s = field_ids(&d, fi, &o, v, &ids, &n_ids, &cap, &bad_cp, &bad_utf8)) == NMZ_OK) {
             in_len[n_rows] = n_ids - a;
             s = field_ids(&d, fo, &o, v, &ids, &n_ids, &cap, &bad_cp, &bad_utf8);
         }
@@ -766,9 +941,13 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
         if (s != NMZ_OK) goto done;
         if (o.max_len > 0 && n_ids - a - 1 > (size_t)o.max_len) {
             s = nmz__fail(NMZ_ERR_FORMAT,
-                          "%s, row %zu (line %ld): input + output are %zu %s, longer than the model's context window of %d "
-                          "(+1)",
-                          abs, n_rows + 1, d.line[r], n_ids - a, o.bpe ? "tokens" : "characters", o.max_len);
+                          diff ? "%s, row %zu (line %ld): the text is %zu %s with its start and end, longer than the "
+                                 "model's text length of %d"
+                          : img ? "%s, row %zu (line %ld): the text is %zu %s with its start and end, longer than the "
+                                  "model's text length of %d (+1)"
+                                : "%s, row %zu (line %ld): input + output are %zu %s, longer than the model's context "
+                                  "window of %d (+1)",
+                          abs, n_rows + 1, d.line[r], n_ids - a, o.bpe ? "tokens" : "characters", o.max_len + !!diff);
             goto done;
         }
         if (n_ids - a - 1 > longest) longest = n_ids - a - 1;
@@ -814,15 +993,16 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
         goto done;
     }
     for (r = 0; r < n_rows; r++) {
-        size_t end = r + 1 < n_rows ? start[r + 1] : n_ids;
+        size_t stop = r + 1 < n_rows ? start[r + 1] : n_ids;
         sq[r].ids = ids + start[r];
-        sq[r].n = end - start[r];
+        sq[r].n = stop - start[r];
         sq[r].first = in_len[r] - 1; /* the target of the input's last character is the output's first */
     }
     ds->n_tokens = n_ids;
     ds->invalid_utf8 = bad_utf8;
     ds->items = 1;
-    s = build_rows(ds, sq, n_rows, (int)longest);
+    s = diff ? diffusion_rows(ds, sq, n_rows, px, npx, diff, seed)
+             : build_rows(ds, sq, n_rows, (int)longest, px, (int)npx, img ? o.image_steps : 0);
 done:
     csv_free(&d);
     nmz_vocab_free(v);
@@ -831,9 +1011,151 @@ done:
     free(in_len);
     free(row_line);
     free(sq);
+    free(px);
     if (s == NMZ_OK)
         *out = ds;
     else
         nmz_dataset_free(ds);
     return s;
+}
+
+nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
+    return load_text_csv(out, path, opts, NULL, 0);
+}
+
+nmz_status nmz_dataset_load_diffusion(nmz_dataset **out, const char *path, const nmz_net *net,
+                                      const nmz_text_opts *opts, uint64_t seed) {
+    nmz_text_opts o = opts ? *opts : nmz_text_defaults();
+    nmz__diff_layout ly;
+    nmz_status s;
+    if (!out || !path || !net) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (!nmz_net_diffusion(net, NULL)) return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_load_diffusion: the model is not a diffusion model");
+    if ((s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
+    o.vocab = nmz_net_vocab(net);
+    o.bpe = nmz_net_tokenizer(net);
+    o.image[0] = ly.C;
+    o.image[1] = ly.H;
+    o.image[2] = ly.W;
+    o.image_steps = 0;
+    o.max_len = ly.text_len - 1; /* (the end, the text and its end: every id a position) */
+    o.items = 0;
+    return load_text_csv(out, path, &o, net, seed);
+}
+
+/* ------------------------------------------------ a CSV's column */
+
+void nmz_strings_free(char **v, size_t n) {
+    size_t i;
+    for (i = 0; v && i < n; i++) free(v[i]);
+    free(v);
+}
+
+/* the parsed CSV and its column's index; the records that are rows (not empty lines) */
+static nmz_status column_doc(const char *path, const char *name, csv_doc *d, int *col) {
+    char *bytes = NULL, abs[1100];
+    size_t n = 0;
+    nmz_status s;
+    if (!path || !name) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if ((s = read_file(path, &bytes, &n)) != NMZ_OK) return s;
+    s = csv_parse(bytes, n, d, path);
+    free(bytes);
+    if (s != NMZ_OK) return s;
+    if (d->n_rec < 1 || (*col = column_of(d, name)) < 0) {
+        csv_free(d);
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: no column '%s'", nmz__abspath(path, abs, sizeof abs), name);
+    }
+    return NMZ_OK;
+}
+
+static int is_row(const csv_doc *d, size_t r) { return !(d->rec[r + 1] - d->rec[r] == 1 && d->f[d->rec[r]].len == 0); }
+
+nmz_status nmz_csv_column(const char *path, const char *name, char ***values, size_t *n) {
+    csv_doc d;
+    int col;
+    size_t r, k = 0;
+    nmz_status s;
+    if (!values || !n) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *values = NULL;
+    *n = 0;
+    if ((s = column_doc(path, name, &d, &col)) != NMZ_OK) return s;
+    if (!(*values = calloc(d.n_rec ? d.n_rec : 1, sizeof **values))) {
+        csv_free(&d);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    }
+    for (r = 1; r < d.n_rec; r++) {
+        const csv_field *f;
+        if (!is_row(&d, r)) continue;
+        f = d.rec[r] + (size_t)col < d.rec[r + 1] ? &d.f[d.rec[r] + (size_t)col] : NULL;
+        if (!((*values)[k] = malloc(f ? f->len + 1 : 1))) {
+            nmz_strings_free(*values, k);
+            *values = NULL;
+            csv_free(&d);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
+        if (f) memcpy((*values)[k], d.text + f->at, f->len);
+        (*values)[k++][f ? f->len : 0] = '\0';
+    }
+    *n = k;
+    csv_free(&d);
+    return NMZ_OK;
+}
+
+/* room for `more` bytes in *o */
+static int room(char **o, size_t n, size_t *cap, size_t more) {
+    char *p;
+    size_t c;
+    if (n + more <= *cap) return 1;
+    c = (n + more) * 2;
+    if (!(p = realloc(*o, c))) return 0;
+    *o = p;
+    *cap = c;
+    return 1;
+}
+
+/* a field as CSV writes it: quoted when it holds a comma, a quote or a line end */
+static int put_field(char **o, size_t *n, size_t *cap, const char *t, size_t len) {
+    size_t i, q = strcspn(t, ",\"\r\n") < len;
+    if (!room(o, *n, cap, 2 * len + 3)) return 0;
+    if (q) (*o)[(*n)++] = '"';
+    for (i = 0; i < len; i++) {
+        if (t[i] == '"') (*o)[(*n)++] = '"';
+        (*o)[(*n)++] = t[i];
+    }
+    if (q) (*o)[(*n)++] = '"';
+    return 1;
+}
+
+nmz_status nmz_csv_replace_column(const char *path, const char *name, const char *const *values, char **out,
+                                  size_t *len) {
+    csv_doc d;
+    int col;
+    size_t r, j, k = 0, n = 0, cap = 0;
+    char *o = NULL;
+    nmz_status s;
+    if (!values || !out || !len) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    *len = 0;
+    if ((s = column_doc(path, name, &d, &col)) != NMZ_OK) return s;
+    for (r = 0; r < d.n_rec; r++) {
+        if (r && !is_row(&d, r)) continue;
+        for (j = d.rec[r]; j < d.rec[r + 1]; j++) {
+            int mine = r && j - d.rec[r] == (size_t)col;
+            const char *t = mine ? values[k] : d.text + d.f[j].at;
+            if (!room(&o, n, &cap, 1)) goto nomem;
+            if (j > d.rec[r]) o[n++] = ',';
+            if (!put_field(&o, &n, &cap, t, mine ? strlen(t) : d.f[j].len)) goto nomem;
+        }
+        if (!room(&o, n, &cap, 1)) goto nomem;
+        o[n++] = '\n';
+        k += r > 0;
+    }
+    csv_free(&d);
+    *out = o;
+    *len = n;
+    return NMZ_OK;
+nomem:
+    free(o);
+    csv_free(&d);
+    return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 }

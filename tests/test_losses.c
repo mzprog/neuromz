@@ -74,6 +74,18 @@ static void test_values_by_hand(void) {
         CHECK_NEAR(g[1], 1.0, 1e-7);
         nmz_net_free(net);
     }
+    { /* l1: a row's mean |e|, the rows' mean; its gradient sign(e) / outputs / rows (0 at e = 0) */
+        const float y[4] = {0.5f, -0.25f, 0.125f, 0.5f}, t[4] = {0, 0, 0.5f, 0.5f};
+        net = identity_net(2, "l1");
+        CHECK(nmz_net_loss_kind(net) == NMZ_LOSS_L1 && nmz_net_target_size(net) == 2);
+        L = loss_and_grad(net, 2, 2, 2, y, t, g);
+        CHECK_NEAR(L, ((0.5 + 0.25) / 2 + 0.375 / 2) / 2, 1e-7);
+        CHECK_NEAR(g[0], 0.25, 1e-7);
+        CHECK_NEAR(g[1], -0.25, 1e-7);
+        CHECK_NEAR(g[2], -0.25, 1e-7);
+        CHECK_NEAR(g[3], 0.0, 1e-7);
+        nmz_net_free(net);
+    }
     { /* gauss, K = 1: (μ, s) = (1, 0), t = 2 → ½(0 + 1) ; (0, ln 4), t = 3 → ½(ln 4 + 9/4) */
         const float y[4] = {1.0f, 0.0f, 0.0f, (float)log(4.0)}, t[2] = {2.0f, 3.0f};
         double s2 = (double)(float)log(4.0);
@@ -186,6 +198,7 @@ static size_t gradcheck_spec(const char *spec, int n_out) {
 
 static void test_gradcheck_each_loss(void) {
     gradcheck_spec("huber", 2);
+    gradcheck_spec("l1", 3);
     gradcheck_spec("huber:delta=0.3", 3);
     gradcheck_spec("gauss", 4);
     gradcheck_spec("bce", 2);
@@ -459,6 +472,56 @@ static void test_bce_auc_per_output(void) {
     nmz_net_free(net);
 }
 
+/* each epoch's validation accuracy per bce output: their mean is the epoch's val_accuracy */
+static int g_epochs_seen, g_epoch_bad;
+static int check_epoch_outputs(const nmz_epoch_info *info, void *user) {
+    double m = 0.0;
+    int k;
+    (void)user;
+    g_epochs_seen++;
+    if (!info->val_output_accuracy || info->n_val_auc != 2) {
+        g_epoch_bad++;
+        return 0;
+    }
+    for (k = 0; k < 2; k++) m += info->val_output_accuracy[k] / 2.0;
+    if (fabs(m - info->val_accuracy) > 1e-6) g_epoch_bad++;
+    return 0;
+}
+
+static void test_bce_val_accuracy_per_output(void) {
+    char *args[] = {"3", "4:relu", "2:linear", "--loss", "bce", "--seed", "2"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *tr = NULL, *va = NULL;
+    nmz_train_opts o = nmz_train_defaults();
+    float x[60 * 3], y[60 * 2];
+    nmz_rng r;
+    int i;
+    nmz_rng_seed(&r, 4, 1);
+    for (i = 0; i < 60; i++) {
+        x[3 * i] = (float)nmz_rng_uniform(&r) * 2 - 1;
+        x[3 * i + 1] = (float)nmz_rng_uniform(&r) * 2 - 1;
+        x[3 * i + 2] = (float)nmz_rng_uniform(&r);
+        y[2 * i] = x[3 * i] > 0;
+        y[2 * i + 1] = x[3 * i + 1] + x[3 * i] > 0.3f;
+    }
+    memset(&env, 0, sizeof env);
+    CHECK_OK(nmz_model_new(7, args, &env, &net));
+    CHECK_OK(nmz_dataset_create(&tr, 40, 3, 2, x, y));
+    CHECK_OK(nmz_dataset_create(&va, 20, 3, 2, x + 40 * 3, y + 40 * 2));
+    if (!net || !tr || !va) goto out;
+    o.max_epochs = 4;
+    o.output_metrics = 1;
+    o.on_epoch = check_epoch_outputs;
+    g_epochs_seen = g_epoch_bad = 0;
+    CHECK_OK(nmz_net_train_val(net, tr, va, &o, NULL));
+    CHECK_MSG(g_epochs_seen > 0 && g_epoch_bad == 0, "%d of %d epochs without their mean", g_epoch_bad, g_epochs_seen);
+out:
+    nmz_dataset_free(tr);
+    nmz_dataset_free(va);
+    nmz_net_free(net);
+}
+
 /* one dead relu unit of two, a constant output, the largest pre-activation */
 static void test_net_health(void) {
     static const float x[6] = {1, 2, 2, 3, 3, 1}, t[3] = {0, 1, 0};
@@ -566,12 +629,12 @@ static int files_equal(const char *a, const char *b) {
 }
 
 static void test_save_load_round_trip(void) {
-    const char *specs[4] = {"huber:delta=0.25", "gauss", "mse:0,bce:1:w=0.5,ce:2-4,gauss:5-6", "bce"};
-    const int outs[4] = {1, 2, 7, 3};
+    const char *specs[5] = {"huber:delta=0.25", "gauss", "mse:0,bce:1:w=0.5,ce:2-4,gauss:5-6", "bce", "l1"};
+    const int outs[5] = {1, 2, 7, 3, 1};
     int k;
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k < 5; k++) {
         nmz_net *net = forecast_net(specs[k], outs[k]), *back = NULL;
-        nmz_dataset *ds = forecast_data(64, k == 0 ? 0 : k == 1 ? 1 : 2);
+        nmz_dataset *ds = forecast_data(64, k == 0 || k == 4 ? 0 : k == 1 ? 1 : 2);
         float x[2] = {0.3f, 0.6f}, a[7], b[7], ra[7], rb[7];
         char s1[256], s2[256];
         first_last fl;
@@ -796,13 +859,44 @@ static void test_model_new(void) {
     CHECK(!net && strstr(nmz_last_error(), "odd width 3"));
 }
 
+/* l1 has a kink where a residual is 0: a step of ±eps that turns a residual's sign is counted at the kink, not as a
+ * failure; away from it, and for the other losses, nothing changes */
+static void test_gradcheck_l1_kink(void) {
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_gradcheck_result r;
+    int xs[2] = {1, 2};
+    const char *specs[2] = {"l1", "mse"};
+    int k;
+    CHECK_OK(nmz_tensor_init(&x, 2, xs));
+    CHECK_OK(nmz_tensor_init(&t, 2, xs));
+    x.data[0] = 0.3f;
+    x.data[1] = -0.2f;
+    for (k = 0; k < 2; k++) {
+        nmz_net *net = identity_net(2, specs[k]);
+        t.data[0] = 0.3f - 1e-4f; /* residual 1e-4: inside the ±eps step of the bias */
+        t.data[1] = 0.5f;
+        CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &r));
+        if (k == 0) CHECK_MSG(r.kinks > 0 && r.failures == 0, "l1: kinks %zu failures %zu", r.kinks, r.failures);
+        else CHECK_MSG(r.kinks == 0 && r.failures == 0, "mse: kinks %zu failures %zu", r.kinks, r.failures);
+        t.data[0] = -0.4f; /* every residual far from 0: no kink */
+        CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &r));
+        CHECK_MSG(r.kinks == 0 && r.failures == 0 && r.checked == 8, "%s far: kinks %zu failures %zu checked %zu",
+                  specs[k], r.kinks, r.failures, r.checked);
+        nmz_net_free(net);
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+}
+
 const test_case loss_tests[] = {{"loss/values_by_hand", test_values_by_hand},
                                 {"loss/bce_accuracy_per_output", test_bce_accuracy_per_output},
                                 {"loss/bce_auc_per_output", test_bce_auc_per_output},
+                                {"loss/bce_val_accuracy_per_output", test_bce_val_accuracy_per_output},
                                 {"loss/net_health", test_net_health},
                                 {"loss/dataset_concat", test_dataset_concat},
                                 {"loss/gradcheck_each_loss", test_gradcheck_each_loss},
                                 {"loss/gradcheck_mixed_heads", test_gradcheck_mixed_heads},
+                                {"loss/gradcheck_l1_kink", test_gradcheck_l1_kink},
                                 {"loss/huber_large_delta_is_mse", test_huber_large_delta_is_mse},
                                 {"loss/training_lowers_the_loss", test_training_lowers_the_loss},
                                 {"loss/predict_links", test_predict_links},

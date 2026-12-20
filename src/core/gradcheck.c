@@ -12,7 +12,10 @@
  * measured again at 10ε, where that rounding is ten times smaller and the
  * truncation still small, and passes if it agrees there. A wrong derivative
  * fails at both. This is how the engine's own derivatives are tested, and
- * it is public so students can check layers they write themselves. */
+ * it is public so students can check layers they write themselves.
+ * A loss can have kinks of its own: an l1 head's |y − t| has no derivative
+ * where a residual is 0, so a scalar whose ±ε step turns a residual's sign
+ * is counted at the kink too. */
 #include "internal.h"
 
 #include <math.h>
@@ -55,6 +58,29 @@ static int same_signature(const nmz_net *net, const float *base, float *tmp, siz
     return memcmp(base, tmp, n * sizeof(float)) == 0;
 }
 
+/* The loss's switch pattern: the side of 0 of every residual y − t of an l1 head (its kink); the count, written
+ * to out when out is given */
+static size_t loss_signature(const nmz_net *net, const nmz_tensor *t, float *out) {
+    const float *y = out ? nmz__hr(&net->acts[net->n_layers]) : NULL, *tv = out ? nmz__hr(t) : NULL;
+    size_t n = 0, rows, r;
+    int cols, tcols, h, k;
+    if (!NMZ__HOST_LOSS(net->loss)) return 0;
+    cols = nmz__net_out_cols(net);
+    tcols = nmz__net_target_cols(net);
+    rows = cols > 0 ? net->acts[net->n_layers].size / (size_t)cols : 0;
+    for (h = 0; h < net->n_heads; h++) {
+        const nmz_loss_head *hd = &net->heads[h];
+        if (hd->kind != NMZ_HEAD_L1) continue;
+        for (r = 0; r < rows; r++)
+            for (k = 0; k < hd->count; k++, n++)
+                if (out) {
+                    double e = (double)y[r * (size_t)cols + hd->first + k] - tv[r * (size_t)tcols + hd->target_first + k];
+                    out[n] = e > 0 ? 1.0f : e < 0 ? -1.0f : 0.0f;
+                }
+    }
+    return n;
+}
+
 /* Every forward pass starts from the same PRNG state, so stochastic layers
  * (dropout) make identical choices and L is a deterministic function of w. */
 /* Carried recurrent state (truncated BPTT) is an input of the forward pass:
@@ -76,6 +102,8 @@ static nmz_status restore_states(nmz_net *net, const nmz_tensor *saved) {
 typedef struct sigbuf {
     float *base, *tmp;
     size_t n;
+    float *lbase, *ltmp; /* the loss's pattern (loss_signature) */
+    size_t ln;
     int crossed; /* set when a forward's switch pattern differs from base */
     const nmz_tensor *states; /* carried states to restore before each pass */
 } sigbuf;
@@ -88,6 +116,7 @@ static nmz_status loss_at(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t
     s = nmz__net_forward(net, x, training, NULL);
     if (s != NMZ_OK) return s;
     if (!same_signature(net, sb->base, sb->tmp, sb->n)) sb->crossed = 1;
+    if (sb->ln && (loss_signature(net, t, sb->ltmp), memcmp(sb->lbase, sb->ltmp, sb->ln * sizeof(float)))) sb->crossed = 1;
     return nmz_net_compute_loss(net, t, L);
 }
 
@@ -154,7 +183,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     long saved_step;
     double worst = 0.0;
     nmz_rng rng0;
-    sigbuf sb = {NULL, NULL, 0, 0, NULL};
+    sigbuf sb = {NULL, NULL, 0, NULL, NULL, 0, 0, NULL};
     nmz_tensor *states = NULL;
     nmz_tensor *stats[64], saved_stats[64]; /* batchnorm running statistics */
     int n_stats = 0;
@@ -171,7 +200,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
         nmz__pass ps;
         memset(&ps, 0, sizeof ps);
         ps.rows = x->rank > 0 ? x->shape[0] : 1;
-        ps.steps = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+        ps.steps = nmz__net_steps(net, x);
         ps.backward = 1;
         ps.optimizer = -1;
         ps.host = nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), nmz__mul_sat(x->size, 2)), sizeof(float));
@@ -217,6 +246,16 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
             goto out;
         }
         signature(net, sb.base);
+    }
+    sb.ln = loss_signature(net, t, NULL); /* the loss's, at the same point */
+    if (sb.ln) {
+        sb.lbase = malloc(sb.ln * sizeof(float));
+        sb.ltmp = malloc(sb.ln * sizeof(float));
+        if (!sb.lbase || !sb.ltmp) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto out;
+        }
+        loss_signature(net, t, sb.lbase);
     }
     net->training = training;
     s = nmz_net_backward(net, t, NULL);
@@ -289,6 +328,8 @@ out:
     nmz_tensor_free(&grads);
     free(sb.base);
     free(sb.tmp);
+    free(sb.lbase);
+    free(sb.ltmp);
     if (states) {
         restore_states(net, states); /* leave the carried state as it was */
         for (li = 0; li < net->n_layers; li++) nmz_tensor_free(&states[li]);

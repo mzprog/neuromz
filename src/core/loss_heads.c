@@ -36,7 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_head_names[NMZ_HEAD_COUNT] = {"mse", "huber", "bce", "ce", "gauss"};
+static const char *const k_head_names[NMZ_HEAD_COUNT] = {"mse", "huber", "bce", "ce", "gauss", "l1", "mse"};
 
 const char *nmz_head_kind_name(nmz_head_kind k) {
     if ((int)k < 0 || k >= NMZ_HEAD_COUNT) return "?";
@@ -203,11 +203,21 @@ nmz_status nmz_loss_spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *
         *kind = NMZ_LOSS_CROSS_ENTROPY;
         return NMZ_OK;
     }
+    if (!strcmp(spec, "l1")) { /* an image output's: one head, never in a list */
+        *kind = NMZ_LOSS_L1;
+        if (heads && max_heads > 0) {
+            memset(&heads[0], 0, sizeof heads[0]);
+            heads[0].kind = NMZ_HEAD_L1;
+            heads[0].weight = 1.0f;
+        }
+        if (n_heads) *n_heads = 1;
+        return NMZ_OK;
+    }
     if (!strchr(spec, ',') && !strchr(spec, ':')) {
         nmz_head_kind hk;
         if (!head_kind_parse(spec, &hk))
             return nmz__fail(NMZ_ERR_ARG, "unknown loss '%s' (expected mse, cross_entropy, huber[:delta=D], gaussian_nll, "
-                                          "bce, or heads such as mse:0-3,bce:4:w=0.5,ce:5-7,gauss:8-9)",
+                                          "bce, l1, or heads such as mse:0-3,bce:4:w=0.5,ce:5-7,gauss:8-9)",
                              spec);
     }
     for (p = spec;;) {
@@ -296,6 +306,10 @@ nmz_status nmz__net_set_host_loss(nmz_net *net, nmz_loss loss) {
         h.delta = 1.0f;
     } else if (loss == NMZ_LOSS_GAUSSIAN_NLL) {
         h.kind = NMZ_HEAD_GAUSS;
+    } else if (loss == NMZ_LOSS_L1) {
+        h.kind = NMZ_HEAD_L1;
+    } else if (loss == NMZ_LOSS_IMAGE_MSE) {
+        h.kind = NMZ_HEAD_IMAGE_MSE;
     } else {
         return nmz__fail(NMZ_ERR_ARG, "NMZ_LOSS_HEADS needs its heads: use nmz_net_set_loss_heads or nmz_net_set_loss_spec");
     }
@@ -451,6 +465,20 @@ static double head_row(const nmz_loss_head *h, const float *y, const float *t, f
         }
         break;
     }
+    case NMZ_HEAD_L1:
+        for (k = 0; k < c; k++) {
+            double e = (double)y[k] - t[k];
+            l += fabs(e) / c;
+            if (g) g[k] = (float)((e > 0 ? 1.0 : e < 0 ? -1.0 : 0.0) / c * scale);
+        }
+        break;
+    case NMZ_HEAD_IMAGE_MSE:
+        for (k = 0; k < c; k++) {
+            double e = (double)y[k] - t[k];
+            l += e * e / c;
+            if (g) g[k] = (float)(2.0 * e / c * scale);
+        }
+        break;
     case NMZ_HEAD_BCE:
         for (k = 0; k < c; k++) {
             double z = y[k];
@@ -592,7 +620,7 @@ static double auc_of(auc_pt *p, size_t n) {
 }
 
 int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int *first, const int *count, int n,
-                           int chunk, double *auc, int max) {
+                           int chunk, double *auc, double *acc, int max) {
     int cols, tcols, h, k, i, nb = 0, *col = NULL;
     size_t rows = 0, at = 0;
     auc_pt *pts = NULL;
@@ -637,14 +665,20 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
                 }
         }
     }
-    if (s == NMZ_OK && auc) {
+    if (s == NMZ_OK) {
         int j;
-        for (k = 0; k < cols && k < max; k++) auc[k] = NAN;
+        for (k = 0; k < cols && k < max; k++) {
+            if (auc) auc[k] = NAN;
+            if (acc) acc[k] = NAN;
+        }
         for (j = 0; j < nb; j++) {
             const nmz_loss_head *hd = &net->heads[col[j] >> 16];
             int c = hd->first + (col[j] & 0xffff);
-            double a = auc_of(pts + (size_t)j * rows, rows);
-            if (c < max) auc[c] = a;
+            auc_pt *p = pts + (size_t)j * rows;
+            size_t r, right = 0;
+            for (r = 0; r < rows; r++) right += (p[r].s >= 0.5f) == p[r].pos; /* (predict's p, not the logit) */
+            if (c < max && acc) acc[c] = (double)right / (double)rows;
+            if (c < max && auc) auc[c] = auc_of(p, rows); /* (sorts p) */
         }
     }
 out:
@@ -720,7 +754,7 @@ out:
 int nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int max) {
     int first = 0, count = ds ? ds->n_samples : 0;
     if (!ds || count < 1) return 0;
-    return nmz__output_auc_ranges(net, &ds, &first, &count, 1, 256, auc, max);
+    return nmz__output_auc_ranges(net, &ds, &first, &count, 1, 256, auc, NULL, max);
 }
 
 void nmz__heads_correct(const nmz_net *net, size_t rows, const float *y, const float *t, long *correct) {
@@ -827,8 +861,8 @@ int nmz_net_loss_spec(const nmz_net *net, char *buf, size_t n) {
             PUT("huber");
         return (int)len;
     }
-    if (net->loss == NMZ_LOSS_GAUSSIAN_NLL) {
-        PUT("gaussian_nll");
+    if (net->loss == NMZ_LOSS_GAUSSIAN_NLL || net->loss == NMZ_LOSS_L1 || net->loss == NMZ_LOSS_IMAGE_MSE) {
+        PUT("%s", nmz_loss_name(net->loss));
         return (int)len;
     }
     for (i = 0; i < net->n_heads; i++) {
@@ -907,7 +941,10 @@ nmz_status nmz__loss_after_load(nmz_net *net, uint32_t kind) {
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt model: the loss is %s but the file has no loss section",
                          nmz_loss_name((nmz_loss)kind));
     if (kind != NMZ_LOSS_HEADS &&
-        (net->n_heads != 1 || net->heads[0].kind != (kind == NMZ_LOSS_HUBER ? NMZ_HEAD_HUBER : NMZ_HEAD_GAUSS)))
+        (net->n_heads != 1 || net->heads[0].kind != (kind == NMZ_LOSS_HUBER  ? NMZ_HEAD_HUBER
+                                                     : kind == NMZ_LOSS_L1  ? NMZ_HEAD_L1
+                                                     : kind == NMZ_LOSS_IMAGE_MSE ? NMZ_HEAD_IMAGE_MSE
+                                                                            : NMZ_HEAD_GAUSS)))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section for the loss %s", nmz_loss_name((nmz_loss)kind));
     net->loss = (nmz_loss)kind;
     if ((s = nmz__loss_check(net)) != NMZ_OK) {

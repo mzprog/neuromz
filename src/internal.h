@@ -56,14 +56,15 @@ nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, i
  * backward, its gradient is summed by one thread, its heads in order), and the tasks share the threads once there
  * is enough work. Every query's sums run in the same order whatever T and the threads, so a cached pass equals the
  * whole pass bit for bit. */
-/* the core's threads: no more than its tasks, and only as many as its work keeps busy (2^15 multiply-adds of scores
+/* the core's threads: no more than its tasks, and only as many as its work keeps busy (2^18 multiply-adds of scores
  * each), as the fast products size their teams: a short core on a whole team would wake threads that the products
- * around it (a generation step's few rows) leave asleep, which costs more than the core */
+ * around it (a generation step's few rows) leave asleep, which costs more than the core, and far more when other
+ * programs keep the cores busy (a generation step's core over a 1024-position cache: 2 threads, not 4) */
 static inline int nmz__attn_team(const nmz_attn_dims *g) {
     const int tasks = g->B * (g->H / g->G);
     const double work = (double)g->B * g->H * g->T * g->Tk * g->d;
     int team = nmz_threads();
-    if (work < 32768.0 * team) team = (int)(work / 32768.0);
+    if (work < 262144.0 * team) team = (int)(work / 262144.0);
     if (team > tasks) team = tasks;
     return team < 1 ? 1 : team;
 }
@@ -440,6 +441,7 @@ void nmz__view_last_need(size_t *host, size_t *dev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
 int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
+int nmz__nvidia_driver_found(void);                      /* NVIDIA's driver library is there (not loaded) */
 void *nmz__lib_load(const char *path, char *why, size_t n); /* a shared library by path, or NULL and why */
 void nmz__lib_free(void *lib);
 /* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN) and where
@@ -524,6 +526,7 @@ extern const nmz_layer_ops nmz__rnn_ops;
 extern const nmz_layer_ops nmz__lstm_ops;
 extern const nmz_layer_ops nmz__gru_ops;
 extern const nmz_layer_ops nmz__posenc_ops;
+int nmz__posenc_length(const nmz_layer *l); /* posenc.c: its context length, 0 for another layer */
 extern const nmz_layer_ops nmz__layernorm_ops;
 extern const nmz_layer_ops nmz__attention_ops;
 extern const nmz_layer_ops nmz__ffn_ops;
@@ -536,6 +539,27 @@ extern const nmz_layer_ops nmz__batchnorm_ops;
 extern const nmz_layer_ops nmz__residual_ops;
 extern const nmz_layer_ops nmz__last_step_ops;
 extern const nmz_layer_ops nmz__time_mean_ops;
+extern const nmz_layer_ops nmz__patches_ops; /* patches.c */
+extern const nmz_layer_ops nmz__unpatch_ops; /* unpatch.c */
+/* join.c: several inputs made one sequence. The positions a layer outputs for an input of `steps` positions in rows
+ * of B (a join: its images' and its text's; carry: a row continuing its text gives the text's alone), the input that
+ * gives `steps` outputs, the prefix a NMZ_LAYER_PREFIX layer makes */
+extern const nmz_layer_ops nmz__join_ops;
+int nmz__layer_out_steps(const nmz_layer *l, int B, int steps, int carry);
+int nmz__net_steps(const nmz_net *net, const nmz_tensor *x); /* a pass's positions on x (after a join), 1: no sequence */
+int nmz__layer_in_steps(const nmz_layer *l, int steps);
+int nmz__layer_prefix(const nmz_layer *l);
+int nmz__join_out_steps(const nmz_layer *l, int B, int steps, int carry);
+int nmz__join_in_steps(const nmz_layer *l, int steps);
+int nmz__join_prefix(const nmz_layer *l);
+nmz_layer *nmz__join_text_layer(const nmz_layer *l, const nmz_layer_ops *ops); /* its text branch's layer of ops */
+const nmz_layer *nmz__join_param_part(const nmz_layer *l, int i, int *index);   /* the part of parameter i */
+nmz_status nmz__join_check_ids(const nmz_layer *l, const float *x, size_t rows, size_t width);
+size_t nmz__join_kinks(const nmz_layer *l, float *out);
+/* the ids of a net's input rows (an embedding's, a join's text), checked on the host */
+nmz_status nmz__input_check_ids(const nmz_layer *first, const float *x, size_t rows, size_t width);
+/* the embedding of a layer: itself, or a join's text branch's (NULL: none) */
+nmz_layer *nmz__layer_embedding(nmz_layer *l);
 const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l); /* NULL for average pooling */
 /* gradcheck: the switch pattern of one layer whose input is `in` (relu
  * sides, max-pool winners; recursive inside res) */
@@ -546,10 +570,19 @@ int nmz__batchnorm_running(nmz_layer *l, nmz_tensor **out, int max);
 /* io/nmz.c: a layer's type and config inside a composite layer's config */
 nmz_status nmz__save_layer_config(nmz_writer *w, const nmz_layer *l);
 nmz_status nmz__load_layer_config(nmz_reader *r, nmz_layer **out);
+/* the bytes of the layer config being read that are still to come (0 outside one): a field added to a config is
+ * read only when the file has it */
+size_t nmz__config_left(nmz_reader *r);
+/* an attention mode in a layer's config (attention.c): written only when not causal, read when the config has it */
+nmz_status nmz__write_attn_mode(nmz_writer *w, int mode);
+nmz_status nmz__read_attn_mode(nmz_reader *r, int *mode);
+int nmz__attention_mode(const nmz_layer *attention);
+void nmz__attention_set_mode(nmz_layer *attention, int mode);
 int nmz__recurrent_init_used(const nmz_layer *l);
 /* transformer helpers (attention.c and the Transformer layers: posenc.c, layernorm.c, ffn.c, transformer.c) */
 void nmz__attention_dims(const nmz_layer *l, int *heads, int *head_dim, int *head_dim_req);
 nmz_layer *nmz__block_sub(const nmz_layer *l, int i); /* 0 ln1, 1 attention, 2 ln2, 3 ffn */
+nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer *next); /* a new block like l, passing its input through */
 int nmz__tied_embedding(const nmz_layer *l);          /* index of the shared embedding, or -1 */
 size_t nmz__kink_signature(const nmz_layer *l, float *out); /* relu sides inside ffn/block (gradcheck) */
 int nmz__gated_init_used(const nmz_layer *l); /* lstm or gru */
@@ -633,10 +666,11 @@ int nmz__net_target_cols(const struct nmz_net *net);
 nmz_status nmz__loss_check(struct nmz_net *net);
 nmz_status nmz__loss_check_links(const struct nmz_net *net); /* no sigmoid before bce/ce heads */
 int nmz__head_decisions(const struct nmz_net *net, int h); /* outputs of a bce head, 1 for a ce head */
-/* the AUC of each bce output over the rows [first[i], first[i] + count[i]) of ds[i], i < n;
- * auc[k] for output k (NaN as nmz_net_output_auc), at most max; returns the outputs (0: none) */
+/* the AUC and the accuracy (p >= 0.5) of each bce output over the rows [first[i], first[i] + count[i]) of ds[i],
+ * i < n; auc[k] and acc[k] (either may be NULL) for output k (NaN as nmz_net_output_auc), at most max; returns the
+ * outputs (0: none) */
 int nmz__output_auc_ranges(struct nmz_net *net, const struct nmz_dataset *const *ds, const int *first, const int *count,
-                           int n, int chunk, double *auc, int max); /* chunk: rows per pass, at most 256 (in training:
+                           int n, int chunk, double *auc, double *acc, int max); /* chunk: rows per pass, at most 256 (in training:
                                                                     * the batch, so the buffers keep their size) */
 /* the loss of `rows` rows: *total = Σ w_h L_h, per_head[h] = L_h (may be
  * NULL), g (may be NULL) = ∂total/∂y, rows × out_cols */
@@ -665,6 +699,33 @@ typedef struct nmz__param_ref {
     int layer;
     int index;
 } nmz__param_ref;
+
+/* a training run's measuring passes, reported to nmz_train_opts.on_phase (train.c) */
+typedef struct nmz__phase {
+    nmz_phase_fn fn;
+    void *user;
+    nmz_phase_info info;
+    long long base; /* the samples of this pass measured before the current range */
+    int stop;       /* the callback asked to stop */
+} nmz__phase;
+
+/* diffusion.c: a diffusion model's join inputs in a row: the text's place and length, the image's (C·H·W values),
+ * the timestep's (NMZ_TIMESTEP_FEATURES); the text's end id (the padding, and the empty text) */
+typedef struct nmz__diff_layout {
+    int text_at, text_len, img_at, npx, t_at, C, H, W, end;
+} nmz__diff_layout;
+nmz_status nmz__diffusion_layout(const nmz_net *net, nmz__diff_layout *ly);
+/* ... and its data, each row made x_t, t and ε as it is read */
+nmz_status nmz__diffusion_attach(nmz_dataset *ds, const nmz_net *net, uint64_t seed);
+nmz_status nmz__diffusion_copy(nmz_dataset *dst, const nmz_dataset *src);
+/* The k-th part of a training run (nmz_net_train_parts): its training draws (--noise, a diffusion model's t and noise)
+ * come from a stream of their own, so several files never share draws; part 0's are those of a run of one file.
+ * Evaluation's draws are not changed. */
+#define NMZ__PART_STREAM(k) ((uint64_t)(k) << 40)
+void nmz__dataset_set_part(const nmz_dataset *ds, int part);
+void nmz__diffusion_set_part(const nmz_dataset *ds, int part);
+void nmz__diffusion_free(nmz_dataset *ds);
+nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train);
 
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
@@ -722,6 +783,7 @@ struct nmz_net {
     int built;
     int have_forward;
     int have_grads;
+    int keep_grads;     /* a backward pass adds to the gradients there are (accumulation) instead of zeroing them */
     int inference_only; /* nmz_net_drop_training_state: no gradients, no optimizer state */
     int structure_only; /* loaded from an NMZ_SAVE_STRUCTURE file: no parameter values */
     int training;
@@ -735,8 +797,10 @@ struct nmz_net {
 
     nmz_trace_fn trace;
     void *trace_user;
+    struct nmz__phase *phase; /* a training run's measuring passes (nmz_train_opts.on_phase), else NULL */
 
     int carry;            /* recurrent layers continue from their state */
+    int prefix;           /* the positions of a sequence's prefix (an image's squares; NMZ_LAYER_PREFIX), 0: none */
     nmz_vocab *vocab;     /* text models: the character vocabulary      */
     nmz_bpe *bpe;         /* ... or a byte-level BPE tokenizer (bpe.c)  */
     char *data_path;      /* training data source        */
@@ -753,6 +817,9 @@ struct nmz_net {
      * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */
     int n_heads;
     nmz_loss_head *heads;
+
+    int diffusion; /* a diffusion model (diffusion.c), its settings */
+    nmz_diffusion diff;
 };
 /* net.c: store an already sorted, distinct hash set (takes ownership) */
 void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n);
@@ -814,6 +881,7 @@ nmz_status nmz__net_finish_build(nmz_net *net);
  * stored (SGD: the velocity; Adam, AdamW: both moments), and with `restore` the state the net's model file holds read
  * back into it (io/nmz.c's nmz__optimizer_read_back) when it is that optimizer's. */
 nmz_status nmz__net_grads(nmz_net *net);
+nmz_status nmz__net_scale_grads(nmz_net *net, double f); /* every gradient times f */
 nmz_status nmz__net_moments(nmz_net *net, int optimizer, int restore);
 int nmz__optimizer_uses_v(int optimizer); /* Adam and AdamW keep a second moment */
 void nmz__net_forget_opt_file(nmz_net *net); /* the state is in memory now, or another optimizer's replaced it */

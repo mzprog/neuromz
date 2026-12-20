@@ -18,13 +18,13 @@
 # CMake 3.21 is the minimum: it is the first version that passes C11/C17
 # to MSVC (/std:c11).
 cmake_minimum_required(VERSION 3.21)
-project(neuromz VERSION 2.1.0 DESCRIPTION "Neural network manager system in C" LANGUAGES C)
+project(neuromz VERSION 2.2.0 DESCRIPTION "Neural network manager system in C" LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
 # (X.Y.Z-dev between releases; 2.0.0-dev until the first release) is here and in
 # include/neuromz.h (NMZ_VERSION_STRING, NMZ_VERSION_MAJOR/MINOR/PATCH); they
 # must agree with each other and with the VERSION above.
-set(NMZ_VERSION_STRING "2.1.0")
+set(NMZ_VERSION_STRING "2.2.0")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/neuromz.h" _nmz_h REGEX "^#define NMZ_VERSION_(STRING|MAJOR|MINOR|PATCH) ")
 if(NOT _nmz_h STREQUAL "#define NMZ_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZ_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZ_VERSION_PATCH ${PROJECT_VERSION_PATCH};#define NMZ_VERSION_STRING \"${NMZ_VERSION_STRING}\""
    OR NOT NMZ_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
@@ -86,17 +86,17 @@ endif()
 
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES # by directory
-    src/core/error.c src/core/tensor.c src/core/rng.c src/core/loss.c src/core/loss_heads.c src/core/net.c
+    src/core/error.c src/core/tensor.c src/core/rng.c src/core/loss.c src/core/loss_heads.c src/core/diffusion.c src/core/net.c
     src/core/train.c src/core/trace.c src/core/inspect.c src/core/memory.c src/explain/view.c src/explain/pass.c src/explain/keep.c src/explain/stats.c src/explain/trace.c
     src/explain/conv.c src/explain/seq.c src/explain/attn.c src/core/gradcheck.c src/core/predict.c src/core/normalize.c
     src/core/build_id.c
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
-    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/decoder_parts.c
+    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/unpatch.c src/layers/join.c src/layers/decoder_parts.c
     src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c src/backends/cuda/reasons.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
-    src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c
+    src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c src/io/png.c
     src/text/text.c src/text/generate.c src/text/bpe.c
     src/model/defaults.c src/model/model.c src/model/spec.c src/model/spec_old.c src/model/train_opts.c src/model/train_settings.c
     src/platform/platform.c)
@@ -253,7 +253,8 @@ if(NMZ_BUILD_TESTS)
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
       tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
-      tests/test_memory.c tests/memory_cases.c)
+      tests/test_memory.c tests/memory_cases.c tests/test_join.c
+      tests/test_diffusion.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_include_directories(test_neuromz PRIVATE src)
   target_link_libraries(test_neuromz PRIVATE neuromz nmz_warnings)
@@ -294,6 +295,19 @@ if(NMZ_BUILD_TESTS)
     set_tests_properties(cuda_fallback_${_case} PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
                          "NMZ_FAKE_CUDA_CASE=${_case}")
   endforeach()
+  # the CPU-only package where NVIDIA's driver is: no module, an empty driver library on the loader's path (only
+  # its presence is looked at)
+  if(WIN32)
+    set(_nmz_driver_file nvcuda.dll)
+    set(_nmz_driver_path PATH)
+  else()
+    set(_nmz_driver_file libcuda.so.1)
+    set(_nmz_driver_path LD_LIBRARY_PATH)
+  endif()
+  file(WRITE ${CMAKE_BINARY_DIR}/fake-driver/${_nmz_driver_file} "")
+  add_test(NAME cuda_fallback_cpu_package COMMAND test_cuda_fallback ${CMAKE_BINARY_DIR}/fake-driver/no-module cpu_package)
+  set_tests_properties(cuda_fallback_cpu_package PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT_MODIFICATION
+                       "${_nmz_driver_path}=path_list_prepend:${CMAKE_BINARY_DIR}/fake-driver")
   add_test(NAME unit COMMAND test_neuromz WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(unit PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT
                        "NMZ_TEST_DIR=${CMAKE_BINARY_DIR};NMZ_TEST_FAKE_MODULE=$<TARGET_FILE:nmz_fake_cuda_module>")

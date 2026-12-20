@@ -27,6 +27,13 @@ extern "C" {
 /* 1 when why is one of the three "no GPU here" reasons */
 int nmz__cuda_no_gpu_here(const char *why);
 
+/* No module, but NVIDIA's driver is installed: the CPU-only package on a machine with a GPU. The reason names the
+ * package with the module to download (version: the program's, as 2.2.0), and "auto" notes it (nmz__cuda_cpu_package
+ * matches it). */
+#define NMZ_CUDA_WHY_CPU_PACKAGE "NVIDIA driver found, but this package is CPU-only"
+void nmz__cuda_why_cpu_package(char *why, size_t n, const char *version);
+int nmz__cuda_cpu_package(const char *why);
+
 /* cudaGetDeviceCount failed with cudaErrorInsufficientDriver: driver = cudaDriverGetVersion's (0 = none),
  * runtime = cudaRuntimeGetVersion's (13050 = 13.5) */
 void nmz__cuda_why_driver(char *why, size_t n, int driver, int runtime);

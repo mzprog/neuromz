@@ -50,7 +50,7 @@ static void test_presets_and_specs(void) {
     nmz_net_free(net);
     net = NULL;
     CHECK_OK(build(9, cnn, &l, &net));
-    CHECK(net && nmz_net_param_count(net) == 27562);
+    CHECK(net && nmz_net_param_count(net) == 52138); /* padded: 28 -> 14 -> 7, 16x7x7 into 64:relu */
     CHECK(net && fabs(nmz_net_train_config(net)->learning_rate - 0.002f) < 1e-9);
     nmz_net_free(net);
     net = NULL;
@@ -76,7 +76,8 @@ static void test_presets_and_specs(void) {
         net = NULL;
     }
     { /* the mnist-cnn layers on CIFAR-10's 3x32x32 */
-        char *c1[7] = {"3x32x32", "8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax"};
+        char *c1[7] = {"3x32x32", "8:conv:k=3:pad=0:relu", "8:pool:k=2", "16:conv:k=3:pad=0:relu", "16:pool:k=2", "64:relu",
+                       "10:softmax"};
         CHECK_OK(build(7, c1, &l, &net));
         CHECK(net && nmz_net_param_count(net) == 38970 && nmz_net_input_size(net) == 3072);
         nmz_net_free(net);

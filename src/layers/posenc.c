@@ -238,6 +238,9 @@ const nmz_layer_ops nmz__posenc_ops = {"posenc",        pos_setup, pos_init,    
                                        pos_destroy,     pos_state, NMZ_LAYER_NO_DECAY | NMZ_LAYER_BACKEND, NULL,
                                        pos_buffers,     pos_memory};
 
+/* the positions it numbers (a text branch's length) */
+int nmz__posenc_length(const nmz_layer *l) { return l && l->ops == &nmz__posenc_ops ? ((const pos_layer *)l->self)->max_len : 0; }
+
 nmz_layer *nmz_layer_posenc(nmz_posenc kind, int max_len) {
     pos_layer *p;
     nmz_layer *l;

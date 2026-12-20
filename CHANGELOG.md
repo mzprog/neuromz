@@ -4,6 +4,209 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2.2.0 — 2026-12-20
+
+### Release notes
+
+**New**
+
+- Text to image: diffusion models (DiT-style) with the `unpatch` layer,
+  the timestep added to the join, the cosine schedule, and DDIM sampling
+  with classifier-free guidance and a seed (`nmz_net_diffuse`).
+- Image outputs (denoising): `C:out` last, the `l1` loss (or `mse`),
+  Gaussian noise drawn anew each time an image is used, PSNR, and a PNG
+  writer.
+- Text about an image: the `join` layer (an image's squares, then the
+  text, in one sequence), the `patch` layer, and PNG reading, with an
+  image of another size fitted on request.
+- Attention modes for a block: causal (the default), full and prefix.
+- `nmz_net_grow`: Transformer blocks added that pass their input
+  through, so the net computes what it did.
+- Gradient accumulation, a run as its share of a longer schedule (the
+  stages of a plan), a run resumed from a checkpoint, evaluation in
+  passes that fit the memory, the phases of an epoch reported, and a
+  generation stopped at its next step.
+- `nmz_dataset_match_classes`, each bce output's validation accuracy,
+  and importance groups reported as they finish.
+
+**Changed**
+
+- A stride-1 conv with an odd square kernel pads by default (`pad=same`);
+  `pad=0` gives the old size.
+- A residual is written `res( LAYER LAYER ... )`.
+- With a validation set, training keeps the weights of the best
+  validation epoch (`best_epoch`).
+- Training and evaluation refuse data whose class names are not in the
+  model's order.
+- Each file of a run of several files draws its own noise; a run of one
+  file draws as before.
+- Importance runs one group at a time: a stopped run keeps the groups
+  finished.
+- Where NVIDIA's driver is installed but the CUDA module is not, "auto"'s
+  note says the package is CPU-only and names the -cuda package to
+  download.
+
+**Fixed**
+
+- Generation on the CPU no longer wakes every thread for each small
+  product of a step: beside other busy programs a 512-wide model ran at
+  50 s per 100 characters on 4 cores, now 3 s.
+- The gradient check counts an `l1` residual switching sign within ±ε as
+  a kink, not a failure; the memory check counts data sets kept on the
+  device.
+
+**Upgrading**
+
+- A new model's stride-1 conv with an odd square kernel keeps the height
+  and width (`pad=same`); write `pad=0` for the old size. Saved models
+  keep their padding, and the older `conv:F:K` form converts to `:pad=0`.
+- A residual is written `res( LAYER LAYER ... )`; the older
+  `W:res(LAYER,...)` is refused with the command in the new form. The
+  layer and its file record are unchanged.
+- Data whose class names are not in the model's order is refused:
+  `nmz_dataset_match_classes` puts them there.
+- A run of several files draws other noise than 2.1 did after its first
+  file; the first file's draws are unchanged.
+- A CUDA module of 2.1 does not load: the backend ABI is 14.
+
+### Every change
+
+#### Changed
+
+- A run of several files (`nmz_net_train_parts`) gives each file its own
+  training draws (`nmz_dataset_set_noise`'s noise, a diffusion model's step
+  and noise), still reproducible from the seed: the files drew the same
+  noise before. The first file's draws, and so a run of one file, are
+  unchanged; evaluation's draws are not changed.
+- Where NVIDIA's driver is installed (its library is there; it is not
+  loaded) but the CUDA module is not, "cuda"'s reason and "auto"'s note say
+  that this package is CPU-only and name the -cuda package of the version to
+  download (`NVIDIA driver found, but this package is CPU-only: download
+  neuromz-2.2.0-linux-x64-cuda.tar.gz to use the GPU`); before, the short
+  "no usable GPU" note of a machine without one. Without the driver, as
+  before. The no-module reason names "the NeuroMZ CUDA package".
+- A stride-1 conv with an odd square kernel pads by default (`pad=same`, zeros:
+  the height and width kept); `pad=0` gives the old size. Saved models keep
+  their padding; the older `conv:F:K` form converts to `:pad=0`.
+- A residual is written `res( LAYER LAYER ... )`: its parts in series,
+  separated by spaces, with no width of its own; the last part is linear
+  unless written. The older `W:res(LAYER,...)` is refused with the command in
+  the new form. The layer and its file record are unchanged.
+- With a validation set, training keeps the weights of the best validation
+  epoch, with or without patience, also when a run is stopped within an
+  epoch; `best_epoch` says which.
+- `nmz_net_importance_set` runs the groups one after the other, each with all
+  its repeats (the same numbers): a stopped run keeps the groups finished
+  (`n_groups` of them), each final; before, the repeats finished.
+- Training and evaluation refuse data whose class names are not in the
+  model's order (`nmz_dataset_match_classes` puts them there): a file's
+  labels are numbered as they first appear in it, so another file's order
+  trained or tested the wrong classes without a word.
+
+#### Added
+
+- Text to image (diffusion, DiT-style): `C:unpatch:k=K C:out` after a join
+  (the `unpatch` layer, `nmz_layer_unpatch`: the join's image positions laid
+  out as the image); `new ... --diffusion` (blocks `attn=full`) adds the timestep to the join (its
+  sinusoidal embedding, `nmz_timestep_embedding`, a dense layer to the
+  width) and stores 1000 steps, the cosine schedule, the noise predicted and
+  a 0.1 share of training rows with an empty text (`nmz_net_diffusion`,
+  `nmz_net_set_diffusion`, the file's `diffusion` section);
+  `nmz_dataset_load_diffusion` (a CSV of text and image: every read of a row
+  draws its step and noise, the same for evaluation each time);
+  `nmz_net_diffuse` (DDIM, steps, classifier-free guidance, a seed).
+  A join's text and image may come in either order when the model writes
+  an image.
+- `mse` for image outputs (`NMZ_LOSS_IMAGE_MSE`, the mean squared error of
+  the values): `--loss l1` (the default) or `mse`; a diffusion model's
+  default.
+- Image outputs (denoising): `C:out` last, the image the layer before gives
+  (no weights; C checked against its channels); the `l1` loss (the mean
+  absolute error, `NMZ_LOSS_L1`), its only loss, stored in the model;
+  `nmz_dataset_load_images` (a CSV's image column, input and target) and
+  `nmz_dataset_set_noise` (Gaussian noise of sigma N on 0..255 drawn anew each
+  time an image is used, clipped, reproducible from a seed); PSNR in
+  `nmz_epoch_info` and `nmz_train_result` (`psnr`, `val_psnr`) and
+  `nmz_net_evaluate_image` (the model's and the noisy input's PSNR); the PNG
+  writer `nmz_image_encode` / `nmz_image_save` (8-bit grey or RGB).
+- Text about an image: the `join` layer (`join( image CxHxW D:patch:k=K
+  LAYER... + text LEN D:embed ) LAYER... V:out`): the image's squares, then
+  the text, in one sequence whose prefix is the squares (for `attn=prefix`);
+  every branch ends at the same width; saved in the .nmz, shown in the
+  summary, the text line and `--explain`; trains, tests, generates and
+  traces. Its data: a CSV of `image` and `text` columns (`nmz_text_opts`
+  `image`, `image_file`), the image a PNG path from the CSV's folder; the
+  text between two ends of a text, the loss on the text alone; an image of
+  another size refused, or with `image_resize` fitted (scaled by a triangle
+  filter, aspect ratio kept, centred, the rest the mean of its edge pixels;
+  the `resize` argument of `nmz_image_load` and `nmz_image_decode`); grey
+  and RGB converted. `nmz_gen_opts.image`: the
+  text written about an image, stopped at its end and at the model's text
+  length. PNG reading (`nmz_image_load`, `nmz_image_decode`: every colour
+  type and depth, palettes, interlacing), `nmz_image_path`,
+  `nmz_net_image_input`, `nmz_csv_column`, `nmz_csv_replace_column`.
+- Attention modes (`nmz_attn_mode`, `W:attn=causal|full|prefix` on a block in
+  `new`, `nmz_layer_set_attention_mode`): causal (the default, as before),
+  full (every position sees every position: an image's squares) and prefix
+  (the sequence's prefix sees all of itself, a later position the prefix and
+  the positions before it). The prefix is the positions of the layer flagged
+  `NMZ_LAYER_PREFIX` (the `patch` layer's squares; `nmz_ctx.prefix`). Saved
+  in the model (a causal block's config is unchanged), shown in its
+  description, in `--explain` and in the text model line; the attention
+  trace event has `prefix`. `nmz_net_generate_check` says whether a model can
+  generate: one with a full block cannot. Every CPU kernel and the CUDA
+  kernels take the bound as `nmz_attn_dims.Tf` (backend ABI 14).
+- `nmz_net_grow`: Transformer blocks added after the last, each made as it
+  is and passing its input through (the attention's output projection and
+  the feed-forward's last projection start at zero), so the net computes
+  what it did; the old weights keep their optimizer state, the new ones
+  start without.
+- `nmz_train_opts.accumulate` (`--accumulate N`): each update is the mean
+  gradient of N mini-batches, in the memory of one; the schedules count
+  updates.
+- `nmz_train_opts.schedule_from` and `schedule_span`: a run as its share of
+  a longer schedule (the stages of a plan: one warmup, one decay), and
+  `nmz_train_schedule_updates`.
+- `nmz_train_opts.resume_epoch` and `resume_batch`: a run goes on from a
+  checkpoint, its epochs and schedule in place.
+- `nmz_net_evaluate_batch`: evaluation in passes of a chosen size; without
+  one, passes halved until one fits the memory (`nmz_net_fitting_rows`).
+- The `patch` layer for images (`new 3x32x32 256:patch:k=16 256 256 10`):
+  the image's KxK squares, each a vector, with learned positions, for
+  Transformer blocks; the mean over the squares before the output by
+  default. `nmz_layer_patches(k)` cuts the squares.
+- `nmz_train_opts.on_phase`: the passes that measure an epoch (the training
+  data, then the validation set) report their progress.
+- `nmz_gen_opts.on_step` stops a generation at its next step, and
+  `nmz_gen_window` says when a generation goes past the context window.
+- `nmz_backend_thread_release` (backend ABI 13): a thread gives its device
+  state back after a job, all of it after a failed one.
+- `nmz_dataset_match_classes`: a dataset's class labels matched by name to
+  the model's classes, a column for each of the model's outputs; an unknown
+  label is an error naming it; training data gives a new model its classes.
+- `nmz_epoch_info.val_output_accuracy`: each bce output's validation
+  accuracy (their mean is `val_accuracy`), with `output_metrics`.
+- `nmz_importance_opts.on_group`: called as each group is finished.
+
+#### Fixed
+
+- The gradient check counts an entry whose ±ε step turns an `l1` head's
+  residual (output − target) to the other side of 0 as at a kink (`kinks`),
+  as it does a relu or a max-pool switching, not as a failure: l1 has no
+  derivative there. Other losses are checked as before.
+- The memory check counts data sets kept on the device: they stay on the
+  host when the run would not fit with them.
+- The gradient check of an image output with its l1 loss
+  (`tslayers/image_models`) failed in about 1 run in 16: the test's models
+  took a new seed from the clock every run, and when an output came within
+  the ±ε step of its target the numeric gradient crossed l1's kink at 0. The
+  test's models are made with `--seed 1` and its targets kept 0.05 from the
+  outputs. `join/csv_column` compared text without a NUL with `strcmp`
+  (AddressSanitizer: a read past its end); it compares the length given.
+- Generation on the CPU no longer wakes every thread for each small product
+  of a step: beside other busy programs a 512-wide model ran at 50 s per 100
+  characters on 4 cores, now 3 s (and 2.2 s instead of 4 s without them).
+
 ## 2.1.0 — 2026-12-13
 
 ### Release notes

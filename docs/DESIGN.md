@@ -78,9 +78,10 @@ include/neuromz.h          public API;  neuromz_layer.h  layer-author API;  neur
 src/internal.h             private declarations shared by every directory
 src/core/       error, tensor, rng (PCG32), net (stack, forward/backward, step), train, loss (MSE,
                 softmax+CE), loss_heads, normalize (+ schedules, names), predict, trace, gradcheck,
-                build_id
+                build_id, diffusion (schedule, timestep embedding, the data's rows, DDIM)
 src/layers/     activation, dense, conv2d, pool2d, batchnorm, shape_layers (maxpool2d, flatten,
-                dropout), residual, time_layers, recurrent (embedding, rnn, orthogonal init),
+                dropout), residual, time_layers, patches, unpatch, join, recurrent (embedding, rnn,
+                orthogonal init),
                 lstm, gru, attention, posenc, layernorm, ffn, transformer (block, tied output),
                 decoder_parts (rmsnorm, rope_attention, glu_ffn), transformer_parts.h
 src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, cpu/ (backend_cpu.c,
@@ -277,8 +278,11 @@ typedef struct nmz_tensor {
 
 ### 6.3 Residual and time layers
 
-- **`res(...)` is a composite like `block`**: f must keep x's shape (a projection shortcut
-  would be a second branch; "f turns the input 16 into 8"); parameters `f<i>.<name>`
+- **`res( LAYER ... )` is a composite like `block`**: written as its parts in series, separated by
+  spaces like `join( ... )`, with no width of its own (it takes the width and shape it receives); the
+  last part is linear unless written. f must keep x's shape (a projection shortcut would be a second
+  branch; "res( ... ) turns the input 3x64x64 into 3x31x31"); the older `W:res(LAYER,...)` is refused
+  with the command in this form. Parameters `f<i>.<name>`
   (nested `f2.f0.W`); part events carry `detail` `f<i>` or `f<i>.<own detail>` (`f1.relu`);
   at most one part carries state; no embedding or tied output inside; gradcheck's kink
   detector looks in. Its config nests its parts' layer records (§16), at most 8 levels and
@@ -292,8 +296,14 @@ typedef struct nmz_tensor {
   `pos=sin` or `pos=none`; a context of T); a plain number is a pre-LN block (as in text models: one
   head per 64 of width; `:heads=H` alone, H of width/H; `:head_dim=K` alone, width/K of K; both as written) and needs `N:proj` before it; recurrent layers read the features directly (W_x is
   the projection), so positions with no block are refused. `N:last` or `N:mean` (the width it
-  receives) turns the steps into one vector, and dense layers follow; `W:res(...)` takes blocks
-  and recurrent layers in the sequence part. The old words (`proj:D`, `pos:`, `block`, `attn`,
+  receives) turns the steps into one vector, and dense layers follow; `res( ... )` takes blocks
+  and recurrent layers in the sequence part. `D:patch:k=K` first in an image model is a series of the
+  image's squares (a weightless `patches` layer, then the dense layer `proj` is, positions, the blocks; the
+  mean over the squares unless `W:mean|W:last` is written). After a join, `C:unpatch:k=K C:out` is the inverse:
+  a dense layer to C·k·k on every position, then the weightless `unpatch` (the backend's transpose and col2im)
+  lays the image's positions out as the image; with `--diffusion` the join gets the timestep as a third branch
+  (its sinusoidal embedding is computed on the host when a row is read, so no device needs a sine) and the
+  rows' noise is drawn in the data's read (`nmz__diffusion_rows`, after `gather`), not in a layer. The old words (`proj:D`, `pos:`, `block`, `attn`,
   `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the new form. T is
   fixed, so these are ordinary fixed-size nets: a CSV row is T·F numbers step by step then
   targets, and `--normalize` is per feature over all steps.
@@ -330,8 +340,19 @@ typedef struct nmz_tensor {
 - **Pre-LN**: the residual path to the embedding is the identity, so gradients reach the first
   block unchanged (post-LN needs careful warm-up, Xiong et al. 2020); hence a final LayerNorm.
 - **Attention**: q, k, v side by side in `W_qkv`, biases everywhere, Glorot, scores / √d;
-  the causal mask is the loop bound `j ≤ t`, so masked weights are exactly 0 and no gradient
-  reaches the future; weights `[B, H, T, T]` are kept for backward and the trace.
+  the mask is the loop bound `j ≤ max(t, Tf − 1)`, so masked weights are exactly 0 and no
+  gradient reaches a key a position does not see; weights `[B, H, T, T]` are kept for backward
+  and the trace.
+- **Three masks as one rule** (`W:attn=` on a block, since 2.2.0): the first Tf positions see
+  one another (`nmz_attn_dims.Tf`, every kernel the same bound). Causal, the default, is Tf 0:
+  the text a model learns to continue. Full is Tf = T: an image's squares have no order. Prefix
+  is Tf = the sequence's prefix, the positions the layer flagged `NMZ_LAYER_PREFIX` makes (the
+  `patch` layer's squares; `nmz_ctx.prefix`, fixed by the model's input, so every pass and
+  every block agrees): the prefix sees all of itself, a later position the prefix and the
+  positions before it, which is the join of an image and its caption. With no prefix it is
+  causal, and in an image model (all squares) full. The cache stays exact for causal and
+  prefix blocks once the prefix is in the first pass; a full block cannot run in pieces, so
+  a carried pass (generation) refuses it and `nmz_net_generate_check` refuses the model.
 - **Positions learned (default) or sinusoidal**; `max_len` is the context
   (`nmz_net_context_length`); longer inputs are an error, generation slides (§11.4).
 - **Tying through `bind`**: `tied_output` uses the nearest earlier embedding's transpose
@@ -807,7 +828,7 @@ one BPTT view serves all three.
 All names are `nmz_` / `NMZ_`; `include/neuromz.h` is the reference. Its groups: errors,
 tensors, RNG, names (`nmz_act_name/parse`, `nmz_pool_name`, …), building (layer factories,
 `nmz_net_add[_dense]`, losses, normalization, `nmz_net_build`, `nmz_net_create_quick`,
-`nmz_net_reinit`), inspection (`nmz_net_summary`, `nmz_layer_param_decays`,
+`nmz_net_reinit`, `nmz_net_grow`), inspection (`nmz_net_summary`, `nmz_layer_param_decays`,
 `nmz_layer_batchnorm_stats`, `nmz_layer_residual_count/part`, …), compute, training
 (`nmz_net_fit_normalization`, `nmz_schedule_lr[_step]`, `nmz_net_train_config`, …), text and
 tokens (`nmz_utf8_*`, `nmz_vocab_*`, `nmz_text_normalize`, `nmz_net_set_vocab`,
@@ -1085,7 +1106,7 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   all steps with state in shared memory; backward mirrored), since per-step launches cost
   10–15 µs under WDDM for little work. One thread per gate unit caps it at RNN H ≤ 1024, GRU
   ≤ 512, LSTM ≤ 256; larger layers compose step by step.
-- **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a causal
+- **Attention**: query blocks of ≥ 16 positions use batched cuBLAS (Q·Kᵀ/√d, a masked
   softmax kernel, P·V; backward four batched GEMMs), one call per head for all rows (or per
   row and place in a group when heads outnumber rows), computing and discarding the masked
   half; shorter blocks use a warp per query row. Fewer than 512 query rows (generation: one

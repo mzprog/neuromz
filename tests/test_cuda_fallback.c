@@ -1,12 +1,16 @@
-/* test_cuda_fallback.c — the CPU fallback when the CUDA module loads but its GPU cannot be used,
- * without a GPU: tests/fake_cuda_noinit.c fails its init as the real module does for each case.
+/* test_cuda_fallback.c — the CPU fallback when the CUDA module loads but its GPU cannot be used, or when there is
+ * no module where NVIDIA's driver is, without a GPU: tests/fake_cuda_noinit.c fails its init as the real module
+ * does for each case.
  *
  *   test_cuda_fallback MODULE CASE     CASE: no_driver | old_driver | old_gpu | old_ptx (the module reads
- *                                      NMZ_FAKE_CUDA_CASE; CTest sets it)
+ *                                      NMZ_FAKE_CUDA_CASE; CTest sets it), or cpu_package: MODULE is a file that
+ *                                      does not exist, and CTest puts a fake driver library (an empty
+ *                                      libcuda.so.1 or nvcuda.dll) on the loader's path
  *
  * For each: "cuda" is unusable with the case's reason (the text reasons.c builds), selecting it fails with that
- * reason, "auto" computes on the CPU (no driver: the short note of a machine without a GPU; the others: the
- * reason in full), and a net trains there, as on "cpu". Exit 0 when all hold. */
+ * reason, "auto" computes on the CPU (no driver: the short note of a machine without a GPU; cpu_package: the
+ * package to download; the others: the reason in full), and a net trains there, as on "cpu". Exit 0 when all
+ * hold. */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,6 +74,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "old_ptx"))
         nmz__cuda_why_kernels(want, sizeof want, "NVIDIA RTX PRO 6000", 13, 0, 1,
                               "the provided PTX was compiled with an unsupported toolchain", 13000, 13050);
+    else if (!strcmp(c, "cpu_package")) nmz__cuda_why_cpu_package(want, sizeof want, NMZ_VERSION_STRING);
     else nmz__cuda_why_driver(want, sizeof want, 0, 13050);
     printf("case %s: %s\n", c, want);
 
@@ -83,9 +88,14 @@ int main(int argc, char **argv) {
     }
     memset(&di, 0, sizeof di);
     s = nmz_backend_query("cuda", &di);
-    CHECK(s == NMZ_ERR_UNSUPPORTED && !strcmp(di.note, want), "\"cuda\" is unusable with the reason (%s)", di.note);
-    CHECK(strstr(di.note, "module ABI") == NULL && strstr(di.note, "no CUDA module") == NULL,
-          "the module itself was loaded (its ABI accepted)");
+    CHECK(s == NMZ_ERR_UNSUPPORTED && !strncmp(di.note, want, strlen(want)), "\"cuda\" is unusable with the reason (%s)",
+          di.note);
+    if (!strcmp(c, "cpu_package"))
+        CHECK(strstr(di.note, nmz_cuda_module_file()) && strstr(di.note, "is not next to the program"),
+              "... and where the module was looked for");
+    else
+        CHECK(strstr(di.note, "module ABI") == NULL && strstr(di.note, "no CUDA module") == NULL,
+              "the module itself was loaded (its ABI accepted)");
     s = nmz_backend_select("cuda");
     CHECK(s == NMZ_ERR_UNSUPPORTED && strstr(nmz_last_error(), want) != NULL, "selecting \"cuda\" fails: %s",
           nmz_last_error());
@@ -96,6 +106,9 @@ int main(int argc, char **argv) {
     if (!strcmp(c, "no_driver"))
         CHECK(!strcmp(di.note, NMZ_CUDA_NOTE_NO_GPU), "no driver: the short note of a machine without a GPU (%s)",
               di.note);
+    else if (!strcmp(c, "cpu_package"))
+        CHECK(!strncmp(di.note, "auto: ", 6) && !strcmp(di.note + 6, want) && strstr(di.note, "-cuda."),
+              "a driver but no module: the note names the package to download (%s)", di.note);
     else
         CHECK(strncmp(di.note, "auto: no usable CUDA device (", 29) == 0 && strstr(di.note, ", using the CPU") &&
                   strncmp(di.note + 29, want, 40) == 0,

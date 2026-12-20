@@ -33,6 +33,9 @@ typedef struct nmz_ctx {
                      state instead of zeros (truncated BPTT, generation) */
     const struct nmz_backend *backend; /* where to compute (neuromz_backend.h);
                                           never NULL in forward/backward */
+    int prefix; /* positions 0 … prefix−1 of a sequence are its prefix: what
+                   the layer flagged NMZ_LAYER_PREFIX made (an image's squares);
+                   an attn=prefix attention lets them see one another. Since 2.2.0. */
 } nmz_ctx;
 
 /* Little-endian byte writer/reader used by save_config/load_config. */
@@ -109,6 +112,9 @@ typedef struct nmz_layer_ops {
  * device the engine brings its input, output, parameters and gradients to
  * the host before each call and marks them changed there afterwards. */
 #define NMZ_LAYER_BACKEND 4u
+/* The positions this layer outputs are the sequence's prefix (an image's
+ * squares): nmz_ctx.prefix is their number for the layers after it. */
+#define NMZ_LAYER_PREFIX 8u
 
 struct nmz_layer {
     const nmz_layer_ops *ops;

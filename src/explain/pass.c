@@ -37,7 +37,7 @@ static nmz__pass pass_of(const nmz_net *net, const nmz_tensor *x, int traced, co
     nmz__pass ps;
     memset(&ps, 0, sizeof ps);
     ps.rows = x->rank > 0 ? x->shape[0] : 1;
-    ps.steps = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+    ps.steps = nmz__net_steps(net, x);
     ps.backward = 1;
     ps.optimizer = -1;
     ps.traced = ps.record = traced;
@@ -104,7 +104,7 @@ static nmz_status trace_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor
     nmz__pass ps[2];
     nmz_status s;
     int seq, n = 0, checked = 0;
-    seq = nmz_net_is_sequence(net) && nmz_net_unit_name(net, 0)[0] && x->rank == 2 && t->rank == 3;
+    seq = nmz__view_kind(net) != NMZ__VIEW_ALL && x->rank == 2 && t->rank == 3;
     /* a recorded pass: the passes' memory and the trace's (of each weight's update, the rows the view shows), checked
      * before either allocates: the views' pass (with its copy of the targets), then the pass itself and its update
      * (a pass nothing records: its own checks, as a training step's) */

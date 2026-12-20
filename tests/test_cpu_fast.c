@@ -404,8 +404,8 @@ static void test_fast_ops_avx2_equals_c(void) {
             const int Hh = 2, T = 5, E = Hh * n;
             static float qkv[5 * 3 * 2 * 41], P1[2 * 5 * 5], P2[2 * 5 * 5], c1[5 * 2 * 41], c2[5 * 2 * 41];
             static float dq1[5 * 3 * 2 * 41], dq2[5 * 3 * 2 * 41], dP1[2 * 5 * 5], dP2[2 * 5 * 5];
-            const nmz_attn_dims g = {1, Hh, 1, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
-            const nmz_attn_dims gq = {1, Hh, Hh, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E};
+            const nmz_attn_dims g = {1, Hh, 1, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E, 0};
+            const nmz_attn_dims gq = {1, Hh, Hh, T, T, 0, n, (size_t)3 * E, (size_t)3 * E, (size_t)E, (size_t)E, 0};
             int hh;
             fill_vals(qkv, (size_t)(T * 3 * E), n + 2);
             memset(dq1, 0, sizeof dq1);

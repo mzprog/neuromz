@@ -469,15 +469,19 @@ static void test_ops_layernorm_attention(void) {
     static const int lns[][2] = {{1, 5}, {7, 64}, {300, 129}, {64, 1}, {9, 512}};
     /* G: query heads per key | value head; in place: the keys | values in the queries' rows ([q | k | v]); the
      * gradients start from values of their own, which the backward adds to */
-    static const int attns[][7] = {/* B H T Tp d G in-place */
-                                   {2, 3, 5, 0, 4, 1, 0},    {2, 3, 5, 3, 4, 1, 0},   {1, 2, 1, 7, 16, 1, 0},
-                                   {1, 2, 70, 0, 16, 1, 0},  {3, 4, 33, 0, 8, 1, 0},  {2, 1, 40, 25, 64, 1, 0},
-                                   {5, 2, 20, 4, 8, 1, 0},   {2, 3, 5, 0, 4, 1, 1},   {3, 4, 20, 0, 8, 1, 1},
-                                   {1, 9, 1, 300, 64, 3, 0}, {2, 6, 1, 600, 16, 3, 0}, {1, 4, 3, 5, 8, 4, 0},
-                                   {1, 16, 1, 40, 8, 16, 0}, {1, 20, 2, 290, 8, 10, 0}, {8, 8, 10, 4, 8, 2, 0},
-                                   {3, 4, 33, 0, 8, 2, 0},   {1, 6, 17, 3, 8, 3, 0},  {2, 4, 20, 0, 8, 2, 1},
-                                   {2, 6, 5, 0, 4, 3, 1},   {2, 9, 40, 0, 64, 3, 0}, {2, 9, 24, 8, 64, 3, 0},
-                                   {1, 9, 33, 0, 64, 3, 1}};
+    /* Tf: the first Tf positions see one another (0 causal, Tk full, else a prefix) */
+    static const int attns[][8] = {/* B H T Tp d G in-place Tf */
+                                   {2, 3, 5, 0, 4, 1, 0, 0}, {2, 3, 5, 3, 4, 1, 0, 0}, {1, 2, 1, 7, 16, 1, 0, 0},
+                                   {1, 2, 70, 0, 16, 1, 0, 0}, {3, 4, 33, 0, 8, 1, 0, 0}, {2, 1, 40, 25, 64, 1, 0, 0},
+                                   {5, 2, 20, 4, 8, 1, 0, 0}, {2, 3, 5, 0, 4, 1, 1, 0}, {3, 4, 20, 0, 8, 1, 1, 0},
+                                   {1, 9, 1, 300, 64, 3, 0, 0}, {2, 6, 1, 600, 16, 3, 0, 0}, {1, 4, 3, 5, 8, 4, 0, 0},
+                                   {1, 16, 1, 40, 8, 16, 0, 0}, {1, 20, 2, 290, 8, 10, 0, 0}, {8, 8, 10, 4, 8, 2, 0, 0},
+                                   {3, 4, 33, 0, 8, 2, 0, 0}, {1, 6, 17, 3, 8, 3, 0, 0}, {2, 4, 20, 0, 8, 2, 1, 0},
+                                   {2, 6, 5, 0, 4, 3, 1, 0}, {2, 9, 40, 0, 64, 3, 0, 0}, {2, 9, 24, 8, 64, 3, 0, 0},
+                                   {1, 9, 33, 0, 64, 3, 1, 0}, {2, 3, 5, 0, 4, 1, 0, 5}, {2, 3, 5, 0, 4, 1, 0, 3},
+                                   {2, 3, 5, 0, 4, 1, 1, 2}, {8, 8, 10, 4, 8, 2, 0, 14}, {8, 8, 10, 4, 8, 2, 0, 6},
+                                   {3, 4, 33, 0, 8, 1, 0, 33}, {3, 4, 33, 0, 8, 1, 0, 12}, {3, 4, 33, 0, 8, 2, 0, 33},
+                                   {1, 6, 17, 3, 8, 3, 0, 9}, {3, 4, 20, 0, 8, 1, 1, 20}, {2, 4, 20, 0, 8, 2, 1, 7}};
     nmz_rng r;
     size_t i;
     if (!backends()) return;
@@ -511,9 +515,9 @@ static void test_ops_layernorm_attention(void) {
     }
     for (i = 0; i < sizeof attns / sizeof attns[0]; i++) {
         const int B = attns[i][0], H = attns[i][1], T = attns[i][2], Tp = attns[i][3], d = attns[i][4], G = attns[i][5],
-                  in_place = attns[i][6], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
+                  in_place = attns[i][6], Tf = attns[i][7], E = H * d, KD = H / G * d, Tk = Tp + T, qs = E + 2 * KD;
         const nmz_attn_dims g = {B, H, G, T, Tk, Tp, d, (size_t)qs, (size_t)(in_place ? qs : 2 * KD), (size_t)KD,
-                                 (size_t)E};
+                                 (size_t)E, Tf};
         size_t nq = (size_t)B * T * qs, nkv = in_place ? 0 : (size_t)B * Tk * 2 * KD, nP = (size_t)B * H * T * Tk,
                nc = (size_t)B * T * E;
         float *q = hrand(nq, &r, -1, 1), *kv0 = nkv ? hrand(nkv, &r, -1, 1) : NULL, *P = malloc(nP * 4),
@@ -525,7 +529,8 @@ static void test_ops_layernorm_attention(void) {
         const float *kv = in_place ? q + E : kv0, *gkv = in_place ? gq + E : gkv0;
         float *dkv = in_place ? dq + E : dkv0, *gdkv = in_place ? gdq + E : gdkv0;
         char name[96];
-        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d, in_place ? " in place" : "");
+        snprintf(name, sizeof name, "attention B%d H%d G%d T%d Tp%d d%d Tf%d%s", B, H, G, T, Tp, d, Tf,
+                 in_place ? " in place" : "");
         CHECK_OK(cpu->attention_forward(cpu, &g, q, kv, P, S, cv));
         CHECK_OK(gpu->attention_forward(gpu, &g, gq, gkv, gP, gS, gcv));
         SAME(name, P, gP, nP, 1e-5, 4);
@@ -533,7 +538,7 @@ static void test_ops_layernorm_attention(void) {
         SAME(name, cv, gcv, nc, 1e-5, 4);
         CHECK_OK(cpu->attention_backward(cpu, &g, q, kv, P, dc, dP, dq, dkv));
         CHECK_OK(gpu->attention_backward(gpu, &g, gq, gkv, gP, gdc, gdP, gdq, gdkv));
-        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d%s", B, H, G, T, Tp, d,
+        snprintf(name, sizeof name, "attention backward B%d H%d G%d T%d Tp%d d%d Tf%d%s", B, H, G, T, Tp, d, Tf,
                  in_place ? " in place" : "");
         SAME(name, dP, gdP, nP, 1e-5, 4);
         SAME(name, dq, gdq, nq, 1e-5, 4); /* in place: the keys' and values' gradients too */
@@ -1620,6 +1625,127 @@ static void test_ts_layers_gpu(void) {
             nmz_tensor_free(&t);
         }
     nmz_backend_select("cpu");
+}
+
+/* ------ text to image on the GPU: unpatch and the image's mse, the diffusion rows' training and DDIM */
+
+static void quiet_print(const char *text, void *user) {
+    (void)text;
+    (void)user;
+}
+
+/* [6, 8] -> dense 8 -> unpatch k=2 of a 2x4x4 image from position 1; mse (an image's). y, the gradients, dx */
+static int unpatch_pass(const char *backend, result *out) {
+    nmz_net *net = NULL;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y;
+    int shape[2] = {6, 8}, xs[3] = {3, 6, 8}, ts[4] = {3, 2, 4, 4}, i, j, ok = 0;
+    nmz_rng r;
+    memset(out, 0, sizeof *out);
+    nmz_rng_seed(&r, 77, 1);
+    if (nmz_backend_select(backend) != NMZ_OK || nmz_net_create(&net, 2, shape, 5) != NMZ_OK) return 0;
+    nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO));
+    nmz_net_add(net, nmz_layer_unpatch(2, 2, 4, 4, 1));
+    nmz_net_set_loss(net, NMZ_LOSS_MSE);
+    nmz_tensor_init(&x, 3, xs);
+    nmz_tensor_init(&t, 4, ts);
+    fill_r(&x, &r, -1.0, 1.0);
+    fill_r(&t, &r, -1.0, 1.0);
+    if (nmz_net_build(net) == NMZ_OK && nmz_net_forward_mode(net, &x, 1, &y) == NMZ_OK) {
+        push(out, y);
+        if (nmz_net_backward(net, &t, &out->loss) == NMZ_OK) {
+            for (i = 0; i < nmz_net_layer_count(net); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) push(out, nmz_layer_param_grad(nmz_net_layer(net, i), j));
+            push(out, nmz_net_input_grad(net));
+            ok = 1;
+        }
+    }
+    nmz_net_free(net);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_backend_select("cpu");
+    return ok;
+}
+
+/* 8 captioned 1x4x4 images (left or right half lit) and their CSV */
+static void write_lr_images(const char *csv) {
+    FILE *f = fopen(csv, "w");
+    int k, i;
+    if (!f) return;
+    fprintf(f, "image,text\n");
+    for (k = 0; k < 8; k++) {
+        float px[16];
+        char name[32];
+        for (i = 0; i < 16; i++) px[i] = (k % 2 ? i % 4 >= 2 : i % 4 < 2) ? 0.9f : 0.1f;
+        snprintf(name, sizeof name, "gd%d.png", k);
+        nmz_image_save(test_path(name), px, 1, 4, 4);
+        fprintf(f, "%s,%s\n", name, k % 2 ? "right" : "left");
+    }
+    fclose(f);
+}
+
+/* the diffusion model of `new` on backend: its data's mse before and after 3 epochs, then DDIM's images */
+static int diffusion_run(const char *backend, const char *csv, double *l0, double *l1, float *img) {
+    char *argv[] = {"join(", "text", "8", "8:embed", "+", "image", "1x4x4", "8:patch:k=2", ")", "8:attn=full",
+                    "1:unpatch:k=2", "1:out", "--diffusion", "--seed", "3"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *ds = NULL;
+    nmz_train_opts to;
+    nmz_train_result res;
+    nmz_diffuse_opts o = nmz_diffuse_defaults();
+    int ok = 0;
+    memset(&env, 0, sizeof env);
+    env.print = quiet_print;
+    if (nmz_backend_select(backend) != NMZ_OK || nmz_model_new((int)(sizeof argv / sizeof argv[0]), argv, &env, &net) != NMZ_OK)
+        return 0;
+    if (nmz_dataset_load_diffusion(&ds, csv, net, NULL, 4) == NMZ_OK && nmz_net_evaluate(net, ds, l0, NULL) == NMZ_OK) {
+        to = *nmz_net_train_config(net);
+        to.max_epochs = 3;
+        to.batch_size = 4;
+        to.val_fraction = 0.0f;
+        to.shuffle = 0;
+        o.steps = 10;
+        o.seed = 9;
+        ok = nmz_net_train_val(net, ds, NULL, &to, &res) == NMZ_OK && nmz_net_evaluate(net, ds, l1, NULL) == NMZ_OK &&
+             nmz_net_diffuse(net, "left", 2, &o, img) == NMZ_OK;
+    }
+    nmz_dataset_free(ds);
+    nmz_net_free(net);
+    nmz_backend_select("cpu");
+    return ok;
+}
+
+static void test_diffusion_gpu(void) {
+    result a, b;
+    char csv[512];
+    double c0 = 0, c1 = 0, g0 = 0, g1 = 0, d;
+    float ci[32], gi[32];
+    int k;
+    CHECK_MSG(unpatch_pass("cpu", &a) && unpatch_pass("cuda", &b), "unpatch: %s", nmz_last_error());
+    d = rel(a.v, b.v, a.n < b.n ? a.n : b.n);
+    CHECK_MSG(a.n == b.n && a.n > 0 && d < 1e-4 && fabs(a.loss - b.loss) < 1e-5 * (1 + fabs(a.loss)),
+              "dense+unpatch/mse: GPU vs CPU relative difference %.3g, loss %.9g vs %.9g", d, a.loss, b.loss);
+    test_note("dense+unpatch/mse (an image's)   %5zu numbers, max rel diff %.1e", a.n, d);
+    free(a.v);
+    free(b.v);
+    snprintf(csv, sizeof csv, "%s", test_path("gpu_diff.csv"));
+    write_lr_images(csv);
+    CHECK_MSG(diffusion_run("cpu", csv, &c0, &c1, ci), "diffusion on the CPU: %s", nmz_last_error());
+    CHECK_MSG(diffusion_run("cuda", csv, &g0, &g1, gi), "diffusion on the GPU: %s", nmz_last_error());
+    /* the same draws on both: the losses within rounding; DDIM's images (10 steps) close */
+    CHECK_MSG(fabs(c0 - g0) < 1e-4 * (1 + c0) && fabs(c1 - g1) < 1e-3 * (1 + c1) && c1 < c0,
+              "the noise's mse: CPU %.6g -> %.6g, GPU %.6g -> %.6g", c0, c1, g0, g1);
+    for (k = 0, d = 0; k < 32; k++)
+        if (fabs((double)ci[k] - gi[k]) > d) d = fabs((double)ci[k] - gi[k]);
+    CHECK_MSG(d < 1e-2, "DDIM's images: GPU vs CPU differ by up to %.3g", d);
+    test_note("diffusion: mse CPU %.4f -> %.4f, GPU %.4f -> %.4f; DDIM images max diff %.1e", c0, c1, g0, g1, d);
+    for (k = 0; k < 8; k++) {
+        char name[32];
+        snprintf(name, sizeof name, "gd%d.png", k);
+        remove(test_path(name));
+    }
+    remove(csv);
 }
 
 /* what a thread keeps on the GPU (its stream, cuBLAS handle and buffers) is
@@ -3043,6 +3169,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/thread_state_released", test_thread_state_released},
                                {"gpu/reclaim_before_refusal", test_reclaim_gpu},
                                {"gpu/ts_layers_and_losses", test_ts_layers_gpu},
+                               {"gpu/diffusion", test_diffusion_gpu},
                                {"gpu/cudnn_convs_match_cpu", test_cudnn_convs},
                                {"gpu/cudnn_gradcheck", test_cudnn_gradcheck},
                                {"gpu/cudnn_deterministic", test_cudnn_deterministic},

@@ -9,8 +9,8 @@ be *watched*: each layer reports the numbers it computes — `z`, `a`, the
 loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
-This is NeuroMZ 2.1.0, released on 2026-12-13 (2.0.0 was released on
-2026-12-02; development continues on the `2.1.0-dev` branch). The `v1.0`
+This is NeuroMZ 2.2.0, released on 2026-12-20 (2.1.0 was released on
+2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.2.0-dev` branch). The `v1.0`
 release of 2017 is the old NeuroMZ 1
 ([`legacy/`](legacy/)).
 
@@ -81,9 +81,9 @@ NeuroMZ started in 2017 as a beginner's project. That code is preserved in
 every decision behind it are in [`docs/DESIGN.md`](docs/DESIGN.md); changes
 in [`CHANGELOG.md`](CHANGELOG.md). The comparison with PyTorch (CPU and GPU,
 time, memory, agreement) is [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). For the
-program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/QUICKSTART.md), a
-[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/TRACE.md) and
-[running the server](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/SERVER.md).
+program: a [quick start](https://github.com/mzprog/neuromz-cli/blob/v2.2.0/docs/QUICKSTART.md), a
+[tutorial on the trace](https://github.com/mzprog/neuromz-cli/blob/v2.2.0/docs/TRACE.md) and
+[running the server](https://github.com/mzprog/neuromz-cli/blob/v2.2.0/docs/SERVER.md).
 
 ---
 
@@ -120,7 +120,7 @@ find_package(neuromz 2.0 REQUIRED)          # after cmake --install
 target_link_libraries(app PRIVATE neuromz::neuromz)
 
 # or without installing (pin a release tag, or a full commit SHA of the
-# 2.1.0-dev branch as neuromz-cli and neuromz-server do):
+# 2.2.0-dev branch as neuromz-cli and neuromz-server do):
 include(FetchContent)
 FetchContent_Declare(neuromz GIT_REPOSITORY https://github.com/mzprog/neuromz.git GIT_TAG <commit SHA>)
 FetchContent_MakeAvailable(neuromz)

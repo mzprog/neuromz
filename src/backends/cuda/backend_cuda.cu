@@ -592,6 +592,19 @@ static int cu_trim_unheld(const nmz_backend *be) {
     return n;
 }
 
+/* the calling thread lets go of its state (nmz_backend_thread_release): as when it ends (~cu_claim), with
+ * give_back its CUDA objects and buffers torn down first (by this live thread, as teardown wants) */
+static void cu_thread_release(const nmz_backend *be, int give_back) {
+    cu_thread *t = t_claim.t;
+    (void)be;
+    if (!t) return;
+    if (give_back) teardown(t);
+    std::lock_guard<std::mutex> lock(tmu());
+    t->n_pending = 0;
+    t->busy = 0;
+    t_claim.t = NULL;
+}
+
 static nmz_status cu_trim(const nmz_backend *be, size_t *freed, size_t *held) {
     size_t before, after;
     cu_thread **all = NULL;
@@ -1350,13 +1363,15 @@ __device__ __forceinline__ size_t c_at(const nmz_attn_dims &a, int b, int t, int
 __device__ __forceinline__ size_t p_at(const nmz_attn_dims &a, int b, int h, int t) {
     return (((size_t)b * a.H + h) * a.T + t) * a.Tk;
 }
+/* the last key new position t sees (nmz_attn_last): the first Tf positions see one another */
+__device__ __forceinline__ int attn_last(int Tp, int Tf, int t) { return max(Tp + t, Tf - 1); }
 
-/* one warp per query row (b, h, t): scores, softmax over keys 0 … Tp+t, context */
+/* one warp per query row (b, h, t): scores, softmax over keys 0 … attn_last, context */
 __global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const float *KV, float *P, float *S,
                            float *C) {
     const int T = a.T, H = a.H, d = a.d;
     for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = attn_last(a.Tp, a.Tf, t);
         int lane = threadIdx.x & 31;
         const float *q = Q + q_at(a, b, t, h), *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
         float *p = P + p_at(a, b, h, t);
@@ -1378,7 +1393,7 @@ __global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const f
         }
         sum = warp_sum(sum);
         for (int j = lane; j <= last; j += 32) p[j] = p[j] / sum;
-        for (int j = last + 1 + lane; j < a.Tk; j += 32) p[j] = 0.0f; /* masked: the future */
+        for (int j = last + 1 + lane; j < a.Tk; j += 32) p[j] = 0.0f; /* masked */
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
             const float *v = vals + c;
@@ -1441,7 +1456,7 @@ __global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const 
     const size_t w = blockIdx.x, ps = (size_t)T * a.Tk, pn = (size_t)ng * (d + 2);
     const int ch = (int)(w % chunks), t = (int)((w / chunks) % T), sp = (int)((w / ((size_t)chunks * T)) % splits),
               kh = (int)((w / ((size_t)chunks * T * splits)) % nkv), b = (int)(w / ((size_t)chunks * T * splits * nkv));
-    const int last = a.Tp + t, h0 = kh * G + sp * ATTN_GROUP, n = min(ATTN_GROUP, (kh + 1) * G - h0);
+    const int last = attn_last(a.Tp, a.Tf, t), h0 = kh * G + sp * ATTN_GROUP, n = min(ATTN_GROUP, (kh + 1) * G - h0);
     const int j0 = ch * CH, j1 = min(j0 + CH, last + 1), j = j0 + tid; /* the chunk's visible keys j0 … j1 − 1 */
     const float *keys = KV + kv_at(a, b, 0, kh), *vals = keys + a.vo;
     float *qs = sh, *ex = sh + ng * d, *pc = ex + ng * CH, *p0 = P + p_at(a, b, h0, t), *mine = part + w * pn;
@@ -1519,7 +1534,7 @@ __global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const 
                 acc += __ldcg(all + k * pn + 2 * ng + i) * expf(__ldcg(all + k * pn + hi) - stat[hi]);
             C[c_at(a, b, t, h0 + hi) + i % d] = acc / stat[ATTN_GROUP + hi];
         }
-        for (int i = 0; i < n; i++) { /* the weights; the future masked */
+        for (int i = 0; i < n; i++) { /* the weights; the keys not seen masked */
             float *p = p0 + i * ps;
             const float M = stat[i], s = stat[ATTN_GROUP + i];
             for (int jj = tid; jj < a.Tk; jj += CH) p[jj] = jj <= last ? expf(__ldcg(p + jj) - M) / s : 0.0f;
@@ -1532,7 +1547,7 @@ __global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, cons
                              float *DQ) {
     const int T = a.T, H = a.H, d = a.d;
     for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
-        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = a.Tp + t;
+        int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = attn_last(a.Tp, a.Tf, t);
         int lane = threadIdx.x & 31;
         const float *dc = DC + c_at(a, b, t, h), *p = P + p_at(a, b, h, t);
         const float *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
@@ -1557,13 +1572,14 @@ __global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, cons
         }
     }
 }
-/* per key row (b, kh, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it, the G heads one after another */
+/* per key row (b, kh, j): ∂L/∂k_j and ∂L/∂v_j from every query that saw it (all of them for a key of the first Tf, else
+ * those from j − Tp on), the G heads one after another */
 __global__ void k_attn_bwd_kv(nmz_attn_dims a, float scale, const float *Q, const float *P, const float *DC,
                               const float *dP, float *DKV) {
     const int Tk = a.Tk, nkv = a.H / a.G;
     for (size_t w = WARP_ID(); w < (size_t)a.B * nkv * Tk; w += WARP_STRIDE()) {
         int j = (int)(w % Tk), kh = (int)((w / Tk) % nkv), b = (int)(w / ((size_t)Tk * nkv));
-        int lane = threadIdx.x & 31, t0 = j - a.Tp > 0 ? j - a.Tp : 0;
+        int lane = threadIdx.x & 31, t0 = j < a.Tf || j < a.Tp ? 0 : j - a.Tp;
         float *dk = DKV + kv_at(a, b, j, kh), *dv = dk + a.vo;
         for (int c = lane; c < a.d; c += 32) {
             float sk = 0.0f, sv = 0.0f;
@@ -1581,9 +1597,9 @@ __global__ void k_attn_bwd_kv(nmz_attn_dims a, float scale, const float *Q, cons
 
 /* the attention softmax over the visible keys of each score row (b, h, t):
  * from S (raw scores, masked entries set to 0 for the trace) into P */
-__global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, float *S, float *P) {
+__global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, int Tf, float *S, float *P) {
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
-        int lane = threadIdx.x & 31, last = Tp + (int)(r % T);
+        int lane = threadIdx.x & 31, last = attn_last(Tp, Tf, (int)(r % T));
         float *sr = S + r * Tk, *pr = P + r * Tk, mx = -INFINITY;
         double sum = 0;
         for (int j = lane; j <= last; j += 32) mx = fmaxf(mx, sr[j]);
@@ -1595,16 +1611,16 @@ __global__ void k_attn_softmax(size_t rows, int T, int Tk, int Tp, float *S, flo
             if (j <= last) {
                 pr[j] = expf(sr[j] - mx) * inv;
             } else {
-                pr[j] = 0.0f; /* masked: the future */
+                pr[j] = 0.0f; /* masked */
                 if (S != P) sr[j] = 0.0f;
             }
         }
     }
 }
 /* dP (∂L/∂weights in) → ∂L/∂scores (out): p ⊙ (dp − Σ p·dp), 0 where masked */
-__global__ void k_attn_softmax_bwd(size_t rows, int T, int Tk, int Tp, const float *P, float *dP) {
+__global__ void k_attn_softmax_bwd(size_t rows, int T, int Tk, int Tp, int Tf, const float *P, float *dP) {
     for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
-        int lane = threadIdx.x & 31, last = Tp + (int)(r % T);
+        int lane = threadIdx.x & 31, last = attn_last(Tp, Tf, (int)(r % T));
         const float *pr = P + r * Tk;
         float *dr = dP + r * Tk;
         double dot = 0; /* the sum in float64, each value in float */
@@ -2526,8 +2542,8 @@ static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, cons
 }
 
 /* Attention on the GPU (nmz_attn_dims). Long query blocks (training, a prompt): the products of all (row, head)
- * pairs as strided batched cuBLAS GEMMs (S = Q·Kᵀ/√d for all keys, the causal softmax zeroes the future, C = P·V);
- * the masked half of S is computed and thrown away, which cuBLAS does faster than a masked kernel. When G query
+ * pairs as strided batched cuBLAS GEMMs (S = Q·Kᵀ/√d for all keys, the masked softmax zeroes the keys not seen,
+ * C = P·V); the masked part of S is computed and thrown away, which cuBLAS does faster than a masked kernel. When G query
  * heads share a key | value head, their rows are stacked, [B, H, T, d] with the keys and values [B, H/G, Tk, d], so
  * that each product is one call over the B·H/G key | value heads, G·T rows deep, and reads each key | value head
  * once (stacked_heads); with a head of each, each query head reads its key | value head where it is, one call per
@@ -2637,7 +2653,7 @@ static nmz_status stacked_forward(const nmz_attn_dims *a, float scale, const flo
         (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
         return s;
     if ((s = gemm_sb(0, 1, M, Tk, d, scale, Q, d, sq, Kh, d, skv, 0.0f, S ? S : P, Tk, sp, B * K)) != NMZ_OK) return s;
-    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, a->Tf, S ? S : P, P);
     if ((s = check("attention softmax")) != NMZ_OK) return s;
     if ((s = gemm_sb(0, 0, M, d, Tk, 1.0f, P, Tk, sp, V, d, skv, 0.0f, Q, d, sq, B * K)) != NMZ_OK) return s;
     return heads_unstack(B, T, H, d, Q, ctx, a->cs, 0);
@@ -2660,7 +2676,7 @@ static nmz_status stacked_backward(const nmz_attn_dims *a, float scale, const fl
         (s = heads_stack(B, Tk, K, d, kv + a->vo, a->kvs, V)) != NMZ_OK)
         return s;
     if ((s = gemm_sb(0, 1, M, Tk, d, 1.0f, DC, d, sq, V, d, skv, 0.0f, dP, Tk, sp, B * K)) != NMZ_OK) return s;
-    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, a->Tf, P, dP);
     if ((s = check("attention softmax backward")) != NMZ_OK) return s;
     if ((s = gemm_sb(1, 0, Tk, d, M, 1.0f, P, Tk, sp, DC, d, sq, 0.0f, V, d, skv, B * K)) != NMZ_OK ||
         (s = gemm_sb(0, 0, M, d, Tk, scale, dP, Tk, sp, Kh, d, skv, 0.0f, DC, d, sq, B * K)) != NMZ_OK ||
@@ -2699,11 +2715,11 @@ static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a,
         return check("attention");
     }
     if (stacked_heads(a->G, T)) return stacked_forward(a, scale, q, kv, P, S, ctx);
-    /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the causal softmax */
+    /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the masked softmax */
     if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int)a->qs, sq, kv, (int)a->kvs, skv, 0.0f, S ? S : P, Tk, sp)) !=
         NMZ_OK)
         return s;
-    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, S ? S : P, P);
+    k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, a->Tf, S ? S : P, P);
     if ((s = check("attention softmax")) != NMZ_OK) return s;
     /* context = weights · values, the heads side by side */
     return gemm_bh(a, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + a->vo, (int)a->kvs, skv, 0.0f, ctx, (int)a->cs, sc);
@@ -2729,7 +2745,7 @@ static nmz_status cu_attn_backward(const nmz_backend *be, const nmz_attn_dims *a
     if (stacked_heads(a->G, T)) return stacked_backward(a, scale, q, kv, P, dctx, dP, dq, dkv);
     /* ∂L/∂weights = ∂L/∂context · Vᵀ, then through the softmax: ∂L/∂S */
     if ((s = gemm_bh(a, 0, 1, T, Tk, d, 1.0f, dctx, cs, sc, kv + a->vo, kvs, skv, 0.0f, dP, Tk, sp)) != NMZ_OK) return s;
-    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, P, dP);
+    k_attn_softmax_bwd<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, a->Tf, P, dP);
     if ((s = check("attention softmax backward")) != NMZ_OK) return s;
     /* ∂L/∂q += ∂L/∂S · K/√d   ∂L/∂k += ∂L/∂Sᵀ · Q/√d   ∂L/∂v += Pᵀ · ∂L/∂context */
     if ((s = gemm_bh(a, 0, 0, T, d, Tk, scale, dP, Tk, sp, kv, kvs, skv, 1.0f, dq, qs, sq)) != NMZ_OK ||
@@ -4099,6 +4115,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->sync = cu_sync;
     b->trim = cu_trim;
     b->trim_unheld = cu_trim_unheld; /* ABI 12 */
+    b->thread_release = cu_thread_release; /* ABI 13 */
     b->pool2d_forward = cu_pool2d_fwd; /* ABI 3 */
     b->pool2d_backward = cu_pool2d_bwd;
     b->batchnorm_forward = cu_bn_fwd;

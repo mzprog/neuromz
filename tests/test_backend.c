@@ -1073,9 +1073,11 @@ static void test_cuda_module(void) {
     CHECK(nmz__cuda_module_open("CMakeLists.txt", why, sizeof why) == NULL); /* a text file */
     CHECK_MSG(strstr(why, "cannot be loaded") != NULL, "%s", why);
     s = nmz_backend_query("cuda", &di);
-    if (s != NMZ_OK && strstr(di.note, "no CUDA module")) {
-        CHECK_MSG(strstr(di.note, nmz_cuda_module_file()) != NULL && strstr(di.note, "NeuroMZ package") != NULL, "%s",
-                  di.note);
+    if (s != NMZ_OK && (strstr(di.note, "no CUDA module") || nmz__cuda_cpu_package(di.note))) {
+        /* no module; where NVIDIA's driver is, the package to download first */
+        CHECK_MSG(strstr(di.note, nmz_cuda_module_file()) != NULL &&
+                      (strstr(di.note, "NeuroMZ CUDA package") != NULL || strstr(di.note, "-cuda.") != NULL),
+                  "%s", di.note);
         test_note("no module next to the tests: %s", di.note);
     } else {
         CHECK(strstr(di.note, "module ABI") == NULL); /* the real module, of this ABI */
@@ -1106,6 +1108,13 @@ static void test_cuda_reasons(void) {
     CHECK_MSG(strstr(w, "has no code") && strstr(w, "86"), "%s", w);
     nmz__cuda_why_kernels(w, sizeof w, "GPU X", 8, 6, 2, "unspecified launch failure", 13000, 13050);
     CHECK_MSG(strstr(w, "cannot run") && strstr(w, "unspecified launch failure"), "%s", w);
+    nmz__cuda_why_cpu_package(w, sizeof w, "2.2.0");
+#if defined(_WIN32)
+    CHECK_MSG(strstr(w, "download neuromz-2.2.0-windows-x64-cuda.zip to use the GPU") != NULL, "%s", w);
+#else
+    CHECK_MSG(strstr(w, "download neuromz-2.2.0-linux-x64-cuda.tar.gz to use the GPU") != NULL, "%s", w);
+#endif
+    CHECK(nmz__cuda_cpu_package(w) && !nmz__cuda_no_gpu_here(w) && !nmz__cuda_cpu_package(NMZ_CUDA_WHY_NO_MODULE ": x"));
     CHECK(nmz__cuda_no_gpu_here(NMZ_CUDA_WHY_NO_MODULE ": x") && nmz__cuda_no_gpu_here(NMZ_CUDA_WHY_NO_DEVICE) &&
           !nmz__cuda_no_gpu_here("cuBLAS (x) is neither ...") && !nmz__cuda_no_gpu_here(NULL));
 }

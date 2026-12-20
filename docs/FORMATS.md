@@ -17,21 +17,42 @@ layer's units, filters or width; for a layer that keeps the width it receives (a
 dropout, res, last, mean) it must equal that width, and a mismatch is refused naming the width and
 the layer that set it (`16:pool: the layer keeps the channels it receives, 8 (from 8:conv); write
 8:pool`). Older forms (`conv:8:3`, `pool:2`, `dropout:0.1`, `bn`, `res(...)`, `flatten`,
-`dense:N`, `embed:64`, `proj:32`, `lstm:64`, `block`, `last`, `vocab`, ...) are refused with the
-whole command in the current form.
+`dense:N`, `embed:64`, `proj:32`, `lstm:64`, `block`, `last`, `vocab`, `W:res(LAYER,...)`, ...) are
+refused with the whole command in the current form.
 
 Numeric and image models (inputs `N`, `CxHxW`, or `HxW` = `1xHxW`):
 
 ```
 N[:ACT][:INIT]                                      dense: N units (leaky_relu=ALPHA)
-F:conv:k=K|KxL[:stride=S][:pad=P|same][:ACT][:INIT]  F filters, the channels it outputs
+F:conv:k=K|KxL[:stride=S][:pad=P|same][:ACT][:INIT]  F filters, the channels it outputs; pad=same
+                                                    by default for stride 1 and an odd KxK (zeros
+                                                    around: H and W kept), else 0; pad=0 shrinks
 C:pool:k=K|KxL[:stride=S|SxT][:avg|:max]             C = the channels it receives; stride: the window
 W:bn[:momentum=M][:eps=E]                           W = the width (channels) it receives
 W:dropout:rate=R
-W:res(LAYER,...)                                    y = x + f(x); f must give W back
+res( LAYER LAYER ... )                              y = x + f(x), f the layers in series; f must give
+                                                    x's shape back; the last layer linear by default
+C:out                                               last: an image output, the CxHxW the layer before
+                                                    gives (C its channels; no weights), loss l1
+                                                    (--loss mse: the mean squared error)
 ```
 
-A flatten is inserted before a dense layer that follows conv or pool layers.
+A flatten is inserted before a dense layer that follows conv or pool layers. An image output's model
+trains with `--noise N` on a CSV of images: e.g. `new 3x64x64 res( 64:conv:k=3 64:conv:k=3 64:conv:k=3
+3:conv:k=3 ) 3:out`.
+
+An image as a sequence of its squares, for Transformer blocks (not mixed with conv or pool):
+
+```
+new 3x32x32 256:patch:k=16 256 256 10:softmax
+  256:patch:k=16  first: the 16x16 squares (H and W multiples of k), each -> 256 numbers, with a
+                  learned position each ([:pos=learned|sin|none] [:ACT] [:INIT], as proj)
+  256             blocks, as in time series; W:rnn|lstm|gru too
+  10:softmax      the output, after the mean over the squares; or write W:mean|W:last, then dense layers
+```
+
+The layers made: `patches` (`[C, H, W] -> [P, C·k·k]`, no weights), a dense layer, the positions, the
+blocks, `time_mean`, the head.
 
 Text models (`new text`):
 
@@ -44,13 +65,62 @@ new text 320 64:embed 64 64 96:out --length 120 --end "<end>"
             attention H × K wide); neither, one per 64 of width (the most up to W/64 that
             divide W: 256 → 4, 384 → 6, 160 → 2 of 80, 100 → 1; below 128 one head).
             :ff=F (default 4 × width), gelu; :relu :gelu_tanh :dropout=R; it must keep the
-            width it receives
+            width it receives. :attn=causal (the default: each position sees itself and the
+            positions before it) | :attn=full (every position; such a model cannot generate) |
+            :attn=prefix (the sequence's prefix, an image's squares made by `patch`, sees all of
+            itself, a later position the prefix and those before it; with no prefix, causal)
   64:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]; W:dropout:rate=R between
   96:out    final LayerNorm, then one score per vocabulary entry; must equal the vocabulary size
             (else refused naming it); embed's table unless :untied or the width differs; :nobias
 ```
 
-`nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96`.
+`nmz_net_text_line` gives `text 320 -> embed 64 -> block 64 -> out 96` (a block whose attention is not causal:
+`block 64 attn=full`).
+
+Text about an image (`join`):
+
+```
+new join( image 3x64x64 512:patch:k=8 512:attn=full + text 1024 512:embed ) 512:attn=prefix 96:out
+  join( ... + ... )   one branch per input, in the order of the sequence: the image's squares, then
+                      the text; every branch ends at the same width (else refused, naming the widths)
+  image 3x64x64       channels x height x width (1x...: grey), then D:patch:k=K (with positions) and
+                      blocks that read the image alone
+  text 1024 512:embed the text's length (with its start and end) and its embedding
+  512:attn=prefix     blocks reading both: the prefix is the squares (blocks stay causal unless written)
+  96:out              the text's next character, embed's table read backwards
+```
+
+One `join` layer holds the branches. A row is the image's C·H·W values (0..1), then the text's ids; its
+output is `[P + T, D]`, P the squares, which are the prefix. Data: a CSV of `image` (a PNG path, relative to
+the CSV's folder, or absolute) and `text`; the text between two ends of a text (`\n` or the tokenizer's
+first special token), the loss on the text alone; an image of another size is refused, or with
+`image_resize` fitted (aspect ratio kept, the rest its edge colour). `nmz_net_text_line`: `join( image
+3x64x64 + text 1024 ) 512 -> block 512 attn=prefix -> out 96`.
+
+Text to image (`--diffusion`):
+
+```
+new join( text 40 256:embed + image 3x32x32 256:patch:k=4 ) 256:attn=full 256:attn=full 3:unpatch:k=4 3:out --diffusion
+  join( text + image ) the branches in either order; --diffusion adds a third, the timestep t: its
+                      sinusoidal embedding (NMZ_TIMESTEP_FEATURES = 256 values), a dense layer to the width
+  256:attn=full       blocks reading all of it (full attention: a causal or prefix block, or an rnn, is refused)
+  3:unpatch:k=4       a dense layer to C·k·k on every position, then `unpatch`: the image's positions laid out
+                      as k×k squares of a C×H×W image (the image's own shape), the others dropped; k gives as
+                      many squares as the image's patch (else refused)
+  3:out               the image: the predicted noise ε (loss mse, the mean (y − t)² of its values)
+```
+
+`--diffusion` stores T = 1000 steps, the cosine schedule (ᾱ_t = f(t+1)/f(0), f(s) = cos²((s/T + 0.008)/1.008 ·
+π/2), each step's β at most 0.999), the noise as what the model predicts and 0.1, the share of training rows read
+with an empty text (all ends: classifier-free guidance). A row of `nmz_dataset_load_diffusion` (a CSV of `text`
+and `image`) is the join's inputs in its order: the text's ids (its end, the text, its end, then ends to the
+length), the image, the timestep's values; its targets the image. Each read of a row draws t and ε and makes the
+inputs x_t = √ᾱ_t·(2·x0 − 1) + √(1 − ᾱ_t)·ε and t, the targets ε: in training a new draw each time, in evaluation
+the row's own (the same every time, from the dataset's seed). `nmz_net_diffuse` runs DDIM (η = 0) over the steps
+⌊i·T/S⌋ from noise drawn from (seed, image): x0 estimated and clipped to [−1, 1]; with guidance g ≠ 1 each step
+has a pass with the text and one with the empty text, ε = ε∅ + g·(εtext − ε∅); g = 1 runs the text's pass alone.
+`nmz_net_text_line`: `join( text 40 + image 3x32x32 + timestep ) 256 -> block 256 attn=full x6 -> unpatch
+3x32x32`.
 
 Time-series models (input `STEPSxFEATURES`):
 
@@ -61,9 +131,9 @@ new 64x4 32:proj 32 32:heads=4 32:last 16:relu 1:linear
             by default with blocks; refused without blocks) [:ACT] [:INIT]; needed by blocks
   32        a pre-LN block of that width, as in text models; it keeps the width it receives
   32:lstm   W:rnn, W:lstm[:forget_bias=F], W:gru [:INIT]: they read the features directly
-  W:dropout:rate=R and W:res(PART,...) (blocks and recurrent layers) between them
+  W:dropout:rate=R and res( PART ... ) (blocks and recurrent layers) between them
   32:last   the last step (N:mean: the mean of the steps); N is the width it receives
-  1:linear  then the dense head: N[:ACT][:INIT], W:dropout:rate=R, W:bn, W:res(...)
+  1:linear  then the dense head: N[:ACT][:INIT], W:dropout:rate=R, W:bn, res( ... )
 ```
 
 ## Trace events
@@ -102,7 +172,7 @@ typedef struct nmz_trace_event {
 | gru | `x`, `h0`, `W_x`, `W_h`, `b`, `gates` (z r h~), `h`; step: `x_t`, `h_prev`, `z`, `r`, `h~`, `h_t` / rnn's + `dL/da`, `dL/dh_direct` (dL/dh ⊙ z) |
 | posenc | `x`, `P` (rows used), `y`; `offset`, `max_len` / `dL/dy`, `dL/dP`, `dL/dx` |
 | layernorm | `x`, `mean`, `rstd`, `x_hat`, `g`, `b`, `y`; `epsilon` / `dL/dy`, `dL/dx_hat`, `dL/dg`, `dL/db`, `dL/dx` |
-| attention | `x`, `W_qkv`, `q`, `k`, `v` (Tk = cached + new), `scores` (0 masked), `weights`, `context`, `W_o`, `y`; `heads`, `head_dim`, `past` / `dL/dy`, `dL/dcontext`, `dL/dscores`, `dL/dq`, `dL/dk`, `dL/dv`, `dL/dx` |
+| attention | `x`, `W_qkv`, `q`, `k`, `v` (Tk = cached + new), `scores` (0 masked), `weights`, `context`, `W_o`, `y`; `heads`, `head_dim`, `past`, `prefix` (the first positions that saw one another: 0 causal, all of them full) / `dL/dy`, `dL/dcontext`, `dL/dscores`, `dL/dq`, `dL/dk`, `dL/dv`, `dL/dx` |
 | ffn | `x`, `W1`, `z`, `a`, `W2`, `y` / `dL/dy`, `dL/da`, `dL/dz`, `dL/dx` |
 | block | `x`, `attn_out` (as added), `h`, `ffn_out`, `y`; `dropout` / `dL/dy`, `dL/dh`, `dL/dx` |
 | tied_output | `x`, `W`, `b`, `z`; `embedding_layer` / `dL/dz`, `dL/dW` (shared so far), `dL/dx` |
@@ -125,7 +195,8 @@ offset field
 8      u32          format version = 3 (2 is read)
 12     u32          flags: bit 0 = structure only (NMZ_SAVE_STRUCTURE); other bits refused
        u32 R, R×u32 input rank and per-sample dims
-       u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads
+       u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads, 5 l1,
+                    6 an image's mse (since 2.2.0)
        u64, u64     PRNG state, increment;   u64  step counter
        train config u32 max_epochs, u32 batch_size, f32 learning_rate, f32 momentum,
                     u32 shuffle, f64 target_loss
@@ -154,20 +225,25 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `data_source` | string path ("" = none), u32 n, n × u64 item hashes ascending | when known |
 | `bpe` | u32 version (1; 2 = digit rule follows), u32 n tokens (≥ 256), n × (u32 len, bytes), u32 merges, each 3 × u32 (left, right, result), u32 specials, that many × u32 id, [v2: u32 digit rule] | with a tokenizer |
 | `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
-| `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–4 only |
+| `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss, 5 l1, 6 an image's mse), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–6 only |
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
 | `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
+| `diffusion` | u32 timesteps (2–100000), u32 schedule (0 cosine), u32 what it predicts (0 the noise), f32 the share of training rows with an empty text (0..1) (since 2.2.0) | diffusion models |
 
 Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
 bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,
-u32 F, F × f32 running mean, F × f32 running variance; `residual` u32 n, then per part string
+u32 F, F × f32 running mean, F × f32 running variance; `attention` u32 heads, u32 head size (0 = width / heads),
+[u32 mode: 1 full, 2 prefix]; `block` u32 heads, u32 head size, u32 ffn size, u32 activation, f32 dropout,
+[u32 attention mode] (the mode is written only when it is not causal, so a causal layer's config is as before
+2.2.0 and older readers read it; one with a mode they refuse as a config of the wrong length); `residual` u32 n, then per part string
 type, u32 config length, config (the layer record without parameters, nested ≤ 8 levels and
 64 parts; the parts' parameters are its own, prefixed, checked by name and shape;
 `nmz__save_layer_config` / `nmz__load_layer_config`); `tied_output` u32 V, top bit set when
 it has no bias; `last_step`, `time_mean` none. Types: dense, activation, conv2d, maxpool2d,
 flatten, dropout, embedding, rnn, lstm, gru, posenc, layernorm, attention, ffn, block,
 tied_output, pool2d, batchnorm, residual, last_step, time_mean, rmsnorm, rope_attention,
-glu_ffn.
+glu_ffn, patches (u32 k), join, unpatch (u32 k, C, H, W, i32 its first position: from the start, or from the
+end when negative).
 
 ## The .nmzd table file
 

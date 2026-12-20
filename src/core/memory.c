@@ -516,7 +516,7 @@ static void batch_shape(int rows, int rank, const int *in, int T, int *out) {
 
 /* the steps of a layer's input [steps, features]: a sequence's any-length dimension is T (1 without steps) */
 static int layer_steps(const nmz_layer *l, int T) {
-    if (l->in_rank < 2) return 1;
+    if (l->in_rank < 2) return l->in_shape[0] == NMZ_ANY_LENGTH ? T : 1; /* ids */
     return l->in_shape[0] == NMZ_ANY_LENGTH ? T : l->in_shape[0];
 }
 
@@ -531,7 +531,7 @@ size_t nmz__plan_floats(int rows, int rank, const int *shape, int T) {
 static void plan_layer(nmz_net *net, nmz_memory_plan *p, const nmz_backend *be, int i, int rows, int T, int training) {
     nmz_layer *l = net->layers[i];
     const int host = p->dev && !(l->ops->flags & NMZ_LAYER_BACKEND);
-    const size_t xn = nmz__plan_floats(rows, l->in_rank, l->in_shape, T);
+    const size_t xn = nmz__plan_floats(rows, l->in_rank, l->in_shape, nmz__layer_in_steps(l, T));
     int shape[NMZ_MAX_RANK + 1];
     batch_shape(rows, l->out_rank, l->out_shape, T, shape);
     p->be = be;
@@ -559,7 +559,7 @@ static void plan_pass(nmz_net *net, nmz_memory_plan *p, int rows, int T, int tra
     int shape[NMZ_MAX_RANK + 1], i, n = net->n_layers, fused = nmz__net_fused_ce(net);
     size_t out = 0, out_rows = 0, inputs, targets = 0;
     p->be = be;
-    batch_shape(rows, net->in_rank, net->in_shape, T, shape);
+    batch_shape(rows, net->in_rank, net->in_shape, n ? nmz__layer_in_steps(net->layers[0], T) : T, shape);
     inputs = shape_floats(net->in_rank + 1, shape);
     nmz_plan_tensor(p, &net->acts[0], net->in_rank + 1, shape);
     if (n) { /* the batch's targets: a row of the output's, of the loss's columns, or a class id */
@@ -1014,8 +1014,28 @@ nmz_status nmz__moments_check(nmz_net *net, int optimizer) {
                                                          "weight)");
 }
 
+int nmz_net_fitting_rows(nmz_net *net, int rows, int steps) {
+    nmz__pass ps;
+    size_t dev, host, room;
+    int device = 0;
+    if (rows < 1) return 1;
+    if (!net || nmz_net_build(net) != NMZ_OK) return rows;
+    nmz__net_backend(net);
+    memset(&ps, 0, sizeof ps);
+    ps.steps = steps > 0 ? steps : 1;
+    for (; rows > 1; rows = (rows + 1) / 2) {
+        ps.rows = rows;
+        nmz__view_need(net, &ps, 1, &dev, &host);
+        room = nmz__memory_room(&device);
+        if (device && !net->be->host_memory && dev > room) continue;
+        room = host_room();
+        if (host <= room || (!g_limit && room == 0 && host != SIZE_MAX)) break; /* (0 without a limit: not known) */
+    }
+    return rows;
+}
+
 nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
-    int B = x->rank > 0 ? x->shape[0] : 1, T = nmz_net_is_sequence(net) && x->rank > 1 ? x->shape[1] : 1;
+    int B = x->rank > 0 ? x->shape[0] : 1, T = nmz__net_steps(net, x);
     if (!net->n_layers || !not_on_device(net, NULL, 0, -1)) return NMZ_OK; /* its weights are there: it ran there */
     return nmz__pass_check(net, B, T, 0, -1, 0);
 }

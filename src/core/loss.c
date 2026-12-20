@@ -11,7 +11,8 @@
 #include <math.h>
 #include <string.h>
 
-static const char *const k_loss_names[NMZ_LOSS_COUNT] = {"mse", "cross_entropy", "huber", "gaussian_nll", "heads"};
+static const char *const k_loss_names[NMZ_LOSS_COUNT] = {"mse", "cross_entropy", "huber", "gaussian_nll", "heads",
+                                                               "l1", "mse"};
 static const char *const k_init_names[NMZ_INIT_COUNT] = {"auto", "xavier", "he", "orthogonal"};
 
 const char *nmz_loss_name(nmz_loss l) {
@@ -35,7 +36,8 @@ nmz_status nmz_loss_parse(const char *s, nmz_loss *out) {
     if (!strcmp(s, "huber")) { *out = NMZ_LOSS_HUBER; return NMZ_OK; }
     if (!strcmp(s, "gaussian_nll") || !strcmp(s, "gauss")) { *out = NMZ_LOSS_GAUSSIAN_NLL; return NMZ_OK; }
     if (!strcmp(s, "heads")) { *out = NMZ_LOSS_HEADS; return NMZ_OK; }
-    return nmz__fail(NMZ_ERR_ARG, "unknown loss '%s' (expected mse, cross_entropy, huber, gaussian_nll or heads)", s);
+    if (!strcmp(s, "l1")) { *out = NMZ_LOSS_L1; return NMZ_OK; }
+    return nmz__fail(NMZ_ERR_ARG, "unknown loss '%s' (expected mse, cross_entropy, huber, gaussian_nll, heads or l1)", s);
 }
 
 nmz_status nmz_init_parse(const char *s, nmz_init *out) {

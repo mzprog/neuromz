@@ -75,6 +75,14 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         *mask |= NMZ_SET_CARRY;
         return 1;
     }
+    if (!strcmp(a, "--accumulate")) { /* mini-batches an update */
+        if (!(v = opt_value(argc, argv, i))) return -1;
+        if (!parse_int(v, 1, 1000000L, &n))
+            return -fail1("--accumulate needs the mini-batches of an update, 1 or more, got '%s'", v);
+        o->accumulate = (int)n;
+        *mask |= NMZ_SET_ACCUMULATE;
+        return 1;
+    }
     if (!strcmp(a, "--val") || !strcmp(a, "--clip") || !strcmp(a, "--patience") || !strcmp(a, "--seq-len")) {
         if (!(v = opt_value(argc, argv, i))) return -1;
         if (!strcmp(a, "--val")) {
@@ -222,8 +230,11 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
             put(buf, n, &w, " then cosine to %g%% of the rate (per batch)", 100.0 * o->min_lr_fraction);
         else put(buf, n, &w, " then cosine to %g (per batch)", (double)o->min_lr);
     }
-    put(buf, n, &w, ", batch %d, max epochs %d, target loss %g, shuffle %s", o->batch_size, o->max_epochs, o->target_loss,
-           o->shuffle ? "on" : "off");
+    if (o->accumulate > 1)
+        put(buf, n, &w, ", batch %d x %d accumulated = %ld an update", o->batch_size, o->accumulate,
+            (long)o->batch_size * o->accumulate);
+    else put(buf, n, &w, ", batch %d", o->batch_size);
+    put(buf, n, &w, ", max epochs %d, target loss %g, shuffle %s", o->max_epochs, o->target_loss, o->shuffle ? "on" : "off");
     if (o->val_fraction > 0) put(buf, n, &w, ", validation %g%%", 100.0 * o->val_fraction);
     if (o->patience > 0) put(buf, n, &w, ", patience %d", o->patience);
     if (o->clip_norm > 0) put(buf, n, &w, ", clip %g", (double)o->clip_norm);

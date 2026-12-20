@@ -136,8 +136,8 @@ static nmz_status res_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
         shape_text(a, sizeof a, in_rank, in_shape);
         shape_text(b, sizeof b, rank, shape);
         return nmz__fail(NMZ_ERR_SHAPE,
-                         "res: f turns the input %s into %s, but y = x + f(x) needs f(x) shaped like x (make the last "
-                         "part of res(...) give %s)",
+                         "res( ... ) turns the input %s into %s, but y = x + f(x) needs f(x) shaped like x (its last "
+                         "layer must give %s)",
                          a, b, a);
     }
     *out_rank = in_rank;
@@ -455,6 +455,7 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
             if (out) out[e] = a[e];
         return am->size;
     }
+    if (l->ops == &nmz__join_ops) return nmz__join_kinks(l, out);
     if (l->ops == &nmz__residual_ops) {
         const res_layer *r = l->self;
         for (i = 0; i < r->n; i++)

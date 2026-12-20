@@ -377,10 +377,18 @@ int nmz__is_attention_event(const nmz_trace_event *ev) {
            (!strcmp(ev->layer_type, "attention") || !strcmp(ev->layer_type, "rope_attention"));
 }
 
+/* the positions of an attention event that saw one another (its "prefix": an attn=full or attn=prefix layer's) */
+static int event_prefix(const nmz_trace_event *ev) {
+    int i;
+    for (i = 0; i < ev->n_scalars; i++)
+        if (!strcmp(ev->scalars[i].name, "prefix")) return (int)ev->scalars[i].value;
+    return 0;
+}
+
 nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u) {
     const nmz_tensor *w;
     nmz_attn_layer *a;
-    int H, T, Tk, b, h, t, j, p;
+    int H, T, Tk, Tf, b, h, t, j, p;
     if (!s || !ev || !ids || !nmz__units_count(u)) return nmz__fail(NMZ_ERR_ARG, "nmz_attn_stats_add: bad arguments");
     if (!nmz__is_attention_event(ev)) return NMZ_OK;
     w = nmz_trace_find(ev, "weights");
@@ -390,6 +398,7 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
     Tk = w->shape[3];
     if (Tk != T) return NMZ_OK; /* a cached pass: its positions are not the window's */
     if (!(a = attn_layer(s, ev->layer, H))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    Tf = event_prefix(ev);
     for (b = 0; b < w->shape[0]; b++) {
         const int *id = ids + (size_t)b * T;
         int word = -1, sep = -1;
@@ -401,14 +410,15 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
             if (t < 2) continue; /* positions 0 and 1 have almost no choice: not counted */
             for (h = 0; h < H; h++) {
                 const float *row = w->data + (((size_t)b * H + h) * T + t) * Tk;
+                const int seen = t + 1 > Tf ? t + 1 : Tf; /* the keys it saw: 0 … max(t, Tf − 1) */
                 double e = 0, mx = 0;
-                for (j = 0; j <= t; j++) {
+                for (j = 0; j < seen; j++) {
                     if (row[j] > 0) e -= row[j] * log(row[j]);
                     if (row[j] > mx) mx = row[j];
                     for (p = 0; p < NMZ_ATTN_PATTERNS; p++)
                         if (in_pattern(p, id, t, j, word, sep)) {
                             a->mass[h * NMZ_ATTN_PATTERNS + p] += row[j];
-                            a->base[h * NMZ_ATTN_PATTERNS + p] += 1.0 / (t + 1); /* what uniform attention gives */
+                            a->base[h * NMZ_ATTN_PATTERNS + p] += 1.0 / seen; /* what uniform attention gives */
                         }
                 }
                 a->entropy[h] += e;

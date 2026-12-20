@@ -752,7 +752,64 @@ static void test_table_lazy_windows(void) {
     nmz_table_free(t);
 }
 
+/* class labels numbered by where they first appear in a file: matched by name to the model's classes */
+static void test_table_class_order(void) {
+    char *args[] = {"2", "3:softmax", "--seed", "1"};
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *a = NULL, *b = NULL, *c = NULL;
+    nmz_csv_opts co = nmz_csv_defaults();
+    nmz_train_opts o = nmz_train_defaults();
+    write_file(test_path("t_cls_a.csv"), "x,y,label\n1,0,bee\n0,1,ant\n1,1,cat\n0,0,bee\n");
+    write_file(test_path("t_cls_b.csv"), "x,y,label\n1,1,cat\n1,0,bee\n1,1,cat\n");
+    write_file(test_path("t_cls_c.csv"), "x,y,label\n1,1,cat\n0,0,elk\n");
+    memset(&env, 0, sizeof env);
+    co.n_inputs = 2;
+    CHECK_OK(nmz_model_new(4, args, &env, &net));
+    CHECK_OK(nmz_dataset_load_csv(&a, test_path("t_cls_a.csv"), &co));
+    CHECK_OK(nmz_dataset_load_csv(&b, test_path("t_cls_b.csv"), &co));
+    CHECK_OK(nmz_dataset_load_csv(&c, test_path("t_cls_c.csv"), &co));
+    if (!net || !a || !b || !c) goto out;
+    CHECK(!strcmp(b->class_names[0], "cat") && b->n_outputs == 2); /* the file's own order, its own classes */
+    /* a model without classes: by position (not training), as before */
+    CHECK_OK(nmz_dataset_match_classes(b, net, 0));
+    CHECK(nmz_net_class_count(net) == 0 && b->n_outputs == 2);
+    /* training data: a new model takes the labels, in the file's order */
+    CHECK_OK(nmz_dataset_match_classes(a, net, 1));
+    CHECK(nmz_net_class_count(net) == 3 && !strcmp(nmz_net_class_name(net, 0), "bee") &&
+          !strcmp(nmz_net_class_name(net, 2), "cat"));
+    /* another order and fewer classes: the model's order, a column for each of its classes */
+    CHECK(b->y[0] == 1.0f && b->y[3] == 1.0f); /* cat, then bee, in the file's own columns */
+    CHECK_OK(nmz_dataset_match_classes(b, net, 0));
+    CHECK(b->n_outputs == 3 && b->n_classes == 3 && !strcmp(b->class_names[0], "bee"));
+    CHECK(b->y[0] == 0.0f && b->y[2] == 1.0f && b->y[3] == 1.0f && b->y[5] == 0.0f);
+    /* a label the model does not know: an error naming it, also for training data when the outputs are full */
+    CHECK_STATUS(nmz_dataset_match_classes(c, net, 0), NMZ_ERR_ARG);
+    CHECK(strstr(nmz_last_error(), "'elk'") != NULL);
+    CHECK_STATUS(nmz_dataset_match_classes(c, net, 1), NMZ_ERR_ARG);
+    CHECK(nmz_net_class_count(net) == 3);
+    /* training refuses data whose classes are not in the model's order */
+    nmz_dataset_free(b);
+    b = NULL;
+    CHECK_OK(nmz_dataset_load_csv(&b, test_path("t_cls_b.csv"), &co));
+    o.max_epochs = 1;
+    o.val_fraction = 0.0f;
+    CHECK_OK(nmz_net_train(net, a, &o, NULL));
+    if (b) {
+        nmz_dataset *v[1];
+        v[0] = b;
+        CHECK(nmz_net_train_parts(net, (const nmz_dataset *const *)v, 1, NULL, &o, NULL, NULL) != NMZ_OK);
+        CHECK(strstr(nmz_last_error(), "nmz_dataset_match_classes") != NULL);
+    }
+out:
+    nmz_dataset_free(a);
+    nmz_dataset_free(b);
+    nmz_dataset_free(c);
+    nmz_net_free(net);
+}
+
 const test_case table_tests[] = {
+    {"table_class_order", test_table_class_order},
     {"table_like_csv", test_table_like_csv},
     {"table_nmzd", test_table_nmzd},
     {"table_corrupt", test_table_corrupt},
