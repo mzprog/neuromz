@@ -1722,7 +1722,8 @@ static void test_diffusion_gpu(void) {
     double c0 = 0, c1 = 0, g0 = 0, g1 = 0, d;
     float ci[32], gi[32];
     int k;
-    CHECK_MSG(unpatch_pass("cpu", &a) && unpatch_pass("cuda", &b), "unpatch: %s", nmz_last_error());
+    CHECK_MSG(unpatch_pass("cpu", &a), "unpatch on the CPU: %s", nmz_last_error());
+    CHECK_MSG(unpatch_pass("cuda", &b), "unpatch on the GPU: %s", nmz_last_error());
     d = rel(a.v, b.v, a.n < b.n ? a.n : b.n);
     CHECK_MSG(a.n == b.n && a.n > 0 && d < 1e-4 && fabs(a.loss - b.loss) < 1e-5 * (1 + fabs(a.loss)),
               "dense+unpatch/mse: GPU vs CPU relative difference %.3g, loss %.9g vs %.9g", d, a.loss, b.loss);
