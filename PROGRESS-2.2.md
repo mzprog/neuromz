@@ -173,6 +173,27 @@ Suites: lib 260 tests (0 failed); server integration 529 (with the conformance r
 (0 failed); CLI ctest 11/11 and cli_smoke (from a scratch copy, with a server) 1308 checks (0 failed). The CPU run, the server run and the
 samples: Notes.
 
+### Round 7e (text to image: diffusion), 2026-12-20
+
+Commits: neuromz d038e4b, neuromz-protocol f71de5f, neuromz-server e6853f5, neuromz-cli 177272a (pushed).
+
+| item | what | status | test |
+|---|---|---|---|
+| E1 | `C:unpatch:k=K` after a join's layers, then `C:out`: a dense layer to C·K·K on every position, then the weightless `unpatch` layer (copy, transpose, col2im: the backend's ops) lays the join's image positions out as C x H x W (from the end when the text comes first); other positions dropped; `new` refuses it without a join image, with a K that does not give the join's squares, with C:out's C not the image's, or after a text model | done; unpatch on CUDA: needs GPU check | lib diffusion/unpatch_shapes, unpatch_gradcheck (3 positions, the gradient outside the squares 0), patch_unpatch (round trip exact), errors; smoke |
+| E2 | `--diffusion` (new, stored): a join of a text and an image (either order) ending `C:unpatch:k=K C:out` of the image's shape; adds the timestep branch (sinusoidal embedding of t, 256 values made on the host when a row is read, a dense layer to the width); stores T 1000, cosine schedule, the noise predicted, 10% empty texts (file section `diffusion`); `show`, `new --explain`, the text line | done; timestep branch on CUDA: needs GPU check | lib diffusion/timestep_embedding, noise_schedule, model (file round trip, text line), errors; smoke; srv integration (describe) |
+| E3 | `--loss mse` for image outputs (`NMZ_LOSS_IMAGE_MSE`, the mean (y-t)^2 of the values, a host head as l1); a diffusion model's default; l1 stays the others' default; `--loss` takes l1 or mse for an image output | done; on CUDA: needs GPU check | lib diffusion/image_mse (by hand), unpatch gradcheck through it; tslayers grammar_errors; smoke |
+| E4 | train/test on a CSV of `text,image` (the 7b shapes data as it is): every use of a row draws t and the noise (training: a new draw each time, 10% of texts emptied; validation and test: the row's own draw from `--seed`, the same each time); test gives the mse of the predicted noise | done; the diffusion training step on CUDA: needs GPU check | lib diffusion/rows (x_t, t and eps agree; evaluation fixed; training draws anew; ~10% texts dropped), trains (mse 2.58 -> 0.16); smoke local and remote (the server's test line equal to the local one) |
+| E5 | `generate "TEXT" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]` (DDIM, eta 0; guidance 1 = the text's pass alone; image i of a seed the same for every count); locally and on a server (`kind` `images`, PNGs) | done; `--device cuda` locally and on a server: needs GPU check | lib diffusion/ddim (same seed same images, image 1 of 2 = the single image, guidance 1 = 3 for the empty text, errors); smoke local and remote (the server's PNGs byte-identical to the local ones); srv integration |
+| E6 | docs: USING-NEUROMZ (*Text to image: diffusion*, grammar table, options), README, JSON.md, `help new diffusion` and the train/test/generate help, FORMATS (grammar, `diffusion` section, loss kinds, unpatch config), DESIGN, PROTOCOL (`diffusion`, 1.2.0), CHANGELOGs | done | help_pages |
+
+Needs GPU check (7e): unpatch forward/backward, the timestep branch, the image mse loss and the diffusion training step
+on CUDA (the new `gpu/diffusion` test: dense+unpatch/mse parity, 3 epochs and DDIM CPU vs GPU); `generate --device
+cuda` of a diffusion model, locally and on a server.
+
+Suites (scripts/linux-check.sh, gcc and clang, plain and sanitizers: everything passed): lib 272 tests, 115,111
+checks (0 failed); server integration 541, unit 178, accounts 111 checks, conformance 50 passed (1 skipped), 0
+failed; CLI ctest 12/12 with cli_smoke 1352 checks and its remote section against a test server (0 failed). The CPU run, the server run, the checker and the samples: Notes.
+
 ### Agreed features (later prompts)
 
 | item | what | status |
@@ -440,6 +461,38 @@ CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the s
   noisy dataset is never resident on the device (fresh noise each batch is made on the host).
 - Round 7d: a grey PNG read back matches within 1e-6 (the loader's luminance 0.299+0.587+0.114 of R = G = B is not
   exactly 1 in float), existing behaviour.
+- Round 7e: the timestep's sinusoidal embedding (256 values, DiT's frequency count; cos then sin, f_i = 10000^(-i/128))
+  is made on the host when a row is read and is the join's third branch, a dense layer to the width: no device op
+  is needed (the backends have no sine). The noise is drawn in the data's read too, so a diffusion dataset is never
+  resident on the device.
+- Round 7e: the image's mse is a loss of its own (`NMZ_LOSS_IMAGE_MSE`: the mean of (y-t)^2 over every value, as
+  l1 is the mean |y-t|); `--loss mse` on an image output means it (the plain mse is ½ the sum per row).
+- Round 7e: the text is always padded to the model's text length with its end (the empty text of guidance: all
+  ends), so every row has the same positions; the image's values are mapped to [-1, 1] for the noise (2·x0 − 1)
+  and generate maps back.
+- Round 7e: DDIM uses the "leading" steps ⌊i·T/S⌋, clips the estimated x0 to [-1, 1] and keeps the predicted
+  noise; image i of `--count N` starts from the noise of (seed, i), so it is the same for every N. A generate
+  without `--seed` draws one (as text generation; the line printed names it).
+- Round 7e: evaluation (validation and test) draws each row's step and noise from the data's seed and the row's
+  index, so the numbers repeat; training draws from the run's stream (seed, batch row), shuffled rows included.
+- Round 7e: a model that writes an image after a join is only a diffusion model (`new` without `--diffusion`
+  refuses it: there is no data format for another kind); the text may come before the image only in such a model.
+- Round 7e: on a server the generated images come back as `images`, an array of PNGs (`kind` `images`), and the
+  text is `prime` as for text models; a diffusion model's training needs no `noise` (the store's check skips it).
+- Round 7e: a diffusion CSV's columns are `text` and `image` (`--inputs`/`--targets` refused for it).
+- Round 7e: a diffusion model's layers after the join must see every position (the timestep is the last one): a
+  causal or prefix block, or a recurrent layer, is refused at `new` ("write D:attn=full"); trace, step and
+  gradcheck are refused for such a model (its rows are made as it trains). Found by a review of the diff.
+- Round 7e: `nmz_net_diffuse` runs 16 images at a time (32 rows with guidance), so `--count 1024` needs the
+  memory of a few rows; the images are the same as in one pass (the test compares 18 images with 2).
+- Round 7e: `unpatch` refuses an image of more than 2^28 values (a bound for C·k·k and the squares, as a corrupt
+  file could give).
+- Round 7e: `help new` lists `join` and `diffusion` among the types (the hint after an unknown type did not list
+  `join`).
+- Round 7e: the shapes-gen model writes its six blocks out (`256:attn=full` six times; there is no repeat syntax);
+  `help new diffusion` shows two, so that its example fits one line (help_pages runs each example as written).
+- Round 7e: `help train` does not repeat that a diffusion model draws its own noise (`help new diffusion` says
+  it): the page stays within its 3,500 bytes.
 
 ## Needs GPU check
 
@@ -476,6 +529,11 @@ CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the s
   device, an image-output model trained and tested on the GPU (noisy rows made on the host each batch, never
   resident on the device) giving the CPU's L1 and PSNR, and `generate --image IN --out OUT.png --device cuda`
   (locally and on a server) writing the CPU's PNG.
+
+- Round 7e: the `unpatch` layer (copy, transpose3, col2im and their backward on CUDA), the timestep branch (a
+  dense layer on a host-made embedding), the image mse loss and its gradient on the device, and the diffusion
+  training step on the GPU (rows made on the host each batch) giving the CPU's losses; `generate --device cuda` of a
+  diffusion model, locally and on a server, giving the CPU's images (test_gpu `gpu/diffusion`).
 
 ## Notes
 
@@ -567,3 +625,22 @@ CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the s
   and 50 for validation uploaded, 2 epochs in 29 s (val PSNR 20.15 dB), test and generate --out; den-cpu sent to
   it: the same test numbers as here (100 test images: 30.80 against 20.63 dB) and a PNG byte-identical to the
   local one. Server stopped, its folder deleted.
+- Round 7e CPU run (laptop CPU, MetaTrader busy beside it; model, checkpoints and logs on the internal disk, the
+  kept model then copied to ~/ai/neuromz-vision): `new "join( text 40 256:embed + image 3x32x32 256:patch:k=4 )"`
+  and six `256:attn=full` blocks, `3:unpatch:k=4 3:out --diffusion` (4,880,944 parameters), then `train
+  shapes/train.csv --val-file shapes/val.csv --epochs 5` (20,000 / 1,000 rows; adamw 0.001 cosine to 0.0001, batch
+  32): 2 h 12 min 35 s, 26-27 min an epoch; mse 0.0539 -> 0.0223, val 0.0565 -> 0.0236 (kept epoch 5). `test
+  shapes/test.csv`: mse 0.0219 (seed 0, 1,000 rows, 14 s). Kept as ~/ai/neuromz-vision/shapes-gen-cpu.nmz. The
+  first run of the same command (on the external drive) lost its model: the drive dropped at 12:43 (EIO on the
+  checkpoint and the save); the rerun's losses are the same to the last digit.
+- Round 7e checker (research/multimodal/text2image/check_shapes.py, 2 images x 72 captions, 50 steps, seed 1):
+  guidance 1: colour 100%, shape 33.3%, place 34.7%, size 50.0%, all four 4.9%; guidance 3: 97.9%, 34.7%, 33.3%,
+  50.0%, 4.9%. Colour is learnt; shape, place and size are at chance (samples/sheet-g3.png: squares of the colour
+  scattered patch by patch). One pass from test images noised to t: all four right for 99% at t 200, 65% at 500,
+  21% at 800; with the text emptied the colour falls (93% -> 68% at t 800) and the place hardly (69% -> 58%), so
+  the model has learnt the colour words but not yet place, shape and size: more training (a GPU run) is next.
+  Clipping x0 in DDIM or not makes no difference (39% place both). The checker on the real images: 100%.
+- Round 7e server run: a laptop test server (port 0, temp dir, CPU): `new ... 64:attn=full 64:attn=full
+  3:unpatch:k=4 3:out --diffusion --name srv-gen` there, 400 rows and 100 for validation uploaded, 2 epochs in
+  2.6 s (val mse 0.980), test (100 rows, mse 0.970) and `generate --out srv-{n}.png --count 2 --steps 20`; the
+  model saved back: the same two PNGs byte for byte generated here. Server stopped, its folder deleted.
