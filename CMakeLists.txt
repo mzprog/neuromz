@@ -86,13 +86,13 @@ endif()
 
 # ------------------------------------------------------------------- library
 set(NMZ_LIB_SOURCES # by directory
-    src/core/error.c src/core/tensor.c src/core/rng.c src/core/loss.c src/core/loss_heads.c src/core/net.c
+    src/core/error.c src/core/tensor.c src/core/rng.c src/core/loss.c src/core/loss_heads.c src/core/diffusion.c src/core/net.c
     src/core/train.c src/core/trace.c src/core/inspect.c src/core/memory.c src/explain/view.c src/explain/pass.c src/explain/keep.c src/explain/stats.c src/explain/trace.c
     src/explain/conv.c src/explain/seq.c src/explain/attn.c src/core/gradcheck.c src/core/predict.c src/core/normalize.c
     src/core/build_id.c
     src/layers/activation.c src/layers/dense.c src/layers/conv2d.c src/layers/shape_layers.c
     src/layers/recurrent.c src/layers/lstm.c src/layers/gru.c src/layers/attention.c src/layers/posenc.c src/layers/layernorm.c src/layers/ffn.c src/layers/transformer.c
-    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/join.c src/layers/decoder_parts.c
+    src/layers/pool2d.c src/layers/batchnorm.c src/layers/residual.c src/layers/time_layers.c src/layers/patches.c src/layers/unpatch.c src/layers/join.c src/layers/decoder_parts.c
     src/backends/cpu/matmul.c src/backends/backend.c src/backends/cpu/backend_cpu.c src/backends/cuda_loader.c src/backends/cuda/reasons.c
     src/backends/cpu_fast/cpu_fast.c src/backends/cpu_fast/cpu_fast_avx2.c
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
@@ -253,7 +253,8 @@ if(NMZ_BUILD_TESTS)
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
       tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
-      tests/test_memory.c tests/memory_cases.c tests/test_join.c)
+      tests/test_memory.c tests/memory_cases.c tests/test_join.c
+      tests/test_diffusion.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_include_directories(test_neuromz PRIVATE src)
   target_link_libraries(test_neuromz PRIVATE neuromz nmz_warnings)

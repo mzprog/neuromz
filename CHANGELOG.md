@@ -28,6 +28,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Text to image (diffusion, DiT-style): `C:unpatch:k=K C:out` after a join
+  (the `unpatch` layer, `nmz_layer_unpatch`: the join's image positions laid
+  out as the image); `new ... --diffusion` (blocks `attn=full`) adds the timestep to the join (its
+  sinusoidal embedding, `nmz_timestep_embedding`, a dense layer to the
+  width) and stores 1000 steps, the cosine schedule, the noise predicted and
+  a 0.1 share of training rows with an empty text (`nmz_net_diffusion`,
+  `nmz_net_set_diffusion`, the file's `diffusion` section);
+  `nmz_dataset_load_diffusion` (a CSV of text and image: every read of a row
+  draws its step and noise, the same for evaluation each time);
+  `nmz_net_diffuse` (DDIM, steps, classifier-free guidance, a seed).
+  A join's text and image may come in either order when the model writes
+  an image.
+- `mse` for image outputs (`NMZ_LOSS_IMAGE_MSE`, the mean squared error of
+  the values): `--loss l1` (the default) or `mse`; a diffusion model's
+  default.
 - Image outputs (denoising): `C:out` last, the image the layer before gives
   (no weights; C checked against its channels); the `l1` loss (the mean
   absolute error, `NMZ_LOSS_L1`), its only loss, stored in the model;

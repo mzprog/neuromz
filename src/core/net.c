@@ -273,6 +273,7 @@ nmz_status nmz_net_add_dense(nmz_net *net, int units, nmz_act act, nmz_init init
 nmz_status nmz_net_set_loss(nmz_net *net, nmz_loss loss) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if ((int)loss < 0 || loss >= NMZ_LOSS_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid loss");
+    if (loss == NMZ_LOSS_MSE && nmz_net_image_output(net, NULL, NULL, NULL)) loss = NMZ_LOSS_IMAGE_MSE; /* its values' mean */
     if (NMZ__HOST_LOSS(loss)) return nmz__net_set_host_loss(net, loss); /* loss_heads.c */
     if (loss == NMZ_LOSS_CROSS_ENTROPY && net->built && !nmz__net_fused_ce_possible(net))
         return nmz__fail(NMZ_ERR_ARG, "cross_entropy requires a softmax output layer");
@@ -471,7 +472,7 @@ int nmz_net_output_size(const nmz_net *net) {
 
 int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w) {
     const nmz_layer *l = net && net->n_layers ? net->layers[net->n_layers - 1] : NULL;
-    if (!l || l->out_rank != 3 || nmz_net_is_sequence(net)) return 0; /* (a dense output has rank 1, a text's 2) */
+    if (!l || l->out_rank != 3 || l->out_shape[0] == NMZ_ANY_LENGTH) return 0; /* (a dense output has rank 1, a text's 2) */
     if (c) *c = l->out_shape[0];
     if (h) *h = l->out_shape[1];
     if (w) *w = l->out_shape[2];
@@ -1506,12 +1507,13 @@ int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; 
 /* ---------------------------------------------- a text model in a line */
 
 /* "text 320 -> embed 64 -> block 64 -> block 64 -> out 96": the length, then the layers as `new text`
- * (a join's: "join( image 3x64x64 + text 320 ) 512 -> block 512 attn=prefix x2 -> out 96")
+ * (a join's: "join( image 3x64x64 + text 320 ) 512 -> block 512 attn=prefix x2 -> out 96", its parts as written; a
+ * diffusion model's "join( text 40 + image 3x32x32 + timestep ) 256 -> block 256 attn=full x6 -> unpatch 3x32x32")
  * writes them (positions, dropout and the output's LayerNorm are parts of the others; a block's attention mode when
  * it is not causal, "block 64 attn=full"); three or more equal ones in a row as "block 768 x12" */
 int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     char items[64][48];
-    int ni = 0, i, len, w = 0, k, c, h, iw;
+    int ni = 0, i, len, w = 0, k;
     if (n) buf[0] = '\0';
     if (!net || (!net->vocab && !net->bpe) || !nmz_net_is_sequence(net)) return 0;
     len = nmz_net_context_length(net);
@@ -1525,6 +1527,11 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
         if ((!strcmp(t, "layernorm") || !strcmp(t, "rmsnorm")) && i + 1 < net->n_layers &&
             (!strcmp(net->layers[i + 1]->ops->type, "tied_output") || !strcmp(net->layers[i + 1]->ops->type, "dense")))
             continue; /* the output's */
+        if (!strcmp(t, "dense") && i + 1 < net->n_layers && net->layers[i + 1]->ops == &nmz__unpatch_ops) continue; /* its */
+        if (l->ops == &nmz__unpatch_ops) {
+            snprintf(items[ni++], sizeof items[ni], "unpatch %dx%dx%d", l->out_shape[0], l->out_shape[1], l->out_shape[2]);
+            continue;
+        }
         if (!strcmp(t, "embedding")) snprintf(items[ni], sizeof items[ni], "embed %d", last);
         else if (!strcmp(t, "block") && nmz_layer_attention_mode(l) != NMZ_ATTN_CAUSAL)
             snprintf(items[ni], sizeof items[ni], "block %d attn=%s", inw,
@@ -1535,10 +1542,23 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
         else snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
         ni++;
     }
-    if (nmz_net_image_input(net, &c, &h, &iw, NULL))
-        w = snprintf(buf, n, "join( image %dx%dx%d + text %d ) %d", c, h, iw, len, net->layers[0]->out_shape[1]);
-    else
+    if (nmz_layer_join_count(net->layers[0])) { /* its inputs as written */
+        for (i = 0; i < nmz_layer_join_count(net->layers[0]); i++) {
+            const nmz_join_branch *b = nmz_layer_join_branch(net->layers[0], i);
+            const char *sep = i ? " + " : "join( ";
+            if (b->rank == 3)
+                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%simage %dx%dx%d", sep,
+                              b->shape[0], b->shape[1], b->shape[2]);
+            else if (b->shape[0] == NMZ_ANY_LENGTH)
+                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%stext %d", sep, len);
+            else
+                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%stimestep", sep);
+        }
+        w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " ) %d",
+                      net->layers[0]->out_shape[1]);
+    } else {
         w = snprintf(buf, n, "text %d", len);
+    }
     for (i = 0; i < ni; i = k) {
         for (k = i + 1; k < ni && !strcmp(items[k], items[i]); k++) {
         }

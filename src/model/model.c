@@ -546,6 +546,11 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
         snprintf(val, vn, "%s", nmz_act_name(sp->act));
         if (!*why) *why = "a dense layer applied to every square on its own: its pixels -> a vector of the model's width";
         break;
+    case LS_UNPATCH:
+        snprintf(what, wn, "unpatch %s->%s", in, outs);
+        snprintf(val, vn, "%dx%d", sp->kh, sp->kh);
+        if (!*why) *why = "the image's positions laid back out as squares of the image; the other positions are dropped";
+        break;
     case LS_LAST:
         snprintf(what, wn, "last %s->%s", in, outs);
         val[0] = '\0';
@@ -583,10 +588,12 @@ static void explain_join_parts(const nmz_model_env *env, const nmz_layer *l) {
         const nmz_join_branch *b = nmz_layer_join_branch(l, i);
         char what[64], d[200];
         int prefix = 0;
+        int ts = b->rank == 2; /* a diffusion model's timestep */
         if (b->rank == 3) snprintf(d, sizeof d, "image %dx%dx%d (channels x height x width)", b->shape[0], b->shape[1], b->shape[2]);
+        else if (ts) snprintf(d, sizeof d, "the noise's step t: its sinusoidal embedding (%d values), one position", b->shape[1]);
         else snprintf(d, sizeof d, "text (its ids)");
         snprintf(what, sizeof what, "  branch %d", i + 1);
-        explain(env, what, b->rank == 3 ? "image" : "text", "[yours]", d);
+        explain(env, what, b->rank == 3 ? "image" : ts ? "timestep" : "text", ts ? "[auto]" : "[yours]", d);
         for (k = 0; k < b->n_layers; k++) {
             const nmz_layer *p = b->layers[k];
             nmz_layer_describe(p, d, sizeof d);
@@ -633,10 +640,83 @@ static void explain_seq_settings(const nmz_model_env *env, const nmz_train_opts 
 
 /* ------------------------------------------------------------------ new */
 
+/* a diffusion model's layer after the join: every position sees every other (the timestep is the last one), so
+ * blocks attend fully and no recurrent layer reads them in order. 1, or 0 with the error set */
+static int sees_every_position(const lspec *sp) {
+    int k;
+    if (IS_RECURRENT(sp->kind))
+        return fail1("a diffusion model's positions are read together, not in order: use blocks (D:attn=full)%s", ""), 0;
+    if (sp->kind == LS_BLOCK && sp->attn != NMZ_ATTN_FULL)
+        return fail1("a diffusion model's blocks see every position (the image, the text and the timestep): write "
+                     "D:attn=full%s", ""), 0;
+    for (k = 0; k < sp->n_sub; k++)
+        if (!sees_every_position(&sp->sub[k])) return 0;
+    return 1;
+}
+
+/* join( ... ) LAYER... C:unpatch:k=K C:out: the image the join reads, laid back out (specs[tl->out_index] gets its
+ * shape in in_shape and its first position in pad: from the end when the text comes before it). A diffusion model
+ * (the only kind that writes an image after a join) gets the timestep as a third branch: its embedding's values,
+ * a dense layer to the width. 1, or 0 with the error set */
+static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
+    lspec *jn = &specs[0], *up = &specs[tl->out_index], *img = NULL, *ts;
+    int b, k, kp = 0, P, text_first = 0, C, H, W;
+    for (b = 0; b < jn->n_sub; b++) {
+        if (jn->sub[b].in_rank == 3) img = &jn->sub[b];
+        else text_first = !img;
+    }
+    for (k = 0; img && k < img->n_sub; k++)
+        if (img->sub[k].kind == LS_PATCH) kp = img->sub[k].kh;
+    if (!img || !kp) return fail1("C:unpatch:k=K lays out the join's image: join( text ... + image CxHxW D:patch:k=K )%s", ""), 0;
+    C = img->in_shape[0];
+    H = img->in_shape[1];
+    W = img->in_shape[2];
+    P = (H / kp) * (W / kp);
+    if (H % up->kh || W % up->kh || (H / up->kh) * (W / up->kh) != P) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "'%d:unpatch:k=%d': the join's image %dx%dx%d is %d squares of %dx%d; unpatch lays out "
+                 "as many (k=%d)", up->n, up->kh, C, H, W, P, kp, kp, kp);
+        nmz__fail(NMZ_ERR_ARG, "%s", msg);
+        return 0;
+    }
+    if (!diffusion) {
+        fail1("C:unpatch:k=K C:out: a model that writes an image after a join is a diffusion model: add --diffusion%s", "");
+        return 0;
+    }
+    for (k = 1; k < tl->out_index; k++)
+        if (!sees_every_position(&specs[k])) return 0;
+    if (up->n != C) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "'%d:out': a diffusion model writes an image of the join's image's shape, %dx%dx%d: "
+                 "write %d:unpatch:k=%d %d:out", up->n, C, H, W, C, up->kh, C);
+        nmz__fail(NMZ_ERR_ARG, "%s", msg);
+        return 0;
+    }
+    if (jn->n_sub >= 8 || !(ts = &jn->sub[jn->n_sub], ts->sub = calloc(1, sizeof *ts->sub)))
+        return fail1("out of memory%s", NULL), 0;
+    ts->kind = LS_BRANCH; /* the timestep: its sinusoidal embedding, a dense layer to the width (linear) */
+    ts->in_rank = 2;
+    ts->in_shape[0] = 1;
+    ts->in_shape[1] = NMZ_TIMESTEP_FEATURES;
+    ts->n = jn->n;
+    ts->n_sub = 1;
+    ts->sub[0].kind = LS_PROJ;
+    ts->sub[0].n = jn->n;
+    ts->sub[0].act = NMZ_ACT_LINEAR;
+    ts->sub[0].act_set = 1;
+    jn->n_sub++;
+    up->in_shape[0] = C;
+    up->in_shape[1] = H;
+    up->in_shape[2] = W;
+    up->pad = text_first ? -(P + 1) : 0; /* (the timestep after the image) */
+    return 1;
+}
+
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **result) {
     lspec *specs = NULL;
     int n_specs = 0, i, rank = 0, shape[NMZ_MAX_RANK], loss_set = 0, rc = 1, has_conv = 0, last_dense = -1, pass;
     int norm_set = 0, seed_set = 0, n_dense = 0, *dense_sizes = NULL;
+    int diffusion = 0; /* --diffusion: text to image */
     uint64_t seed = 0;
     unsigned mask = 0;
     nmz_loss loss = NMZ_LOSS_MSE;
@@ -750,6 +830,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 }
                 vocab_ascii = !strcmp(v, "ascii");
                 data = vocab_ascii ? NULL : v; /* --vocab FILE builds it from the file */
+            } else if (!strcmp(a, "--diffusion")) {
+                diffusion = 1;
             } else if (!strcmp(a, "--items") || !strcmp(a, "--no-items")) {
                 items = !strcmp(a, "--items");
                 items_set = 1;
@@ -801,8 +883,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             memmove(pos_args, pos_args + 1, (size_t)n_pos * sizeof *pos_args);
             w = specs[0].n; /* every branch's width */
             snprintf(from, sizeof from, "the join");
+            if (tl.image_out && !join_image_out(specs, &tl, diffusion)) goto out;
+            img_out = tl.image_out;
         } else if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
             if (!nmz__model_parse_text(pos_args, n_pos, specs, &n_specs, &tl)) goto out;
+            if (tl.image_out) {
+                fail1("C:unpatch:k=K lays a join's image positions back out as an image: join( text LEN D:embed + image "
+                      "CxHxW D:patch:k=K ) LAYER... C:unpatch:k=K C:out%s", "");
+                goto out;
+            }
         } else if (input_text && nmz__model_is_patches(pos_args, n_pos)) { /* CxHxW N:patch:k=K ... OUT */
             int r = 0, sh[NMZ_MAX_RANK];
             if (!nmz__model_parse_input(input_text, &r, sh) || r != 3) {
@@ -839,7 +928,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             }
         }
         if (check && !nmz__model_check_widths(specs, n_specs, &w, &map, from, sizeof from)) goto out;
-        if (img_out && (!map || w != img_out)) {
+        if (img_out && !tl.image_out && (!map || w != img_out)) {
             if (!map)
                 nmz__fail(NMZ_ERR_ARG, "'%s': an image output follows image layers (conv, pool, bn, res( ... )), not %s",
                           pos_args[n_pos - 1], from);
@@ -848,6 +937,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                           pos_args[n_pos - 1], w, from, w);
             goto out;
         }
+    }
+    if (diffusion && !tl.image_out) {
+        fail1("--diffusion: a diffusion model reads a text and an image and writes the image: join( text LEN D:embed + "
+              "image CxHxW D:patch:k=K ) LAYER... C:unpatch:k=K C:out --diffusion%s", "");
+        goto out;
     }
     if (data_flag) {
         fail1("--data is not needed by new: a text model's vocabulary is printable ASCII and newline by default "
@@ -1033,15 +1127,17 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             specs[i].act = i == last_dense ? (seq_linear ? NMZ_ACT_LINEAR : q.output_act)
                                            : (has_conv || has_rnn || is_seq ? NMZ_ACT_RELU : q.hidden_act);
     }
-    if (img_out ? loss_set && loss != NMZ_LOSS_L1 : loss == NMZ_LOSS_L1) {
-        fail1(img_out ? "--loss: an image output trains with l1 (the mean absolute error of its pixels)%s"
+    if (img_out ? loss_set && loss != NMZ_LOSS_L1 && loss != NMZ_LOSS_MSE : loss == NMZ_LOSS_L1) {
+        fail1(img_out ? "--loss: an image output trains with l1 or mse (the mean absolute or squared error of its "
+                        "values)%s"
                       : "--loss l1 is for an image output, e.g. new 3x64x64 res( 64:conv:k=3 3:conv:k=3 ) 3:out%s",
               "");
         goto out;
     }
     if (img_out) {
-        loss = NMZ_LOSS_L1;
-        loss_spec = "l1";
+        if (!loss_set) loss = diffusion ? NMZ_LOSS_MSE : NMZ_LOSS_L1; /* (a diffusion model predicts the noise) */
+        loss_spec = loss == NMZ_LOSS_L1 ? "l1" : "mse";
+        loss = loss == NMZ_LOSS_L1 ? NMZ_LOSS_L1 : NMZ_LOSS_IMAGE_MSE;
         if (norm_set && norm != NMZ_NORM_NONE) {
             fail1("--normalize: an image output's model reads and writes pixels 0..1 as they are%s", "");
             goto out;
@@ -1096,7 +1192,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         }
         o.carry_state = 0;
         o.shuffle = 1;
-        if (!gen_length) gen_length = tl.length - 1, gen_set = gen_auto = 1; /* a caption stops at its end, at the latest here */
+        if (!gen_length && !img_out) gen_length = tl.length - 1, gen_set = gen_auto = 1; /* a caption stops at its end, at the latest here */
     }
     if ((mask & NMZ_SET_CARRY) && user.carry_state && has_attn) {
         fail1("--carry does not apply to attention: a Transformer sees its whole context window in every sequence "
@@ -1199,6 +1295,13 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 snprintf(what, sizeof what, "flatten %s->%d", buf, prev->out_shape[0]);
                 explain(ev, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
             }
+            if (sp->kind == LS_UNPATCH) { /* every position to C·k·k values first */
+                if (nmz_net_add(net, nmz_layer_dense(sp->n * sp->kh * sp->kh, sp->init)) != NMZ_OK) goto libfail;
+                prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
+                shape_str(buf, sizeof buf, prev, 0);
+                snprintf(what, sizeof what, "dense %s->Tx%d", buf, prev->out_shape[1]);
+                explain(ev, what, "linear", "[auto]", "unpatch's: every position to the values of one square (C*k*k)");
+            }
             if (sp->kind == LS_PATCH) { /* the image's squares first, each one row */
                 char pval[32], pwhy[120];
                 if (nmz_net_add(net, nmz_layer_patches(sp->kh)) != NMZ_OK) goto libfail;
@@ -1226,6 +1329,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             case LS_RNN: l = nmz_layer_rnn(sp->n, sp->init); break;
             case LS_LSTM: l = nmz_layer_lstm(sp->n, sp->init, sp->fb_set ? sp->forget_bias : NMZ_LSTM_FORGET_BIAS); break;
             case LS_GRU: l = nmz_layer_gru(sp->n, sp->init); break;
+            case LS_UNPATCH: l = nmz_layer_unpatch(sp->kh, sp->n, sp->in_shape[1], sp->in_shape[2], sp->pad); break;
             default: /* pool2d, batchnorm, res(...), proj, last, tmean */
                 if (!(l = make_ext_layer(sp, V))) {
                     lib_fail("new"); /* the factory's own message (res: which part, and why) */
@@ -1398,6 +1502,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         goto libfail;
     *nmz_net_train_config(net) = o;
     if (vocab && nmz_net_set_vocab(net, vocab) != NMZ_OK) goto libfail;
+    if (diffusion) {
+        nmz_diffusion dd = nmz_diffusion_defaults();
+        if (nmz_net_set_diffusion(net, &dd) != NMZ_OK) goto libfail;
+    }
     if (gen_set && (nmz_net_set_gen_length(net, gen_length) != NMZ_OK ||
                     nmz_net_set_gen_temperature(net, (float)gen_temp) != NMZ_OK || nmz_net_set_gen_end(net, gen_end) != NMZ_OK ||
                     nmz_net_set_chat_user(net, chat_user) != NMZ_OK || nmz_net_set_chat_agent(net, chat_agent) != NMZ_OK))
@@ -1429,9 +1537,21 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         snprintf(buf, sizeof buf, "image %dx%dx%d", c, h, w);
         explain(env, "out", buf, "[yours]", "the image the last layer gives (C:out has no weights)");
     }
-    if (img_out)
+    if (diffusion) {
+        nmz_diffusion dd = nmz_diffusion_defaults();
+        snprintf(buf, sizeof buf, "%d steps, cosine", dd.timesteps);
+        explain(env, "diffusion", buf, "[yours]", "the model sees x_t = sqrt(a_t)*x0 + sqrt(1-a_t)*e at a random step "
+                "t and predicts the noise e; generate runs DDIM from pure noise");
+        snprintf(buf, sizeof buf, "%g", (double)dd.text_drop);
+        explain(env, "  text dropped", buf, "[auto]", "the share of training rows that read an empty text: the model also "
+                "learns images without one (classifier-free guidance)");
+    }
+    if (img_out && loss == NMZ_LOSS_L1)
         explain(env, "loss", "l1", tag_of(loss_set), "the mean |y-t| of the output's pixels (0..1): sharper images "
                                                     "than squared error");
+    else if (img_out)
+        explain(env, "loss", "mse", tag_of(loss_set), diffusion ? "the mean (y-t)^2 of the output's values: the "
+                "predicted noise against the noise added" : "the mean (y-t)^2 of the output's pixels (0..1)");
     else if (NMZ__HOST_LOSS(loss))
         explain_forecast_loss(env, net);
     else
@@ -1564,7 +1684,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                      n_removed);
             explain(env, "text normalization", buf, "[yours]", what);
         }
-        if (is_join)
+        if (diffusion)
+            explain(env, "rows", "text,image", "[auto]",
+                    "a CSV of text and image columns: every read of a row draws its step t and noise e; the text is "
+                    "padded with its end to the text length");
+        else if (is_join)
             explain(env, "rows", "image,text", "[auto]",
                     bpe ? "a CSV of image and text columns: each text starts and ends with <|endoftext|>, where "
                           "generate --image stops; the loss is on the text"
@@ -1577,7 +1701,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         snprintf(buf, sizeof buf, "%d", o.seq_len);
         if (is_join)
             explain(env, "text length", buf, "[yours]",
-                    "the longest text, with its start and end: the positions after the image's");
+                    diffusion ? "the longest text, with its start and end: the text's positions"
+                              : "the longest text, with its start and end: the positions after the image's");
         else
         explain(env, "sequence length", buf, tag_of(mask & NMZ_SET_SEQLEN),
                 has_attn ? (bpe ? "tokens per training sequence = the context window: every position is a prediction"
@@ -1604,7 +1729,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 o.patience > 0 ? "stop when the validation loss has not improved for this many epochs; keep the best"
                                : "no early stopping");
     }
-    if (is_text) { /* stored with the model; generate's options override them for one run */
+    if (is_text && !diffusion) { /* stored with the model; generate's options override them for one run */
         if (gen_length) snprintf(buf, sizeof buf, "%d", gen_length);
         else snprintf(buf, sizeof buf, "none");
         explain(env, "output length", buf, gen_auto ? "[auto]" : gen_length ? "[yours]" : "[default]",

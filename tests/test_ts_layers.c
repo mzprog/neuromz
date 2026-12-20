@@ -1085,7 +1085,7 @@ static void test_grammar_errors(void) {
         {"1x8x8 4:conv:k=3 2:out", "'2:out': the image reaching it has 4 channels (from 4:conv); write 4:out"},
         {"8 4 2:out", "'2:out': an image output follows image layers"},
         {"1x8x8 4:conv:k=3 4 2:out", "an image output follows image layers"},
-        {"1x8x8 4:conv:k=3 4:out --loss mse", "--loss: an image output trains with l1"},
+        {"1x8x8 4:conv:k=3 4:out --loss huber", "--loss: an image output trains with l1 or mse"},
         {"1x8x8 4:conv:k=3 4:out --normalize zscore", "--normalize: an image output's model reads and writes pixels"},
         {"8 4 2 --loss l1", "--loss l1 is for an image output"},
     };

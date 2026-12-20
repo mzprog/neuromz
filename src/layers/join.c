@@ -410,6 +410,7 @@ static nmz_status join_load(nmz_layer **out, nmz_reader *rd) {
 static void shape_text(char *b, size_t n, const nmz_join_branch *s) {
     if (s->shape[0] == NMZ_ANY_LENGTH) snprintf(b, n, "text");
     else if (s->rank == 3) snprintf(b, n, "image %dx%dx%d", s->shape[0], s->shape[1], s->shape[2]);
+    else if (s->rank == 2 && s->shape[0] == 1 && s->shape[1] == NMZ_TIMESTEP_FEATURES) snprintf(b, n, "timestep");
     else snprintf(b, n, "%d", s->shape[0]);
 }
 
@@ -421,7 +422,8 @@ static void join_describe(const nmz_layer *l, char *buf, size_t n) {
         shape_text(s, sizeof s, &j->b[i].spec);
         w += snprintf(buf + w, n - (size_t)w, "%s%s", i ? " + " : "", s);
     }
-    if (w >= 0 && (size_t)w < n) snprintf(buf + w, n - (size_t)w, ") -> Tx%d, prefix %d", j->D, j->prefix);
+    if (w >= 0 && (size_t)w < n) w += snprintf(buf + w, n - (size_t)w, ") -> Tx%d", j->D);
+    if (j->prefix && w >= 0 && (size_t)w < n) snprintf(buf + w, n - (size_t)w, ", prefix %d", j->prefix); /* (the image's, first) */
 }
 
 static nmz_tensor *join_state(nmz_layer *l) {

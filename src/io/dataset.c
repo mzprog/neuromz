@@ -134,6 +134,7 @@ void nmz_dataset_free(nmz_dataset *ds) {
     if (!ds) return;
     nmz__wsrc_free(ds->lazy);
     free(ds->noise);
+    nmz__diffusion_free(ds);
     free(ds->x);
     free(ds->y);
     for (i = 0; i < ds->n_classes; i++) free(ds->class_names ? ds->class_names[i] : NULL);
@@ -180,6 +181,7 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
     d->n_input_names = 0;
     d->vocab = NULL;
     d->noise = NULL; /* the first's, its own (below) */
+    d->diffusion = NULL;
     d->n_tokens = d->invalid_utf8 = d->n_removed = 0;
     d->masked = 0;
     d->n_samples = (int)total;
@@ -220,6 +222,7 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
     if (a->vocab && nmz_vocab_copy(&d->vocab, a->vocab) != NMZ_OK) goto nomem;
     if (a->noise && nmz_dataset_set_noise(d, ((const nmz__noise *)a->noise)->sigma, ((const nmz__noise *)a->noise)->seed) != NMZ_OK)
         goto nomem;
+    if (nmz__diffusion_copy(d, a) != NMZ_OK) goto nomem;
     *out = d;
     return NMZ_OK;
 nomem:

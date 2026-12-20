@@ -66,6 +66,8 @@ typedef enum {
     LS_POS, LS_BLOCK, LS_LN,
     LS_BN, LS_RES, LS_PROJ, LS_LAST, LS_TMEAN, /* time series and convolutions */
     LS_PATCH, /* an image's squares, each to a vector (a proj after the patches layer; kh = k) */
+    LS_UNPATCH, /* a join's image positions as the image, C x H x W (a dense layer to C·k·k, then unpatch; n = C,
+                   kh = k) */
     LS_JOIN,  /* join( A + B ): its branches in sub */
     LS_BRANCH /* one branch of a join: its input (in_rank, in_shape) and its layers in sub */
 } ls_kind;
@@ -130,6 +132,7 @@ typedef struct text_layout {
     int length, width, out_n, out_index, ln_index;
     int out_auto_untied; /* the width that reached the output when it could not reuse embed's table (0: none) */
     int blocks, recurrent, pos_kind, pos_set;
+    int image_out; /* C of C:unpatch:k=K C:out (an image instead of the text's scores), 0: none */
 } text_layout;
 int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                           text_layout *tl);

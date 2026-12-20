@@ -36,7 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_head_names[NMZ_HEAD_COUNT] = {"mse", "huber", "bce", "ce", "gauss", "l1"};
+static const char *const k_head_names[NMZ_HEAD_COUNT] = {"mse", "huber", "bce", "ce", "gauss", "l1", "mse"};
 
 const char *nmz_head_kind_name(nmz_head_kind k) {
     if ((int)k < 0 || k >= NMZ_HEAD_COUNT) return "?";
@@ -308,6 +308,8 @@ nmz_status nmz__net_set_host_loss(nmz_net *net, nmz_loss loss) {
         h.kind = NMZ_HEAD_GAUSS;
     } else if (loss == NMZ_LOSS_L1) {
         h.kind = NMZ_HEAD_L1;
+    } else if (loss == NMZ_LOSS_IMAGE_MSE) {
+        h.kind = NMZ_HEAD_IMAGE_MSE;
     } else {
         return nmz__fail(NMZ_ERR_ARG, "NMZ_LOSS_HEADS needs its heads: use nmz_net_set_loss_heads or nmz_net_set_loss_spec");
     }
@@ -468,6 +470,13 @@ static double head_row(const nmz_loss_head *h, const float *y, const float *t, f
             double e = (double)y[k] - t[k];
             l += fabs(e) / c;
             if (g) g[k] = (float)((e > 0 ? 1.0 : e < 0 ? -1.0 : 0.0) / c * scale);
+        }
+        break;
+    case NMZ_HEAD_IMAGE_MSE:
+        for (k = 0; k < c; k++) {
+            double e = (double)y[k] - t[k];
+            l += e * e / c;
+            if (g) g[k] = (float)(2.0 * e / c * scale);
         }
         break;
     case NMZ_HEAD_BCE:
@@ -852,7 +861,7 @@ int nmz_net_loss_spec(const nmz_net *net, char *buf, size_t n) {
             PUT("huber");
         return (int)len;
     }
-    if (net->loss == NMZ_LOSS_GAUSSIAN_NLL || net->loss == NMZ_LOSS_L1) {
+    if (net->loss == NMZ_LOSS_GAUSSIAN_NLL || net->loss == NMZ_LOSS_L1 || net->loss == NMZ_LOSS_IMAGE_MSE) {
         PUT("%s", nmz_loss_name(net->loss));
         return (int)len;
     }
@@ -934,6 +943,7 @@ nmz_status nmz__loss_after_load(nmz_net *net, uint32_t kind) {
     if (kind != NMZ_LOSS_HEADS &&
         (net->n_heads != 1 || net->heads[0].kind != (kind == NMZ_LOSS_HUBER  ? NMZ_HEAD_HUBER
                                                      : kind == NMZ_LOSS_L1  ? NMZ_HEAD_L1
+                                                     : kind == NMZ_LOSS_IMAGE_MSE ? NMZ_HEAD_IMAGE_MSE
                                                                             : NMZ_HEAD_GAUSS)))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section for the loss %s", nmz_loss_name((nmz_loss)kind));
     net->loss = (nmz_loss)kind;

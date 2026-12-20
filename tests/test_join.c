@@ -166,7 +166,7 @@ static void test_join_errors(void) {
         {"join( image 1x4x4 16:patch:k=2 + text 6 8:embed ) 8:attn=prefix 96:out", "image 16, text 8"},
         {"join( image 1x4x4 8:patch:k=2 + text 6 8:embed 8:attn=prefix ) 96:out", "after the join"},
         {"join( text 6 8:embed + image 1x4x4 8:patch:k=2 ) 8:attn=prefix 96:out", "an image, then its text"},
-        {"join( image 1x4x4 8:patch:k=2 ) 8:attn=prefix 96:out", "an image, then its text"},
+        {"join( image 1x4x4 8:patch:k=2 ) 8:attn=prefix 96:out", "an image and a text"},
         {"join( image 1x4x4 8:patch:k=2 + text 6 8:embed 8:attn=prefix 96:out", "not closed"},
         {"join( image 4x4 8:patch:k=2 + text 6 8:embed ) 8:attn=prefix 96:out", "CxHxW"},
         {"join( image 1x4x4 8:patch:k=2 + text 6 8:embed ) 8:attn=prefix 96:out --normalize zscore", "--normalize"},

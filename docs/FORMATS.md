@@ -34,6 +34,7 @@ res( LAYER LAYER ... )                              y = x + f(x), f the layers i
                                                     x's shape back; the last layer linear by default
 C:out                                               last: an image output, the CxHxW the layer before
                                                     gives (C its channels; no weights), loss l1
+                                                    (--loss mse: the mean squared error)
 ```
 
 A flatten is inserted before a dense layer that follows conv or pool layers. An image output's model
@@ -95,6 +96,31 @@ the CSV's folder, or absolute) and `text`; the text between two ends of a text (
 first special token), the loss on the text alone; an image of another size is refused, or with
 `image_resize` fitted (aspect ratio kept, the rest its edge colour). `nmz_net_text_line`: `join( image
 3x64x64 + text 1024 ) 512 -> block 512 attn=prefix -> out 96`.
+
+Text to image (`--diffusion`):
+
+```
+new join( text 40 256:embed + image 3x32x32 256:patch:k=4 ) 256:attn=full 256:attn=full 3:unpatch:k=4 3:out --diffusion
+  join( text + image ) the branches in either order; --diffusion adds a third, the timestep t: its
+                      sinusoidal embedding (NMZ_TIMESTEP_FEATURES = 256 values), a dense layer to the width
+  256:attn=full       blocks reading all of it (full attention: a causal or prefix block, or an rnn, is refused)
+  3:unpatch:k=4       a dense layer to C·k·k on every position, then `unpatch`: the image's positions laid out
+                      as k×k squares of a C×H×W image (the image's own shape), the others dropped; k gives as
+                      many squares as the image's patch (else refused)
+  3:out               the image: the predicted noise ε (loss mse, the mean (y − t)² of its values)
+```
+
+`--diffusion` stores T = 1000 steps, the cosine schedule (ᾱ_t = f(t+1)/f(0), f(s) = cos²((s/T + 0.008)/1.008 ·
+π/2), each step's β at most 0.999), the noise as what the model predicts and 0.1, the share of training rows read
+with an empty text (all ends: classifier-free guidance). A row of `nmz_dataset_load_diffusion` (a CSV of `text`
+and `image`) is the join's inputs in its order: the text's ids (its end, the text, its end, then ends to the
+length), the image, the timestep's values; its targets the image. Each read of a row draws t and ε and makes the
+inputs x_t = √ᾱ_t·(2·x0 − 1) + √(1 − ᾱ_t)·ε and t, the targets ε: in training a new draw each time, in evaluation
+the row's own (the same every time, from the dataset's seed). `nmz_net_diffuse` runs DDIM (η = 0) over the steps
+⌊i·T/S⌋ from noise drawn from (seed, image): x0 estimated and clipped to [−1, 1]; with guidance g ≠ 1 each step
+has a pass with the text and one with the empty text, ε = ε∅ + g·(εtext − ε∅); g = 1 runs the text's pass alone.
+`nmz_net_text_line`: `join( text 40 + image 3x32x32 + timestep ) 256 -> block 256 attn=full x6 -> unpatch
+3x32x32`.
 
 Time-series models (input `STEPSxFEATURES`):
 
@@ -169,7 +195,8 @@ offset field
 8      u32          format version = 3 (2 is read)
 12     u32          flags: bit 0 = structure only (NMZ_SAVE_STRUCTURE); other bits refused
        u32 R, R×u32 input rank and per-sample dims
-       u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads
+       u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads, 5 l1,
+                    6 an image's mse (since 2.2.0)
        u64, u64     PRNG state, increment;   u64  step counter
        train config u32 max_epochs, u32 batch_size, f32 learning_rate, f32 momentum,
                     u32 shuffle, f64 target_loss
@@ -198,9 +225,10 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `data_source` | string path ("" = none), u32 n, n × u64 item hashes ascending | when known |
 | `bpe` | u32 version (1; 2 = digit rule follows), u32 n tokens (≥ 256), n × (u32 len, bytes), u32 merges, each 3 × u32 (left, right, result), u32 specials, that many × u32 id, [v2: u32 digit rule] | with a tokenizer |
 | `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
-| `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–4 only |
+| `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss, 5 l1, 6 an image's mse), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–6 only |
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
 | `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
+| `diffusion` | u32 timesteps (2–100000), u32 schedule (0 cosine), u32 what it predicts (0 the noise), f32 the share of training rows with an empty text (0..1) (since 2.2.0) | diffusion models |
 
 Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
 bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,
@@ -214,7 +242,8 @@ type, u32 config length, config (the layer record without parameters, nested ≤
 it has no bias; `last_step`, `time_mean` none. Types: dense, activation, conv2d, maxpool2d,
 flatten, dropout, embedding, rnn, lstm, gru, posenc, layernorm, attention, ffn, block,
 tied_output, pool2d, batchnorm, residual, last_step, time_mean, rmsnorm, rope_attention,
-glu_ffn.
+glu_ffn, patches (u32 k), join, unpatch (u32 k, C, H, W, i32 its first position: from the start, or from the
+end when negative).
 
 ## The .nmzd table file
 

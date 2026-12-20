@@ -330,6 +330,9 @@ typedef enum nmz_loss {
                                L = Σ_h w_h · (head h's mean over rows)          */
     NMZ_LOSS_L1,            /* since 2.2.0, an image output's: the mean |y − t| over every
                                value (pixels 0..1)                                */
+    NMZ_LOSS_IMAGE_MSE,     /* since 2.2.0, an image output's "mse": the mean (y − t)² over
+                               every value (nmz_net_set_loss makes NMZ_LOSS_MSE this on an
+                               image output)                                      */
     NMZ_LOSS_COUNT
 } nmz_loss;
 
@@ -358,6 +361,7 @@ typedef enum nmz_head_kind {
     NMZ_HEAD_CE,      /* logits z, p = softmax over the head: −Σ t log p, one-hot targets */
     NMZ_HEAD_GAUSS,   /* 2K outputs (K means, K log-variances), K targets          */
     NMZ_HEAD_L1,      /* since 2.2.0: the mean |y − t| of the outputs (NMZ_LOSS_L1's one head) */
+    NMZ_HEAD_IMAGE_MSE, /* since 2.2.0: the mean (y − t)² of the outputs (NMZ_LOSS_IMAGE_MSE's one head) */
     NMZ_HEAD_COUNT
 } nmz_head_kind;
 const char *nmz_head_kind_name(nmz_head_kind k); /* "mse", "huber", "bce", "ce", "gauss", "l1" */
@@ -553,6 +557,10 @@ nmz_layer *nmz_layer_time_mean(void);
  * of k), P = (H/k)·(W/k) in reading order, each square one row; a dense
  * layer after it maps every square to a vector (`N:patch:k=K`). Since 2.2.0. */
 nmz_layer *nmz_layer_patches(int k);
+/* [L, C·k·k] → [C, H, W]: a join's image positions laid back out as the image (the inverse of patches, H and W
+ * multiples of k): the P = (H/k)·(W/k) squares from position `at` on (at < 0: L + at, counted from the end), the
+ * other positions dropped (`C:unpatch:k=K`, after a dense layer to C·k·k on every position). Since 2.2.0. */
+nmz_layer *nmz_layer_unpatch(int k, int C, int H, int W, int at);
 /* join( A + B + ... ): several inputs made one sequence (since 2.2.0). Each branch is its input's shape — an image
  * [C, H, W], or a text {NMZ_ANY_LENGTH} (exactly one branch) — and its layers, which turn it into a sequence
  * [L, D]; every branch ends at the same width D. A sample is the branches' inputs one after the other in one row
@@ -1272,6 +1280,8 @@ typedef struct nmz_dataset {
     int masked;
     /* since 2.2.0: the noise added to the inputs as they are read (nmz_dataset_set_noise), or NULL */
     void *noise;
+    /* since 2.2.0: a diffusion model's rows, each read with its timestep and noise (nmz_dataset_load_diffusion) */
+    void *diffusion;
 } nmz_dataset;
 
 typedef struct nmz_text_opts {
@@ -1345,6 +1355,52 @@ nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nm
  * (training, validation, evaluation), each value clipped to 0..1; the targets stay clean. Drawn from seed, a row at
  * a time (the same seed and reads: the same noise). sigma 0: none. Not for windows or text. */
 nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed);
+
+/* ---- text to image: diffusion models (since 2.2.0). `new join( text LEN D:embed + image CxHxW D:patch:k=K )
+ * LAYER... C:unpatch:k=K C:out --diffusion`: the join gets a third input, the timestep (its sinusoidal embedding of
+ * NMZ_TIMESTEP_FEATURES values, then a dense layer to the width); the model reads a text, a noisy image x_t and
+ * its timestep t, and predicts the noise ε in x_t = √ᾱ_t·x0 + √(1 − ᾱ_t)·ε, the image x0 scaled to −1..1. */
+#define NMZ_TIMESTEP_FEATURES 256
+typedef enum nmz_noise_schedule {
+    NMZ_NOISE_COSINE = 0, /* Nichol & Dhariwal: ᾱ(s) = cos²((s + 0.008)/1.008·π/2), β_t = min(1 − ᾱ((t+1)/T)/ᾱ(t/T),
+                             0.999), ᾱ_t = Π_{i ≤ t} (1 − β_i) */
+    NMZ_NOISE_SCHEDULE_COUNT
+} nmz_noise_schedule;
+typedef struct nmz_diffusion {
+    int timesteps;               /* T: training draws t from 0..T−1 (1000) */
+    nmz_noise_schedule schedule; /* (cosine) */
+    int predicts;                /* 0: the noise ε (the only kind so far) */
+    float text_drop;             /* the share of training rows that read the empty text (classifier-free guidance; 0.1) */
+} nmz_diffusion;
+nmz_diffusion nmz_diffusion_defaults(void);
+/* 1 with its settings (out may be NULL) for a diffusion model, else 0 */
+int nmz_net_diffusion(const nmz_net *net, nmz_diffusion *out);
+/* make a built net a diffusion model (NULL: an ordinary one again): its first layer a join of a text, an image
+ * [C, H, W] and the timestep [1, NMZ_TIMESTEP_FEATURES], its output an image of the image's shape */
+nmz_status nmz_net_set_diffusion(nmz_net *net, const nmz_diffusion *d);
+/* ᾱ_t of the schedule, t in 0..T−1 (NaN outside) */
+double nmz_diffusion_alpha_bar(const nmz_diffusion *d, int t);
+/* the sinusoidal embedding of timestep t in n values (n even): cos(t·f_i) for i < n/2, then sin(t·f_i),
+ * f_i = 10000^(−i/(n/2)) */
+void nmz_timestep_embedding(double t, int n, float *out);
+/* A CSV of image,text rows (the columns opts->input_column and output_column, default "image" and "text") for a
+ * diffusion model, the images and texts read as nmz_dataset_load_text_csv reads a join model's (opts: the columns,
+ * image_resize, image_file; the model's vocabulary or tokenizer, image size and text length). A row holds the
+ * join's inputs in its order: the text's ids (its end, the text, its end, padded with the end to the model's text
+ * length), the image's values, the timestep's; its targets are the image. Every read of a row draws its timestep t
+ * and noise ε from seed and makes the inputs x_t and t, the targets ε: in training anew each time, the text dropped
+ * for the model's text_drop share of the rows; in evaluation the same for the same row every time. */
+nmz_status nmz_dataset_load_diffusion(nmz_dataset **out, const char *path, const nmz_net *net,
+                                      const nmz_text_opts *opts, uint64_t seed);
+typedef struct nmz_diffuse_opts {
+    int steps;       /* DDIM's steps (50), 1..the model's timesteps */
+    double guidance; /* classifier-free guidance: ε(∅) + g·(ε(text) − ε(∅)); 1 = the text's pass alone (3) */
+    uint64_t seed;   /* image i's starting noise: from (seed, i) */
+} nmz_diffuse_opts;
+nmz_diffuse_opts nmz_diffuse_defaults(void);
+/* count images of a diffusion model for one text by DDIM (η = 0: the same seed, the same images), each C·H·W values
+ * 0..1 in out (count·C·H·W floats) */
+nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_diffuse_opts *o, float *out);
 /* the file an image,text CSV's value names: a path relative to the CSV's folder, or absolute (a data: URI is
  * refused) */
 nmz_status nmz_image_path(const char *csv, const char *value, char *out, size_t n);

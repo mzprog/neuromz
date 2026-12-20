@@ -503,11 +503,12 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
     const char *rest;
     int nt, k, i, cur, ns = 0, ok = 0, n_layers = 0, have_out = 0, nobias = 0;
     long n;
-    lspec embed, out;
+    lspec embed, out, unpatch;
     lspec *layers = NULL;
     memset(tl, 0, sizeof *tl);
     memset(&embed, 0, sizeof embed);
     memset(&out, 0, sizeof out);
+    memset(&unpatch, 0, sizeof unpatch);
     if (na < 1 || !parse_int(args[0], 1, 1000000, &n)) {
         return fail1("a text model needs its maximum text length first, e.g. new text 320 64:embed 64 64 96:out%s", ""), 0;
     }
@@ -564,7 +565,38 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
             fail1("out of memory%s", NULL);
             goto out;
         }
-        if (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n)) {
+        if (unpatch.kind && (nt < 2 || strcmp(tok[1], "out"))) {
+            fail1("'%s' after unpatch: C:out, the image, follows it", a);
+            goto out;
+        }
+        if (nt >= 2 && !strcmp(tok[1], "unpatch")) { /* C:unpatch:k=K: the image's positions as the image */
+            long kk = 0;
+            for (k = 2; k < nt; k++)
+                if (strncmp(tok[k], "k=", 2) || !parse_int(tok[k] + 2, 1, 4096, &kk)) {
+                    fail1("'%s': unpatch takes k=K, the side of the squares it lays out (as the image's patch:k=K)", a);
+                    goto out;
+                }
+            if (!kk || n < 1 || n > 4096) {
+                fail1("'%s': write C:unpatch:k=K, C the image's channels and K its squares' side (e.g. 3:unpatch:k=4)", a);
+                goto out;
+            }
+            unpatch.kind = LS_UNPATCH;
+            unpatch.n = (int)n;
+            unpatch.kh = unpatch.kw = (int)kk;
+            unpatch.act = NMZ_ACT_LINEAR;
+            free(copy);
+            copy = NULL;
+            continue;
+        }
+        if (unpatch.kind) { /* C:out: the image unpatch lays out, no weights and no options */
+            if (nt > 2 || !parse_int(tok[0], 1, 4096, &n) || n != unpatch.n) {
+                fail1(nt > 2 ? "'%s': an image output has no options" : "'%s': unpatch lays out an image of the channels it "
+                                                                        "names: write them in C:out as in C:unpatch", a);
+                goto out;
+            }
+            tl->image_out = (int)n;
+            have_out = 1;
+        } else if (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n)) {
             int first = 2;
             tl->out_n = (int)n;
             out.kind = LS_DENSE;
@@ -616,6 +648,10 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
         free(copy);
         copy = NULL;
     }
+    if (unpatch.kind && !have_out) {
+        fail1("C:unpatch:k=K is followed by the image it lays out, C:out (e.g. 3:unpatch:k=4 3:out)%s", "");
+        goto out;
+    }
     if (!have_out) {
         fail1("a text model ends with its output layer, N:out: one score per character of the vocabulary (96:out for "
               "--vocab ascii), e.g. new text 320 64:embed 64 64 96:out%s",
@@ -640,7 +676,7 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
     memset(&specs[ns], 0, sizeof specs[ns]);
     specs[ns].kind = LS_LN;
     tl->ln_index = ns++;
-    specs[ns] = out;
+    specs[ns] = unpatch.kind ? unpatch : out;
     tl->out_index = ns++;
     *n_specs = ns;
     ok = 1;
@@ -942,6 +978,7 @@ static const char *type_word(ls_kind k) {
     case LS_LAST: return "last";
     case LS_TMEAN: return "mean";
     case LS_PATCH: return "patch";
+    case LS_UNPATCH: return "unpatch";
     default: return "";
     }
 }
@@ -1098,8 +1135,8 @@ int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs,
         nb++;
         start = i + 1;
     }
-    if (nb != 2 || b[0].in_rank != 3 || b[1].in_rank != 1) { /* (the layer takes more; the data has these two) */
-        fail1("join reads an image, then its text: join( image CxHxW D:patch:k=K ... + text LEN D:embed )%s", "");
+    if (nb != 2 || b[0].in_rank == b[1].in_rank) { /* (the layer takes more; the data has these two) */
+        fail1("join reads an image and a text: join( image CxHxW D:patch:k=K ... + text LEN D:embed )%s", "");
         goto out;
     }
     /* the layers after the join as a text model's after its embed: LEN D:embed LAYER... V:out */
@@ -1109,6 +1146,11 @@ int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs,
     targs[1] = (char *)embed;
     for (i = close; i < nw; i++) targs[2 + i - close] = w[i];
     if (!nmz__model_parse_text(targs, 2 + nw - close, tx, &ns, tl)) goto out;
+    if (b[0].in_rank == 1 && !tl->image_out) { /* (a text written after the image it is about) */
+        fail1("join reads an image, then its text, when the model writes text: join( image CxHxW D:patch:k=K ... + text "
+              "LEN D:embed ) (one that writes an image, C:unpatch:k=K C:out, reads them in either order)%s", "");
+        goto out;
+    }
     D = tl->width;
     for (i = 0; i < nb; i++) { /* every branch ends at the text's width */
         if (b[i].in_rank == 1) {

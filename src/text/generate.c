@@ -69,6 +69,8 @@ nmz_status nmz_net_generate_check(const nmz_net *net) {
     if ((!net->vocab && !net->bpe) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
         !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
         return nmz__fail(NMZ_ERR_STATE, "generation needs a text model (embedding input and a vocabulary or tokenizer)");
+    if (net->diffusion || nmz_net_image_output(net, NULL, NULL, NULL))
+        return nmz__fail(NMZ_ERR_STATE, "the model writes an image (nmz_net_diffuse), not text");
     if (net->layers[0]->ops == &nmz__join_ops && !nmz_net_image_input(net, NULL, NULL, NULL, NULL))
         return nmz__fail(NMZ_ERR_STATE, "generation writes the text after an image: join( image ... + text ... )");
     for (i = 0; i < net->n_layers; i++)

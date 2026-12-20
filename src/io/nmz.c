@@ -291,6 +291,7 @@ static const nmz_layer_ops *const k_registry[] = {&nmz__dense_ops,     &nmz__act
                                                   /* layers for time series and convolutions */
                                                   &nmz__pool2d_ops,    &nmz__batchnorm_ops, &nmz__residual_ops,
                                                   &nmz__last_step_ops, &nmz__time_mean_ops, &nmz__patches_ops,
+                                                  &nmz__unpatch_ops,
                                                   /* decoder language models */
                                                   &nmz__rmsnorm_ops,   &nmz__rope_attention_ops, &nmz__glu_ffn_ops,
                                                   /* image and text */
@@ -540,6 +541,14 @@ static void sec_chat(nmz_net *net, nmz_writer *w) {
     write_str(w, net->chat_agent ? net->chat_agent : "");
 }
 
+/* a diffusion model's settings: u32 timesteps, u32 schedule, u32 what it predicts, f32 the text's drop share */
+static void sec_diffusion(nmz_net *net, nmz_writer *w) {
+    nmz_write_u32(w, (uint32_t)net->diff.timesteps);
+    nmz_write_u32(w, (uint32_t)net->diff.schedule);
+    nmz_write_u32(w, (uint32_t)net->diff.predicts);
+    nmz_write_f32(w, net->diff.text_drop);
+}
+
 static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*fn)(nmz_net *, nmz_writer *)) {
     writer_ext counter;
     memset(&counter, 0, sizeof counter);
@@ -615,9 +624,10 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's */
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
+        int with_diff = net->diffusion;
         nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
                                     with_ext2 + with_rel + with_src + with_bpe + with_groups + with_steps + with_loss +
-                                    with_gen + with_chat));
+                                    with_gen + with_chat + with_diff));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) {
@@ -636,6 +646,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_loss) write_section(net, w, "loss", sec_loss);
         if (with_gen) write_section(net, w, "generate", sec_generate);
         if (with_chat) write_section(net, w, "chat", sec_chat);
+        if (with_diff) write_section(net, w, "diffusion", sec_diffusion);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -1065,6 +1076,22 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             }
             free(u);
             free(a);
+        }
+        else if (!strcmp(tag, "diffusion")) {
+            uint32_t t = 0, sc = 0, pr = 0;
+            float drop = 0.0f;
+            nmz_read_u32(r, &t);
+            nmz_read_u32(r, &sc);
+            nmz_read_u32(r, &pr);
+            if (nmz_read_f32(r, &drop) == NMZ_OK) {
+                if (t < 2 || t > 100000 || sc >= NMZ_NOISE_SCHEDULE_COUNT || pr != 0 || !(drop >= 0.0f && drop < 1.0f))
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt diffusion section");
+                net->diff.timesteps = (int)t;
+                net->diff.schedule = (nmz_noise_schedule)sc;
+                net->diff.predicts = (int)pr;
+                net->diff.text_drop = drop;
+                net->diffusion = r->err == NMZ_OK;
+            }
         }
         else if (!strcmp(tag, "text_norm")) {
             uint32_t f = 0;

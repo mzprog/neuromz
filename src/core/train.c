@@ -135,7 +135,9 @@ static nmz_status batch_shapes(const nmz_net *net, const nmz_dataset *ds, int b,
     return nmz_tensor_reshape(tb, last->out_rank + 1, shape);
 }
 
-static nmz_status gather(const nmz_dataset *ds, const int *idx, int start, int b, nmz_tensor *xb, nmz_tensor *tb) {
+/* train: a training batch (a diffusion model's rows drawn anew, nmz__diffusion_rows), else an evaluation's */
+static nmz_status gather(const nmz_dataset *ds, const int *idx, int start, int b, nmz_tensor *xb, nmz_tensor *tb,
+                         int train) {
     int r, t, T = steps_of(ds);
     float *xd = nmz__hw(xb), *td;
     nmz_status s;
@@ -158,7 +160,7 @@ static nmz_status gather(const nmz_dataset *ds, const int *idx, int start, int b
             td[((size_t)r * T + t) * ds->n_outputs + (size_t)id] = 1.0f;
         }
     }
-    return NMZ_OK;
+    return ds->diffusion ? nmz__diffusion_rows(ds, idx, start, b, xd, td, train) : NMZ_OK;
 }
 
 /* the counted targets of samples idx[start ...] (or start ...) of a masked data set */
@@ -330,7 +332,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     size_t nx = (size_t)ds->n_samples * ds->n_inputs, ny = (size_t)ds->n_samples * y_width(ds);
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
-    if (be->host_memory || ds->noise) return 0; /* (noise: added on the host as the rows are read) */
+    if (be->host_memory || ds->noise || ds->diffusion) return 0; /* (noise: added on the host as the rows are read) */
     if (ds->masked && !nmz__class_ids(net, ds)) return 0;
     if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
@@ -641,7 +643,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
     double h_sum[NMZ_MAX_LOSS_HEADS]; /* huber, gaussian_nll, heads: each head's loss × samples, rows right */
     long h_right[NMZ_MAX_LOSS_HEADS];
     double se = 0.0, in_se = 0.0; /* an image output's squared errors */
-    int host = NMZ__HOST_LOSS(net->loss), image = nmz_net_image_output(net, NULL, NULL, NULL);
+    int host = NMZ__HOST_LOSS(net->loss), image = nmz_net_image_output(net, NULL, NULL, NULL) && !net->diffusion;
     int start, mode = accuracy_mode(net, ds), T = steps_of(ds), c = 0, ids, kp = 0;
     int chunk = carry ? 1 : ds->time_steps > 0 ? 64 : 256;
     chunk_graph cg;
@@ -678,7 +680,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
             double per[NMZ_MAX_LOSS_HEADS];
             const float *py, *pt;
             int h;
-            if ((s = rd && rd->x ? resident_gather(ds, rd, 0, start, b, 0, &xb, &tb) : gather(ds, NULL, start, b, &xb, &tb)) !=
+            if ((s = rd && rd->x ? resident_gather(ds, rd, 0, start, b, 0, &xb, &tb) : gather(ds, NULL, start, b, &xb, &tb, 0)) !=
                 NMZ_OK)
                 break;
             if ((s = nmz__net_forward(net, &xb, 0, &y)) != NMZ_OK) break;
@@ -708,7 +710,7 @@ static nmz_status evaluate_range_ex(nmz_net *net, const nmz_dataset *ds, residen
             c++;
             continue;
         }
-        if ((s = gather(ds, NULL, start, b, &xb, &tb)) != NMZ_OK) break;
+        if ((s = gather(ds, NULL, start, b, &xb, &tb, 0)) != NMZ_OK) break;
         if ((s = nmz__net_forward(net, &xb, 0, &y)) != NMZ_OK) break;
         if ((s = nmz_net_compute_loss(net, &tb, &L)) != NMZ_OK) break;
         if (ds->masked) { /* the loss is a mean over all rows, a row of zeros adding nothing */
@@ -917,7 +919,8 @@ nmz_status nmz_net_predict_dataset(nmz_net *net, const nmz_dataset *ds, float *y
     nmz__net_backend(net);
     be = net->be;
     memset(&rd, 0, sizeof rd);
-    if (!be->host_memory && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) && ds->n_samples > 0 && !ds->noise) {
+    if (!be->host_memory && !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) && ds->n_samples > 0 && !ds->noise &&
+        !ds->diffusion) {
         rd.be = be;
         rd.n = ds->n_samples;
         if (ds->lazy) {
@@ -1740,7 +1743,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                 if (p->rd.x)
                     s = resident_gather(ds, &p->rd, 1, start, b, ids, &xb, &tb);
                 else
-                    s = gather(ds, perm, start, b, &xb, &tb);
+                    s = gather(ds, perm, start, b, &xb, &tb, 1);
                 if (s != NMZ_OK) goto done;
                 if ((s = nmz__net_forward(net, &xb, 1, NULL)) != NMZ_OK) goto done;
                 if (ds->masked && !ids) { /* one-hot rows: the batch's counted targets (class ids count their own) */

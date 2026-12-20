@@ -12,7 +12,7 @@
 #include <string.h>
 
 static const char *const k_loss_names[NMZ_LOSS_COUNT] = {"mse", "cross_entropy", "huber", "gaussian_nll", "heads",
-                                                               "l1"};
+                                                               "l1", "mse"};
 static const char *const k_init_names[NMZ_INIT_COUNT] = {"auto", "xavier", "he", "orthogonal"};
 
 const char *nmz_loss_name(nmz_loss l) {

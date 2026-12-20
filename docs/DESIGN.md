@@ -78,9 +78,10 @@ include/neuromz.h          public API;  neuromz_layer.h  layer-author API;  neur
 src/internal.h             private declarations shared by every directory
 src/core/       error, tensor, rng (PCG32), net (stack, forward/backward, step), train, loss (MSE,
                 softmax+CE), loss_heads, normalize (+ schedules, names), predict, trace, gradcheck,
-                build_id
+                build_id, diffusion (schedule, timestep embedding, the data's rows, DDIM)
 src/layers/     activation, dense, conv2d, pool2d, batchnorm, shape_layers (maxpool2d, flatten,
-                dropout), residual, time_layers, patches, recurrent (embedding, rnn, orthogonal init),
+                dropout), residual, time_layers, patches, unpatch, join, recurrent (embedding, rnn,
+                orthogonal init),
                 lstm, gru, attention, posenc, layernorm, ffn, transformer (block, tied output),
                 decoder_parts (rmsnorm, rope_attention, glu_ffn), transformer_parts.h
 src/backends/   backend.c (registry, selection, device copies), cuda_loader.c, cpu/ (backend_cpu.c,
@@ -298,7 +299,11 @@ typedef struct nmz_tensor {
   receives) turns the steps into one vector, and dense layers follow; `res( ... )` takes blocks
   and recurrent layers in the sequence part. `D:patch:k=K` first in an image model is a series of the
   image's squares (a weightless `patches` layer, then the dense layer `proj` is, positions, the blocks; the
-  mean over the squares unless `W:mean|W:last` is written). The old words (`proj:D`, `pos:`, `block`, `attn`,
+  mean over the squares unless `W:mean|W:last` is written). After a join, `C:unpatch:k=K C:out` is the inverse:
+  a dense layer to C·k·k on every position, then the weightless `unpatch` (the backend's transpose and col2im)
+  lays the image's positions out as the image; with `--diffusion` the join gets the timestep as a third branch
+  (its sinusoidal embedding is computed on the host when a row is read, so no device needs a sine) and the
+  rows' noise is drawn in the data's read (`nmz__diffusion_rows`, after `gather`), not in a layer. The old words (`proj:D`, `pos:`, `block`, `attn`,
   `ffn`, `ln`, `last`, `tmean`, `lstm:H`) are refused with the command in the new form. T is
   fixed, so these are ordinary fixed-size nets: a CSV row is T·F numbers step by step then
   targets, and `--normalize` is per feature over all steps.

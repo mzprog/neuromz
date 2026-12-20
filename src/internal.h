@@ -525,6 +525,7 @@ extern const nmz_layer_ops nmz__rnn_ops;
 extern const nmz_layer_ops nmz__lstm_ops;
 extern const nmz_layer_ops nmz__gru_ops;
 extern const nmz_layer_ops nmz__posenc_ops;
+int nmz__posenc_length(const nmz_layer *l); /* posenc.c: its context length, 0 for another layer */
 extern const nmz_layer_ops nmz__layernorm_ops;
 extern const nmz_layer_ops nmz__attention_ops;
 extern const nmz_layer_ops nmz__ffn_ops;
@@ -538,6 +539,7 @@ extern const nmz_layer_ops nmz__residual_ops;
 extern const nmz_layer_ops nmz__last_step_ops;
 extern const nmz_layer_ops nmz__time_mean_ops;
 extern const nmz_layer_ops nmz__patches_ops; /* patches.c */
+extern const nmz_layer_ops nmz__unpatch_ops; /* unpatch.c */
 /* join.c: several inputs made one sequence. The positions a layer outputs for an input of `steps` positions in rows
  * of B (a join: its images' and its text's; carry: a row continuing its text gives the text's alone), the input that
  * gives `steps` outputs, the prefix a NMZ_LAYER_PREFIX layer makes */
@@ -706,6 +708,18 @@ typedef struct nmz__phase {
     int stop;       /* the callback asked to stop */
 } nmz__phase;
 
+/* diffusion.c: a diffusion model's join inputs in a row: the text's place and length, the image's (C·H·W values),
+ * the timestep's (NMZ_TIMESTEP_FEATURES); the text's end id (the padding, and the empty text) */
+typedef struct nmz__diff_layout {
+    int text_at, text_len, img_at, npx, t_at, C, H, W, end;
+} nmz__diff_layout;
+nmz_status nmz__diffusion_layout(const nmz_net *net, nmz__diff_layout *ly);
+/* ... and its data, each row made x_t, t and ε as it is read */
+nmz_status nmz__diffusion_attach(nmz_dataset *ds, const nmz_net *net, uint64_t seed);
+nmz_status nmz__diffusion_copy(nmz_dataset *dst, const nmz_dataset *src);
+void nmz__diffusion_free(nmz_dataset *ds);
+nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train);
+
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
     int recording;       /* a training step is being recorded as a graph: the loss is queued; the optimizer's
@@ -796,6 +810,9 @@ struct nmz_net {
      * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */
     int n_heads;
     nmz_loss_head *heads;
+
+    int diffusion; /* a diffusion model (diffusion.c), its settings */
+    nmz_diffusion diff;
 };
 /* net.c: store an already sorted, distinct hash set (takes ownership) */
 void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n);

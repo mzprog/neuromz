@@ -806,7 +806,38 @@ done:
     return s;
 }
 
-nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
+/* a diffusion model's rows: the join's inputs in its order (the text's ids padded with its end, the image, the
+ * timestep's values, made as the row is read), the image as the targets */
+static nmz_status diffusion_rows(nmz_dataset *ds, const seqref *sq, size_t ns, const float *px, size_t npx,
+                                 const nmz_net *net, uint64_t seed) {
+    nmz__diff_layout ly;
+    size_t i, k, w;
+    nmz_status s;
+    if ((s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
+    if ((size_t)ly.npx != npx) return nmz__fail(NMZ_ERR_SHAPE, "the images are not the model's");
+    w = (size_t)ly.text_len + npx + NMZ_TIMESTEP_FEATURES;
+    if (nmz__dataset_memory_check(ns, w, npx) != NMZ_OK) return nmz__last_status();
+    ds->n_samples = (int)ns;
+    ds->n_inputs = (int)w;
+    ds->n_outputs = (int)npx;
+    ds->time_steps = nmz__layer_out_steps(nmz_net_layer((nmz_net *)net, 0), 1, (int)w, 0); /* the join's positions */
+    ds->sample_rank = 1;
+    ds->sample_shape[0] = (int)w;
+    ds->x = calloc((ns ? ns : 1) * w, sizeof(float));
+    ds->y = malloc((ns ? ns : 1) * npx * sizeof(float));
+    if (!ds->x || !ds->y) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    for (i = 0; i < ns; i++) {
+        float *x = ds->x + i * w;
+        for (k = 0; k < (size_t)ly.text_len; k++) x[ly.text_at + k] = k < sq[i].n ? (float)sq[i].ids[k] : (float)ly.end;
+        memcpy(x + ly.img_at, px + i * npx, npx * sizeof(float));
+        memcpy(ds->y + i * npx, px + i * npx, npx * sizeof(float));
+    }
+    return nmz__diffusion_attach(ds, net, seed);
+}
+
+/* the CSV of a join model (diff NULL), or of a diffusion model's (its rows from seed) */
+static nmz_status load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts, const nmz_net *diff,
+                                uint64_t seed) {
     nmz_text_opts o = opts ? *opts : nmz_text_defaults();
     const int img = o.image[0] > 0;
     const size_t npx = img ? (size_t)o.image[0] * (size_t)o.image[1] * (size_t)o.image[2] : 0;
@@ -910,11 +941,13 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
         if (s != NMZ_OK) goto done;
         if (o.max_len > 0 && n_ids - a - 1 > (size_t)o.max_len) {
             s = nmz__fail(NMZ_ERR_FORMAT,
-                          img ? "%s, row %zu (line %ld): the text is %zu %s with its start and end, longer than the "
-                                "model's text length of %d (+1)"
-                              : "%s, row %zu (line %ld): input + output are %zu %s, longer than the model's context "
-                                "window of %d (+1)",
-                          abs, n_rows + 1, d.line[r], n_ids - a, o.bpe ? "tokens" : "characters", o.max_len);
+                          diff ? "%s, row %zu (line %ld): the text is %zu %s with its start and end, longer than the "
+                                 "model's text length of %d"
+                          : img ? "%s, row %zu (line %ld): the text is %zu %s with its start and end, longer than the "
+                                  "model's text length of %d (+1)"
+                                : "%s, row %zu (line %ld): input + output are %zu %s, longer than the model's context "
+                                  "window of %d (+1)",
+                          abs, n_rows + 1, d.line[r], n_ids - a, o.bpe ? "tokens" : "characters", o.max_len + !!diff);
             goto done;
         }
         if (n_ids - a - 1 > longest) longest = n_ids - a - 1;
@@ -968,7 +1001,8 @@ nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const 
     ds->n_tokens = n_ids;
     ds->invalid_utf8 = bad_utf8;
     ds->items = 1;
-    s = build_rows(ds, sq, n_rows, (int)longest, px, (int)npx, img ? o.image_steps : 0);
+    s = diff ? diffusion_rows(ds, sq, n_rows, px, npx, diff, seed)
+             : build_rows(ds, sq, n_rows, (int)longest, px, (int)npx, img ? o.image_steps : 0);
 done:
     csv_free(&d);
     nmz_vocab_free(v);
@@ -983,6 +1017,30 @@ done:
     else
         nmz_dataset_free(ds);
     return s;
+}
+
+nmz_status nmz_dataset_load_text_csv(nmz_dataset **out, const char *path, const nmz_text_opts *opts) {
+    return load_text_csv(out, path, opts, NULL, 0);
+}
+
+nmz_status nmz_dataset_load_diffusion(nmz_dataset **out, const char *path, const nmz_net *net,
+                                      const nmz_text_opts *opts, uint64_t seed) {
+    nmz_text_opts o = opts ? *opts : nmz_text_defaults();
+    nmz__diff_layout ly;
+    nmz_status s;
+    if (!out || !path || !net) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *out = NULL;
+    if (!nmz_net_diffusion(net, NULL)) return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_load_diffusion: the model is not a diffusion model");
+    if ((s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
+    o.vocab = nmz_net_vocab(net);
+    o.bpe = nmz_net_tokenizer(net);
+    o.image[0] = ly.C;
+    o.image[1] = ly.H;
+    o.image[2] = ly.W;
+    o.image_steps = 0;
+    o.max_len = ly.text_len - 1; /* (the end, the text and its end: every id a position) */
+    o.items = 0;
+    return load_text_csv(out, path, &o, net, seed);
 }
 
 /* ------------------------------------------------ a CSV's column */
