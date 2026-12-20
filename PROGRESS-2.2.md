@@ -236,9 +236,9 @@ b549af7, neuromz-cli 53167d2. Report: reports/fix-round-2026-12-20.md (outside t
 | B4 | `train --json`: `psnr`, `val_psnr` in the result and each epoch of the history, locally and from a server | done |
 | B5 | the Windows test-script fixes (pwd -W, grow paths, CR before cmp, iconv guard, USERPROFILE, MSYS_NO_PATHCONV=1, ctrl_c_windows importance groups) | done (pass on Linux; Windows: to rerun there) |
 | S1 | server: a `jobs.train` of an image-output model without `noise` refused at submission with the CLI's message (`--noise N`), from the description the store keeps | done |
-| S2 | `jobs show`: a finished job's `time: X, of it setup (model and data) Y` (the list's "done in"); the setup line alone (often 0.0s) read as its time | done |
+| S2 | `jobs show`: a finished job's `time: X, of it setup (model and data) Y` (the list's "done in"); the setup line alone (often 0.0s) read as its time | reverted in fix round 2 (a misreading: the 0.0s was `jobs wait`'s) |
 | S3 | cli_smoke: the staged plan's `--detach` check holds the server's two job slots first, so the last stage always waits | done |
-| S4 | the photo set: "the one heat-map crop" is in fact whole source photos (20 crops each) | waiting for Mohamad (report: Waiting for you) |
+| S4 | the photo set: "the one heat-map crop" is in fact whole source photos (20 crops each) | done in fix round 2 |
 
 Suites: library ctest 7/7 (mnist skipped); server unit 178, integration 529 (conformance 50 passed,
 1 skipped), accounts 111 checks, 0 failed; CLI ctest 12/12; cli_smoke with a laptop server 1313 checks, 0 failures.
@@ -246,6 +246,25 @@ scripts/linux-check.sh (first run in 2.2): 6 steps FAILED, all three causes olde
 csv_column reads its text with strlen (ASan; the text has no NUL, the API gives len), integration.c `label[16]`
 (gcc -O1 format-truncation), tslayers/image_models' l1 gradcheck fails in about 1 run in 20 under load. Not pushed;
 patches for the first two in reports/fix-round-2026-12-20/.
+
+## Fix round 2 (2026-12-20, laptop)
+
+Commits on `2.2.0-dev`: neuromz 80a40fe (and this file's commit), neuromz-server fc7954b, neuromz-cli a41109b
+(neuromz-protocol unchanged at 23173d7). Report: reports/fix-round-2-2026-12-20.md (outside the repositories).
+
+| item | what | status |
+|---|---|---|
+| 1 | test_join `csv_column` compares the length given (no `strcmp` on text without a NUL) | done |
+| 2 | server tests/integration.c `label[24]` (gcc `-O1` `-Wformat-truncation`) | done |
+| 3 | tslayers/image_models' l1 gradcheck: cause the clock seed of the test's models (a new model every run) and l1's kink when an output is within ±eps of its target (the step flips one residual's sign); `--seed 1` and targets kept 0.05 from the outputs; 100 of 100 runs pass under parallel load | done |
+| 4 | `jobs wait` on a finished job: 2.2.0-dev already prints its duration (the 0.0s was the 2.1 CLI); S2's `jobs show` change and its smoke checks reverted; a smoke check that `jobs wait` prints the list's "done in" | done |
+| 5 | photos: the crops of three map/diagram photos (60, train) and five chart crops (val) removed, CSVs 4940/495/500, sources.csv 297; denoise README notes it; den-cpu not retrained | done |
+| 6 | `jobs cancel A B ...` cancels each job given, reports each, "N of M job(s) cancelled", exit 0 only when all were; `--json` `jobs`, `cancelled`, each job under its id; smoke checks locally and with a server | done |
+
+Suites (scripts/linux-check.sh, gcc 12 and clang 14, plain and ASan/UBSan): everything passed. Per build:
+protocol ctest 4/4 (6157 checks, fuzz 2M in clang-san), library ctest 8/8 (261 tests, 114914 checks; OpenMP
+114930), server ctest 5/5 (unit 178, integration 529, accounts 111 checks), conformance 50 passed, 1 skipped,
+CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the sanitizer builds), 0 failures.
 
 ## Decisions I took
 
