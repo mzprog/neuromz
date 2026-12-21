@@ -31,7 +31,7 @@ Status: `todo`, `in progress`, `done`, `partly done`, `needs GPU check` (coded, 
 | A1 | with validation (`--val`, `--val-file`) the weights of the best validation epoch are kept, not the last epoch's; plain training and each stage of `--stages`; the result line says which epoch | done | lib 08c0102, server 5150c52, cli 1357e00 | lib best_epoch_kept, best_epoch_mid_stop; smoke "(kept epoch N)"; e2e stages |
 | A2 | training always updates the model it trains, as a new version, whatever `save =` says; `--as NAME` writes a new model NAME instead; no `MODEL.<jobid>` copies; a `--stages` plan always chains (each stage starts from the previous one's result), also for a server-stored model with `save = client` | done | protocol c176788, server 5150c52, cli 1357e00 | srv t_train_updates (3 stages, save=client, stored model: steps 8/16/24, v+3, no it-upd.jID); conformance save policy + output_model; smoke plan/--as/--label; e2e |
 | A3 | `--val-file` honoured by `--stages`: the same validation file for every stage | done | cli 1357e00 | not reproduced on this code (CSV and text stages both validated); smoke checks every stage job has the validation set; the plan summary names it |
-| A4 | the GPU memory accounting released when a job fails or is cancelled (the server reported 347 MiB available on a mostly free GPU until restarted) | needs GPU check | lib 08c0102, server 5150c52 | builds; CPU paths unchanged (thread_release is a no-op on host backends); the CUDA release untested here (no nvcc) |
+| A4 | the GPU memory accounting released when a job fails or is cancelled (the server reported 347 MiB available on a mostly free GPU until restarted) | done (checked on a GPU, 2026-12-21) | lib 08c0102, server 5150c52 | builds; CPU paths unchanged (thread_release is a no-op on host backends); the CUDA release untested here (no nvcc) |
 
 ### Bugs (this round)
 
@@ -42,22 +42,22 @@ Status: `todo`, `in progress`, `done`, `partly done`, `needs GPU check` (coded, 
 | B7 | Ctrl-C during `generate` (local and remote) stops the generation and returns to the neuromz prompt | done | lib 08c0102, protocol c176788, server 5150c52, cli 1357e00 | smoke: timeout -s INT local, remote stream, remote --count 2; conformance: ABORT of a stream, the client interrupt flag; manual REPL runs |
 | B8 | `generate` past the model's context: said clearly at the start, and as fast as is reasonable | done | lib 08c0102, protocol c176788, server 5150c52, cli 1357e00 | lib gen_window_and_stop; conformance window; smoke note local and remote; speed measured (see Notes) |
 | B9 | a `--stages` plan prints a short summary when submitted: the number of stages and the epochs per stage (no question) | done | cli 1357e00 | smoke "Plan: 2 stages ... 2 epochs each" and the validation line; e2e |
-| B10 | job progress shows the phase: training x/y mini-batches, validating with a percentage, saving | done (device progress: needs GPU check) | lib 08c0102, protocol c176788, server 5150c52, cli 1357e00 | lib on_phase; manual: jobs show progress.phase training -> evaluating 183968/400000; e2e |
-| B11 | periodic checkpoints during an epoch (sensible default interval, configurable) | done (device: needs GPU check) | protocol c176788, server 5150c52, cli 1357e00 | smoke local --checkpoint-every 2 and a bad value; manual 1m checkpoint mid-epoch 3 of a 63 s run; conformance checkpoint_minutes check |
-| B12 | an accurate memory pre-check (640x12 at batch 3 and 384x8 at batch 1 were accepted, then ran out of memory) | needs GPU check | lib 08c0102, server 5150c52 | builds; the CPU check is unchanged; the device-resident data change only acts on a GPU |
+| B10 | job progress shows the phase: training x/y mini-batches, validating with a percentage, saving | done (device progress: checked on a GPU, 2026-12-21) | lib 08c0102, protocol c176788, server 5150c52, cli 1357e00 | lib on_phase; manual: jobs show progress.phase training -> evaluating 183968/400000; e2e |
+| B11 | periodic checkpoints during an epoch (sensible default interval, configurable) | done (device: checked on a GPU, 2026-12-21) | protocol c176788, server 5150c52, cli 1357e00 | smoke local --checkpoint-every 2 and a bad value; manual 1m checkpoint mid-epoch 3 of a 63 s run; conformance checkpoint_minutes check |
+| B12 | an accurate memory pre-check (640x12 at batch 3 and 384x8 at batch 1 were accepted, then ran out of memory) | done (checked on a GPU, 2026-12-21) | lib 08c0102, server 5150c52 | builds; the CPU check is unchanged; the device-resident data change only acts on a GPU |
 
 ### Round 2 (training), 2026-12-18
 
 | item | what | status | test |
 |---|---|---|---|
 | B8 follow-up | generation of the 512x12 model (38.4M parameters, context 1024) past the context | done | measured (see Notes): no stall past the window; the slowness was thread contention, fixed in the library |
-| T1 (F1) | `--accumulate N`: an update from N mini-batches | done (device: needs GPU check) | lib accumulate; srv t_plans (result batch 5 x 2); smoke local and remote result line |
+| T1 (F1) | `--accumulate N`: an update from N mini-batches | done (device: checked on a GPU, 2026-12-21) | lib accumulate; srv t_plans (result batch 5 x 2); smoke local and remote result line |
 | T2 (G1) | one learning-rate schedule across a plan | done | lib schedule_share; srv t_plans (rates warm up once, then fall at every epoch of 4 stages); e2e rates |
 | T3 (G2) | the server splits large data (file or folder) into a chained plan | done | srv t_plans (200 rows / split_rows 50 = 4 stages, steps 10/20/30/40, v+4); smoke split, folder, --no-split; e2e 35000-row CSV (4 stages) and 2.6 MB text (3 stages) |
 | T4 (G3) | stage names keep counting | done | srv t_plans (second plan stage5..8); smoke stage3..4, stage4..5; e2e stage5..8 |
-| T5 (G7) | auto-resume from the checkpoint after a restart | done (device: needs GPU check) | lib resume; srv t_train_resume (SIGKILL mid-job, resumed at epoch >= 3, 40 epochs' steps; the job behind it waits); e2e plan killed in stage 2, resumed at epoch 2, stage 3 after it |
-| T6 (G6) | `--sample TEXT [--sample-length N]` | done (device: needs GPU check) | smoke local and remote (jobs show, status); e2e samples per stage |
-| T7 (G4) | `test --batch N` | done (device: needs GPU check) | smoke local (same loss as without); smoke and e2e remote; memory measured (see Notes) |
+| T5 (G7) | auto-resume from the checkpoint after a restart | done (device: checked on a GPU, 2026-12-21) | lib resume; srv t_train_resume (SIGKILL mid-job, resumed at epoch >= 3, 40 epochs' steps; the job behind it waits); e2e plan killed in stage 2, resumed at epoch 2, stage 3 after it |
+| T6 (G6) | `--sample TEXT [--sample-length N]` | done (device: checked on a GPU, 2026-12-21) | smoke local and remote (jobs show, status); e2e samples per stage |
+| T7 (G4) | `test --batch N` | done (device: checked on a GPU, 2026-12-21) | smoke local (same loss as without); smoke and e2e remote; memory measured (see Notes) |
 
 ### Round 3 (display and commands), 2026-12-18
 
@@ -81,8 +81,8 @@ Commits: neuromz 55d2637, neuromz-server 08b7d31, neuromz-cli bd0bf81 (the proto
 
 | item | what | status | test |
 |---|---|---|---|
-| P1 (F3) | `D:patch:k=K`: an image's KxK squares, each a vector of width D, learned positions, then blocks | done (device: needs GPU check) | lib tslayers (by hand, gradcheck through a conv before it, errors, file, grammar and its errors); smoke local and remote (train, gradcheck, predict, test, the same losses and prediction on the server as here); e2e locally and through a local test server (see Notes) |
-| P2 | `test` without `--batch`: passes that fit the memory | done (device: needs GPU check) | lib memory/evaluate_fits (a cap: the old pass size refused, the chosen one runs, the loss of `--batch 16`); srv t_memory_cap (`models.test`: batch 400 refused, none = batch 8's loss); e2e through a test server capped at 800 MB (see Notes) |
+| P1 (F3) | `D:patch:k=K`: an image's KxK squares, each a vector of width D, learned positions, then blocks | done (device: checked on a GPU, 2026-12-21) | lib tslayers (by hand, gradcheck through a conv before it, errors, file, grammar and its errors); smoke local and remote (train, gradcheck, predict, test, the same losses and prediction on the server as here); e2e locally and through a local test server (see Notes) |
+| P2 | `test` without `--batch`: passes that fit the memory | done (device: checked on a GPU, 2026-12-21) | lib memory/evaluate_fits (a cap: the old pass size refused, the chosen one runs, the loss of `--batch 16`); srv t_memory_cap (`models.test`: batch 400 refused, none = batch 8's loss); e2e through a test server capped at 800 MB (see Notes) |
 
 Transpose at training time (F2) is postponed: not part of 2.2.
 
@@ -94,9 +94,9 @@ Replaces round 3's D6. Commits: neuromz 6da1c34, neuromz-protocol 90bbb6b, neuro
 |---|---|---|---|
 | R1 (F1) | sigmoid/softmax output under `bce`/`ce` | already fixed (2.1.0, `nmz__loss_check_links`) | `new 4 8:relu 1:sigmoid --loss bce` refused, naming `1:linear` |
 | R2 (F2) | `trace` text of a bce model | already fixed | `trace` on a 1-output bce model: the bce formula on the logit, no softmax, one sigmoid |
-| R3 (F3) | accuracy of several bce outputs | done (device: needs GPU check) | lib loss/bce_val_accuracy_per_output (mean of the outputs' = val accuracy, every epoch); smoke local and remote (train, test, JSON history); by hand: 50%/66%, mean 58% = summary = history |
+| R3 (F3) | accuracy of several bce outputs | done (device: checked on a GPU, 2026-12-21) | lib loss/bce_val_accuracy_per_output (mean of the outputs' = val accuracy, every epoch); smoke local and remote (train, test, JSON history); by hand: 50%/66%, mean 58% = summary = history |
 | R4 (F4) | `predict --inputs` without `--targets` on a file with more columns | done (local already fine; the server took them as targets) | srv integration (predict job on a 3-column file); smoke remote |
-| R5 (F5) | importance: finished groups readable while running, kept on cancel | done (device: needs GPU check) | lib importance stopped after 2 groups = the full run's deltas; e2e on a test server: `jobs show` 4 of 30 while running, `jobs output` ranked, cancel kept 11 of 30; local Ctrl-C kept 9 of 30; smoke remote `jobs output` |
+| R5 (F5) | importance: finished groups readable while running, kept on cancel | done (device: checked on a GPU, 2026-12-21) | lib importance stopped after 2 groups = the full run's deltas; e2e on a test server: `jobs show` 4 of 30 while running, `jobs output` ranked, cancel kept 11 of 30; local Ctrl-C kept 9 of 30; smoke remote `jobs output` |
 | R6 (F6) | `show sample N --data FILE` with the window options | done | smoke (raw, scaled, normalized, JSON); a zz.csv window checked by hand |
 | R7 (F7) | `jobs prune` | done | srv integration (reader forbidden, dry run, model and state filters, running refused); smoke remote; e2e: older-than, an emptied batch deleted, a running job untouched |
 | R8 | class labels matched by name | done | lib table_class_order; srv integration (other order 100%, unknown label refused); smoke local and remote; e2e below |
@@ -114,7 +114,7 @@ Commits: neuromz 5f931ad, neuromz-protocol 54106bf, neuromz-server 4e173f9, neur
 
 | item | what | status | test |
 |---|---|---|---|
-| G1 | `models grow NAME --add N [--as NEW]`: Transformer blocks added after the last, each an exact identity at the start (attention W_o, b_o and the ffn's W2, b2 zero; the rest initialised as a new block's), the outputs unchanged, the old weights' optimizer state kept, the new ones' empty; server models and local files | done (a GPU-trained model: needs GPU check) | lib tf/grow (outputs bit-identical, old weights' Adam steps equal to the ungrown model's, new W_o learns, saved and loaded, refusals); srv integration (test loss and generate the same, trains on) and conformance (versions, --as, conflict, add 0, no blocks); smoke local and remote; e2e locally and through a local test server (see Notes) |
+| G1 | `models grow NAME --add N [--as NEW]`: Transformer blocks added after the last, each an exact identity at the start (attention W_o, b_o and the ffn's W2, b2 zero; the rest initialised as a new block's), the outputs unchanged, the old weights' optimizer state kept, the new ones' empty; server models and local files | done (a GPU-trained model: checked on a GPU, 2026-12-21) | lib tf/grow (outputs bit-identical, old weights' Adam steps equal to the ungrown model's, new W_o learns, saved and loaded, refusals); srv integration (test loss and generate the same, trains on) and conformance (versions, --as, conflict, add 0, no blocks); smoke local and remote; e2e locally and through a local test server (see Notes) |
 | G2 | a window option without `--window` refused, naming it, in every command | done | smoke local (10 options in train, --series in test, predict, show sample) and remote; a sweep of 9 options x train, test, predict, show sample plus `--val-window-rows`, locally and on a test server: 74 of 74 refused |
 
 ### Round 7a (attention modes; image-to-text design), 2026-12-18
@@ -123,7 +123,7 @@ Commits: neuromz 93e43f7, neuromz-server d5eb012, neuromz-cli 32ebe8b; neuromz-p
 
 | item | what | status | test |
 |---|---|---|---|
-| A1 | a block's `:attn=causal|full|prefix` (causal the default, unchanged): saved in the .nmz (a causal file byte-identical to before), shown in the summary, the text line and `new --explain`; training, `test`, `predict`, `generate`, `trace`, locally and on a server; generate (and `train --sample`, `chat`) refused on a model with full blocks | done; the CUDA kernels: needs GPU check | lib: the reference and fast cores against each other for 6 (past, prefix) cases, which keys get a gradient for full / prefix / causal (attention layer and block), gradcheck of full and prefix, save/load, describe, text line, generate refused for full and prefix-without-prefix the same text as causal, grow keeps the mode, the grammar's errors, a patch model's explain, prefix (4) and trace scalars; test_gpu: 11 full and prefix cases on every attention path (compiled, needs a GPU); srv integration: full and prefix text models created, stored with their mode, generate and `sample` refused for full, prefix trains and generates; smoke local and remote (explain, show, train, gradcheck, predict, test, trace, save/load/upload, generate and --sample refused); e2e image set (Notes) |
+| A1 | a block's `:attn=causal|full|prefix` (causal the default, unchanged): saved in the .nmz (a causal file byte-identical to before), shown in the summary, the text line and `new --explain`; training, `test`, `predict`, `generate`, `trace`, locally and on a server; generate (and `train --sample`, `chat`) refused on a model with full blocks | done; the CUDA kernels: checked on a GPU, 2026-12-21 | lib: the reference and fast cores against each other for 6 (past, prefix) cases, which keys get a gradient for full / prefix / causal (attention layer and block), gradcheck of full and prefix, save/load, describe, text line, generate refused for full and prefix-without-prefix the same text as causal, grow keeps the mode, the grammar's errors, a patch model's explain, prefix (4) and trace scalars; test_gpu: 11 full and prefix cases on every attention path (compiled, needs a GPU); srv integration: full and prefix text models created, stored with their mode, generate and `sample` refused for full, prefix trains and generates; smoke local and remote (explain, show, train, gradcheck, predict, test, trace, save/load/upload, generate and --sample refused); e2e image set (Notes) |
 | design | research/multimodal/IMAGE-TO-TEXT-DESIGN.md (not in a repo): options for `new`, attaching an image part to the `mzc-base` copy, the data format, `generate` with an image, the first experiment | done | — |
 
 ### Round 7b (image to text), 2026-12-19
@@ -132,7 +132,7 @@ Commits: neuromz bba3f35, neuromz-protocol 593d88b, neuromz-server 2c7f53d, neur
 
 | item | what | status | test |
 |---|---|---|---|
-| J1 | `join( image CxHxW D:patch:k=K LAYER... + text LEN D:embed ) LAYER... V:out`: the branches' positions in the written order, the squares the prefix, every branch the same width; summary, text line, `new --explain`, .nmz; train, test, generate, trace, locally and on a server | done; the join's device copies: needs GPU check | lib test_join (grammar, errors, gradcheck, save/load, generate with and without the cache); smoke local and remote; srv integration (create, describe, train, generate); J5 |
+| J1 | `join( image CxHxW D:patch:k=K LAYER... + text LEN D:embed ) LAYER... V:out`: the branches' positions in the written order, the squares the prefix, every branch the same width; summary, text line, `new --explain`, .nmz; train, test, generate, trace, locally and on a server | done; the join's device copies: checked on a GPU, 2026-12-21 | lib test_join (grammar, errors, gradcheck, save/load, generate with and without the cache); smoke local and remote; srv integration (create, describe, train, generate); J5 |
 | J2 | the image,text CSV in `train`, `test`, `--val-file`, locally and on a server (images uploaded by hash, once); PNG only; another size refused, grey/RGB converted, alpha dropped; the text between two ends of a text (`\n`, or `<|endoftext|>`) | done | lib (PNG formats and errors, the CSV, paths, columns); smoke (missing image, missing column) local and remote; srv integration (images.missing, images.upload with an integrity refusal); J5 |
 | J3 | `generate --image FILE [TEXT]`, locally and on a server | done | lib, smoke, srv integration, J5 |
 | J4 | the shapes set: research/multimodal/shapes/make_shapes.py, data in ~/ai/neuromz-vision/shapes | done | contact sheet checked by eye |
@@ -161,12 +161,12 @@ Commits: neuromz e237ce0, neuromz-protocol 1cc7410, neuromz-server c8d44b4, neur
 
 | item | what | status | test |
 |---|---|---|---|
-| D1 | a stride-1 conv with an odd KxK pads by default (`pad=same`: zeros around, H and W kept); `pad=0` the old size; saved models keep their pad; old `conv:F:K` converts to `:pad=0`; presets and examples that needed a size keep it with `:pad=0` | done; conv pad=same on CUDA: needs GPU check | lib tslayers/image_models (shapes of k=3, 5, 3x5, stride 2, k=2, pad=0; padded values by hand: ones give 4/6/9 sums, so zeros); smoke (explain of k=7 same and k=3 pad=0) |
-| D2, D3, I1 | `res( PART PART ... )`: parts separated by spaces, no width; y = x + f(x), the shapes checked and both named; the last part linear unless written; `W:res(LAYER,...)` refused with the command in the new form (spec_old); layer and file record unchanged | done; res on CUDA: needs GPU check | lib tslayers (grammar, nested, gradchecks of dense and conv res in the new form, old form converted, shape errors); test_join (res in a join branch); smoke |
+| D1 | a stride-1 conv with an odd KxK pads by default (`pad=same`: zeros around, H and W kept); `pad=0` the old size; saved models keep their pad; old `conv:F:K` converts to `:pad=0`; presets and examples that needed a size keep it with `:pad=0` | done; conv pad=same on CUDA: checked on a GPU, 2026-12-21 | lib tslayers/image_models (shapes of k=3, 5, 3x5, stride 2, k=2, pad=0; padded values by hand: ones give 4/6/9 sums, so zeros); smoke (explain of k=7 same and k=3 pad=0) |
+| D2, D3, I1 | `res( PART PART ... )`: parts separated by spaces, no width; y = x + f(x), the shapes checked and both named; the last part linear unless written; `W:res(LAYER,...)` refused with the command in the new form (spec_old); layer and file record unchanged | done; res on CUDA: checked on a GPU, 2026-12-21 | lib tslayers (grammar, nested, gradchecks of dense and conv res in the new form, old form converted, shape errors); test_join (res in a join branch); smoke |
 | I2 | `C:out`: the image the layer before gives, no weights; C checked against its channels | done | lib tslayers (C:out errors, image_output 3x8x8, norm none, l1); smoke |
-| I3 | the `l1` loss (mean absolute error of pixels 0..1): an image output's default and only loss, stored in the model; `--loss l1` on a non-image model refused | done; L1 on CUDA: needs GPU check | lib loss (by hand, gradcheck, save/load); smoke |
-| I4 | `train`/`test --noise N`: a CSV's `image` column (upload and `--resize` as in 7b), Gaussian noise of sigma N/255 drawn anew each time an image is used, clipped, from `--seed` (`--val-file` its own stream); needed for an image-output model, refused for others; L1 and PSNR train/val; test: L1, PSNR, the noisy input's PSNR | done; the image-output path on CUDA: needs GPU check | lib test_join (noise reproducible, trains: PSNR 11.98 -> 28.75 dB against the noisy 20.28); smoke local and remote (the server's test numbers equal the local ones); srv integration (refused without noise, trains with val PSNR, test, noise on a join model refused) |
-| I5 | `generate --image IN --out OUT.png` (8-bit PNG; `--resize`; `--out` required for image outputs; `--seed` accepted, no effect); on a server the PNG comes back (`kind` `image`) | done; `--device cuda`: needs GPU check | lib png write/read round trip; smoke local and remote (the server's PNG byte-identical to the local one); srv integration |
+| I3 | the `l1` loss (mean absolute error of pixels 0..1): an image output's default and only loss, stored in the model; `--loss l1` on a non-image model refused | done; L1 on CUDA: checked on a GPU, 2026-12-21 | lib loss (by hand, gradcheck, save/load); smoke |
+| I4 | `train`/`test --noise N`: a CSV's `image` column (upload and `--resize` as in 7b), Gaussian noise of sigma N/255 drawn anew each time an image is used, clipped, from `--seed` (`--val-file` its own stream); needed for an image-output model, refused for others; L1 and PSNR train/val; test: L1, PSNR, the noisy input's PSNR | done; the image-output path on CUDA: checked on a GPU, 2026-12-21 | lib test_join (noise reproducible, trains: PSNR 11.98 -> 28.75 dB against the noisy 20.28); smoke local and remote (the server's test numbers equal the local ones); srv integration (refused without noise, trains with val PSNR, test, noise on a join model refused) |
+| I5 | `generate --image IN --out OUT.png` (8-bit PNG; `--resize`; `--out` required for image outputs; `--seed` accepted, no effect); on a server the PNG comes back (`kind` `image`) | done; `--device cuda`: checked on a GPU, 2026-12-21 | lib png write/read round trip; smoke local and remote (the server's PNG byte-identical to the local one); srv integration |
 | I6 | docs: USING-NEUROMZ (*Images out: denoising*, grammar table), README, FORMATS, DESIGN §6.3, TRACE, PROTOCOL (`image-output`, 1.2.0), CHANGELOGs, CLI help | done | help_pages |
 
 Suites: lib 260 tests (0 failed); server integration 529 (with the conformance run), accounts and unit 178 checks
@@ -179,11 +179,11 @@ Commits: neuromz d038e4b, neuromz-protocol f71de5f, neuromz-server e6853f5, neur
 
 | item | what | status | test |
 |---|---|---|---|
-| E1 | `C:unpatch:k=K` after a join's layers, then `C:out`: a dense layer to C·K·K on every position, then the weightless `unpatch` layer (copy, transpose, col2im: the backend's ops) lays the join's image positions out as C x H x W (from the end when the text comes first); other positions dropped; `new` refuses it without a join image, with a K that does not give the join's squares, with C:out's C not the image's, or after a text model | done; unpatch on CUDA: needs GPU check | lib diffusion/unpatch_shapes, unpatch_gradcheck (3 positions, the gradient outside the squares 0), patch_unpatch (round trip exact), errors; smoke |
-| E2 | `--diffusion` (new, stored): a join of a text and an image (either order) ending `C:unpatch:k=K C:out` of the image's shape; adds the timestep branch (sinusoidal embedding of t, 256 values made on the host when a row is read, a dense layer to the width); stores T 1000, cosine schedule, the noise predicted, 10% empty texts (file section `diffusion`); `show`, `new --explain`, the text line | done; timestep branch on CUDA: needs GPU check | lib diffusion/timestep_embedding, noise_schedule, model (file round trip, text line), errors; smoke; srv integration (describe) |
-| E3 | `--loss mse` for image outputs (`NMZ_LOSS_IMAGE_MSE`, the mean (y-t)^2 of the values, a host head as l1); a diffusion model's default; l1 stays the others' default; `--loss` takes l1 or mse for an image output | done; on CUDA: needs GPU check | lib diffusion/image_mse (by hand), unpatch gradcheck through it; tslayers grammar_errors; smoke |
-| E4 | train/test on a CSV of `text,image` (the 7b shapes data as it is): every use of a row draws t and the noise (training: a new draw each time, 10% of texts emptied; validation and test: the row's own draw from `--seed`, the same each time); test gives the mse of the predicted noise | done; the diffusion training step on CUDA: needs GPU check | lib diffusion/rows (x_t, t and eps agree; evaluation fixed; training draws anew; ~10% texts dropped), trains (mse 2.58 -> 0.16); smoke local and remote (the server's test line equal to the local one) |
-| E5 | `generate "TEXT" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]` (DDIM, eta 0; guidance 1 = the text's pass alone; image i of a seed the same for every count); locally and on a server (`kind` `images`, PNGs) | done; `--device cuda` locally and on a server: needs GPU check | lib diffusion/ddim (same seed same images, image 1 of 2 = the single image, guidance 1 = 3 for the empty text, errors); smoke local and remote (the server's PNGs byte-identical to the local ones); srv integration |
+| E1 | `C:unpatch:k=K` after a join's layers, then `C:out`: a dense layer to C·K·K on every position, then the weightless `unpatch` layer (copy, transpose, col2im: the backend's ops) lays the join's image positions out as C x H x W (from the end when the text comes first); other positions dropped; `new` refuses it without a join image, with a K that does not give the join's squares, with C:out's C not the image's, or after a text model | done; unpatch on CUDA: checked on a GPU, 2026-12-21 | lib diffusion/unpatch_shapes, unpatch_gradcheck (3 positions, the gradient outside the squares 0), patch_unpatch (round trip exact), errors; smoke |
+| E2 | `--diffusion` (new, stored): a join of a text and an image (either order) ending `C:unpatch:k=K C:out` of the image's shape; adds the timestep branch (sinusoidal embedding of t, 256 values made on the host when a row is read, a dense layer to the width); stores T 1000, cosine schedule, the noise predicted, 10% empty texts (file section `diffusion`); `show`, `new --explain`, the text line | done; timestep branch on CUDA: checked on a GPU, 2026-12-21 | lib diffusion/timestep_embedding, noise_schedule, model (file round trip, text line), errors; smoke; srv integration (describe) |
+| E3 | `--loss mse` for image outputs (`NMZ_LOSS_IMAGE_MSE`, the mean (y-t)^2 of the values, a host head as l1); a diffusion model's default; l1 stays the others' default; `--loss` takes l1 or mse for an image output | done; on CUDA: checked on a GPU, 2026-12-21 | lib diffusion/image_mse (by hand), unpatch gradcheck through it; tslayers grammar_errors; smoke |
+| E4 | train/test on a CSV of `text,image` (the 7b shapes data as it is): every use of a row draws t and the noise (training: a new draw each time, 10% of texts emptied; validation and test: the row's own draw from `--seed`, the same each time); test gives the mse of the predicted noise | done; the diffusion training step on CUDA: checked on a GPU, 2026-12-21 | lib diffusion/rows (x_t, t and eps agree; evaluation fixed; training draws anew; ~10% texts dropped), trains (mse 2.58 -> 0.16); smoke local and remote (the server's test line equal to the local one) |
+| E5 | `generate "TEXT" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]` (DDIM, eta 0; guidance 1 = the text's pass alone; image i of a seed the same for every count); locally and on a server (`kind` `images`, PNGs) | done; `--device cuda` locally and on a server: checked on a GPU, 2026-12-21 | lib diffusion/ddim (same seed same images, image 1 of 2 = the single image, guidance 1 = 3 for the empty text, errors); smoke local and remote (the server's PNGs byte-identical to the local ones); srv integration |
 | E6 | docs: USING-NEUROMZ (*Text to image: diffusion*, grammar table, options), README, JSON.md, `help new diffusion` and the train/test/generate help, FORMATS (grammar, `diffusion` section, loss kinds, unpatch config), DESIGN, PROTOCOL (`diffusion`, 1.2.0), CHANGELOGs | done | help_pages |
 
 Needs GPU check (7e): unpatch forward/backward, the timestep branch, the image mse loss and the diffusion training step
@@ -198,9 +198,9 @@ failed; CLI ctest 12/12 with cli_smoke 1352 checks and its remote section agains
 
 | item | what | status |
 |---|---|---|
-| F1 | gradient accumulation (round 2: T1) | done (device: needs GPU check) |
+| F1 | gradient accumulation (round 2: T1) | done (device: checked on a GPU, 2026-12-21) |
 | F2 | transpose at training time | postponed (not part of 2.2) |
-| F3 | a `patch` layer for images | done (round 4, P1; device: needs GPU check) |
+| F3 | a `patch` layer for images | done (round 4, P1; device: checked on a GPU, 2026-12-21) |
 | F4 | an ETA: 99s, then 1m 40s up to 99m 59s, then 1h 40m 0s up to 49h 59m 59s, then 2d 2h 0m 0s from 50 hours | done (round 3, D1) |
 | F5 | shorter `status` lines with an @stageK column | done (round 3, D2) |
 | F6 | `jobs wait MODEL`: one live view of a model's whole plan (stage like 6/87, the current job's progress and loss, time left for the stage and for all jobs) | done (round 3, D3) |
@@ -214,10 +214,10 @@ failed; CLI ctest 12/12 with cli_smoke 1352 checks and its remote section agains
 | G1 | one learning-rate schedule across a whole stages plan (warm-up once at the start, then decaying until the last stage) (round 2: T2) | done |
 | G2 | automatic splitting of one large dataset by the server (upload one file or folder; the server splits it by memory and trains the parts in a chain: no list files, no 64-file limit) (round 2: T3) | done |
 | G3 | stage names keep counting (61, 62, ...) instead of restarting at 1 and overwriting (round 2: T4) | done |
-| G4 | `test --batch` (round 2: T7) | done (device: needs GPU check) |
+| G4 | `test --batch` (round 2: T7) | done (device: checked on a GPU, 2026-12-21) |
 | G5 | a random default seed (`--seed N` stays) | done for `generate` (round 3, D7) |
-| G6 | `--sample` during training (a short generation after each stage) (round 2: T6) | done (device: needs GPU check) |
-| G7 | auto-resume after an interruption (round 2: T5) | done (device: needs GPU check) |
+| G6 | `--sample` during training (a short generation after each stage) (round 2: T6) | done (device: checked on a GPU, 2026-12-21) |
+| G7 | auto-resume after an interruption (round 2: T5) | done (device: checked on a GPU, 2026-12-21) |
 | G8 | `models copy` | done (round 3, D8) |
 
 ## Phase 8 — Windows GPU checks (2026-12-19, GTX 1660 Ti, cudaomp sm_75, MSVC; report C:\share\reports\phase8-2.2.md)
@@ -538,51 +538,32 @@ Generate as a job (asynchronous, beyond max_generate_count) is for 2.3.
   release notes' `<commit>`, `<size>` and `<sha256>` stay placeholders (the packages are built again at tagging);
   the pre-release commits as in 2.1.0 (squashed; the protocol's CI pins the server's pre-release head).
 
-## Needs GPU check
+## GPU checks (Windows round, 2026-12-21: GTX 1660 Ti, CUDA 13.5, the -cuda zip's programs; report windows-2.2.0.md)
 
-- P1: a patch model trained on the GPU (the patches layer through CUDA's im2col, transpose3 and col2im) gives the
-  CPU's losses.
-- P2: `test` without `--batch` of a large model on the GPU picks passes that fit the device's free memory.
-- R3: each bce output's validation accuracy from a GPU run (the validation predictions copied back).
-- R5: the importance group loop on the GPU (a group's repeats, then the next; a cancel keeps the groups).
+- P1: patch + attn=full classifier trained on the GPU = CPU (test loss 0.080304, rel 8.0e-10); probe patch+attn causal/full/prefix rel <= 3.14e-7, gradcheck on cuda 0 failures. Pass.
+- P2: `test` without `--batch` under a 200 MiB GPU cap picks passes that fit (4.983020758 vs uncapped 4.983020763); `--batch 4000` refused. Pass.
+- R3: bce val accuracy per output from GPU runs = CPU (0.8800 0.8425 0.8950), locally and on a server. Pass.
+- R5: importance on the GPU = CPU (16 deltas rel <= 2.2e-7); a server job lists groups while running, a cancel keeps them (= the full run's). Pass.
+- A4: after a failed (NaN) and a cancelled GPU job the server's GPU memory is back (736 -> 723 / 734 MiB, jobs hold 0.0 MiB) without a restart. Pass.
+- B12: 640x12 batch 3 (2789 MiB) and 384x8 batch 1 (609 MiB) run on the 6 GB GPU; batch 64/128 refused up front. Pass.
+- B10: a cuda job's progress phases: training -> evaluating -> validating -> training -> evaluating -> saving. Pass.
+- B11: local `--checkpoint-every 1m` saves the trained net mid-epoch on the GPU; server checkpoint_minutes=1 mid-epoch. Pass.
+- T1: `--accumulate 2` on the GPU = CPU (rel 0), memory of one batch 8 (18.0 MiB; batch 16 22.0). Pass.
+- T5: a GPU job killed mid-epoch resumed at its checkpoint (e2 b216; checkpoint byte-identical to an uninterrupted job's; 251 of 467 batches run; same final lr); loss within 2% (new batch order, as documented). Pass.
+- T6: `--sample` on the GPU = CPU's samples. Pass.  T7: `test --batch 8` of a 4-block text model on the GPU = one pass (rel 1e-9). Pass.
+- G1: grow a GPU-trained model, train on the GPU: outputs unchanged by grow, trained = CPU (rel 6.4e-8). Pass.
+- A1: test_gpu attention mask cases (382 checks) and probe attn full/prefix pass. Pass.  J1: join trained/tested/generated on the GPU = CPU. Pass.
+- Round 7d: res(conv) pad=same, l1, --noise on the GPU = CPU (rel 0), PNGs identical locally and on a server; probe gradchecks pass. Pass.
+- Round 7e: test_gpu gpu/diffusion (unpatch/mse rel 5.1e-8, DDIM max diff 3.0e-4); diffusion train/test/generate on cuda = CPU (rel <= 6.6e-9, PNGs identical), on a server too. Pass.
+- Release preparation: the CPU zip names the -cuda zip on a machine with the driver; the -cuda zip on the GPU: clean tests 42/42 and 57/57; test-package-windows.sh 9/9 and 5/5 (with P1). Pass.
 
-- A4: after a failed and a cancelled GPU job, `show server` / the GPU accounting gives the memory back without a
-  restart (the CUDA `cu_thread_release`).
-- B12: 640x12 at batch 3 and 384x8 at batch 1 on the server's GPU: refused up front when they do not fit, or run.
-- B10: the evaluating/validating progress on a device (the same callback, device passes).
-- B11: a checkpoint within an epoch on a device (the net synced to the host and saved while it trains).
-- T1: `--accumulate` on a GPU (the device gradients kept between backward passes, scaled, then one step; CUDA
-  graphs off) gives the same weights as on the CPU, and the memory is that of one mini-batch.
-- T5: a GPU job killed mid-epoch resumes from its checkpoint (the checkpoint's weights and optimizer state on the
-  device, the skipped batches).
-- T6: `--sample` between epochs of a GPU job (a generation on the training net, then training goes on).
-- T7: `test --batch N` of a large text model on the GPU (the device memory of a pass, the same loss).
-- G1: grow a model trained on the GPU, then train it on the GPU (the device copy released before growing, the
-  moments moved on the host, then uploaded with the new blocks); the outputs the same before and after.
+## Found in the Windows round (2026-12-21)
 
-- A1: the CUDA attention with full and prefix masks (k_attn_fwd, k_attn_fwd_rows, k_attn_bwd_q, k_attn_bwd_kv,
-  the cuBLAS path's masked softmax and its backward) gives the CPU's outputs and gradients: test_gpu's 11 new
-  cases, and a patch model with `attn=full` trained on the GPU gives the CPU's losses.
-
-- J1: a join model trained on the GPU (the join layer copies its branches' slices on the device with the
-  backend's copy; the patch and attention paths as in P1 and A1) gives the CPU's losses, and `generate --image`
-  the CPU's text.
-
-- Round 7d: `res( ... )` in the new form on CUDA (forward and backward of conv parts in a residual), a stride-1
-  conv with `pad=same` (the default now) on CUDA giving the CPU's outputs, the L1 loss and its gradient on the
-  device, an image-output model trained and tested on the GPU (noisy rows made on the host each batch, never
-  resident on the device) giving the CPU's L1 and PSNR, and `generate --image IN --out OUT.png --device cuda`
-  (locally and on a server) writing the CPU's PNG.
-
-- Round 7e: the `unpatch` layer (copy, transpose3, col2im and their backward on CUDA), the timestep branch (a
-  dense layer on a host-made embedding), the image mse loss and its gradient on the device, and the diffusion
-  training step on the GPU (rows made on the host each batch) giving the CPU's losses; `generate --device cuda` of a
-  diffusion model, locally and on a server, giving the CPU's images (test_gpu `gpu/diffusion`).
-
-- Release preparation: the CPU packages on a machine with NVIDIA's driver (Linux tar.gz, Windows zip): auto's
-  note and `show device` say "NVIDIA driver found, but this package is CPU-only" and name the -cuda package
-  (test-package-windows.sh checks it on the GPU machine with the CPU zip); the -cuda packages on the GPU
-  (test-package.sh with NMZ_PKG_EXPECT_GPU=1, test-package-windows.sh with the -cuda zip).
+| id | what | state |
+|---|---|---|
+| W1 | dist/test-package-windows.sh reads the version from plain `--version` (`neuromz 2.2.0`): empty, the CPU zip's device check fails | fixed: the Windows round's P1, applied in the release round |
+| W2 | tests/package_checks_test.sh: a CPU build on a machine with NVIDIA's driver prints the CPU-package note, not "no usable GPU" | fixed: the Windows round's P2, applied in the release round; on Linux the check names `linux-x64-cuda.tar.gz` (`nmz_cpu_package FILE VER [PKG]`) |
+| W3 | CMakeLists.txt: duration_test links `m` under clang-cl (compiler id Clang): `m.lib` not found | fixed: the Windows round's P3, applied in the release round |
 
 ## Notes
 
