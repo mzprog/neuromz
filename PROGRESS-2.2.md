@@ -289,7 +289,9 @@ CLI ctest 12/12, cli_smoke with the server just built 1327 checks (1322 in the s
 
 ## Release preparation 2.2.0 (2026-12-20, laptop + CI; no tag)
 
-Commits on `2.2.0-dev`: COMMITS. Pre-release: PRERELEASE. Report: reports/release-prep-2.2.0.md (outside the
+Commits on `2.2.0-dev`: library 80a7fe8, a7e1d9f; protocol 21bbb19, d1d51d3, 978538f; server 309d7ce, 476b508; CLI 0ef8a19,
+1287ad6, 90482f6 (the later ones fix what CI found, and move the pins). Pre-release (squashed as in 2.1.0, then CI
+fixes on top): library 22c0a35, 620d273; protocol 7c1b3a5, 2e95f49; server ef65721, deefe6a; CLI cf81582, 109af88, 9e72ccb. Report: reports/release-prep-2.2.0.md (outside the
 repositories).
 
 | item | what | status |
@@ -308,7 +310,14 @@ Tests on the laptop (2026-12-20/21): `linux-check` in full passed (gcc and clang
 4/4 with 2M fuzz runs, library 9/9 and 9/9 with OpenMP, server 5/5, conformance, CLI 12/12 with cli_smoke's remote
 section against a laptop server). The CPU package `neuromz-2.2.0-linux-x64.tar.gz` built locally passed
 check-linux-package.sh and test-package.sh (31/31) in ubuntu:22.04 and debian:bookworm without network, including
-its note on a machine with NVIDIA's driver (a fake empty libcuda.so.1). CI: CIRESULTS
+its note on a machine with NVIDIA's driver (a fake empty libcuda.so.1). CI: every workflow passed on the pre-release heads (library 10 jobs, protocol 7, server 7, CLI CI 8 including
+Windows and macOS, Packages: the build and both packages in clean ubuntu:22.04 and debian:12 containers):
+`neuromz-2.2.0-linux-x64.tar.gz` 2,926,281 bytes, `neuromz-2.2.0-linux-x64-cuda.tar.gz` 448,937,386 bytes. The first
+rounds found, all from earlier 2.2 rounds and fixed: MSVC C4701 (warnings are errors) in the library's test_gpu.c
+and the CLI's diffusion options, a nested `?:` in cli_smoke.sh's awk that BSD awk (macOS) refuses, and the Windows
+Ctrl-C test's importance run ending (4 s on the runner) before its Ctrl-C. The server's resume test failed once on
+Windows (the job ran without resuming) and passed on the rerun; the check now says where the checkpoint was at the
+kill, so a repeat would tell why.
 
 Generate as a job (asynchronous, beyond max_generate_count) is for 2.3.
 
@@ -518,6 +527,16 @@ Generate as a job (asynchronous, beyond max_generate_count) is for 2.3.
   `help new diffusion` shows two, so that its example fits one line (help_pages runs each example as written).
 - Round 7e: `help train` does not repeat that a diffusion model draws its own noise (`help new diffusion` says
   it): the page stays within its 3,500 bytes.
+- Release 4: part k's stream is k·2^40 past the seed's draws, so part 0 (a run of one file) is unchanged.
+- Release 5: `max_generate_count` 64 (1..10000), `invalid_argument`, texts and images alike; not in `server.info`'s
+  limits (a protocol addition beyond the item: for 2.3, with generate as a job).
+- Release 6: the CPU package's notices are the full notices without the NVIDIA row (one source); the Windows test
+  tells the packages by the zip's name.
+- Release 7: "NVIDIA driver found" (only the driver library's file is looked for, nothing loaded), ASCII ": ";
+  without the driver the old reason stays, naming "the NeuroMZ CUDA package".
+- Release 8/9: the date 2026-12-20 in the CHANGELOGs and READMEs (change it at tagging if the day differs); the
+  release notes' `<commit>`, `<size>` and `<sha256>` stay placeholders (the packages are built again at tagging);
+  the pre-release commits as in 2.1.0 (squashed; the protocol's CI pins the server's pre-release head).
 
 ## Needs GPU check
 
