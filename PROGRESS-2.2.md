@@ -565,6 +565,33 @@ Generate as a job (asynchronous, beyond max_generate_count) is for 2.3.
 | W2 | tests/package_checks_test.sh: a CPU build on a machine with NVIDIA's driver prints the CPU-package note, not "no usable GPU" | fixed: the Windows round's P2, applied in the release round; on Linux the check names `linux-x64-cuda.tar.gz` (`nmz_cpu_package FILE VER [PKG]`) |
 | W3 | CMakeLists.txt: duration_test links `m` under clang-cl (compiler id Clang): `m.lib` not found | fixed: the Windows round's P3, applied in the release round |
 
+## Released (2026-12-21)
+
+NeuroMZ 2.2.0 and protocol 1.2.0, released together on 2026-12-21. Each tag (annotated, "NeuroMZ 2.2.0", protocol
+"NeuroMZ protocol 1.2.0") is the `pre-release` head, and `master` was fast-forwarded to it:
+
+| repository | tag | commit | release |
+|---|---|---|---|
+| neuromz | v2.2.0 | `82a8c95a0dc61787a6b43b0261bc4d7d58da223c` | https://github.com/mzprog/neuromz/releases/tag/v2.2.0 |
+| neuromz-cli | v2.2.0 | `e2a7cf47a6cbb612dc45f6be0898cd8c0926ee58` | https://github.com/mzprog/neuromz-cli/releases/tag/v2.2.0 |
+| neuromz-server | v2.2.0 | `75b08c80b6f3c81f1e818844569ee90d8d0d704e` | https://github.com/mzprog/neuromz-server/releases/tag/v2.2.0 |
+| neuromz-protocol | v1.2.0 | `0af1529c442f5a6a4eec07645a9128bdbee5a997` | https://github.com/mzprog/neuromz-protocol/releases/tag/v1.2.0 |
+
+The packages and `SHA256SUMS` are attached to the neuromz-cli release (the Linux packages from the tag's Packages
+run 50847533221, the Windows zips from the Windows round), each checked after download:
+
+| file | size | SHA-256 |
+|---|---|---|
+| `neuromz-2.2.0-windows-x64.zip` | 2,377,248 bytes (2.3 MiB) | `747030c191a7c30f4b771e960e0f795edc13c12179d70739e676f6a22a522bdf` |
+| `neuromz-2.2.0-windows-x64-cuda.zip` | 431,547,031 bytes (411.6 MiB) | `5015274f6d15e5c222a5eb333e7447cbbffd694cceea5b37c796a0c93d719d93` |
+| `neuromz-2.2.0-linux-x64.tar.gz` | 2,926,273 bytes (2.8 MiB) | `6f1df90e6e6c25444a5a0b02406b3abf339d640d62c343212c3ca819f0dbe5d8` |
+| `neuromz-2.2.0-linux-x64-cuda.tar.gz` | 448,937,511 bytes (428.1 MiB) | `0512e93531804fdda8e840277d9d317e0ef6b3e367e95bb88f116efecc5e853d` |
+
+Release round fixes (scripts and tests only), on `2.2.0-dev` and in the tags: the Windows round's P1-P3 (W1-W3
+above), and the server's plans test reads a waiting stage's `after` without depending on timing (a stage whose
+turn has come may be queued with nothing ahead while the worker before it hands the model over). Report:
+reports/release-2.2.0.md (outside the repositories).
+
 ## Notes
 
 - P1 e2e, laptop CPU, a generated set of 1x16x16 images, four classes (a bright pattern in one quadrant), 800 to
