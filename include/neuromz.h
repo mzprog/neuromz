@@ -687,6 +687,22 @@ typedef struct nmz_batch_info {
 typedef int (*nmz_epoch_fn)(const nmz_epoch_info *info, void *user);
 typedef int (*nmz_batch_fn)(const nmz_batch_info *info, void *user);
 
+/* Since 2.3.0: a checkpoint inside an epoch. A program asks for one with nmz_train_checkpoint_request (from
+ * on_batch, say); the run takes it at the end of the update that batch is in, with nothing queued on the device,
+ * and calls on_checkpoint with the net: the weights then hold exactly the epoch's first `batch` mini-batches, and a
+ * file saved from on_checkpoint (nmz_net_save) holds what a resume needs to go on exactly as if the run had not
+ * stopped: the position, the generator's state at the start of the epoch's part (its order is drawn again from
+ * it), and the epoch's measured sums so far. Training that file again with resume_epoch and resume_batch at its
+ * position (nmz_net_checkpoint_position) gives the same weights, bit for bit, as the run without the stop, on the
+ * same backend (with carry_state the recurrent state starts again at the position). A request in an epoch's last
+ * update lapses: on_epoch comes then. Return non-zero to stop the run, as from on_batch. */
+typedef struct nmz_checkpoint_info {
+    int epoch;     /* the epoch it is in, 1-based */
+    long batch;    /* its mini-batches the weights hold (1 .. n_batches - 1) */
+    int n_batches; /* mini-batches per epoch */
+} nmz_checkpoint_info;
+typedef int (*nmz_checkpoint_fn)(const nmz_checkpoint_info *info, nmz_net *net, void *user);
+
 /* Since 2.2.0: what a training run is doing. After an epoch's mini-batches (which on_batch reports) it measures
  * the epoch: a pass over the training data (the epoch's loss), then one over the validation data; with a
  * validation set it may then go back to the best epoch's weights and measure them again. on_phase reports these
@@ -799,6 +815,7 @@ typedef struct nmz_train_opts {
      * run since. */
     int resume_epoch;
     long resume_batch;
+    nmz_checkpoint_fn on_checkpoint; /* since 2.3.0: a checkpoint asked for (above), with user; NULL = none */
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -1187,6 +1204,17 @@ nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix);
 const char *nmz_net_chat_user(const nmz_net *net);
 const char *nmz_net_chat_agent(const nmz_net *net);
 #define NMZ_HAVE_CHAT_FORMAT 1
+/* Since 2.3.0: a program's own text kept with the model (NULL or "" = none; at most 4096 bytes), saved in the .nmz
+ * (an "app_data" section, only when set; older readers pass over it) and read back with it, even as a structure.
+ * The library does not look at it: a server keeps which job wrote a file and where it was, say. */
+nmz_status nmz_net_set_app_data(nmz_net *net, const char *text);
+const char *nmz_net_app_data(const nmz_net *net);
+/* Since 2.3.0: checkpoints inside an epoch (nmz_checkpoint_info above). nmz_train_checkpoint_request asks the
+ * run training net for one (a run without on_checkpoint passes over it). nmz_net_checkpoint_position gives the
+ * position of the checkpoint the net was read from (1), or 0 when its file is not one; a run with resume_epoch
+ * and resume_batch at that position goes on from it exactly, and any other run trains as before. */
+void nmz_train_checkpoint_request(nmz_net *net);
+int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, long *batch);
 /* A text model in one line, as `new text` writes it: "text 320 -> embed 64 -> block 64 -> block 64 ->
  * out 96" (the text length or context, then the layers; three or more equal ones in a row as "block 768 x12").
  * Returns the length (like snprintf); 0 with buf "" for a net that is not a text model. */

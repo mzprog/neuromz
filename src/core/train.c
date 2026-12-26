@@ -1154,7 +1154,9 @@ static int measure_while_training(const nmz_net *net, int run_epochs) {
 int nmz__train_measures(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *const *parts, int n_parts) {
     int k;
     nmz__net_backend(net);
-    if (!measure_while_training(net, o->max_epochs - (o->resume_epoch > 0 ? o->resume_epoch : 1) + 1)) return 0;
+    /* a run's epochs as planned, resumed or not (2.3.0): a run of two resumed in its second measures that epoch
+     * with the pass, as it would have without the stop */
+    if (!measure_while_training(net, o->max_epochs)) return 0;
     for (k = 0; k < n_parts && !net->be->host_memory; k++) /* masked rows: the device counts them as class ids */
         if (parts[k]->masked && !nmz__class_ids(net, parts[k])) return 0;
     return 1;
@@ -1384,6 +1386,48 @@ static void measure_step(measured *ms, const nmz_net *net, const nmz_dataset *ds
     ms->rows += batch_rows(ds, mode, w, b);
     if (ms->device) ms->kept += mode > 0;
     else host_right(net, ds, perm, start, b, mode, tb, ms);
+}
+
+/* a checkpoint inside an epoch (2.3.0), asked for with nmz_train_checkpoint_request: at an update's end, with no
+ * step queued (the weights hold the epoch's first `batch` mini-batches), what a resume needs in net->ckpt (the
+ * file's "resume" section) while on_checkpoint saves the net. *stopped: it asked to stop */
+static nmz_status checkpoint_now(nmz_net *net, const nmz_train_opts *o, int epoch, long batch, int n_batches, int at_part,
+                                 const nmz_rng *rng0, const measured *ms, int clipped, int *stopped) {
+    nmz__resume_state *c = &net->ckpt;
+    nmz_checkpoint_info ci;
+    double right = ms->right;
+    net->ckpt_request = 0;
+    if (ms->on && ms->device && ms->kept > 0) { /* the device's counts so far (read, not ended: they go on) */
+        double *kq = malloc((size_t)ms->kept * sizeof *kq);
+        long k;
+        nmz_status s;
+        if (!kq) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if ((s = net->be->keep_end(net->be, kq, (size_t)ms->kept)) != NMZ_OK) {
+            free(kq);
+            return s;
+        }
+        for (k = 0; k < ms->kept; k++) right += kq[k];
+        free(kq);
+    }
+    memset(c, 0, sizeof *c);
+    c->valid = 1;
+    c->epoch = epoch;
+    c->batch = batch;
+    c->part = at_part;
+    c->rng0 = *rng0;
+    c->measured = ms->on;
+    c->sum = ms->sum;
+    c->weight = ms->weight;
+    c->right = right;
+    c->rows = ms->rows;
+    c->clipped = clipped;
+    memset(&ci, 0, sizeof ci);
+    ci.epoch = epoch;
+    ci.batch = batch;
+    ci.n_batches = n_batches;
+    if (o->on_checkpoint(&ci, net, o->user)) *stopped = 1;
+    c->valid = 0;
+    return NMZ_OK;
 }
 
 /* the epoch's loss and accuracy as it trained (the device's counts read now) */
@@ -1712,6 +1756,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     size_t best_stats_len = 0;
     resident rv;
     nmz_rng prng;
+    nmz__resume_state rs; /* the checkpoint this run goes on from (resuming) */
+    nmz_rng rng_ckpt;     /* the net's generator as the checkpoint left it */
+    int resuming;
     nmz_status s;
     step_graphs sg; /* graphs of a training step */
     step_queue sq;  /* their steps queued without waiting */
@@ -1842,6 +1889,22 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if ((s = net->be->keep_begin(net->be, (size_t)n_batches + 1)) != NMZ_OK) goto done;
     }
     if (shuffle_parts) nmz_rng_seed(&prng, po->seed, 0x9a27u); /* its own stream: the net's is untouched */
+    if (shuffle_parts) /* resumed (2.3.0): the parts' order as the epochs before it drew it */
+        for (epoch = 1; epoch < o.resume_epoch; epoch++)
+            if (epoch >= po->shuffle_from)
+                for (i = n_parts - 1; i > 0; i--) {
+                    int j = (int)nmz_rng_below(&prng, (uint32_t)i + 1u), t = order[i];
+                    order[i] = order[j];
+                    order[j] = t;
+                }
+    /* a checkpoint's position (2.3.0): resumed there, the epoch's order is drawn again as it was, then the
+     * generator goes on from the checkpoint's state; its measured sums and clipped count go on too */
+    rs = net->resumed;
+    rng_ckpt = net->rng;
+    resuming = rs.valid && o.resume_epoch == rs.epoch && o.resume_batch == rs.batch;
+    net->resumed.valid = 0;
+    net->ckpt_request = 0;
+    net->ckpt.valid = 0;
     if (o.on_phase) { /* the measuring passes reported (evaluate_range_ex) */
         ph.fn = o.on_phase;
         ph.user = o.user;
@@ -1853,6 +1916,16 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         long seen = 0, update = 0, skip = epoch == o.resume_epoch ? o.resume_batch : 0;
         float lr = place_lr(&sched, (long)(epoch - 1) * sched.per_epoch + 1);
         nmz_epoch_info info;
+        nmz_rng part_rng0; /* the net's generator before the part's shuffle (a checkpoint's) */
+        if (resuming && epoch == rs.epoch) {
+            clipped = rs.clipped;
+            if (rs.measured && ms.on) {
+                ms.sum = rs.sum;
+                ms.weight = rs.weight;
+                ms.right = rs.right; /* (the device's counts so far among them) */
+                ms.rows = rs.rows;
+            }
+        }
         if (shuffle_parts && epoch >= po->shuffle_from) /* before shuffle_from: the listed order */
             for (i = n_parts - 1; i > 0; i--) { /* Fisher–Yates over the parts */
                 int j = (int)nmz_rng_below(&prng, (uint32_t)i + 1u), t = order[i];
@@ -1863,6 +1936,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
             part *p = &pt[order[kk]];
             const nmz_dataset *ds = p->ds;
             int n = p->n, bs = p->bs, used = p->used, start, mode = ms.on ? accuracy_mode(net, ds) : 0;
+            const int at_ckpt = resuming && epoch == rs.epoch && kk == rs.part; /* the checkpoint's part */
+            if (at_ckpt && !o.carry_state) net->rng = rs.rng0; /* its order drawn again, as it was */
+            part_rng0 = net->rng;
             if (o.carry_state) {
                 int nb = used / bs, j, r;
                 for (j = 0; j < nb; j++)
@@ -1879,6 +1955,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                         perm[j] = t;
                     }
             }
+            if (at_ckpt) net->rng = rng_ckpt; /* then on as the checkpoint left it */
             if (p->rd.x && (s = resident_order(&p->rd, perm, used)) != NMZ_OK) goto done;
             net->training = 1;
             net->carry = o.carry_state != 0;
@@ -1913,6 +1990,15 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     if (res.stopped) { /* the step queued behind has run: read without its callback */
                         if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped, &ms)) != NMZ_OK) goto done;
                         goto stopped;
+                    }
+                    if (net->ckpt_request && o.on_checkpoint && seen < n_batches) { /* the queue read first: */
+                        if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped, &ms)) != NMZ_OK)
+                            goto done; /* the weights hold this batch's step, and no later one */
+                        if (res.stopped) goto stopped;
+                        if ((s = checkpoint_now(net, &o, epoch, batch, n_batches, kk, &part_rng0, &ms, clipped,
+                                                &res.stopped)) != NMZ_OK)
+                            goto done;
+                        if (res.stopped) goto stopped;
                     }
                     continue;
                 }
@@ -1969,10 +2055,11 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                     if ((s = nmz_net_optimizer_step(net, &o, lr)) != NMZ_OK) goto done;
                 }
                 }
+                ++batch;
                 if (o.on_batch) {
                     nmz_batch_info bi;
                     bi.epoch = epoch;
-                    bi.batch = ++batch;
+                    bi.batch = batch;
                     bi.n_batches = n_batches;
                     bi.loss = bl;
                     bi.grad_norm = gnorm;
@@ -1983,6 +2070,12 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
                         goto stopped;
                     }
                 }
+                if (last && net->ckpt_request && o.on_checkpoint && seen < n_batches) { /* at the update's end */
+                    if ((s = checkpoint_now(net, &o, epoch, batch, n_batches, kk, &part_rng0, &ms, clipped,
+                                            &res.stopped)) != NMZ_OK)
+                        goto done;
+                    if (res.stopped) goto stopped;
+                }
             }
             if (sq.next > sq.done) { /* the part's last queued steps */
                 if ((s = steps_read(net, &sq, sq.next, &o, epoch, n_batches, &res.stopped, &ms)) != NMZ_OK) goto done;
@@ -1992,6 +2085,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         net->training = 0;
         net->carry = 0;
         net->right_mode = 0;
+        net->ckpt_request = 0; /* asked for in its last update: on_epoch comes now */
         nmz_net_reset_state(net);
         /* the epoch measured: its loss over the training data, then over the validation data (on_phase sees both);
          * a run of one epoch: as it trained (measured_result), the validation the same */

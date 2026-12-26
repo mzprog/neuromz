@@ -749,6 +749,19 @@ void nmz__diffusion_set_part(const nmz_dataset *ds, int part);
 void nmz__diffusion_free(nmz_dataset *ds);
 nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train);
 
+/* where a run stopped for a checkpoint inside an epoch, and what its resume needs to go on as if it had not
+ * (2.3.0): the file's "resume" section (nmz.c), written while on_checkpoint saves the net and read back with it */
+typedef struct nmz__resume_state {
+    int valid;
+    int epoch;               /* the epoch it is in, 1-based */
+    long batch;              /* its mini-batches whose updates the weights hold */
+    int part;                /* the place in the epoch's order of the part it is in (0: one part) */
+    nmz_rng rng0;            /* the net's generator before that part's shuffle (its order drawn again from it) */
+    int measured;            /* the epoch measured as it trains: its sums so far */
+    double sum, weight, right, rows;
+    int clipped;             /* its mini-batches clipped so far */
+} nmz__resume_state;
+
 struct nmz_net {
     const nmz_backend *be; /* where the net computes (follows the selection) */
     int recording;       /* a training step is being recorded as a graph: the loss is queued; the optimizer's
@@ -838,6 +851,11 @@ struct nmz_net {
     char *gen_end;         /* NULL = none                                */
     char *chat_user;       /* chat's turn prefixes (NULL = none)         */
     char *chat_agent;
+    char *app_data;        /* the program's own text, kept in its file (2.3.0; NULL = none) */
+    /* checkpoints during training (2.3.0): asked for (nmz_train_checkpoint_request), the one being written now
+     * (while on_checkpoint runs: its "resume" section), and the one read from the file */
+    int ckpt_request;
+    nmz__resume_state ckpt, resumed;
 
     /* losses for forecasting (loss_heads.c): huber and
      * gaussian_nll are one head over every output, NMZ_LOSS_HEADS a list */

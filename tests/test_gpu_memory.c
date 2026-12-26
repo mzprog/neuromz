@@ -347,9 +347,92 @@ done:
     nmz_dataset_free(val);
 }
 
+/* a checkpoint inside a run of one epoch measured on the device (2.3.0): the counts kept there so far read into the
+ * checkpoint, the run gone on from its file gives the loss, the accuracy and the file of the run without a stop */
+typedef struct ckpt_ask {
+    nmz_net *net;
+    const char *path;
+    int taken;
+} ckpt_ask;
+
+static int ckpt_batch(const nmz_batch_info *bi, void *user) {
+    if (bi->batch == 5) nmz_train_checkpoint_request(((ckpt_ask *)user)->net);
+    return 0;
+}
+
+static int ckpt_take(const nmz_checkpoint_info *ci, nmz_net *net, void *user) {
+    ckpt_ask *a = (ckpt_ask *)user;
+    (void)ci;
+    a->taken += nmz_net_save(net, a->path) == NMZ_OK;
+    return 1; /* stopped there */
+}
+
+static int same_bytes(const char *a, const char *b) {
+    FILE *fa = fopen(a, "rb"), *fb = fopen(b, "rb");
+    int same = fa && fb, ca, cb;
+    while (same) {
+        ca = fgetc(fa);
+        cb = fgetc(fb);
+        if (ca != cb) same = 0;
+        if (ca == EOF || cb == EOF) break;
+    }
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    return same;
+}
+
+static void test_checkpoint_on_device(void) {
+    nmz_dataset *train = class_data(200, 3);
+    nmz_net *ref = class_net(32), *run = class_net(32), *back = NULL;
+    nmz_train_opts o = class_opts(1);
+    nmz_train_result rr, rs, rb;
+    const char *pr = test_path("t_gck_ref.nmz"), *pc = test_path("t_gck_mid.nmz"), *pf = test_path("t_gck_end.nmz");
+    ckpt_ask a;
+    int e = 0;
+    long b = 0;
+    CHECK(train && ref && run);
+    if (!train || !ref || !run || !use_gpu()) goto done;
+    g_free = (size_t)4 << 30;
+    g_reserve = 0;
+    g_unc = g_unc_peak = 0;
+    CHECK_OK(nmz_net_train_val(ref, train, NULL, &o, &rr));
+    CHECK_OK(nmz_net_save(ref, pr));
+    CHECK(rr.measured_in_training == 1);
+    a.net = run;
+    a.path = pc;
+    a.taken = 0;
+    o.on_batch = ckpt_batch;
+    o.on_checkpoint = ckpt_take;
+    o.user = &a;
+    CHECK_OK(nmz_net_train_val(run, train, NULL, &o, &rs));
+    CHECK(a.taken == 1 && rs.stopped);
+    CHECK_OK(nmz_net_load(&back, pc));
+    CHECK(back && nmz_net_checkpoint_position(back, &e, &b) && e == 1 && b == 5);
+    if (!back) goto done;
+    o = class_opts(1);
+    o.resume_epoch = e;
+    o.resume_batch = b;
+    CHECK_OK(nmz_net_train_val(back, train, NULL, &o, &rb));
+    CHECK_OK(nmz_net_save(back, pf));
+    CHECK_MSG(rb.loss == rr.loss && rb.accuracy == rr.accuracy && rb.measured_in_training,
+              "on the device: loss %.17g against %.17g, accuracy %.17g against %.17g", rb.loss, rr.loss, rb.accuracy,
+              rr.accuracy);
+    CHECK_MSG(same_bytes(pr, pf), "on the device: the same file as the run without a stop");
+done:
+    use_cpu();
+    remove(pr);
+    remove(pc);
+    remove(pf);
+    nmz_net_free(ref);
+    nmz_net_free(run);
+    nmz_net_free(back);
+    nmz_dataset_free(train);
+}
+
 const test_case gpu_memory_tests[] = {
     {"gpu_memory/need_is_what_it_allocates", test_need_is_what_it_allocates},
     {"gpu_memory/refused_before_it_starts", test_refused_before_it_starts},
     {"gpu_memory/uncounted", test_uncounted},
     {"gpu_memory/host", test_host},
+    {"gpu_memory/checkpoint_on_device", test_checkpoint_on_device},
     {NULL, NULL}};

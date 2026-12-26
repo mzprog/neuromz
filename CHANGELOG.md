@@ -26,6 +26,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   most it has seen (or the floor set, when larger), less what it has lost
   already.
 - Backend ABI 15: the `memory_reserve` op, and the three device info fields.
+- Checkpoints inside an epoch that go on exactly. `nmz_train_checkpoint_request`
+  asks the running training for a checkpoint; it is taken at the end of the
+  update, with nothing queued on the device, through the new `on_checkpoint`
+  callback of `nmz_train_opts`. A file saved there holds its position (a
+  `resume` section: the epoch, the mini-batch, the part, the generator's state
+  before the epoch's shuffle, the loss and counts so far), and
+  `nmz_net_checkpoint_position` reads it back. A run resumed at that position
+  draws the same mini-batches in the same order, with the same dropout, and
+  ends with the same file, bit for bit, as the run that never stopped
+  (accumulation, several epochs and `nmz_train_parts` too). Two exceptions:
+  `carry_state` starts its recurrent state again at the position, and with a
+  validation set a run of several epochs picks its best epoch among those
+  after the resume.
+- `nmz_net_set_app_data` / `nmz_net_app_data`: a program's own text (up to
+  4096 bytes), saved with the weights in one file (the `app_data` section).
+  NeuroMZ Server keeps its job's position there, so the weights and the place
+  they were saved at are written in one atomic write.
 
 ### Changed
 
@@ -38,6 +55,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (huber, gaussian_nll, heads) and image outputs keep the pass. With more
   than one epoch nothing changes. `NMZ_EPOCH_PASS=1` restores the old
   behaviour.
+- Whether a run measures its epoch as it trains depends on the epochs it was
+  given (`max_epochs`), not on the epochs left after a resume: a run of two
+  epochs resumed in its second still measures with a pass, as without the
+  resume.
 - The memory check before training counts the best epoch's copy only when it
   is made, and on a device it now counts the copy in the device's memory,
   where it is kept. A run of one epoch with no validation set makes no pass
@@ -50,6 +71,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A run resumed inside an epoch drew a new order of mini-batches for the rest
+  of that epoch (and new dropout masks), because the file kept the generator
+  as it was at the checkpoint, after the epoch's shuffle. With
+  `nmz_train_parts` and `shuffle_parts`, a run resumed after its first epoch
+  also took the parts in a new order, because the order's generator did not
+  go through the epochs before the resume. A resumed epoch's loss and
+  accuracy counted only its mini-batches after the resume. All three now go on
+  as the run that never stopped (see Added).
+- With queued GPU steps (CUDA graphs), a checkpoint taken from the batch
+  callback inside an epoch held the weights one mini-batch ahead of the
+  position it recorded: the callback comes one step late there. Checkpoints
+  taken through `on_checkpoint` wait for the queue to drain.
 - A model of more than 100,000,000 parameters trains with a validation set.
   It stopped with "dimension 0 has invalid size", because one dimension was
   limited to 100,000,000 (NMZ_MAX_DIM), and the best epoch's weights are kept

@@ -218,6 +218,7 @@ void nmz_net_free(nmz_net *net) {
     free(net->gen_end);
     free(net->chat_user);
     free(net->chat_agent);
+    free(net->app_data);
     nmz__loss_heads_free(net);
     free(net);
 }
@@ -1641,6 +1642,24 @@ nmz_status nmz_net_set_chat_user(nmz_net *net, const char *prefix) {
 nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     return set_text(&net->chat_agent, prefix, "agent prefix");
+}
+
+nmz_status nmz_net_set_app_data(nmz_net *net, const char *text) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    return set_text(&net->app_data, text, "program's data");
+}
+
+const char *nmz_net_app_data(const nmz_net *net) { return net ? net->app_data : NULL; }
+
+void nmz_train_checkpoint_request(nmz_net *net) {
+    if (net) net->ckpt_request = 1;
+}
+
+int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, long *batch) {
+    if (!net || !net->resumed.valid) return 0;
+    if (epoch) *epoch = net->resumed.epoch;
+    if (batch) *batch = net->resumed.batch;
+    return 1;
 }
 
 const char *nmz_net_chat_user(const nmz_net *net) { return net ? net->chat_user : NULL; }

@@ -462,6 +462,18 @@ typedef struct nmz_tensor {
   `early_stopped` is 1 only when patience ended the run early. The best epoch's weights are copied
   (one buffer of every parameter, on the host and on a device in its memory too) only in a run of
   more than one epoch, and the memory check counts the copy only then.
+- **A checkpoint inside an epoch goes on exactly** (2.3.0). A program asks for one
+  (`nmz_train_checkpoint_request`, from any callback); the loop takes it at the end of the next
+  update, after the queued device steps have run and their counts are read, and calls
+  `on_checkpoint` with the net as it is there. The net then carries its position (`ckpt`): the
+  epoch, the mini-batches done, the part, the generator as it was before that part's shuffle, the
+  loss sums and the clipped count, which a save writes as the `resume` section. A run given the
+  same `resume_epoch` and `resume_batch` from that file sets the generator back to the state
+  before the shuffle, shuffles again (the same order), skips the mini-batches done, and puts the
+  generator where the checkpoint had it, so dropout draws on as before; the sums go on from the
+  checkpoint's, and with `shuffle_parts` the part order's generator replays the epochs before.
+  The result is the file of the run that never stopped, bit for bit. A position that does not
+  match the file's (an older file, a resume at an epoch's start) runs as before 2.3.0.
 - **A run of one epoch is measured as it trains** (2.3.0, `measured_in_training`): no pass over
   the training data after it. Its loss is the mean of its mini-batches' losses (each weighted by
   its samples, by its counted targets when they are masked), its accuracy their right answers over

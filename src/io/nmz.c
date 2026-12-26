@@ -542,6 +542,28 @@ static void sec_chat(nmz_net *net, nmz_writer *w) {
     write_str(w, net->chat_agent ? net->chat_agent : "");
 }
 
+/* the program's own text (nmz_net_set_app_data; only when set) */
+static void sec_app_data(nmz_net *net, nmz_writer *w) { write_str(w, net->app_data ? net->app_data : ""); }
+
+/* a checkpoint inside an epoch (only while on_checkpoint saves the net): u32 1 (the section's version), u32 epoch,
+ * u64 batch, u32 part, u64 rng0 state, u64 rng0 inc, u32 measured, f64 sum, f64 weight, f64 right, f64 rows,
+ * u32 clipped */
+static void sec_resume(nmz_net *net, nmz_writer *w) {
+    const nmz__resume_state *c = &net->ckpt;
+    nmz_write_u32(w, 1u);
+    nmz_write_u32(w, (uint32_t)c->epoch);
+    write_u64(w, (uint64_t)c->batch);
+    nmz_write_u32(w, (uint32_t)c->part);
+    write_u64(w, c->rng0.state);
+    write_u64(w, c->rng0.inc);
+    nmz_write_u32(w, (uint32_t)c->measured);
+    nmz_write_f64(w, c->sum);
+    nmz_write_f64(w, c->weight);
+    nmz_write_f64(w, c->right);
+    nmz_write_f64(w, c->rows);
+    nmz_write_u32(w, (uint32_t)c->clipped);
+}
+
 /* a diffusion model's settings: u32 timesteps, u32 schedule, u32 what it predicts, f32 the text's drop share */
 static void sec_diffusion(nmz_net *net, nmz_writer *w) {
     nmz_write_u32(w, (uint32_t)net->diff.timesteps);
@@ -626,9 +648,11 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
         int with_diff = net->diffusion;
+        int with_app = net->app_data != NULL;
+        int with_resume = net->ckpt.valid && !(flags & NMZ_SAVE_STRUCTURE);
         nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
                                     with_ext2 + with_rel + with_src + with_bpe + with_groups + with_steps + with_loss +
-                                    with_gen + with_chat + with_diff));
+                                    with_gen + with_chat + with_diff + with_app + with_resume));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) {
@@ -648,6 +672,8 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_gen) write_section(net, w, "generate", sec_generate);
         if (with_chat) write_section(net, w, "chat", sec_chat);
         if (with_diff) write_section(net, w, "diffusion", sec_diffusion);
+        if (with_app) write_section(net, w, "app_data", sec_app_data);
+        if (with_resume) write_section(net, w, "resume", sec_resume);
     }
     return nmz_write_u32(w, w->crc); /* footer: CRC of everything above */
 }
@@ -1077,6 +1103,43 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             }
             free(u);
             free(a);
+        }
+        else if (!strcmp(tag, "app_data")) { /* the program's own text */
+            char *t = NULL;
+            if (read_str(r, &t) == NMZ_OK) {
+                free(net->app_data);
+                net->app_data = t && *t ? t : NULL;
+                if (net->app_data) t = NULL;
+            }
+            free(t);
+        }
+        else if (!strcmp(tag, "resume")) { /* a checkpoint inside an epoch */
+            nmz__resume_state c;
+            uint32_t ver = 0, ep = 0, part = 0, meas = 0, clip = 0;
+            uint64_t b = 0;
+            memset(&c, 0, sizeof c);
+            nmz_read_u32(r, &ver);
+            nmz_read_u32(r, &ep);
+            read_u64(r, &b);
+            nmz_read_u32(r, &part);
+            read_u64(r, &c.rng0.state);
+            read_u64(r, &c.rng0.inc);
+            nmz_read_u32(r, &meas);
+            nmz_read_f64(r, &c.sum);
+            nmz_read_f64(r, &c.weight);
+            nmz_read_f64(r, &c.right);
+            nmz_read_f64(r, &c.rows);
+            if (nmz_read_u32(r, &clip) == NMZ_OK) {
+                if (ver != 1 || ep < 1 || ep > 100000000u || b < 1 || b > 0x7fffffffu || part > 0x7fffffffu)
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt resume section");
+                c.epoch = (int)ep;
+                c.batch = (long)b;
+                c.part = (int)part;
+                c.measured = meas != 0;
+                c.clipped = (int)clip;
+                c.valid = r->err == NMZ_OK;
+                net->resumed = c;
+            }
         }
         else if (!strcmp(tag, "diffusion")) {
             uint32_t t = 0, sc = 0, pr = 0;

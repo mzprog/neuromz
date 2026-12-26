@@ -98,6 +98,7 @@ extern const test_case cpu_fast_tests[];
 extern const test_case parts_tests[];
 extern const test_case one_epoch_tests[];
 extern const test_case gpu_memory_tests[];
+extern const test_case checkpoint_tests[];
 extern const test_case predict_tests[];
 extern const test_case loss_tests[];
 extern const test_case ts_layer_tests[];

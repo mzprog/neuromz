@@ -229,6 +229,12 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
 | `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
 | `diffusion` | u32 timesteps (2–100000), u32 schedule (0 cosine), u32 what it predicts (0 the noise), f32 the share of training rows with an empty text (0..1) (since 2.2.0) | diffusion models |
+| `app_data` | string (≤ 4096 bytes): the program's own text, kept with the weights (`nmz_net_set_app_data`); the library never reads it (since 2.3.0; the server keeps its job's position or result there as JSON) | when set |
+| `resume` | u32 1, u32 epoch (1 = the first), u64 mini-batches of the epoch done, u32 the part in training order (`nmz_net_train_parts`, 0 for one dataset), u64, u64 the PRNG's state and increment before that part's shuffle, u32 measured (1: the epoch's loss is measured as it trains), f64 × 4 the sums so far (loss, weight, right, rows), u32 updates clipped so far (since 2.3.0) | a checkpoint taken inside an epoch (`on_checkpoint`), full files only |
+
+A file with a `resume` section is a checkpoint inside an epoch: `nmz_net_checkpoint_position` gives its epoch and
+mini-batch, and a run given that position (`resume_epoch`, `resume_batch`) draws the same mini-batches and ends with
+the same weights, bit for bit, as the run that never stopped. An older reader skips both sections.
 
 Layer configs worth knowing: recurrent u32 units, init, resolved init (LSTM + f32 forget
 bias); `pool2d` u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw; `batchnorm` f32 momentum, f32 ε,
