@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.3.0 — unreleased
 
+### Changed
+
+- A run of one epoch does less work. Its loss and accuracy are measured as
+  it trains (`measured_in_training` in `nmz_train_result` and
+  `nmz_epoch_info`), instead of by a second pass over the training data
+  after it. With a validation set it makes no copy of the best epoch's
+  weights, because its only epoch is the best one. The weights, the checkpoint
+  and the validation are the same as before. Losses computed on the host
+  (huber, gaussian_nll, heads) and image outputs keep the pass. With more
+  than one epoch nothing changes. `NMZ_EPOCH_PASS=1` restores the old
+  behaviour.
+- The memory check before training counts the best epoch's copy only when it
+  is made, and on a device it now counts the copy in the device's memory,
+  where it is kept. A run of one epoch with no validation set makes no pass
+  after it, and the check counts none.
+
 ### Fixed
 
 - A model of more than 100,000,000 parameters trains with a validation set.

@@ -203,6 +203,7 @@ struct nmz_memory_plan {
     int ids;    /* the targets are class ids on the device: one per step */
     int failed; /* out of memory while planning: the plan is not known */
     int view;   /* a view's passes: the caller holds their inputs and targets */
+    int again;  /* a training pass planned again, as the run's later steps run: every tensor made (none added) */
     /* a traced pass: its events, and what a recorder copies of them */
     int traced;
     const nmz_tensor *io[4]; /* the layer planned now: its input, output, output's gradient, input's gradient */
@@ -243,7 +244,7 @@ static size_t entry_more(const nmz_memory_plan *p, const plan_tensor *e) {
 
 static void plan_add_in(nmz_memory_plan *p, const nmz_tensor *t, size_t n, int slot, int dev) {
     int i;
-    if (!p || p->failed) return;
+    if (!p || p->failed || p->again) return; /* (planned again: each was made by the first step, the same) */
     if (t)
         for (i = 0; i < p->n; i++)
             if (p->t[i].t == t && p->t[i].dev == dev) {
@@ -663,7 +664,7 @@ static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_m
 }
 
 /* the bytes of a run's peak beyond what the net holds: training steps on batches of `batch` samples (T steps),
- * and the evaluations after each epoch in chunks of `chunk`; on the device (device 1) or the host */
+ * and the evaluations after each epoch in chunks of `chunk` (chunk 0: none); on the device (device 1) or the host */
 static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int ids, int device) {
     nmz_memory_plan p;
     size_t dev = 0, host = 0;
@@ -672,7 +673,13 @@ static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int
     p.carry = carry;
     p.ids = ids;
     plan_pass(net, &p, batch, T, 1);
-    plan_pass(net, &p, chunk, T, 0);
+    if (chunk > 0) {
+        plan_pass(net, &p, chunk, T, 0);
+    } else { /* no pass after the training: its later steps' ops on every tensor the first one made (the pass's
+              * ops would run on them too) */
+        p.again = 1;
+        plan_pass(net, &p, batch, T, 1);
+    }
     if (!p.failed) plan_more(&p, &dev, &host, NULL);
     free(p.t);
     free(p.ev);
@@ -690,7 +697,7 @@ static int eval_chunk(const nmz_net *net, int batch, int carry, int max_rows) {
 }
 
 size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
-                         int device) {
+                         int passes, int device) {
     int T, ids;
     if (!net || batch < 1 || max_rows < 1 || nmz_net_build(net) != NMZ_OK) return 0;
     nmz__net_backend(net);
@@ -698,7 +705,7 @@ size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const 
     T = !nmz_net_is_sequence(net) ? 1 : seq_len > 0 ? seq_len : net->train.seq_len > 0 ? net->train.seq_len : 1;
     if (batch > max_rows) batch = max_rows;
     carry = carry && nmz_net_is_sequence(net);
-    return run_more(net, batch, eval_chunk(net, batch, carry, max_rows), T, carry, ids, device);
+    return run_more(net, batch, passes ? eval_chunk(net, batch, carry, max_rows) : 0, T, carry, ids, device);
 }
 
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
@@ -709,7 +716,7 @@ size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
     o = net->train;
     o.batch_size = batch;
     o.seq_len = seq_len;
-    return nmz__train_need(net, &o, NULL, INT_MAX, 0, on_device(&d));
+    return nmz__train_need(net, &o, NULL, INT_MAX, 0, 1, on_device(&d)); /* (with the passes: any run's) */
 }
 
 nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outputs) {
@@ -1041,26 +1048,28 @@ nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
 }
 
 size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
-                       int device) {
-    size_t need = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, ds, max_rows, device);
+                       int passes, int device) {
+    size_t need = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, ds, max_rows, passes, device);
     /* the gradients and the optimizer's state: on a device the device's copies (and the weights it does not hold),
      * on the host what is not stored yet */
     need = nmz__add_sat(need, device ? not_on_device(net, NULL, 1, (int)o->optimizer)
                                      : not_stored(net, 1, (int)o->optimizer));
-    if (keep_best && !device) /* the best epoch's weights, kept on the host */
+    if (keep_best) /* the best epoch's weights copied (more than one epoch): on the host, and on a device in its memory
+                    * too (params_copy; its host copy is the host's check, nmz__train_memory_check) */
         need = nmz__add_sat(need, nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)));
     return need;
 }
 
 nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
-                                   int keep_best) {
+                                   int keep_best, int passes) {
     static const char what[] = "training (the gradients, the optimizer's state, and a batch's activations, their "
                                "gradients and the layers' buffers; a smaller batch needs less)";
     int device = 0;
     size_t host;
     nmz_status s;
     nmz__memory_room(&device);
-    if ((s = nmz__memory_check(nmz__train_need(net, o, ds, max_rows, keep_best, device), what)) != NMZ_OK || !device)
+    if ((s = nmz__memory_check(nmz__train_need(net, o, ds, max_rows, keep_best, passes, device), what)) != NMZ_OK ||
+        !device)
         return s;
     host = nmz__add_sat(not_stored(net, 1, (int)o->optimizer), /* on a device: the state's host copies, the best */
                         keep_best ? nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)) : 0);

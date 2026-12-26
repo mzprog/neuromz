@@ -994,6 +994,20 @@ static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
     return net->be->scale(net->be, 1, &p, &n, f);
 }
 
+/* the pass's right answers counted, as an evaluation's chunk counts them (net->right_mode), and kept on the device:
+ * the training loop reads them after the epoch (a run of one epoch measured as it trains) */
+static nmz_status count_right(nmz_net *net, const nmz_tensor *y, const nmz_tensor *t, int ids) {
+    const nmz_backend *be = net->be;
+    const float *py = nmz__r(be, y), *pt = nmz__r(be, t);
+    size_t rows = nmz_tensor_rows(y);
+    int cols = rows ? (int)(y->size / rows) : 0;
+    nmz_status s;
+    if (!py || !pt) return nmz__op_failed();
+    s = ids ? be->ce_ids_correct(be, rows, cols, py, pt, &net->right_q)
+            : be->count_correct(be, net->right_mode, rows, cols, py, pt, &net->right_q);
+    return s != NMZ_OK ? s : be->keep(be, &net->right_q);
+}
+
 /* ids: t holds one class id per output row on the device (the training loop's) */
 static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
     int i, start, fused;
@@ -1047,6 +1061,7 @@ static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss,
             s = nmz__loss_value(net->be, net->loss, y, t, fused ? &net->acts[net->n_layers - 1] : NULL, &L);
         }
         if (s != NMZ_OK) return s;
+        if (net->right_mode > 0 && (s = count_right(net, y, t, ids)) != NMZ_OK) return s;
         t = net->trace ? user_t : t; /* trace items: the caller's own tensor */
     }
     if (net->trace) {

@@ -171,7 +171,9 @@ nmz_status mem_case_train(mem_case *c, int device, size_t *est, size_t *real) {
     size_t before, ws0 = 0, ws1 = 0;
     nmz_status s;
     nmz__fast_pool_release(); /* the run's work space from nothing, as the estimate counts it */
-    *est = nmz__train_need(c->net, &c->o, c->ds, c->ds->n_samples, 0, device); /* as the run checks it */
+    *est = nmz__train_need(c->net, &c->o, c->ds, c->ds->n_samples, 0,
+                           !nmz__train_measures(c->net, &c->o, (const nmz_dataset *const *)&c->ds, 1),
+                           device); /* as the run checks it (one epoch, no validation: measured as it trains, no pass) */
     if (device) {
         before = device_now(&ws0);
         nmz_backend_thread_peak_reset();

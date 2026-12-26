@@ -459,7 +459,22 @@ typedef struct nmz_tensor {
   `nmz_train_result` reports counts and whether the pick was random. Normalization is fitted
   on the training split.
 - **Early stopping** restores the best weights and batchnorm statistics, not the moments;
-  `early_stopped` is 1 only when patience ended the run early.
+  `early_stopped` is 1 only when patience ended the run early. The best epoch's weights are copied
+  (one buffer of every parameter, on the host and on a device in its memory too) only in a run of
+  more than one epoch, and the memory check counts the copy only then.
+- **A run of one epoch is measured as it trains** (2.3.0, `measured_in_training`): no pass over
+  the training data after it. Its loss is the mean of its mini-batches' losses (each weighted by
+  its samples, by its counted targets when they are masked), its accuracy their right answers over
+  their rows, counted as an evaluation counts them: on the host from the outputs, on a device by
+  the same ops (`count_correct`, `ce_ids_correct`) inside the step, recorded in its graph too, each
+  count appended to the device list (`keep`) and read once after the epoch. The validation pass is
+  unchanged, so the weights, the checkpoint and the validation loss are those a pass gave. Not for
+  host losses or an image output (their pass stays), nor masked one-hot targets on a device, nor a
+  run resumed past its last mini-batch. `NMZ_EPOCH_PASS=1` makes the pass and the copy as before.
+  With no validation set such a run makes no pass at all, and its memory check counts none: the
+  training step is planned a second time instead, adding nothing, so that each op's freed work
+  space sits on every tensor the first step made, as in the run's later steps (the pass's ops used
+  to cover that).
 - **Clipping by global L2 norm** between backward and update, traced as `clip`.
 - **Training's memory is worked out before the first step, exactly** (`nmz_net_train_memory`):
   every layer's `memory` op names each tensor of its own a pass shapes, with the shape the pass

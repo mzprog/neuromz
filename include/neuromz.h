@@ -626,7 +626,7 @@ typedef struct nmz_bpe nmz_bpe;         /* byte-level BPE, below */
 /* Training configuration (also stored inside each model). */
 typedef struct nmz_epoch_info {
     int epoch;           /* 1-based                                  */
-    double loss;         /* loss over the whole training set          */
+    double loss;         /* loss over the whole training set (see measured_in_training) */
     double accuracy;     /* NaN when not meaningful (regression)        */
     float learning_rate; /* η used in this epoch (after the schedule) */
     double val_loss;     /* loss on the validation split (NaN without one) */
@@ -644,6 +644,11 @@ typedef struct nmz_epoch_info {
     /* Since 2.2.0: an image-output model's PSNR (dB) of its outputs clipped to 0..1 against the targets, on the
      * training and the validation data (NaN otherwise) */
     double psnr, val_psnr;
+    /* Since 2.3.0: 1 when loss and accuracy are the ones measured as the epoch trained (its mini-batches' losses,
+     * weighted by their samples, and their right answers) instead of a pass over the training data after it: a run
+     * of one epoch, unless its loss is computed on the host (huber, gaussian_nll, heads) or it has an image output;
+     * the validation is the same either way */
+    int measured_in_training;
 } nmz_epoch_info;
 
 typedef struct nmz_batch_info {
@@ -778,7 +783,7 @@ typedef struct nmz_train_opts {
 
 typedef struct nmz_train_result {
     int epochs;      /* epochs actually run                          */
-    double loss;     /* final whole-set loss                          */
+    double loss;     /* final whole-set loss (see measured_in_training) */
     double accuracy; /* final accuracy, NaN when not meaningful       */
     int converged;   /* 1 if loss <= target_loss                      */
     int stopped;     /* 1 if the on_epoch callback asked to stop      */
@@ -796,6 +801,8 @@ typedef struct nmz_train_result {
     int val_random;     /* 1: the validation samples were taken at random (items), not the
                            end of the data */
     double psnr, val_psnr; /* since 2.2.0: an image output's (nmz_epoch_info), the kept epoch's; NaN otherwise */
+    int measured_in_training; /* since 2.3.0: loss and accuracy measured as the epoch trained (nmz_epoch_info): a
+                                 run of one epoch, which also keeps no copy of its weights (they are the best) */
 } nmz_train_result;
 
 /* Library defaults (not tuned for any dataset). */

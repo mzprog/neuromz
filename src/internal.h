@@ -299,14 +299,19 @@ nmz_status nmz__host_memory_check(size_t need, const char *what);
 /* training's memory beyond what the net holds (bytes, nmz_net_train_memory), on the device (1) or the host, for data
  * sets of at most max_rows samples like ds (carry: carrying the state, as nmz_train_opts; ds: its targets, class ids
  * on the device as nmz__class_ids says, one per step; NULL: a row of the output's); checked before the first step,
- * with the best epoch's weights when they are kept */
+ * with the best epoch's weights when they are copied (a validation set and more than one epoch: on the host, and on a
+ * device there too) */
 int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds); /* train.c: a data set's targets as class ids there */
+/* passes: the run measures its epochs by passes after the training (the evaluation's over the training data, the
+ * validation's), in chunks; 0: a run of one epoch measured as it trains with no validation set makes none
+ * (nmz__train_measures: whether a run of these parts measures its one epoch as it trains, train.c) */
+int nmz__train_measures(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *const *parts, int n_parts);
 size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
-                         int device);
+                         int passes, int device);
 size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
-                       int device);
+                       int passes, int device);
 nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
-                                   int keep_best);
+                                   int keep_best, int passes);
 /* the layers' memory plans (memory.c): a buffer a backward borrows from a device's shared slot (as
  * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
 void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);
@@ -737,6 +742,10 @@ struct nmz_net {
     double loss_count;   /* > 0: the one-hot targets of this pass are masked: the loss is a mean over this
                             many counted rows, not over all of them (the training loop sets it per batch
                             gathered on the host; class-id targets count their rows on the device) */
+    int right_mode;      /* > 0 (the training loop's: a run of one epoch measured as it trains, on a device): each
+                            training pass counts its right answers as an evaluation does (accuracy mode 1: the
+                            argmax, 2: every output on the side of 0.5) and keeps the count on the device (keep) */
+    double right_q;      /* ... queued for here */
     int in_rank;
     int in_shape[NMZ_MAX_RANK];
 
