@@ -22,6 +22,7 @@
  * run as recorded graphs (see "graphs of a step" and "graphs of a pass"). */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1639,7 +1640,14 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         goto done;
     }
     if (has_val) { /* the best validation epoch's weights are what the run leaves (patience or not) */
-        int total = (int)nmz_net_param_count(net) + 1;
+        const size_t count = nmz_net_param_count(net);
+        int total;
+        if (count >= (size_t)INT_MAX) { /* (one dimension is an int) */
+            s = nmz__fail(NMZ_ERR_SHAPE, "the best epoch's weights cannot be kept: the model has %llu parameters",
+                          (unsigned long long)count);
+            goto done;
+        }
+        total = (int)count + 1;
         keep_best = 1;
         if ((s = nmz_tensor_reshape(&best, 1, &total)) != NMZ_OK) goto done;
     }

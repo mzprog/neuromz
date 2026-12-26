@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1151,7 +1152,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     if (in_rank < 1 || in_rank > NMZ_MAX_RANK - 1) return nmz__fail(NMZ_ERR_FORMAT, "corrupt input rank %u", in_rank);
     for (i = 0; i < in_rank; i++) {
         if (nmz_read_u32(r, &u) != NMZ_OK) return r->err;
-        if ((u == 0 && i != 0) || u > NMZ_MAX_DIM) return nmz__fail(NMZ_ERR_FORMAT, "corrupt input shape");
+        if ((u == 0 && i != 0) || u > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt input shape");
         in_shape[i] = (int)u;
     }
     nmz_read_u32(r, &loss);
@@ -1483,7 +1484,7 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
             if (rank > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter rank", i);
             for (d = 0; d < rank; d++) {
                 if (copy_u32(r, w, &u) != NMZ_OK) return r->err;
-                if (u == 0 || u > NMZ_MAX_DIM || size > (uint64_t)NMZ_MAX_ELEMS / u)
+                if (u == 0 || u > INT_MAX || size > (uint64_t)NMZ_MAX_ELEMS / u)
                     return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter shape", i);
                 size *= u;
             }

@@ -9,7 +9,7 @@ nmz_status nmz_quick_defaults(int n_sizes, const int *sizes, nmz_quick *q) {
     if (!sizes || !q || n_sizes < 2)
         return nmz__fail(NMZ_ERR_ARG, "need at least an input size and an output size");
     for (i = 0; i < n_sizes; i++)
-        if (sizes[i] <= 0 || sizes[i] > NMZ_MAX_DIM)
+        if (sizes[i] <= 0)
             return nmz__fail(NMZ_ERR_ARG, "layer sizes must be positive integers (got %d)", sizes[i]);
     memset(q, 0, sizeof *q);
     n_out = sizes[n_sizes - 1];

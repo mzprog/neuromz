@@ -10,6 +10,7 @@
  * same layer works on [B, F] now and on [B, T, F] sequences later. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,7 +214,7 @@ static nmz_status dense_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_u32(r, &units);
     nmz_read_u32(r, &init);
     if (nmz_read_u32(r, &resolved) != NMZ_OK) return r->err;
-    if (units == 0 || units > NMZ_MAX_DIM || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
+    if (units == 0 || units > INT_MAX || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt dense layer config");
     *out = nmz_layer_dense((int)units, (nmz_init)init);
     if (!*out) return NMZ_ERR_NOMEM;
@@ -293,7 +294,7 @@ int nmz_layer_init_used(const nmz_layer *l) {
 nmz_layer *nmz_layer_dense(int units, nmz_init init) {
     dense_layer *d;
     nmz_layer *l;
-    if (units <= 0 || units > NMZ_MAX_DIM) {
+    if (units <= 0) {
         nmz__fail(NMZ_ERR_ARG, "dense layer needs a positive number of units (got %d)", units);
         return NULL;
     }

@@ -26,6 +26,7 @@
  * layer's configuration bytes (they are not trained by gradients). */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,7 +282,7 @@ static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_f32(r, &m);
     nmz_read_f32(r, &eps);
     if (nmz_read_u32(r, &F) != NMZ_OK) return r->err;
-    if (!(m > 0.0f && m <= 1.0f) || !(eps > 0.0f && eps < 1.0f) || F > (uint32_t)NMZ_MAX_DIM)
+    if (!(m > 0.0f && m <= 1.0f) || !(eps > 0.0f && eps < 1.0f) || F > (uint32_t)INT_MAX)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt batchnorm config");
     *out = nmz_layer_batchnorm(m, eps);
     if (!*out) return NMZ_ERR_NOMEM;

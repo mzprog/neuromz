@@ -1,6 +1,9 @@
-/* test_train.c — convergence, multi-output (the v1 bug), determinism, trace. */
+/* test_train.c — convergence, multi-output (the v1 bug), determinism, trace, and a model above 100 million
+ * parameters. */
+#include "internal.h"
 #include "test.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -291,6 +294,79 @@ static void test_trace(void) {
     nmz_net_free(net);
 }
 
+/* Sizes have no fixed limit: one dimension may be as large as an int holds, and the elements of a tensor are only
+ * bounded where the arithmetic needs it (NMZ_MAX_ELEMS, whose reasons internal.h says). Nothing is allocated. */
+static void test_sizes_without_a_fixed_limit(void) {
+    const int above[1] = {100000001}, most[1] = {INT_MAX}, all[2] = {65536, 32768}, over[2] = {65536, 32769},
+              none[1] = {0}, negative[1] = {-1}, sizes[2] = {1, 100000001};
+    size_t n = 0;
+    nmz_layer *wide = nmz_layer_dense(100000001, NMZ_INIT_XAVIER);
+    nmz_quick q;
+    CHECK_OK(nmz__shape_size(1, above, &n));
+    CHECK(n == 100000001u);
+    CHECK_OK(nmz__shape_size(1, most, &n));
+    CHECK(n == (size_t)INT_MAX);
+    CHECK_OK(nmz__shape_size(2, all, &n));
+    CHECK(n == NMZ_MAX_ELEMS);
+    CHECK_STATUS(nmz__shape_size(2, over, &n), NMZ_ERR_SHAPE);
+    CHECK_STATUS(nmz__shape_size(1, none, &n), NMZ_ERR_SHAPE);
+    CHECK_STATUS(nmz__shape_size(1, negative, &n), NMZ_ERR_SHAPE);
+    CHECK(wide != NULL); /* (its weights are made when a net is built) */
+    nmz_layer_free(wide);
+    CHECK_OK(nmz_quick_defaults(2, sizes, &q));
+}
+
+/* A model of 100,010,000 parameters (10,000 inputs to 10,000 outputs, the fewest layers that reach the size) trains
+ * one step with a validation set, whose best epoch is kept in one buffer of all its parameters; its structure is
+ * saved and read again. On the CPU: about 1.6 GB (the weights, their gradients, the velocity and that buffer). */
+static void test_above_100m_parameters(void) {
+    enum { N = 10000 };
+    const int in = N;
+    nmz_net *net = NULL, *again = NULL;
+    nmz_dataset *train = NULL, *val = NULL;
+    nmz_train_result res;
+    nmz_train_opts o = nmz_train_defaults();
+    float *x = malloc(2 * N * sizeof *x), *y = calloc(2 * N, sizeof *y), before = 0.0f;
+    const nmz_tensor *w;
+    const char *path = test_path("t_above_100m.nmz");
+    int i;
+    CHECK(x && y);
+    if (!x || !y) goto done;
+    for (i = 0; i < 2 * N; i++) x[i] = (float)((i * 7919) % 1000) / 1000.0f;
+    y[17] = 1.0f;
+    y[N + 4242] = 1.0f;
+    CHECK_OK(nmz_net_create(&net, 1, &in, 7));
+    CHECK_OK(nmz_net_add_dense(net, N, NMZ_ACT_SOFTMAX, NMZ_INIT_XAVIER));
+    CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_MSG(nmz_net_param_count(net) == 100010000u, "%llu parameters", (unsigned long long)nmz_net_param_count(net));
+    w = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
+    CHECK(w && w->size == (size_t)N * N && w->data);
+    if (!w || !w->data) goto done;
+    before = w->data[N + 17]; /* (input 1, output 17: neither input 1 nor input 17 is 0) */
+    CHECK_OK(nmz_dataset_create(&train, 1, N, N, x, y));
+    CHECK_OK(nmz_dataset_create(&val, 1, N, N, x + N, y + N));
+    o.max_epochs = 1;
+    o.batch_size = 1;
+    o.target_loss = 0.0f;
+    CHECK_OK(nmz_net_train_val(net, train, val, &o, &res));
+    CHECK(res.epochs == 1 && res.best_epoch == 1 && res.n_train == 1 && res.n_val == 1);
+    CHECK(isfinite(res.loss) && isfinite(res.val_loss));
+    w = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
+    CHECK(w && w->data && w->data[N + 17] != before); /* (one step changed it) */
+    CHECK_OK(nmz_net_save_ex(net, path, NMZ_SAVE_STRUCTURE));
+    CHECK_OK(nmz_net_load_structure(&again, path));
+    CHECK(again && nmz_net_param_count(again) == 100010000u);
+    remove(path);
+done:
+    nmz_net_free(again);
+    nmz_net_free(net);
+    nmz_dataset_free(train);
+    nmz_dataset_free(val);
+    free(x);
+    free(y);
+}
+
 const test_case train_tests[] = {
     {"train/xor_quick_20_seeds", test_xor_quick_seeds},
     {"train/xor_relu_he_20_seeds", test_xor_relu_he},
@@ -298,4 +374,6 @@ const test_case train_tests[] = {
     {"train/deterministic_with_seed", test_determinism},
     {"train/callback_stop_and_errors", test_callback_and_stop},
     {"trace/events_recorder_json", test_trace},
+    {"train/sizes_without_a_fixed_limit", test_sizes_without_a_fixed_limit},
+    {"train/above_100m_parameters", test_above_100m_parameters},
     {NULL, NULL}};

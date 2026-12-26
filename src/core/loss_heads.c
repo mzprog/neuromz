@@ -31,6 +31,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,11 +106,12 @@ static int head_kind_parse(const char *s, nmz_head_kind *k) {
 }
 
 static int parse_index(const char *s, const char **end, int *out) {
-    long v = 0;
+    int v = 0;
     if (!isdigit((unsigned char)*s)) return 0;
     while (isdigit((unsigned char)*s)) {
-        v = v * 10 + (*s++ - '0');
-        if (v > NMZ_MAX_DIM) return 0;
+        const int digit = *s++ - '0';
+        if (v > (INT_MAX - digit) / 10) return 0; /* (it does not fit in an int) */
+        v = v * 10 + digit;
     }
     *end = s;
     *out = (int)v;
@@ -911,7 +913,7 @@ nmz_status nmz__loss_section_read(nmz_net *net, nmz_reader *r) {
         nmz_read_u32(r, &count);
         nmz_read_f32(r, &h[i].weight);
         if ((s = nmz_read_f32(r, &h[i].delta)) != NMZ_OK) break;
-        if (kind >= NMZ_HEAD_COUNT || first > NMZ_MAX_DIM || count > NMZ_MAX_DIM) {
+        if (kind >= NMZ_HEAD_COUNT || first > INT_MAX || count > INT_MAX) {
             s = nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section (head %u: kind %u, outputs %u + %u)", i + 1, kind, first,
                           count);
             break;

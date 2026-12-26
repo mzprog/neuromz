@@ -9,7 +9,8 @@
 #include <stdarg.h>
 
 #define NMZ_LEAKY_DEFAULT 0.01f
-#define NMZ_MAX_DIM 100000000  /* sanity limit for a single dimension */
+/* the elements of one tensor at most: shapes, matrix sizes (gemm's M, N, K and leading dimensions) and the
+ * products of dimensions that the layers keep are int; see nmz__shape_size */
 #define NMZ_MAX_ELEMS ((size_t)1 << 31)
 #define NMZ_MAX_VOCAB 65536
 

@@ -12,6 +12,7 @@
  *            evaluation: y = x.   backward: dx = dy · m (or dy). */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -247,7 +248,8 @@ static nmz_status flat_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     nmz_status s = nmz__shape_size(in_rank, in_shape, &n);
     (void)l;
     if (s != NMZ_OK) return s;
-    if (n > (size_t)NMZ_MAX_DIM) return nmz__fail(NMZ_ERR_SHAPE, "flatten: too many values");
+    if (n > (size_t)INT_MAX) /* (a dimension is an int) */
+        return nmz__fail(NMZ_ERR_SHAPE, "flatten: %llu values do not fit in one dimension", (unsigned long long)n);
     *out_rank = 1;
     out_shape[0] = (int)n;
     return NMZ_OK;

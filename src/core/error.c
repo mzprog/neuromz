@@ -70,7 +70,7 @@ nmz_status nmz__shape_size(int rank, const int *shape, size_t *out) {
         return nmz__fail(NMZ_ERR_SHAPE, "rank %d is outside 0..%d", rank, NMZ_MAX_RANK);
     if (rank > 0 && !shape) return nmz__fail(NMZ_ERR_ARG, "shape is NULL");
     for (i = 0; i < rank; i++) {
-        if (shape[i] <= 0 || shape[i] > NMZ_MAX_DIM)
+        if (shape[i] <= 0)
             return nmz__fail(NMZ_ERR_SHAPE, "dimension %d has invalid size %d", i, shape[i]);
         if (n > NMZ_MAX_ELEMS / (size_t)shape[i])
             return nmz__fail(NMZ_ERR_SHAPE, "tensor too large");

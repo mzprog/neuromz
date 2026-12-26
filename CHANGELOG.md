@@ -4,6 +4,17 @@ All notable changes to the NeuroMZ library. The command-line program has
 its own changelog in [neuromz-cli](https://github.com/mzprog/neuromz-cli).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2.3.0 — unreleased
+
+### Fixed
+
+- A model of more than 100,000,000 parameters trains with a validation set.
+  It stopped with "dimension 0 has invalid size", because one dimension was
+  limited to 100,000,000 (NMZ_MAX_DIM), and the best epoch's weights are kept
+  in one buffer of all the parameters. That limit is gone: a dimension is now
+  as large as an int holds. The elements of one tensor stay at most 2^31 (see
+  src/internal.h for why).
+
 ## 2.2.0 — 2026-12-21
 
 ### Release notes
