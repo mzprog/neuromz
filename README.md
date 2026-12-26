@@ -10,7 +10,7 @@ loss, every `δ`, every gradient and every weight update — as trace events,
 and every derivative is checked against numerical gradients.
 
 This is NeuroMZ 2.2.0, released on 2026-12-21 (2.1.0 was released on
-2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.2.0-dev` branch). The `v1.0`
+2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.3.0-dev` branch). The `v1.0`
 release of 2017 is the old NeuroMZ 1
 ([`legacy/`](legacy/)).
 
@@ -120,7 +120,7 @@ find_package(neuromz 2.0 REQUIRED)          # after cmake --install
 target_link_libraries(app PRIVATE neuromz::neuromz)
 
 # or without installing (pin a release tag, or a full commit SHA of the
-# 2.2.0-dev branch as neuromz-cli and neuromz-server do):
+# 2.3.0-dev branch as neuromz-cli and neuromz-server do):
 include(FetchContent)
 FetchContent_Declare(neuromz GIT_REPOSITORY https://github.com/mzprog/neuromz.git GIT_TAG <commit SHA>)
 FetchContent_MakeAvailable(neuromz)
