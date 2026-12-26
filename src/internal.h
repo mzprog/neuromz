@@ -306,12 +306,28 @@ int nmz__class_ids(const nmz_net *net, const nmz_dataset *ds); /* train.c: a dat
  * validation's), in chunks; 0: a run of one epoch measured as it trains with no validation set makes none
  * (nmz__train_measures: whether a run of these parts measures its one epoch as it trains, train.c) */
 int nmz__train_measures(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *const *parts, int n_parts);
+/* (tensors, may be NULL: the part of it the passes' tensors take; the rest is the backends' work space) */
 size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
-                         int passes, int device);
+                         int passes, int device, size_t *tensors);
+/* what the library allocates for the run (nmz__train_parts' need less what the device takes beyond its count) */
 size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
                        int passes, int device);
-nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
-                                   int keep_best, int passes);
+/* a run's shape, for the lists a device keeps for it (nmz__train_parts) */
+#define NMZ__EVAL_GRAPH 8 /* a pass's chunks recorded as one graph (train.c) */
+typedef struct nmz__run_shape {
+    long batches;   /* its mini-batches (a measured epoch keeps a count of each on the device) */
+    int train_rows; /* the most rows of a part, which the evaluation's pass goes over */
+    int val_rows;   /* the validation's rows */
+    int measured;   /* its one epoch measured as it trains */
+    int evaluates;  /* a pass over the training data after each epoch */
+    int validates;  /* a validation pass after each epoch */
+} nmz__run_shape;
+/* the run's need by part (nmz_train_memory), on the device (device 1) or the host: rs NULL: no device lists */
+void nmz__train_parts(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
+                      int passes, int device, const nmz__run_shape *rs, nmz_train_memory *m);
+/* m's need against the room (and, on a device, its host part against the host's): m->available filled; NOMEM with
+ * the parts in the message */
+nmz_status nmz__train_parts_check(nmz_train_memory *m);
 /* the layers' memory plans (memory.c): a buffer a backward borrows from a device's shared slot (as
  * nmz__transient), a fused op's work space (NMZ_SCRATCH_*), the backend the layer planned computes on */
 void nmz__plan_transient(nmz_memory_plan *p, const nmz_tensor *t, int rank, const int *shape, int slot);

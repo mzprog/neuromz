@@ -334,6 +334,12 @@ nmz_status nmz_backend_memory_limit(size_t bytes) {
     return be->memory_limit(be, bytes);
 }
 
+nmz_status nmz_backend_memory_reserve(size_t bytes) {
+    const nmz_backend *be = nmz_backend_current();
+    if (be->host_memory || !be->memory_reserve) return NMZ_OK;
+    return be->memory_reserve(be, bytes);
+}
+
 nmz_status nmz_backend_release_idle(const char *name, size_t *freed, size_t *held) {
     slot *sl;
     const nmz_backend *be = NULL;

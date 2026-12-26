@@ -101,7 +101,8 @@ size_t nmz__memory_room(int *device) {
     memset(&d, 0, sizeof d);
     *device = on_device(&d);
     if (!*device) return host_room();
-    room = d.mem_free; /* the device's free memory, from its driver */
+    room = d.mem_free > d.mem_reserve ? d.mem_free - d.mem_reserve : 0; /* the driver's free memory, less what the
+                                                                        * device's allocations leave free (2.3.0) */
     if (d.mem_limit && d.mem_limit > d.mem_used && d.mem_limit - d.mem_used < room) room = d.mem_limit - d.mem_used;
     if (d.mem_limit && d.mem_limit <= d.mem_used) room = 0;
     return room;
@@ -132,13 +133,20 @@ static size_t reclaimed_room(int device, size_t need, size_t room) {
     return room;
 }
 
-static nmz_status room_check(size_t need, size_t room, int device, const char *what) {
+static nmz_status room_check_at(size_t need, size_t room, int device, const char *what, size_t *after) {
     char a[48], b[48];
+    if (after) *after = room;
     if (need <= room || (!device && !g_limit && room == 0 && need != SIZE_MAX))
         return NMZ_OK; /* (0 on the CPU without a limit: not known) */
-    if (need <= (room = reclaimed_room(device, need, room))) return NMZ_OK;
+    room = reclaimed_room(device, need, room);
+    if (after) *after = room;
+    if (need <= room) return NMZ_OK;
     return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of %s; %s is available", what, size_text(need, a, sizeof a),
                      device ? "the GPU's memory" : "memory", size_text(room, b, sizeof b));
+}
+
+static nmz_status room_check(size_t need, size_t room, int device, const char *what) {
+    return room_check_at(need, room, device, what, NULL);
 }
 
 nmz_status nmz__memory_check(size_t need, const char *what) {
@@ -630,7 +638,8 @@ static size_t taken(const nmz_backend *be, size_t n) {
  * backend's buffers 0 … PLAN_BACKEND_SLOT are its slots) and on the host (*host): the tensors, with what lasts only
  * while a pass runs, or an op's work space on what was there when it ran, whichever is more; and the work space a
  * backend keeps. *dev_kept (may be NULL): the device's between ops (its tensors and the work space kept) */
-static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_more, size_t *dev_kept) {
+static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_more, size_t *dev_kept,
+                      size_t *tensors) {
     const nmz_backend *dev = p->dev;
     size_t more[2] = {0, 0}, kept[2], slot[PLAN_BACKEND_SLOT + 1], held[PLAN_BLOCKS];
     int i, d, n_held;
@@ -643,6 +652,10 @@ static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_m
     more[0] = nmz__add_sat(more[0], taken(NULL, p->passing));
     kept[0] = more[0];
     kept[1] = more[1];
+    if (tensors) { /* (the rest: the work space) */
+        tensors[0] = more[0];
+        tensors[1] = more[1];
+    }
     for (d = 0; d < 2; d++) {
         if (p->op_peak[d] > more[d]) more[d] = p->op_peak[d];
         const nmz_backend *be = p->blocks_be[d] ? p->blocks_be[d] : d ? dev : NULL;
@@ -665,9 +678,9 @@ static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_m
 
 /* the bytes of a run's peak beyond what the net holds: training steps on batches of `batch` samples (T steps),
  * and the evaluations after each epoch in chunks of `chunk` (chunk 0: none); on the device (device 1) or the host */
-static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int ids, int device) {
+static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int ids, int device, size_t *tensors) {
     nmz_memory_plan p;
-    size_t dev = 0, host = 0;
+    size_t dev = 0, host = 0, ten[2] = {0, 0};
     memset(&p, 0, sizeof p);
     p.dev = device && !net->be->host_memory ? net->be : NULL;
     p.carry = carry;
@@ -680,7 +693,8 @@ static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int
         p.again = 1;
         plan_pass(net, &p, batch, T, 1);
     }
-    if (!p.failed) plan_more(&p, &dev, &host, NULL);
+    if (!p.failed) plan_more(&p, &dev, &host, NULL, ten);
+    if (tensors) *tensors = p.failed ? SIZE_MAX : device ? ten[1] : ten[0];
     free(p.t);
     free(p.ev);
     free(p.ops);
@@ -697,15 +711,16 @@ static int eval_chunk(const nmz_net *net, int batch, int carry, int max_rows) {
 }
 
 size_t nmz__train_memory(nmz_net *net, int batch, int seq_len, int carry, const nmz_dataset *ds, int max_rows,
-                         int passes, int device) {
+                         int passes, int device, size_t *tensors) {
     int T, ids;
+    if (tensors) *tensors = 0;
     if (!net || batch < 1 || max_rows < 1 || nmz_net_build(net) != NMZ_OK) return 0;
     nmz__net_backend(net);
     ids = device && ds && nmz__class_ids(net, ds); /* (as the net's backend decides) */
     T = !nmz_net_is_sequence(net) ? 1 : seq_len > 0 ? seq_len : net->train.seq_len > 0 ? net->train.seq_len : 1;
     if (batch > max_rows) batch = max_rows;
     carry = carry && nmz_net_is_sequence(net);
-    return run_more(net, batch, passes ? eval_chunk(net, batch, carry, max_rows) : 0, T, carry, ids, device);
+    return run_more(net, batch, passes ? eval_chunk(net, batch, carry, max_rows) : 0, T, carry, ids, device, tensors);
 }
 
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len) {
@@ -939,7 +954,7 @@ void nmz__view_need(nmz_net *net, const nmz__pass *ps, int n, size_t *dev, size_
         if (s->optimizer > optimizer) optimizer = s->optimizer;
     }
     if (!p.failed) {
-        plan_more(&p, &more_dev, &more_host, &kept_dev);
+        plan_more(&p, &more_dev, &more_host, &kept_dev, NULL);
         if (p.dev) { /* the weights the device's ops read; an update after the passes' ops reads every weight there */
             more_dev = nmz__add_sat(more_dev, not_on_device(net, &p, backward, optimizer));
             kept_dev = nmz__add_sat(kept_dev, not_on_device(net, NULL, backward, optimizer));
@@ -1047,31 +1062,133 @@ nmz_status nmz__device_entry_check(nmz_net *net, const nmz_tensor *x) {
     return nmz__pass_check(net, B, T, 0, -1, 0);
 }
 
-size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
-                       int passes, int device) {
-    size_t need = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, ds, max_rows, passes, device);
-    /* the gradients and the optimizer's state: on a device the device's copies (and the weights it does not hold),
-     * on the host what is not stored yet */
-    need = nmz__add_sat(need, device ? not_on_device(net, NULL, 1, (int)o->optimizer)
-                                     : not_stored(net, 1, (int)o->optimizer));
-    if (keep_best) /* the best epoch's weights copied (more than one epoch): on the host, and on a device in its memory
-                    * too (params_copy; its host copy is the host's check, nmz__train_memory_check) */
-        need = nmz__add_sat(need, nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)));
-    return need;
+/* nmz_backend_memory_uncounted: the least a device takes beyond what the library counts (set, else
+ * NMZ_GPU_UNCOUNTED_MB, else 0) */
+static size_t g_uncounted;
+static int g_uncounted_set;
+
+void nmz_backend_memory_uncounted(size_t bytes) {
+    g_uncounted = bytes;
+    g_uncounted_set = 1;
 }
 
-nmz_status nmz__train_memory_check(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows,
-                                   int keep_best, int passes) {
+static size_t uncounted_floor(void) {
+    const char *e;
+    if (g_uncounted_set) return g_uncounted;
+    e = getenv("NMZ_GPU_UNCOUNTED_MB");
+    return e && atof(e) > 0.0 ? (size_t)(atof(e) * 1048576.0) : 0;
+}
+
+/* the device lists a run keeps (rs: its shape; NULL: none), in the device's memory: the results the device keeps
+ * (keep: one list, grown to the largest a run asks: a measured epoch's counts, one a mini-batch; a pass's chunks'
+ * loss and count; and its count), the graphs' indices (a step's batch, a pass's EVAL_GRAPH chunks) */
+static size_t run_lists(nmz_net *net, const nmz_train_opts *o, int max_rows, const nmz__run_shape *rs) {
+    const nmz_backend *be = net->be;
+    int chunk = eval_chunk(net, o->batch_size > 0 ? o->batch_size : 1, o->carry_state && nmz_net_is_sequence(net),
+                           max_rows > 0 ? max_rows : 1);
+    size_t n = 0, k, lists = 0;
+    if (!rs || be->host_memory || chunk < 1) return 0;
+    if (rs->measured) n = (size_t)rs->batches + 1;
+    if (rs->evaluates && (k = ((size_t)rs->train_rows / (size_t)chunk + 2) * 2) > n) n = k;
+    if (rs->validates && (k = ((size_t)rs->val_rows / (size_t)chunk + 2) * 2) > n) n = k;
+    if (n && be->keep_begin) lists = nmz__add_sat(taken(be, nmz__mul_sat(n, 2)), taken(be, 1)); /* doubles, an int */
+    if (be->graph_begin) { /* the graphs' indices (floats), when they record */
+        lists = nmz__add_sat(lists, taken(be, (size_t)(o->batch_size > 0 ? o->batch_size : 1)));
+        if (rs->evaluates || rs->validates) lists = nmz__add_sat(lists, taken(be, (size_t)NMZ__EVAL_GRAPH * chunk));
+    }
+    return lists;
+}
+
+void nmz__train_parts(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
+                      int passes, int device, const nmz__run_shape *rs, nmz_train_memory *m) {
+    const size_t copy = nmz__add_sat(nmz_net_param_count(net), 1); /* floats: the weights and a scalar (params_copy) */
+    size_t all;
+    memset(m, 0, sizeof *m);
+    m->device = device;
+    all = nmz__train_memory(net, o->batch_size, o->seq_len, o->carry_state, ds, max_rows, passes, device, &m->tensors);
+    m->workspace = all > m->tensors ? all - m->tensors : 0;
+    if (device) { /* on a device the device's copies (and the weights it does not hold); the host's, of the state */
+        const size_t w = not_on_device(net, NULL, 0, -1), wg = not_on_device(net, NULL, 1, -1),
+                     wgo = not_on_device(net, NULL, 1, (int)o->optimizer);
+        m->weights = w;
+        m->gradients = wg - w;
+        m->optimizer = wgo - wg;
+        m->host = not_stored(net, 1, (int)o->optimizer);
+    } else { /* on the host what is not stored yet */
+        m->gradients = not_stored(net, 1, -1);
+        m->optimizer = not_stored(net, 1, (int)o->optimizer) - m->gradients;
+    }
+    if (keep_best) { /* the best epoch's weights copied (more than one epoch): on the host, and on a device in its memory
+                      * too (params_copy) */
+        m->best = device ? taken(net->be, copy) : nmz__mul_sat(copy, sizeof(float));
+        if (device) m->host = nmz__add_sat(m->host, nmz__mul_sat(copy, sizeof(float)));
+    }
+    m->lists = device ? run_lists(net, o, max_rows, rs) : 0;
+    if (device) { /* what the device will take beyond the library's count: the most it took, or the floor set,
+                   * less what it has taken now */
+        nmz_device_info d;
+        size_t want;
+        memset(&d, 0, sizeof d);
+        nmz_backend_info(&d);
+        want = d.mem_uncounted_peak > uncounted_floor() ? d.mem_uncounted_peak : uncounted_floor();
+        m->uncounted = want > d.mem_uncounted ? want - d.mem_uncounted : 0;
+        m->free = d.mem_free;
+        m->reserve = d.mem_reserve;
+    }
+    m->need = nmz__add_sat(nmz__add_sat(nmz__add_sat(m->weights, m->gradients), nmz__add_sat(m->optimizer, m->tensors)),
+                           nmz__add_sat(nmz__add_sat(m->workspace, m->best), nmz__add_sat(m->lists, m->uncounted)));
+}
+
+size_t nmz__train_need(nmz_net *net, const nmz_train_opts *o, const nmz_dataset *ds, int max_rows, int keep_best,
+                       int passes, int device) {
+    nmz_train_memory m;
+    nmz__train_parts(net, o, ds, max_rows, keep_best, passes, device, NULL, &m);
+    return m.need - m.uncounted; /* (what the library allocates: the tests compare it with its count) */
+}
+
+/* "the weights 1.2 MiB, the gradients 1.2 MiB, …": the parts that are not 0 */
+static void parts_text(const nmz_train_memory *m, char *buf, size_t n) {
+    const struct {
+        const char *name;
+        size_t v;
+    } p[] = {{"the weights", m->weights},
+             {"the gradients", m->gradients},
+             {"the optimizer's state", m->optimizer},
+             {"the activations, their gradients and the layers' buffers", m->tensors},
+             {"the work space", m->workspace},
+             {"the best epoch's copy", m->best},
+             {"the results kept on the device", m->lists},
+             {"the device's own beyond the library's count", m->uncounted}};
+    size_t w = 0;
+    int i;
+    char a[48];
+    buf[0] = '\0';
+    for (i = 0; i < (int)(sizeof p / sizeof p[0]) && w < n; i++)
+        if (p[i].v)
+            w += (size_t)snprintf(buf + w, n - w, "%s%s %s", w ? ", " : "", p[i].name, size_text(p[i].v, a, sizeof a));
+}
+
+nmz_status nmz__train_parts_check(nmz_train_memory *m) {
     static const char what[] = "training (the gradients, the optimizer's state, and a batch's activations, their "
                                "gradients and the layers' buffers; a smaller batch needs less)";
+    char parts[600], a[48], b[48], c[48], d[48];
     int device = 0;
-    size_t host;
+    size_t room = nmz__memory_room(&device);
     nmz_status s;
-    nmz__memory_room(&device);
-    if ((s = nmz__memory_check(nmz__train_need(net, o, ds, max_rows, keep_best, passes, device), what)) != NMZ_OK ||
-        !device)
-        return s;
-    host = nmz__add_sat(not_stored(net, 1, (int)o->optimizer), /* on a device: the state's host copies, the best */
-                        keep_best ? nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), 1), sizeof(float)) : 0);
-    return nmz__host_memory_check(host, what);
+    s = room_check_at(m->need, room, device, what, &m->available);
+    if (s == NMZ_OK && device) {
+        m->host_available = host_room();
+        s = room_check_at(m->host, m->host_available, 0, what, &m->host_available);
+        if (s != NMZ_OK) return s;
+    }
+    if (s != NMZ_OK) { /* the message, with the parts */
+        parts_text(m, parts, sizeof parts);
+        if (device)
+            return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of the GPU's memory; %s is available (%s free, less %s kept "
+                             "free): %s", what, size_text(m->need, a, sizeof a), size_text(m->available, b, sizeof b),
+                             size_text(m->free, c, sizeof c), size_text(m->reserve, d, sizeof d), parts);
+        return nmz__fail(NMZ_ERR_NOMEM, "%s needs %s of memory; %s is available: %s", what,
+                         size_text(m->need, a, sizeof a), size_text(m->available, b, sizeof b), parts);
+    }
+    return NMZ_OK;
 }

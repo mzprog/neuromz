@@ -252,7 +252,7 @@ if(NMZ_BUILD_TESTS)
       tests/test_main.c tests/test_core.c tests/test_math.c tests/test_train.c tests/test_io.c
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
-      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_one_epoch.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
+      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_one_epoch.c tests/test_gpu_memory.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
       tests/test_memory.c tests/memory_cases.c tests/test_join.c
       tests/test_diffusion.c)
   set_target_properties(test_neuromz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

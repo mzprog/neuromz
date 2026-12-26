@@ -160,7 +160,8 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperatio
 
 #define MAX_PENDING 64
 #define GSCAL_RING 16 /* graph_run's blocks of step numbers: a run does not wait for the one before */
-#define DEVICE_RESERVE ((size_t)64 << 20) /* left free on the device, whatever the cap */
+#define DEVICE_RESERVE_DEFAULT ((size_t)64 << 20) /* left free on the device, whatever the cap (g.reserve: set by
+                                                      * nmz_backend_memory_reserve or NMZ_CUDA_RESERVE_MB) */
 
 typedef struct alloc_slot {
     void *p;
@@ -182,6 +183,10 @@ static struct {
     int blas_version;
     size_t used, peak;
     size_t limit, limit_default; /* what alloc may hand out */
+    size_t reserve;              /* what alloc leaves free on the device (0 until set: the default) */
+    /* the device memory lost beyond what this library counts (mem_uncounted): the driver's free memory and the
+     * library's count when the device started, and the loss now and at most, seen at each allocation */
+    size_t free0, used0, uncounted, uncounted_peak;
     alloc_slot *slots; /* open addressing: device pointer → bytes */
     size_t n_slots, n_live;
 } g;
@@ -325,6 +330,20 @@ static size_t dev_bytes(size_t bytes) {
     return bytes > DEVICE_PAGE / 2 ? (bytes + DEVICE_PAGE - 1) / DEVICE_PAGE * DEVICE_PAGE : (bytes + 511) / 512 * 512;
 }
 
+/* the reserve in force: set, else NMZ_CUDA_RESERVE_MB, else 64 MiB */
+static size_t reserve_default(void) {
+    const char *env = getenv("NMZ_CUDA_RESERVE_MB");
+    return env && atof(env) >= 0.0 && env[0] ? (size_t)(atof(env) * 1048576.0) : DEVICE_RESERVE_DEFAULT;
+}
+
+/* the driver's free memory fr seen now: what the process lost since the device started beyond the library's own
+ * count (g_mu held) */
+static void uncounted_seen(size_t fr) {
+    const long long lost = (long long)g.free0 - (long long)fr, counted = (long long)g.used - (long long)g.used0;
+    g.uncounted = lost > counted ? (size_t)(lost - counted) : 0;
+    if (g.uncounted > g.uncounted_peak) g.uncounted_peak = g.uncounted;
+}
+
 static size_t cu_allocated(const nmz_backend *be, size_t bytes) {
     (void)be;
     return dev_bytes(bytes);
@@ -350,14 +369,16 @@ static void *cu_alloc(const nmz_backend *be, size_t bytes) {
     { /* and what the device has: the cap counts this library's memory only, while the
        * context, the driver and other programs use the card too; beyond its memory WDDM would page */
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < took + DEVICE_RESERVE) {
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) uncounted_seen(fr);
+        else fr = SIZE_MAX; /* (not known: cudaMalloc says) */
+        if (fr < took + g.reserve) {
             nmz_backend_error(NMZ_ERR_NOMEM,
                               "out of GPU memory: %.1f MiB more were needed and the device has %.1f MiB free of %.0f MiB "
                               "(this library holds %.1f MiB; the CUDA context, the driver and other programs the rest), "
                               "and %.0f MiB stay free so that the driver does not page GPU memory out to the host. Try a "
                               "smaller batch size (or a smaller model)",
                               took / 1048576.0, fr / 1048576.0, tot / 1048576.0, g.used / 1048576.0,
-                              DEVICE_RESERVE / 1048576.0);
+                              g.reserve / 1048576.0);
             return NULL;
         }
         (void)cudaGetLastError();
@@ -3678,9 +3699,19 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
         const char *env = getenv("NMZ_CUDA_MEMORY");
         cudaMemGetInfo(&fr, &tot);
         g.limit_default = fr + g.used;
+        g.free0 = fr; /* (the context made: what it took is not the library's to count) */
+        g.used0 = g.used;
+        if (!g.reserve) g.reserve = reserve_default();
         g.limit = env && atof(env) > 0 ? (size_t)(atof(env) * 1048576.0) : g.limit_default;
     }
     g.ready = 1;
+    return NMZ_OK;
+}
+
+static nmz_status cu_memory_reserve(const nmz_backend *be, size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    (void)be;
+    g.reserve = bytes ? bytes : reserve_default();
     return NMZ_OK;
 }
 
@@ -3837,6 +3868,10 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     out->mem_used = g.used;
     out->mem_peak = g.peak;
     out->mem_limit = g.limit;
+    if (fr) uncounted_seen(fr); /* (2.3.0) */
+    out->mem_reserve = g.reserve;
+    out->mem_uncounted = g.uncounted;
+    out->mem_uncounted_peak = g.uncounted_peak;
 }
 
 /* --------------------------- pool2d, batchnorm, last/tmean */
@@ -4108,6 +4143,7 @@ extern "C" const nmz_backend *nmz__cuda_backend(void) {
     b->init = cu_init;
     b->info = cu_info;
     b->memory_limit = cu_memory_limit;
+    b->memory_reserve = cu_memory_reserve; /* ABI 15 */
     b->alloc = cu_alloc;
     b->release = cu_release;
     b->upload = cu_upload;

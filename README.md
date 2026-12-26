@@ -167,6 +167,11 @@ started (Windows would otherwise page GPU memory out to the host and
 training would crawl); `NMZ_CUDA_MEMORY=MiB` or `nmz_backend_memory_limit`
 change that. Running out is an error with a message ("out of GPU memory:
 … Try a smaller batch size"), never a crash, and the device stays usable.
+Before a training run allocates anything, the library checks that it fits
+(`nmz_net_train_check` gives the parts): 64 MiB stay free
+(`NMZ_CUDA_RESERVE_MB`, `nmz_backend_memory_reserve`), and what the driver
+takes beyond the library's count is measured as it runs, with a floor to set
+from a measured run (`NMZ_GPU_UNCOUNTED_MB`, `nmz_backend_memory_uncounted`).
 How a backend works and how to add another (HIP, Vulkan, OpenCL):
 [`docs/DESIGN.md`](docs/DESIGN.md) and
 [`include/neuromz_backend.h`](include/neuromz_backend.h).

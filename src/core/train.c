@@ -491,7 +491,7 @@ static int accuracy_mode(const nmz_net *net, const nmz_dataset *ds) {
  * the numbers are the same bit for bit. Not where a layer computes on the
  * host; the backend discards a recording that used the host after all, and
  * the pass goes on op by op. */
-enum { EVAL_GRAPH = 8 };
+enum { EVAL_GRAPH = NMZ__EVAL_GRAPH };
 typedef struct chunk_graph {
     void *g;        /* the recorded chunks                                   */
     nmz_tensor idx; /* their rows' indices, where the recorded gathers read them */
@@ -1620,6 +1620,75 @@ static float place_lr(const sched_place *p, long u) {
     return nmz_schedule_lr_step(&p->o, p->from + u, p->total, p->per_epoch);
 }
 
+/* a run's start, before anything is made: its options (*o: opts as the net's own settings complete them) checked, its
+ * data sets checked against the net, the net on the selected backend; *most: the most samples a pass sees */
+static nmz_status train_begin(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
+                              const nmz_train_opts *opts, nmz_train_opts *o, int *most) {
+    nmz_status s;
+    int k;
+    *most = 0;
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
+    if (!parts || n_parts < 1) return nmz__fail(NMZ_ERR_ARG, "no training data");
+    *o = opts ? *opts : net->train;
+    explicit_values_win(&net->train, o);
+    if ((s = nmz__train_opts_validate(o)) != NMZ_OK) return s;
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    if ((s = nmz__loss_check_links(net)) != NMZ_OK) return s; /* no sigmoid before a bce or ce head */
+    for (k = 0; k < n_parts; k++) /* missing values (empty or nan cells) are read as NaN; training cannot use them */
+        if ((s = missing_values(parts[k], k, n_parts)) != NMZ_OK) return s;
+    if (val && (s = missing_values(val, -1, 1)) != NMZ_OK) return s;
+    for (k = 0; k < n_parts; k++)
+        if ((s = nmz__net_check_dataset(net, parts[k])) != NMZ_OK) return part_fail(s, k, n_parts);
+    for (k = 0; k < n_parts; k++) nmz__dataset_set_part(parts[k], k); /* each file its own draws */
+    nmz__net_backend(net);
+    for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
+        if (parts[k]->n_samples > *most) *most = parts[k]->n_samples;
+    if (val && val->n_samples > *most) *most = val->n_samples;
+    return NMZ_OK;
+}
+
+/* what a run of these parts needs, by part (o: as train_begin gave it; device: 1 the device's memory, 0 the host's,
+ * -1 where the net computes, as the room says) */
+static void train_memory_parts(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
+                               const nmz_train_opts *o, int most, int device, nmz_train_memory *m) {
+    nmz__run_shape rs;
+    int k, run_epochs = o->max_epochs - (o->resume_epoch > 0 ? o->resume_epoch : 1) + 1, copy_best, passes;
+    memset(&rs, 0, sizeof rs);
+    if (device < 0) nmz__memory_room(&device);
+    copy_best = (val || o->val_fraction > 0.0f) && (run_epochs > 1 || epoch_pass_forced()); /* (as the run) */
+    rs.measured = nmz__train_measures(net, o, parts, n_parts);
+    rs.validates = val || o->val_fraction > 0.0f;
+    rs.evaluates = !rs.measured;
+    passes = rs.evaluates || rs.validates;
+    rs.batches = nmz_train_batches(o, parts, n_parts, val);
+    for (k = 0; k < n_parts; k++) {
+        if (parts[k]->n_samples > rs.train_rows) rs.train_rows = parts[k]->n_samples;
+        if (!val && o->val_fraction > 0.0f) rs.val_rows += (int)((double)parts[k]->n_samples * o->val_fraction);
+    }
+    if (val) rs.val_rows = val->n_samples;
+    nmz__train_parts(net, o, parts[0], most, copy_best, passes, device, &rs, m);
+    m->epochs = run_epochs;
+    m->measured = rs.measured;
+    m->passes = passes;
+    m->copy_best = copy_best;
+}
+
+nmz_status nmz_net_train_check(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
+                               const nmz_train_opts *opts, nmz_train_memory *out) {
+    nmz_train_opts o;
+    nmz_train_memory m;
+    nmz_status s;
+    int most = 0;
+    memset(&m, 0, sizeof m);
+    if (out) memset(out, 0, sizeof *out);
+    if ((s = train_begin(net, parts, n_parts, val, opts, &o, &most)) != NMZ_OK) return s;
+    train_memory_parts(net, parts, n_parts, val, &o, most, -1, &m);
+    s = nmz__train_parts_check(&m);
+    if (out) *out = m;
+    return s;
+}
+
 nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
                                const nmz_train_opts *opts, const nmz_parts_opts *po, nmz_train_result *result) {
     nmz_train_opts o;
@@ -1631,8 +1700,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     int best_epoch = 0, keep_best = 0, n_batches = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     int mid_epoch = 0; /* stopped inside an epoch: the weights are past the last measured epoch's */
     int run_epochs, copy_best; /* the epochs this run trains; the best epoch's weights copied (more than one) */
-    int measures, passes;      /* its one epoch measured as it trains; passes after the training (evaluation, validation) */
+    int measures;              /* its one epoch measured as it trains */
     measured ms;               /* a run of one epoch: the epoch measured as it trains */
+    nmz_train_memory mem;      /* what it needs, by part */
     int acc;           /* mini-batches an update (accumulate) */
     sched_place sched; /* where the run's updates are in its schedule */
     size_t reserve = 0; /* on a device: the run's own memory there, kept free of resident data */
@@ -1652,30 +1722,13 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     memset(&ph, 0, sizeof ph);
     memset(&ms, 0, sizeof ms);
     res.loss = res.accuracy = res.val_loss = res.val_accuracy = res.psnr = res.val_psnr = NAN;
-    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    if (net->inference_only) return nmz__fail(NMZ_ERR_STATE, NMZ__INFERENCE_ONLY);
-    if (!parts || n_parts < 1) return nmz__fail(NMZ_ERR_ARG, "no training data");
-    o = opts ? *opts : net->train;
-    explicit_values_win(&net->train, &o);
-    if ((s = nmz__train_opts_validate(&o)) != NMZ_OK) return s;
-    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
-    if ((s = nmz__loss_check_links(net)) != NMZ_OK) return s; /* no sigmoid before a bce or ce head */
-    for (k = 0; k < n_parts; k++) /* missing values (empty or nan cells) are read as NaN; training cannot use them */
-        if ((s = missing_values(parts[k], k, n_parts)) != NMZ_OK) return s;
-    if (val && (s = missing_values(val, -1, 1)) != NMZ_OK) return s;
-    for (k = 0; k < n_parts; k++)
-        if ((s = nmz__net_check_dataset(net, parts[k])) != NMZ_OK) return part_fail(s, k, n_parts);
-    for (k = 0; k < n_parts; k++) nmz__dataset_set_part(parts[k], k); /* each file its own draws */
-    nmz__net_backend(net);
-    for (k = 0; k < n_parts; k++) /* the most samples a pass sees */
-        if (parts[k]->n_samples > most) most = parts[k]->n_samples;
-    if (val && val->n_samples > most) most = val->n_samples;
+    if ((s = train_begin(net, parts, n_parts, val, opts, &o, &most)) != NMZ_OK) return s;
     run_epochs = o.max_epochs - (o.resume_epoch > 0 ? o.resume_epoch : 1) + 1;
     copy_best = (val || o.val_fraction > 0.0f) && (run_epochs > 1 || epoch_pass_forced()); /* one: it is the best */
     measures = nmz__train_measures(net, &o, parts, n_parts);
-    passes = !measures || val || o.val_fraction > 0.0f; /* measured as it trains and no validation: no pass at all */
-    if ((s = nmz__train_memory_check(net, &o, parts[0], most, copy_best, passes)) != NMZ_OK)
-        return s; /* before anything is made (a validation set of more than one epoch: the best epoch's weights too) */
+    train_memory_parts(net, parts, n_parts, val, &o, most, -1, &mem);
+    if ((s = nmz__train_parts_check(&mem)) != NMZ_OK)
+        return s; /* before anything is made (nmz_net_train_check makes the same check) */
     /* the gradients and the optimizer's state, made before the first batch (a model file's state of this optimizer
      * read back: training resumes where it stopped) */
     if ((s = nmz__net_grads(net)) != NMZ_OK ||
@@ -1774,7 +1827,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     }
     /* on a device: the data sets live there for the whole run, as far as they leave the run's own memory free (the
      * check above counted the device's free memory for the run, not for them) */
-    if (!net->be->host_memory) reserve = nmz__train_need(net, &o, parts[0], most, copy_best, passes, 1);
+    if (!net->be->host_memory) { /* (the gradients and the state are there now: the rest) */
+        train_memory_parts(net, parts, n_parts, val, &o, most, 1, &mem);
+        reserve = mem.need;
+    }
     for (k = 0; k < n_parts && s == NMZ_OK; k++) resident_load(net, pt[k].ds, &pt[k].rd, reserve, &s);
     if (s == NMZ_OK && val) resident_load(net, val, &rv, reserve, &s);
     if (s != NMZ_OK) goto done;

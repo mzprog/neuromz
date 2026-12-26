@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 14 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf) */
+#define NMZ_BACKEND_ABI 15 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf; 15: memory_reserve, the info's mem_reserve and mem_uncounted) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -457,6 +457,10 @@ struct nmz_backend {
      * where another thread takes it or trim_unheld gives it back; with give_back its buffers go at once. The
      * thread's next op takes a state again. NULL: the backend keeps none. */
     void (*thread_release)(const nmz_backend *be, int give_back);
+
+    /* ---- ABI 15: what the device's allocations leave free, whatever the cap (0: the backend's default), which
+     * its info reports as mem_reserve; and its info's mem_uncounted, mem_uncounted_peak. NULL: none. */
+    nmz_status (*memory_reserve)(const nmz_backend *be, size_t bytes);
 };
 #define NMZ_WORKSPACE_SLOTS 8
 /* scratch's ops and their arguments */

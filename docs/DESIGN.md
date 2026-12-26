@@ -1093,9 +1093,26 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
 **Memory and streams**
 - **A cap at the memory free at init** (`nmz_backend_memory_limit`, `NMZ_CUDA_MEMORY` MiB),
   since WDDM lets allocations succeed far beyond the card by paging, and training crawls
-  instead of failing; allocations also fail below 64 MiB free (the card is shared). A hash
+  instead of failing; allocations also fail below 64 MiB free (the card is shared;
+  `nmz_backend_memory_reserve`, `NMZ_CUDA_RESERVE_MB`). A hash
   table gives `mem_used` and `mem_peak`; cuBLAS's 4 MiB workspace is the library's
   (`cublasSetWorkspace_v2`), so counted.
+- **What the device loses beyond the count** (2.3.0): at init the driver's free memory and the
+  count are noted; at each allocation (which asks the driver's free memory anyway) and each
+  `info`, the free memory lost beyond what the count grew is `mem_uncounted`, its most
+  `mem_uncounted_peak`: the context's code loading lazily, cuBLAS's and cuDNN's handles and
+  their internal memory, graph instantiations, the driver's rounding past the 2 MiB pages
+  counted. Another process's memory counts there too, so it errs on the safe side.
+- **The check before training** (`nmz__train_parts`, `nmz_net_train_check`, 2.3.0): the
+  parts — the weights still to copy, gradients, optimizer state (from what each would add
+  on the device), the memory plan's tensors and the backend's work space (scratch,
+  including cuDNN's for unseen shapes up to `DNN_WS_MAX`), the best epoch's copy (counted
+  as the allocator rounds it), the kept results (keep lists: the largest of an epoch's
+  counts, the evaluating and validating passes' chunks, plus the count) and the graphs'
+  index tensors, and the uncounted memory (the most seen, or `nmz_backend_memory_uncounted`
+  when larger, less what is lost now) — against the free memory less the reserve, capped
+  by the limit less the count. The run makes the same check first; resident data is not a
+  part: it goes only where it leaves the need free.
 - **One stream per thread**: host scalars (loss, norm, count) queue into pinned memory, valid
   after `sync` (≤ 64 pending, the 65th syncs); a step waits for its loss and clip norm only.
 - **Per-thread state comes from a pool; a thread's end makes no CUDA call**, because state

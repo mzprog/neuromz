@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2.3.0 — unreleased
 
+### Added
+
+- `nmz_net_train_check` works out what a training run needs, by part
+  (`nmz_train_memory`: the weights still to copy to the device, the
+  gradients, the optimizer's state, the batch's tensors, the work space, the
+  best epoch's copy, the kept results, and what the device takes beyond the
+  library's count), and refuses one that does not fit, before anything is
+  allocated. The message says what it needs, what is available, and the
+  parts. `nmz_net_train_parts` makes the same check first.
+- `nmz_backend_memory_reserve` (`NMZ_CUDA_RESERVE_MB`): the GPU memory left
+  free whatever the cap (64 MiB by default, as before; now settable).
+- `nmz_backend_memory_uncounted` (`NMZ_GPU_UNCOUNTED_MB`): the least GPU
+  memory to count for what the driver takes beyond the library's count (the
+  context's code as it loads, cuBLAS's and cuDNN's handles, graphs, rounding).
+  `nmz_device_info` gains `mem_reserve`, `mem_uncounted` and
+  `mem_uncounted_peak`: the CUDA backend measures the memory the device lost
+  beyond what the library counts at each allocation, and the check counts the
+  most it has seen (or the floor set, when larger), less what it has lost
+  already.
+- Backend ABI 15: the `memory_reserve` op, and the three device info fields.
+
 ### Changed
 
 - A run of one epoch does less work. Its loss and accuracy are measured as
@@ -21,6 +42,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is made, and on a device it now counts the copy in the device's memory,
   where it is kept. A run of one epoch with no validation set makes no pass
   after it, and the check counts none.
+- The check on a GPU counts what it left out: the results kept in the device's
+  memory (an epoch's mini-batch counts, the passes' chunks), the graphs'
+  index tensors, the copy's allocator rounding, and the 64 MiB the allocator
+  keeps free (which the check did not subtract, so a run it passed could
+  still fail at its first allocations).
 
 ### Fixed
 

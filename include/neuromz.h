@@ -146,6 +146,15 @@ typedef struct nmz_device_info {
     char cudnn_reason[192];
     unsigned long long cudnn_convs; /* convolution calls cuDNN computed in this process (forward or backward) */
     unsigned long long graph_runs;  /* training steps (forward+backward, or the optimizer) run as graphs */
+    /* (since 2.3.0) what the device's allocations leave free, whatever the cap (nmz_backend_memory_reserve):
+     * an allocation that would leave less is refused, and the library's checks count it as taken */
+    size_t mem_reserve;
+    /* (since 2.3.0) the device memory the process lost beyond what the library counts: now, and at most since
+     * the device started (measured at every allocation, from the driver's free memory: the CUDA context's
+     * growth as code loads, the cuBLAS and cuDNN handles, the graphs, the allocator's own rounding, and other
+     * programs' use since the start, which cannot be told apart). 0 for the CPU. */
+    size_t mem_uncounted;
+    size_t mem_uncounted_peak;
 } nmz_device_info;
 
 /* Which code the CUDA backend runs for the layers cuDNN has:
@@ -231,6 +240,17 @@ void nmz_backend_thread_release(int give_back);
  * training then crawls). The environment variable NMZ_CUDA_MEMORY (MiB)
  * sets it at start. No effect on the CPU. */
 nmz_status nmz_backend_memory_limit(size_t bytes);
+/* What the device's allocations leave free, in bytes, whatever the cap (0 = the backend's default, 64 MiB on
+ * CUDA): an allocation that would leave less fails with NMZ_ERR_NOMEM, so that the driver does not page GPU
+ * memory out to the host, and the library's checks count it as taken. NMZ_CUDA_RESERVE_MB sets it at start.
+ * No effect on the CPU. Since 2.3.0. */
+nmz_status nmz_backend_memory_reserve(size_t bytes);
+/* What a device takes beyond what the library counts, at the least, in bytes, before the device has shown it
+ * (since the device started, the most it lost beyond the library's count, mem_uncounted_peak, is what a
+ * training check adds, less what it has lost so far): the CUDA context's code as it loads, the libraries'
+ * handles, the graphs, the allocator's rounding. 0 by default; NMZ_GPU_UNCOUNTED_MB sets it at start.
+ * Process-wide. Since 2.3.0. */
+void nmz_backend_memory_uncounted(size_t bytes);
 /* The host memory a program can use now without swapping: MemAvailable on
  * Linux (the free memory plus the page cache and buffers the kernel gives
  * back), the available physical memory on Windows, the free, inactive and
@@ -1006,6 +1026,37 @@ nmz_status nmz_net_release_device(nmz_net *net);
  * optimizer) it does not hold yet, with, on a device, the weights it does
  * not hold there. Saturates at SIZE_MAX. */
 size_t nmz_net_train_memory(nmz_net *net, int batch, int seq_len);
+/* What a training run of these parts needs, by part, and whether it fits (since 2.3.0): the check
+ * nmz_net_train_parts makes before it allocates anything, made alone, so that a program can refuse a job
+ * before it starts and say why. On a device the parts are of the device's memory: */
+typedef struct nmz_train_memory {
+    int device;       /* 1: the parts are the device's memory; 0: the host's */
+    size_t weights;   /* the weights the device does not hold yet (0 on the host: the net holds them) */
+    size_t gradients; /* the gradients not made yet */
+    size_t optimizer; /* the optimizer's state not made yet */
+    size_t tensors;   /* a step's and a pass's activations, their gradients, the layers' buffers, the batch */
+    size_t workspace; /* the backends' work space: their kept buffers, and what an op takes while it runs */
+    size_t best;      /* the copy of the best epoch's weights (a validation set and more than one epoch) */
+    size_t lists;     /* the results kept on the device (a pass's chunks, a measured epoch's steps), the
+                         graphs' indices */
+    size_t uncounted; /* on a device what it will take beyond what the library counts (mem_uncounted_peak, or
+                         nmz_backend_memory_uncounted when larger, less mem_uncounted now) */
+    size_t need;      /* all of the above */
+    size_t available; /* the room: the free memory less the reserve, within the library's cap (the host's:
+                         nmz_memory_available within nmz_memory_limit) */
+    size_t free;      /* on a device: its free memory now, as the driver says (0 on the host) */
+    size_t reserve;   /* on a device: what stays free (mem_reserve) */
+    size_t host;      /* on a device: what the run needs on the host too (the state's host copies, the copy) */
+    size_t host_available;
+    int epochs;       /* the epochs the run trains */
+    int measured;     /* its one epoch measured as it trains (no pass over the training data after it) */
+    int passes;       /* passes after the training (the evaluation's, the validation's) */
+    int copy_best;    /* the best epoch's weights copied */
+} nmz_train_memory;
+/* NMZ_OK when it fits; NMZ_ERR_NOMEM, with the message the run would give, when it does not (out filled either
+ * way). Before refusing, what nothing uses goes, as for every check (nmz_memory_set_reclaim). */
+nmz_status nmz_net_train_check(nmz_net *net, const nmz_dataset *const *parts, int n_parts, const nmz_dataset *val,
+                               const nmz_train_opts *opts, nmz_train_memory *out);
 size_t nmz_net_host_bytes(const nmz_net *net);
 /* Training state on demand (since 2.1.0): a net built, imported or read
  * from a file holds its parameters alone (GPT-2 small: 475 MiB, where 2.0.0
