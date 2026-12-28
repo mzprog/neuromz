@@ -185,6 +185,43 @@ static void test_concurrent_training(void) {
     test_note("%d nets trained in %d threads at once: every file identical to the sequential run", N, N);
 }
 
+/* each thread's own host memory: a wide net built on one thread, a narrow one on another, at once (round 4b) */
+typedef struct own_memory {
+    int width;
+    size_t peak; /* nmz_memory_thread_peak less what it held before */
+    nmz_status status;
+} own_memory;
+
+static void build_own(void *arg) {
+    own_memory *m = arg;
+    int shape[1] = {64};
+    nmz_net *net = NULL;
+    size_t before;
+    nmz_memory_thread_peak_reset();
+    before = nmz_memory_thread_used();
+    m->status = nmz_net_create(&net, 1, shape, 3);
+    if (m->status == NMZ_OK) m->status = nmz_net_add_dense(net, m->width, NMZ_ACT_RELU, NMZ_INIT_AUTO);
+    if (m->status == NMZ_OK) m->status = nmz_net_add_dense(net, m->width, NMZ_ACT_RELU, NMZ_INIT_AUTO);
+    if (m->status == NMZ_OK) m->status = nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+    if (m->status == NMZ_OK) m->status = nmz_net_build(net);
+    m->peak = nmz_memory_thread_peak() - before;
+    nmz_net_free(net);
+}
+
+static void test_thread_memory(void) {
+    own_memory wide = {2048, 0, NMZ_OK}, narrow = {4, 0, NMZ_OK};
+    void *args[2];
+    args[0] = &wide;
+    args[1] = &narrow;
+    CHECK(test_run_threads(2, build_own, args));
+    CHECK_OK(wide.status);
+    CHECK_OK(narrow.status);
+    /* the wide one: its weights at least (2048 x 2048 floats, 16 MiB); the narrow one: its own few KiB */
+    CHECK_MSG(wide.peak >= (size_t)2048 * 2048 * sizeof(float), "the wide net's thread peak: %zu bytes", wide.peak);
+    CHECK_MSG(narrow.peak < (size_t)1 << 20, "the narrow net's thread peak: %zu bytes (not the other's)", narrow.peak);
+    test_note("thread peaks: %.1f MiB and %.1f KiB", wide.peak / 1048576.0, narrow.peak / 1024.0);
+}
+
 static void test_thread_selection(void) {
     job alone, other;
     void *args[1];
@@ -318,6 +355,7 @@ static void test_stop_mid_epoch(void) {
 
 const test_case thread_tests[] = {{"threads/concurrent_training", test_concurrent_training},
                                   {"threads/per_thread_selection", test_thread_selection},
+                                  {"threads/own_memory", test_thread_memory},
                                   {"threads/errors_per_thread", test_errors_per_thread},
                                   {"threads/registry_from_threads", test_registry_from_threads},
                                   {"threads/stop_mid_epoch", test_stop_mid_epoch},

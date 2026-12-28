@@ -502,6 +502,10 @@ size_t nmz_net_param_count(const nmz_net *net) {
     return total;
 }
 
+size_t nmz_net_param_bytes(const nmz_net *net) {
+    return nmz_net_param_count(net) * sizeof(float); /* (every value is a float) */
+}
+
 nmz_status nmz_net_set_class_names(nmz_net *net, int n, const char *const *names) {
     char **copy = NULL;
     int i;

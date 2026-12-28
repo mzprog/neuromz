@@ -1074,6 +1074,17 @@ static void test_grow(void) {
     same_params(net, 7, ref, 4, n0 - 4, "above");
     CHECK(nmz_layer_param_value(nmz_net_layer(net, 5), 4)->data[0] != 0.0f); /* attn.W_o moved */
     CHECK_OK(nmz_net_save(net, test_path("grow1.nmz")));
+    CHECK(nmz_net_param_bytes(net) == nmz_net_param_count(net) * sizeof(float));
+    { /* a structure alone grows as the net does, and tells what its values would take */
+        nmz_net *shape = NULL;
+        CHECK_OK(nmz_net_load_structure(&shape, test_path("grow1.nmz")));
+        if (shape) {
+            CHECK_OK(nmz_net_grow(shape, 2));
+            CHECK(nmz_net_param_count(shape) == p0 + 5 * blk);
+            CHECK(nmz_net_param_bytes(shape) == (p0 + 5 * blk) * sizeof(float));
+            nmz_net_free(shape);
+        }
+    }
     CHECK_OK(nmz_net_load(&back, test_path("grow1.nmz")));
     if (back) {
         CHECK(nmz_net_layer_count(back) == n0 + 3);

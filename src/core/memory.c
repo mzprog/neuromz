@@ -15,6 +15,7 @@
 
 static size_t g_limit; /* nmz_memory_limit: 0 = what the system says */
 static size_t g_live, g_peak; /* the library's host memory in use (tensors, workspaces) and its peak; nmz__lock */
+static NMZ_THREAD_LOCAL size_t t_live, t_peak; /* the same, of what this thread took and gave back */
 
 int nmz__mem_take(size_t bytes) {
     int ok;
@@ -25,6 +26,10 @@ int nmz__mem_take(size_t bytes) {
         if (g_live > g_peak) g_peak = g_live;
     }
     nmz__unlock();
+    if (ok) {
+        t_live += bytes;
+        if (t_live > t_peak) t_peak = t_live;
+    }
     return ok ? 0 : -1;
 }
 
@@ -32,7 +37,12 @@ void nmz__mem_give(size_t bytes) {
     nmz__lock();
     g_live = bytes > g_live ? 0 : g_live - bytes;
     nmz__unlock();
+    t_live = bytes > t_live ? 0 : t_live - bytes; /* (what another thread took: this one's count stays at 0) */
 }
+
+size_t nmz_memory_thread_used(void) { return t_live; }
+size_t nmz_memory_thread_peak(void) { return t_peak; }
+void nmz_memory_thread_peak_reset(void) { t_peak = t_live; }
 
 size_t nmz_memory_used(void) {
     size_t v;

@@ -283,6 +283,12 @@ void nmz_memory_set_reclaim(nmz_reclaim_fn fn, void *user);
 size_t nmz_memory_used(void);
 size_t nmz_memory_peak(void);
 void nmz_memory_peak_reset(void);
+/* The same of what the calling thread took and gave back: a program that trains on several threads at once (a
+ * server's jobs) measures each training's own peak with these; nmz_memory_peak counts the others' too. Memory one
+ * thread takes and another gives back counts on the first one until the second one's count is 0. Since 2.3.0. */
+size_t nmz_memory_thread_used(void);
+size_t nmz_memory_thread_peak(void);
+void nmz_memory_thread_peak_reset(void);
 /* The backends: "cpu", "cuda" and "cpu-generic" (and any nmz_backend_register added). */
 int nmz_backend_count(void);
 const char *nmz_backend_name(int i);
@@ -923,6 +929,9 @@ int nmz_net_input_size(const nmz_net *net);  /* per sample */
 int nmz_net_output_size(const nmz_net *net); /* per sample */
 nmz_loss nmz_net_loss_kind(const nmz_net *net);
 size_t nmz_net_param_count(const nmz_net *net); /* total scalar parameters */
+/* The bytes that its parameters' values take, as they are kept (also of a structure-only net, whose values are not
+ * there: what they would take). */
+size_t nmz_net_param_bytes(const nmz_net *net);
 int nmz_net_is_built(const nmz_net *net);
 long nmz_net_step(const nmz_net *net); /* number of backward passes so far */
 /* Stored training configuration (saved with the model); never NULL for a

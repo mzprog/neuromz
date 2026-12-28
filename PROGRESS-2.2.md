@@ -7,7 +7,7 @@ Round 1 (A1-B12) committed on `2.2.0-dev` 2026-12-18: neuromz 08c0102, neuromz-p
 Round 2 (B8 follow-up, T1-T7) committed 2026-12-18: neuromz 87bf26c, neuromz-protocol 90722b7, neuromz-server
 24b29bb, neuromz-cli 78cf9e3 (not pushed).
 
-Rules (from Mohamad's brief, 2026-12-18): laptop only — never connect to 192.168.100.26 (a long training job
+Rules (from Mohamad's brief, 2026-12-18): laptop only — never connect to the production server (a long training job
 runs there) and change nothing on the Windows machine; never the default client.conf (isolated test configs,
 local test servers on random ports, own config and data directories; tokens never printed); `2.2.0-dev` from
 master in each repo changed, local commits only (no push, tags or releases); every fix works on CPU and GPU,

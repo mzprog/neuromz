@@ -43,6 +43,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   4096 bytes), saved with the weights in one file (the `app_data` section).
   NeuroMZ Server keeps its job's position there, so the weights and the place
   they were saved at are written in one atomic write.
+- `nmz_memory_thread_used`, `nmz_memory_thread_peak` and
+  `nmz_memory_thread_peak_reset`: the library's host memory taken by the
+  calling thread, and its peak. A program that trains on several threads at
+  once (a server's jobs) measures each training's own peak with them;
+  `nmz_memory_peak` counts every thread.
+- `nmz_net_param_bytes`: the bytes that a net's parameter values take (also
+  of a structure-only net: what they would take), so a program does not work
+  it out from the count.
 
 ### Changed
 
