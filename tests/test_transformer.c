@@ -1081,6 +1081,20 @@ static void test_grow(void) {
         adam_step(net, &x, &t);
         same_params(net, 0, back, 0, n0 + 3, "read back");
     }
+    /* no fixed bound on the blocks (once 100,000 layers, 1000 a grow): more than 1000 at once; the memory they take
+     * is checked before any is made: far too many are refused with what they need, and the net stays as it was */
+    k = nmz_net_layer_count(net);
+    CHECK_OK(nmz_net_grow(net, 1001));
+    CHECK(nmz_net_layer_count(net) == k + 1001);
+    CHECK_OK(nmz_net_forward(net, &x, &y));
+    CHECK(y->size == keep.size);
+    k = nmz_net_layer_count(net);
+    p0 = nmz_net_param_count(net);
+    CHECK(nmz_net_grow(net, 2000000000) == NMZ_ERR_NOMEM);
+    CHECK_MSG(strstr(nmz_last_error(), "the blocks to add needs") != NULL, "%s", nmz_last_error());
+    CHECK(nmz_net_layer_count(net) == k && nmz_net_param_count(net) == p0);
+    CHECK(nmz_net_grow(net, 2147483647) == NMZ_ERR_ARG); /* (more layers than an int counts) */
+    CHECK_OK(nmz_net_forward(net, &x, &y));
     CHECK_OK(nmz_net_create(&dense, 1, &in, 1));
     CHECK_OK(nmz_net_add(dense, nmz_layer_dense(2, NMZ_INIT_AUTO)));
     CHECK(nmz_net_grow(dense, 1) == NMZ_ERR_ARG);

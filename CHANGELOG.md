@@ -89,6 +89,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in one buffer of all the parameters. That limit is gone: a dimension is now
   as large as an int holds. The elements of one tensor stay at most 2^31 (see
   src/internal.h for why).
+- `nmz_net_grow` and the model file take any number of layers an int holds
+  (the model file's limit of layers is gone): the memory the new blocks take
+  (and their Adam state, when the model keeps it) is checked before they are
+  made, `NMZ_ERR_NOMEM` saying what they need.
 
 ## 2.2.0 — 2026-12-21
 

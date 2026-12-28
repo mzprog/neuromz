@@ -14,6 +14,7 @@
  * loops; nothing else changes. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -388,7 +389,13 @@ nmz_status nmz_net_grow(nmz_net *net, int add) {
     for (i = 0; i < net->n_layers; i++)
         if (net->layers[i]->ops == &nmz__block_ops) last = i;
     if (last < 0) return nmz__fail(NMZ_ERR_ARG, "the model has no Transformer blocks to add to");
-    if (net->n_layers + add > 100000) return nmz__fail(NMZ_ERR_ARG, "too many layers");
+    if (add > INT_MAX - net->n_layers) return nmz__fail(NMZ_ERR_ARG, "too many layers: %d and %d more", net->n_layers, add);
+    { /* the new blocks' memory (their parameters, gradients and, kept, the optimizer's state) before they are made:
+       * the only bound on how many */
+        size_t one = nmz__block_measure(net->layers[last]), need = nmz__mul_sat(one, (size_t)add);
+        if (net->n_params > 0 && nmz__tensor_stored(&net->opt_m[0])) need = nmz__mul_sat(need, 2);
+        if ((s = nmz__host_memory_check(need, "the blocks to add")) != NMZ_OK) return s;
+    }
     if ((s = nmz_net_release_device(net)) != NMZ_OK) return s;
     if (net->opt_file && (s = nmz__net_moments(net, net->opt_kind, 1)) != NMZ_OK) return s; /* the state read now */
     if (!(layers = malloc((size_t)(net->n_layers + add) * sizeof *layers)) ||

@@ -427,6 +427,26 @@ nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer
     return b;
 }
 
+/* the memory one more block like l takes (its parameters and their gradients): shaped, not allocated */
+size_t nmz__block_measure(const nmz_layer *l) {
+    const block_layer *k = l->self;
+    const ffn_layer *f = k->sub[SUB_FFN]->self;
+    int heads = 0, hd_req = 0, out_rank = 0, out_shape[NMZ_MAX_RANK];
+    nmz_layer *b;
+    size_t bytes;
+    nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
+    nmz__measure_begin();
+    if ((b = nmz_layer_block(heads, hd_req, f->F_req, f->act, k->rate)) != NULL &&
+        b->ops->setup(b, l->in_rank, l->in_shape, &out_rank, out_shape) != NMZ_OK) {
+        nmz_layer_free(b);
+        b = NULL;
+    }
+    bytes = nmz__measure_end();
+    if (!b) return SIZE_MAX; /* (it cannot be made: refused as too large) */
+    nmz_layer_free(b);
+    return bytes;
+}
+
 /* ========================================================== tied output */
 
 typedef struct tied_layer {

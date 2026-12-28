@@ -19,7 +19,6 @@ typedef char nmz_static_assert_double[(sizeof(double) == 8 && DBL_MANT_DIG == 53
 #define NMZ__FILE_STRUCTURE 1u /* header flag: the parameters have names and shapes, no values */
 #define NMZ_MAX_SECTIONS 64u
 #define NMZ_MAX_STRING 4096u
-#define NMZ_MAX_LAYERS 100000u
 #define NMZ_MAX_CLASSES 100000u
 /* the "optimizer" section's head: the optimizer (u32), Adam's t (u64), the parameters' count (u32) */
 #define OPT_HEAD 16u
@@ -1292,7 +1291,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     }
 
     if (nmz_read_u32(r, &n_layers) != NMZ_OK) goto fail;
-    if (n_layers == 0 || n_layers > NMZ_MAX_LAYERS) {
+    if (n_layers == 0 || n_layers > INT_MAX) {
         nmz__fail(NMZ_ERR_FORMAT, "corrupt layer count %u", n_layers);
         goto fail;
     }
@@ -1535,7 +1534,7 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
     for (i = 0; i < n; i++)
         if (copy_str(r, w, NULL) != NMZ_OK) return r->err;
     if (copy_u32(r, w, &n) != NMZ_OK) return r->err;
-    if (n == 0 || n > NMZ_MAX_LAYERS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt layer count %u", n);
+    if (n == 0 || n > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt layer count %u", n);
     for (i = 0; i < n; i++) { /* type, config, then each parameter's name, shape and values */
         if (copy_str(r, w, NULL) != NMZ_OK || copy_u32(r, w, &u) != NMZ_OK || pass_bytes(r, w, u, 1) != NMZ_OK ||
             copy_u32(r, w, &np) != NMZ_OK)
