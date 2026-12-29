@@ -119,7 +119,8 @@ static void compare_net(const char *what, int argc, char **argv, int n_in, int r
     nmz_model_env env;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *ya, *yb;
-    int shape[4], n_out, i, B = 8;
+    int64_t n_out, i, B = 8;
+    int64_t shape[4];
     float *ra = NULL;
     double d;
     memset(&env, 0, sizeof env);
@@ -146,6 +147,7 @@ static void compare_net(const char *what, int argc, char **argv, int n_in, int r
         double la = 0, lb = 0;
         size_t p, worst_n = 0;
         double worst = 0;
+        int li;
         CHECK_OK(nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE));
         CHECK_OK(nmz_net_backward(a, &t, &la));
         CHECK_OK(nmz_net_update(a, 0.1f, 0.0f));
@@ -153,13 +155,13 @@ static void compare_net(const char *what, int argc, char **argv, int n_in, int r
         CHECK_OK(nmz_net_backward(b, &t, &lb));
         CHECK_OK(nmz_net_update(b, 0.1f, 0.0f));
         if (fabs(la - lb) > 1e-5 * (1.0 + fabs(la))) CHECK_MSG(0, "%s: loss %.9g reference, %.9g fast", what, la, lb);
-        for (i = 0; i < nmz_net_layer_count(a); i++) {
-            nmz_layer *la_ = nmz_net_layer(a, i), *lb_ = nmz_net_layer(b, i);
+        for (li = 0; li < nmz_net_layer_count(a); li++) {
+            nmz_layer *la_ = nmz_net_layer(a, li), *lb_ = nmz_net_layer(b, li);
             int q;
             for (q = 0; q < nmz_layer_param_count(la_); q++) {
                 const nmz_tensor *wa = nmz_layer_param_value(la_, q), *wb = nmz_layer_param_value(lb_, q);
                 double dd = rel_diff(nmz__hr(wb), nmz__hr(wa), wa->size);
-                if (dd > worst) worst = dd, worst_n = (size_t)i;
+                if (dd > worst) worst = dd, worst_n = (size_t)li;
             }
         }
         (void)p;
@@ -214,7 +216,8 @@ static void test_fast_selection(void) {
         nmz_net *net = NULL;
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, x1 = NMZ_TENSOR_EMPTY;
         nmz_gradcheck_result gr;
-        int shape[2] = {3, 4}, i;
+        int i;
+        int64_t shape[2] = {3, 4};
         const nmz_tensor *y;
         float ref[6], fast[6];
         memset(&env, 0, sizeof env);
@@ -492,7 +495,9 @@ static void step_at(int threads, int argc, char **argv, int n_in, int rank, int 
     nmz_model_env env;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int shape[4], n_out, i, B = 29, k, q;
+    int64_t n_out, i, B = 29;
+    int k, q;
+    int64_t shape[4];
     double loss = 0;
     size_t at = 0;
     unsigned saved = g_seed;

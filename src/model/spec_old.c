@@ -61,14 +61,14 @@ static const char *after_fields(const char *a, int k) {
 
 /* the field after the first ':' up to the next one, as a number; `none` when it is not written (`gru` for the
  * width that reaches it) */
-static int field_int(const char *a, int none) {
+static int64_t field_int(const char *a, int64_t none) {
     const char *c = strchr(a, ':');
-    return c && atoi(c + 1) > 0 ? atoi(c + 1) : none;
+    return c && strtoll(c + 1, NULL, 10) > 0 ? (int64_t)strtoll(c + 1, NULL, 10) : none;
 }
 
 typedef struct tr_state {
-    int w;               /* the width that reaches the argument */
-    int embed_w;         /* a text model's embedding width */
+    int64_t w;           /* the width that reaches the argument */
+    int64_t embed_w;     /* a text model's embedding width */
     int blocks;          /* the model has Transformer blocks (a series proj gets the positions) */
     const char *pos_opt; /* ":pos=sin" when the older form asked for fixed positions, else "" */
 } tr_state;
@@ -78,7 +78,7 @@ static void new_form(const char *a, tr_state *t, nmz__sb *out);
 /* res(PART,...) or N:res(PART,...): res( PART ... ), the parts one by one from the width that reaches res (added to
  * out, whole; its oom set when there is no memory) */
 static void res_new_form(const char *a, tr_state *t, nmz__sb *out) {
-    int keep = t->w;
+    int64_t keep = t->w;
     const char *p = strchr(a, '(') + 1;
     nmz__sb_add(out, "res(");
     while (*p) {
@@ -116,24 +116,24 @@ static void new_form(const char *a, tr_state *t, nmz__sb *out) {
     if (strspn(a, "0123456789") && (a[strspn(a, "0123456789")] == ':' || !a[strspn(a, "0123456789")])) {
         const char *type = a + strspn(a, "0123456789");
         if (!strncmp(type, ":res(", 5)) {
-            t->w = atoi(a);
+            t->w = (int64_t)strtoll(a, NULL, 10);
             res_new_form(a, t, out);
             return;
         }
-        if (strncmp(type, ":out", 4)) t->w = atoi(a); /* every other layer sets the width or keeps it */
+        if (strncmp(type, ":out", 4)) t->w = (int64_t)strtoll(a, NULL, 10); /* every other layer sets the width or keeps it */
         nmz__sb_add(out, "%s", a);
         return;
     }
     if (word_is(a, "dense")) {
         t->w = field_int(a, t->w);
-        nmz__sb_add(out, "%d%s", t->w, after_fields(a, 2));
+        nmz__sb_add(out, "%" PRId64 "%s", t->w, after_fields(a, 2));
     } else if (word_is(a, "conv")) {
         const char *k = strchr(a, ':') ? strchr(strchr(a, ':') + 1, ':') : NULL;
         int kl = k ? (int)strcspn(k + 1, ":") : 1;
         const char *st = strstr(after_fields(a, 3), "stride="), *opts = after_fields(a, 3);
         t->w = field_int(a, t->w);
         /* no padding then: written, where a conv now pads by default (stride 1, an odd K x K) */
-        nmz__sb_add(out, "%d:conv:k=%.*s%s%s", t->w, kl, k ? k + 1 : "K",
+        nmz__sb_add(out, "%" PRId64 ":conv:k=%.*s%s%s", t->w, kl, k ? k + 1 : "K",
                  k && !strstr(opts, "pad=") && (!st || atoi(st + 7) == 1) && !memchr(k + 1, 'x', (size_t)kl) &&
                          atoi(k + 1) % 2
                      ? ":pad=0"
@@ -141,35 +141,35 @@ static void new_form(const char *a, tr_state *t, nmz__sb *out) {
                  opts);
     } else if (word_is(a, "pool") || word_is(a, "maxpool") || word_is(a, "avgpool")) {
         const char *k = strchr(a, ':');
-        nmz__sb_add(out, "%d:pool:k=%.*s%s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K",
+        nmz__sb_add(out, "%" PRId64 ":pool:k=%.*s%s%s", t->w, k ? (int)strcspn(k + 1, ":") : 1, k ? k + 1 : "K",
                  a[0] == 'a' ? ":avg" : "", after_fields(a, 2));
     } else if (word_is(a, "flatten")) {
         /* inserted automatically before a dense layer */
     } else if (word_is(a, "dropout")) {
         const char *r = strchr(a, ':') ? strchr(a, ':') + 1 : "R";
-        nmz__sb_add(out, "%d:dropout:rate=%.*s", t->w, (int)strcspn(r, ":"), r);
+        nmz__sb_add(out, "%" PRId64 ":dropout:rate=%.*s", t->w, (int)strcspn(r, ":"), r);
     } else if (word_is(a, "bn") || word_is(a, "batchnorm")) {
         const char *o = after_fields(a, 1), *e = strstr(o, "epsilon=");
         if (e)
-            nmz__sb_add(out, "%d:bn%.*seps=%s", t->w, (int)(e - o), o, e + 8);
+            nmz__sb_add(out, "%" PRId64 ":bn%.*seps=%s", t->w, (int)(e - o), o, e + 8);
         else
-            nmz__sb_add(out, "%d:bn%s", t->w, o);
+            nmz__sb_add(out, "%" PRId64 ":bn%s", t->w, o);
     } else if (word_is(a, "res")) {
         res_new_form(a, t, out);
     } else if (word_is(a, "embed") || word_is(a, "embedding")) {
         t->w = t->embed_w = field_int(a, t->w);
-        nmz__sb_add(out, "%d:embed%s%s", t->w, t->pos_opt, after_fields(a, 2));
+        nmz__sb_add(out, "%" PRId64 ":embed%s%s", t->w, t->pos_opt, after_fields(a, 2));
     } else if (word_is(a, "rnn") || word_is(a, "lstm") || word_is(a, "gru")) {
         t->w = field_int(a, t->w);
-        nmz__sb_add(out, "%d:%.*s%s", t->w, (int)strcspn(a, ":"), a, after_fields(a, 2));
+        nmz__sb_add(out, "%" PRId64 ":%.*s%s", t->w, (int)strcspn(a, ":"), a, after_fields(a, 2));
     } else if (word_is(a, "block") || word_is(a, "attn") || word_is(a, "attention")) {
         const char *o = after_fields(a, 1);
-        nmz__sb_add(out, "%d%s%s", t->w, strstr(o, "heads=") ? "" : ":heads=4", o);
+        nmz__sb_add(out, "%" PRId64 "%s%s", t->w, strstr(o, "heads=") ? "" : ":heads=4", o);
     } else if (word_is(a, "proj")) {
         t->w = field_int(a, t->w);
-        nmz__sb_add(out, "%d:proj%s%s", t->w, t->blocks ? t->pos_opt : "", after_fields(a, 2));
+        nmz__sb_add(out, "%" PRId64 ":proj%s%s", t->w, t->blocks ? t->pos_opt : "", after_fields(a, 2));
     } else if (word_is(a, "last") || word_is(a, "tmean")) {
-        nmz__sb_add(out, "%d:%s", t->w, a[0] == 'l' ? "last" : "mean");
+        nmz__sb_add(out, "%" PRId64 ":%s", t->w, a[0] == 'l' ? "last" : "mean");
     } else if (word_is(a, "vocab")) {
         nmz__sb_add(out, "SIZE:out%s", strstr(a, "nobias")                         ? ":nobias"
                                         : strstr(a, "tied") || t->w != t->embed_w ? ""
@@ -200,7 +200,8 @@ static int seq_arg(const char *a) {
 
 int nmz__model_old_form(const char *input, char *const *args, int na) {
     nmz__sb out = {NULL, 0, 0, 0}; /* the command in the current form, whole */
-    int i, old = 0, text = input && !strcmp(input, "text"), series = 0, has_proj = 0, steps = 0, feats = 0, first = 0;
+    int i, old = 0, text = input && !strcmp(input, "text"), series = 0, has_proj = 0, first = 0;
+    int64_t steps = 0, feats = 0;
     tr_state t;
     memset(&t, 0, sizeof t);
     t.pos_opt = "";
@@ -214,18 +215,18 @@ int nmz__model_old_form(const char *input, char *const *args, int na) {
     }
     if (!old) return 0;
     if (text) {
-        int len = 0;
+        int64_t len = 0;
         for (i = 0; i < na; i++) { /* the context from pos:KIND:LEN, or the length written first */
             const char *c = !strncmp(args[i], "pos:", 4) ? strchr(args[i] + 4, ':') : NULL;
-            if (c) len = atoi(c + 1);
+            if (c) len = (int64_t)strtoll(c + 1, NULL, 10);
         }
         if (na > 0 && strspn(args[0], "0123456789") == strlen(args[0]) && *args[0]) {
-            if (!len) len = atoi(args[0]);
+            if (!len) len = (int64_t)strtoll(args[0], NULL, 10);
             first = 1; /* already written */
         }
-        nmz__sb_add(&out, "new text %d", len ? len : 64);
+        nmz__sb_add(&out, "new text %" PRId64, len ? len : 64);
     } else if (series) {
-        if (!input || sscanf(input, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input, 'x') + 1, 'x')) {
+        if (!input || sscanf(input, "%" SCNd64 "x%" SCNd64, &steps, &feats) != 2 || strchr(strchr(input, 'x') + 1, 'x')) {
             for (i = 0; i < na && !is_old(args[i]); i++) {
             }
             nmz__fail(NMZ_ERR_ARG, "'%s' is an older form of a sequence layer: a time-series model takes "
@@ -237,9 +238,10 @@ int nmz__model_old_form(const char *input, char *const *args, int na) {
         t.w = feats;
         nmz__sb_add(&out, "new %s", input);
         if (t.blocks && !has_proj) /* blocks need a projection first */
-            nmz__sb_add(&out, " %d:proj%s", feats, t.pos_opt);
+            nmz__sb_add(&out, " %" PRId64 ":proj%s", feats, t.pos_opt);
     } else {
-        int rank = 0, shape[NMZ_MAX_RANK];
+        int rank = 0;
+        int64_t shape[NMZ_MAX_RANK];
         if (input && nmz__model_parse_input(input, &rank, shape)) t.w = shape[0]; /* N, or the channels */
         nmz__sb_add(&out, "new %s", input ? input : "INPUT");
     }

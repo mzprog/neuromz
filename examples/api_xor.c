@@ -32,7 +32,8 @@ int main(void) {
     nmz_train_result res;
     nmz_train_opts opts;
     float out;
-    int i, sizes[3] = {2, 4, 1}, n_in = 2;
+    int i;
+    int64_t sizes[3] = {2, 4, 1}, n_in = 2;
 
     TRY(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
 
@@ -72,7 +73,7 @@ int main(void) {
     /* 3. Trace: watch three training steps on one sample */
     {
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-        int xs[2] = {1, 2}, ts[2] = {1, 1};
+        int64_t xs[2] = {1, 2}, ts[2] = {1, 1};
         TRY(nmz_tensor_init(&x, 2, xs));
         TRY(nmz_tensor_init(&t, 2, ts));
         x.data[0] = 1;

@@ -94,6 +94,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NMZ_MAX_RANK`, `NMZ_MAX_LR_STEPS` in `nmz_train_opts`, the trace limits),
   value ranges (rates, weights, temperature) and a res( ) nesting of 256 (each
   level is a recursion of every pass).
+- Every size is 64-bit: dimensions, shapes, element counts, indexes, rows,
+  samples, batches, sequence lengths, steps and parameter counts are
+  `int64_t` (byte sizes `size_t`), in the library, its CPU and CUDA backends,
+  its file formats and the layer API, so a tensor, a dataset or a table is no
+  longer limited to 2^31 values or rows: the memory check is the only bound.
+  No size is a `long` any more (32 bits on Windows). `NMZ_MAX_ELEMS` is gone,
+  and so are the checks that existed only because a size was an int ("more
+  than an int counts"); what is left refuses only an overflow of 64 bits.
+  Source changes for a program: shape arrays and the sizes it passes or reads
+  (`nmz_net_create`, `nmz_tensor_init`, `nmz_tensor_reshape`, the layer
+  constructors, `nmz_dataset_create`, `nmz_table_create`, the fields of
+  `nmz_tensor`, `nmz_dataset`, `nmz_train_opts`, `nmz_batch_info`, ...) are
+  `int64_t`; print them with `PRId64` (neuromz.h includes <inttypes.h>).
+  `NMZ_HAVE_SIZE64` says a header is this one. Backend ABI 16 (every
+  dimension and stride of the ops `int64_t`). A layer saves its sizes with
+  `nmz_write_size` / `nmz_read_size` (and `_signed`).
+- Model files: format 4 is format 3 with its sizes 64-bit, and it is written
+  only when a size needs it; every other model is written in format 3, byte
+  for byte as before, so older 2.x builds keep reading it, and they refuse a
+  format-4 file by its version. Tables: `.nmzd` version 3, the same way
+  (see docs/FORMATS.md).
 - Public API: `NMZ_MAX_LOSS_HEADS` and `NMZ_MAX_TARGET_MODES` are gone (size
   per-head arrays by `nmz_net_loss_head_count`); `nmz_layer_describe` returns
   the length it needs, like snprintf; `nmz_import_report`'s `format` and
@@ -103,9 +124,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A tensor too large to make says its shape and the most a tensor holds
-  ("tensor too large: 100000000 x 100000000 values, more than a tensor
-  holds (2147483648)"), so a layer that is too wide shows which it is.
+- A tensor too large to make says its shape, so a layer that is too wide
+  shows which it is: past the memory, "out of memory allocating N floats";
+  past what 64 bits count, "tensor too large: 2147483648 x 2147483648 x 4
+  values, more than this machine can count in bytes".
 - A run resumed inside an epoch drew a new order of mini-batches for the rest
   of that epoch (and new dropout masks), because the file kept the generator
   as it was at the checkpoint, after the epoch's shuffle. With
@@ -121,9 +143,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A model of more than 100,000,000 parameters trains with a validation set.
   It stopped with "dimension 0 has invalid size", because one dimension was
   limited to 100,000,000 (NMZ_MAX_DIM), and the best epoch's weights are kept
-  in one buffer of all the parameters. That limit is gone: a dimension is now
-  as large as an int holds. The elements of one tensor stay at most 2^31 (see
-  src/internal.h for why).
+  in one buffer of all the parameters. That limit is gone, and so is the limit
+  of 2^31 elements a tensor (see Changed: every size is 64-bit).
+- Sizes that wrapped around in 32 bits: the memory plans multiplied rows by
+  widths in an int, a gradient check of more than 2^31 parameters made a
+  tensor of a truncated size, and a `long` step, batch or count was 32 bits
+  on Windows.
 - `nmz_net_grow` and the model file take any number of layers an int holds
   (the model file's limit of layers is gone): the memory the new blocks take
   (and their Adam state, when the model keeps it) is checked before they are

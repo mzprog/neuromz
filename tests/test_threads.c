@@ -71,12 +71,12 @@ static nmz_dataset *data_for(int kind) {
 static nmz_net *net_for(int kind, const nmz_dataset *ds) {
     nmz_net *net = NULL;
     if (kind == M_DENSE) {
-        int shape[1] = {4};
+        int64_t shape[1] = {4};
         nmz_net_create(&net, 1, shape, 31);
         nmz_net_add_dense(net, 8, NMZ_ACT_TANH, NMZ_INIT_AUTO);
         nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
     } else if (kind == M_CNN) {
-        int shape[3] = {1, 8, 8};
+        int64_t shape[3] = {1, 8, 8};
         nmz_net_create(&net, 3, shape, 32);
         nmz_net_add(net, nmz_layer_conv2d(4, 3, 3, 1, 0, NMZ_INIT_AUTO));
         nmz_net_add(net, nmz_layer_activation(NMZ_ACT_RELU, 0));
@@ -85,7 +85,8 @@ static nmz_net *net_for(int kind, const nmz_dataset *ds) {
         nmz_net_add(net, nmz_layer_dropout(0.2f));
         nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
     } else {
-        int shape[1] = {NMZ_ANY_LENGTH}, V = ds->vocab->size;
+        int V = ds->vocab->size;
+        int64_t shape[1] = {NMZ_ANY_LENGTH};
         nmz_net_create(&net, 1, shape, 33);
         nmz_net_set_vocab(net, ds->vocab);
         nmz_net_add(net, nmz_layer_embedding(V, 12, NMZ_INIT_AUTO));
@@ -194,7 +195,7 @@ typedef struct own_memory {
 
 static void build_own(void *arg) {
     own_memory *m = arg;
-    int shape[1] = {64};
+    int64_t shape[1] = {64};
     nmz_net *net = NULL;
     size_t before;
     nmz_memory_thread_peak_reset();
@@ -264,7 +265,7 @@ typedef struct err_job {
 static void make_error(void *arg) {
     err_job *e = (err_job *)arg;
     nmz_net *net = NULL;
-    int shape[1] = {-5};
+    int64_t shape[1] = {-5};
     nmz_net_create(&net, 1, shape, 1); /* a bad shape */
     snprintf(e->msg, sizeof e->msg, "%s", nmz_last_error());
 }
@@ -308,7 +309,8 @@ static void test_registry_from_threads(void) {
 }
 
 typedef struct stopper {
-    int calls, stop_at;
+    int calls;
+    int64_t stop_at;
 } stopper;
 
 static int stop_batch(const nmz_batch_info *bi, void *user) {

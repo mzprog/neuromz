@@ -14,17 +14,17 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 static void fill_ids(nmz_tensor *t, nmz_rng *r, int V) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)nmz_rng_below(r, (uint32_t)V);
 }
 
 static void onehot_targets(nmz_tensor *t, nmz_rng *r, int from) {
-    int B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
+    int64_t B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
     nmz_tensor_zero(t);
     for (b = 0; b < B; b++)
         for (s = from; s < T; s++) t->data[((size_t)b * T + s) * V + nmz_rng_below(r, (uint32_t)V)] = 1.0f;
@@ -47,7 +47,7 @@ static void randomize_params(nmz_net *net, nmz_rng *r, double scale) {
         nmz_layer *l = nmz_net_layer(net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_tensor *v = nmz_layer_param_value(l, j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < v->size; e++) v->data[e] += (float)(scale * (2.0 * nmz_rng_uniform(r) - 1.0));
         }
     }
@@ -116,7 +116,7 @@ static void test_matmul(void) {
 
 static nmz_net *fixed_net(int T, int D, uint64_t seed) {
     nmz_net *net = NULL;
-    int in[2];
+    int64_t in[2];
     in[0] = T;
     in[1] = D;
     return nmz_net_create(&net, 2, in, seed) == NMZ_OK ? net : NULL;
@@ -126,7 +126,8 @@ static void test_layernorm_by_hand(void) {
     nmz_net *net = fixed_net(1, 4, 1);
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[3] = {1, 1, 4}, k;
+    int k;
+    int64_t xs[3] = {1, 1, 4};
     double rs = 1.0 / sqrt(1.25 + 1e-5);
     CHECK(net != NULL);
     if (!net) return;
@@ -149,7 +150,8 @@ static void test_posenc_by_hand(void) {
     nmz_net *net = fixed_net(5, 6, 1);
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[3] = {1, 5, 6}, t;
+    int t;
+    int64_t xs[3] = {1, 5, 6};
     CHECK(net != NULL);
     if (!net) return;
     CHECK_OK(nmz_net_add(net, nmz_layer_posenc(NMZ_POS_SINUSOIDAL, 8)));
@@ -183,7 +185,8 @@ static void test_attention_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     nmz_layer *l;
-    int shape[3] = {1, 3, 2}, t, j, k;
+    int t, j, k;
+    int64_t shape[3] = {1, 3, 2};
     CHECK(net != NULL);
     if (!net) return;
     CHECK_OK(nmz_net_add(net, nmz_layer_attention(1, 0)));
@@ -244,7 +247,7 @@ static void block_case(const char *label, lkind k, int training, uint64_t seed) 
     nmz_net *net = fixed_net(5, 4, seed);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
+    int64_t xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
     nmz_rng r;
     CHECK(net != NULL);
     if (!net) return;
@@ -304,7 +307,7 @@ static void test_gelu_tanh(void) {
 /* embed → posenc → block → block → layernorm → output (tied or dense) → softmax */
 static nmz_net *gpt_net(int V, int D, int ctx, int tied, nmz_posenc pk, int heads, uint64_t seed) { /* tied 2: no bias */
     nmz_net *net = NULL;
-    int in = NMZ_ANY_LENGTH;
+    int64_t in = NMZ_ANY_LENGTH;
     if (nmz_net_create(&net, 1, &in, seed) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO));
     nmz_net_add(net, nmz_layer_posenc(pk, ctx));
@@ -331,7 +334,7 @@ static void gpt_case(const char *label, int tied, nmz_posenc pk, int last_only) 
     nmz_net *net = gpt_net(V, 8, 16, tied, pk, 2, 31);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int xs[2] = {B, T}, ts[3] = {B, T, V};
+    int64_t xs[2] = {B, T}, ts[3] = {B, T, V};
     nmz_rng r;
     CHECK(net != NULL);
     if (!net) return;
@@ -362,7 +365,8 @@ static void test_tied_nobias(void) {
     char path[1024];
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *ya, *yb;
-    int xs[2] = {1, 4}, i;
+    int i;
+    int64_t xs[2] = {1, 4};
     if (!a) return;
     snprintf(path, sizeof path, "%s", p);
     CHECK(nmz_layer_param_count(nmz_net_layer(a, 5)) == 0);
@@ -371,7 +375,7 @@ static void test_tied_nobias(void) {
     CHECK_OK(nmz_net_save(a, path));
     CHECK_OK(nmz_net_load(&b, path));
     if (b) {
-        size_t k;
+        int64_t k;
         int same = 1;
         CHECK(nmz_layer_param_count(nmz_net_layer(b, 5)) == 0);
         CHECK_OK(nmz_net_forward(a, &x, &ya));
@@ -393,7 +397,8 @@ static void test_causal_mask(void) {
         nmz_net *net = fixed_net(T, D, 41);
         nmz_tensor x = NMZ_TENSOR_EMPTY, y0 = NMZ_TENSOR_EMPTY, tg = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y, *dx;
-        int xs[3] = {1, 6, 4}, t, k, same = 1, zero = 1, nonzero = 0;
+        int t, k, same = 1, zero = 1, nonzero = 0;
+        int64_t xs[3] = {1, 6, 4};
         nmz_rng r;
         double L;
         CHECK(net != NULL);
@@ -440,7 +445,8 @@ static void test_weight_tying(void) {
     const int V = 5, D = 4;
     nmz_net *tied = gpt_net(V, D, 8, 1, NMZ_POS_LEARNED, 2, 51), *untied = gpt_net(V, D, 8, 0, NMZ_POS_LEARNED, 2, 51);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    int xs[2] = {1, 4}, ts[3] = {1, 4, 5}, n;
+    int n;
+    int64_t xs[2] = {1, 4}, ts[3] = {1, 4, 5};
     nmz_rng r;
     CHECK(tied && untied);
     if (!tied || !untied) {
@@ -450,7 +456,7 @@ static void test_weight_tying(void) {
     }
     n = nmz_net_layer_count(tied);
     /* one matrix fewer: the output uses the embedding's E */
-    CHECK(nmz_net_param_count(untied) - nmz_net_param_count(tied) == (size_t)V * D);
+    CHECK(nmz_net_param_count(untied) - nmz_net_param_count(tied) == (int64_t)V * D);
     CHECK(!strcmp(nmz_layer_type(nmz_net_layer(tied, n - 2)), "tied_output"));
     CHECK(nmz_layer_param_count(nmz_net_layer(tied, n - 2)) == 1);
     /* the shared gradient = the input use + the output use: zero the input
@@ -602,9 +608,10 @@ static void test_adamw_by_hand(void) {
     int mode;
     for (mode = 0; mode < 2; mode++) { /* 0: matrices only (default), 1: decay_all */
         nmz_net *net = NULL;
-        int in = 3, i;
+        int i;
+        int64_t in = 3;
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, w0 = NMZ_TENSOR_EMPTY, b0 = NMZ_TENSOR_EMPTY;
-        int xs[2] = {2, 3}, ts[2] = {2, 2};
+        int64_t xs[2] = {2, 3}, ts[2] = {2, 2};
         nmz_train_opts o = nmz_train_defaults();
         nmz_layer *l;
         nmz_rng r;
@@ -630,7 +637,7 @@ static void test_adamw_by_hand(void) {
         CHECK_OK(nmz_net_optimizer_step(net, &o, (float)lr));
         for (i = 0; i < 2; i++) {
             const nmz_tensor *v0 = i ? &b0 : &w0, *v1 = nmz_layer_param_value(l, i), *g = nmz_layer_param_grad(l, i);
-            size_t e;
+            int64_t e;
             int decays = i == 0 || mode;
             for (e = 0; e < v0->size; e++) {
                 /* step 1: m̂ = g, v̂ = g² (bias correction undoes the 1−β) */
@@ -652,7 +659,7 @@ static void test_adamw_by_hand(void) {
         for (all = 0; all < 2; all++) {
             nmz_net *net = gpt_net(5, 4, 8, 1, NMZ_POS_LEARNED, 1, 71);
             nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-            int xs[2] = {1, 3}, ts[3] = {1, 3, 5};
+            int64_t xs[2] = {1, 3}, ts[3] = {1, 3, 5};
             nmz_train_opts o = nmz_train_defaults();
             float before;
             nmz_rng r;
@@ -716,7 +723,8 @@ static void test_warmup_cosine(void) {
     {   /* in training: one rate per batch, reported to on_batch */
         nmz_net *net = NULL;
         nmz_dataset *ds = NULL;
-        int in = 2, b;
+        int b;
+        int64_t in = 2;
         float x[16], y[8], lrs[8];
         nmz_train_result res;
         for (b = 0; b < 8; b++) x[2 * b] = (float)b, x[2 * b + 1] = 1.0f, y[b] = 0.1f * b;
@@ -749,7 +757,7 @@ static void test_warmup_cosine(void) {
             CHECK_OK(nmz_net_load(&back, test_path("adamw.nmz")));
             if (back) {
                 const nmz_train_opts *bo = nmz_net_train_config(back);
-                long t1 = 0, t2 = 0;
+                int64_t t1 = 0, t2 = 0;
                 CHECK(bo->optimizer == NMZ_OPT_ADAMW && bo->schedule == NMZ_SCHED_WARMUP_COSINE);
                 CHECK(bo->warmup_steps == 3 && bo->weight_decay == 0.01f && bo->decay_all == 0);
                 CHECK(nmz_net_optimizer_state(back, &t1) == NMZ_OPT_ADAMW);
@@ -823,7 +831,8 @@ static void test_schedule_of_the_run(void) {
     { /* in training: 20 batches x 2 epochs, the warm-up half of them, the end a half of the rate */
         nmz_net *net = NULL, *back = NULL;
         nmz_dataset *ds = NULL;
-        int in = 2, b;
+        int b;
+        int64_t in = 2;
         float x[80], y[40], lrs[40];
         nmz_train_result res;
         nmz_train_opts r;
@@ -877,7 +886,8 @@ static void test_schedule_of_the_run(void) {
        * and sets warmup_steps or min_lr alone */
         nmz_net *net = NULL;
         nmz_dataset *ds = NULL;
-        int in = 2, b;
+        int b;
+        int64_t in = 2;
         float x[80], y[40], lrs[40];
         nmz_train_result res;
         nmz_train_opts p, r;
@@ -965,7 +975,8 @@ static void test_gpt_save_load(void) {
     nmz_net *net = gpt_with_vocab("abcabcabd\n", 0, 12, &v), *back = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, keep = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[2] = {2, 5}, i;
+    int i;
+    int64_t xs[2] = {2, 5};
     nmz_rng r;
     CHECK(net != NULL);
     if (!net) {
@@ -1030,8 +1041,9 @@ static void test_grow(void) {
     nmz_net *net = gpt_with_vocab("abcabcabd\n", 0, 12, &v), *ref = NULL, *back = NULL, *dense = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, keep = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[2] = {2, 6}, ts[3], n0, in = 3, k;
-    size_t p0, blk = 0;
+    int n0, k;
+    int64_t xs[2] = {2, 6}, ts[3], in = 3;
+    int64_t blk = 0, p0;
     char line[200], d0[128], d[128];
     nmz_rng r;
     CHECK(net != NULL);
@@ -1164,7 +1176,8 @@ static void test_attention_trace(void) {
     nmz_net *net = gpt_with_vocab("abcd\n", 0, 8, &v);
     nmz_trace_recorder *rec = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
-    int xs[2] = {1, 5}, found = 0, n_ln = 0, n_block = 0;
+    int found = 0, n_ln = 0, n_block = 0;
+    int64_t xs[2] = {1, 5};
     size_t i;
     CHECK(net != NULL);
     if (!net) {
@@ -1311,8 +1324,8 @@ static void test_gen_stops_stream(void) {
         g.user = &c;
         CHECK_OK(nmz_net_generate(net, &g, &cut, NULL));
         first = strlen(full);
-        if ((at = (size_t)(strstr(full, a) ? strstr(full, a) - full : (long)first)) < first) first = at;
-        if ((at = (size_t)(strstr(full, b) ? strstr(full, b) - full : (long)first)) < first) first = at;
+        if ((at = (size_t)(strstr(full, a) ? strstr(full, a) - full : (ptrdiff_t)first)) < first) first = at;
+        if ((at = (size_t)(strstr(full, b) ? strstr(full, b) - full : (ptrdiff_t)first)) < first) first = at;
         CHECK(cut && strlen(cut) == first && !strncmp(cut, full, first));
         CHECK(cut && !strcmp(c.buf, cut) && c.pieces >= 1);   /* streamed: the same text */
         CHECK(!strstr(c.buf, a) && !strstr(c.buf, b));      /* never a stop text */
@@ -1396,7 +1409,8 @@ static void test_gen_session(void) {
     { /* one step of training on a few tokens */
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y = NULL;
-        int xs[2] = {1, 4}, ts[3] = {1, 4, v->size}, k;
+        int k;
+        int64_t xs[2] = {1, 4}, ts[3] = {1, 4, v->size};
         double loss = 0;
         nmz_tensor_init(&x, 2, xs);
         nmz_tensor_init(&t, 3, ts);
@@ -1522,7 +1536,8 @@ static void test_attention_modes_reach(void) {
             nmz_layer *l = variant ? nmz_layer_block(2, 0, 8, NMZ_ACT_GELU, 0) : nmz_layer_attention(2, 0);
             nmz_tensor x = NMZ_TENSOR_EMPTY, y0 = NMZ_TENSOR_EMPTY;
             const nmz_tensor *y;
-            int xs[3] = {1, 6, 4}, seen[6], t, k, ok = 1, same = 1;
+            int seen[6], t, k, ok = 1, same = 1;
+            int64_t xs[3] = {1, 6, 4};
             char got[8];
             nmz_rng r;
             CHECK(net != NULL && l != NULL);
@@ -1572,7 +1587,7 @@ static void test_attention_modes_gradcheck(void) {
             nmz_layer *l = variant ? nmz_layer_block(2, 0, 12, NMZ_ACT_GELU, 0.0f) : nmz_layer_attention(2, 0);
             nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
             nmz_gradcheck_result res;
-            int xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
+            int64_t xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
             char label[64];
             nmz_rng r;
             CHECK(net != NULL && l != NULL);
@@ -1604,7 +1619,8 @@ static void test_attention_modes_model(void) {
     static const nmz_attn_mode ms[] = {NMZ_ATTN_CAUSAL, NMZ_ATTN_FULL, NMZ_ATTN_PREFIX};
     nmz_vocab *v = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
-    int xs[2] = {2, 6}, i;
+    int i;
+    int64_t xs[2] = {2, 6};
     char *causal_text = NULL;
     size_t m;
     nmz_rng r;

@@ -33,7 +33,8 @@ static int fails = 0;
 /* XOR, trained a few epochs on the selected backend; its loss and its outputs for the four inputs (4) */
 static int train_xor(const char *backend, double *loss, float *out) {
     static const float x[] = {0, 0, 0, 1, 1, 0, 1, 1}, y[] = {0, 1, 1, 0};
-    int sizes[] = {2, 4, 1}, n = 0, i;
+    int n = 0, i;
+    int64_t sizes[] = {2, 4, 1};
     nmz_dataset *ds = NULL;
     nmz_net *net = NULL;
     nmz_train_opts *o;

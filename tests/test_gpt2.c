@@ -184,7 +184,7 @@ static void test_import_gpt2(void) {
         CHECK(nmz_net_layer_count(net) == 2 + L + 3 && nmz_net_tokenizer(net) && nmz_net_context_length(net) == P);
         w = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
         memcpy(&v0, bufs[0], 4);
-        CHECK(w && w->size == (size_t)V * D && w->data[0] == v0);
+        CHECK(w && w->size == (int64_t)V * D && w->data[0] == v0);
         w = nmz_layer_param_value(nmz_net_layer(net, 3), 2); /* block 1's W_qkv = h.1.attn.c_attn.weight, as stored */
         memcpy(&v0, bufs[2 + 12 + 2] + 4, 4);
         memcpy(&vlast, bufs[2 + 12 + 2] + 4 * (D * 3 * D - 1), 4);

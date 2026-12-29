@@ -31,16 +31,16 @@ typedef struct branch {
     nmz_tensor in, dout;  /* its part of x, of dy */
     nmz_tensor *buf;      /* buf[j] = part j's output */
     nmz_tensor *dbuf;     /* dbuf[j] = ∂L/∂(part j's input) (none for part 0) */
-    int in_size, steps;   /* a fixed branch: the values it reads per sample, the positions it outputs; 0 for the text */
-    int prefix;           /* its own parts' prefix (an image's squares) */
+    int64_t in_size, steps; /* a fixed branch: the values it reads per sample, the positions it outputs; 0: text */
+    int64_t prefix;         /* its own parts' prefix (an image's squares) */
     int stateful;         /* the part that carries state, or −1 */
 } branch;
 
 typedef struct join_layer {
     int n, text;               /* branches; the one that reads the text */
     branch *b;
-    int D, prefix;             /* the width; the positions before the text */
-    int fixed_in, fixed_steps; /* the fixed branches' values per sample and positions */
+    int64_t D, prefix;             /* the width; the positions before the text */
+    int64_t fixed_in, fixed_steps; /* the fixed branches' values per sample and positions */
     int cont;                  /* the last forward continued its rows' texts (only the text branch ran) */
     char **names;
     int n_names;
@@ -125,12 +125,12 @@ static void width_list(const join_layer *j, nmz__sb *w) {
     int i;
     for (i = 0; i < j->n; i++) {
         const nmz_layer *last = j->b[i].spec.layers[j->b[i].spec.n_layers - 1];
-        nmz__sb_add(w, "%s%s %d", i ? ", " : "", j->b[i].in_size ? "image" : "text",
-                    last->out_rank == 2 ? last->out_shape[1] : 0);
+        nmz__sb_add(w, "%s%s %" PRId64, i ? ", " : "", j->b[i].in_size ? "image" : "text",
+                    last->out_rank == 2 ? last->out_shape[1] : (int64_t)0);
     }
 }
 
-static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status join_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     join_layer *j = l->self;
     int i, k;
     if (in_rank != 1 || in_shape[0] != NMZ_ANY_LENGTH)
@@ -139,13 +139,14 @@ static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     j->fixed_in = j->fixed_steps = j->prefix = 0;
     for (i = 0; i < j->n; i++) {
         branch *b = &j->b[i];
-        int rank = b->spec.rank, shape[NMZ_MAX_RANK];
+        int rank = b->spec.rank;
+        int64_t shape[NMZ_MAX_RANK];
         memcpy(shape, b->spec.shape, sizeof shape);
         b->prefix = 0;
         for (k = 0; k < b->spec.n_layers; k++) {
             nmz_layer *s = b->spec.layers[k];
             s->in_rank = rank;
-            memcpy(s->in_shape, shape, sizeof(int) * (size_t)rank);
+            memcpy(s->in_shape, shape, sizeof *shape * (size_t)rank);
             if (s->ops->setup(s, rank, shape, &s->out_rank, s->out_shape) != NMZ_OK) {
                 nmz_status st = nmz__last_status();
                 return nmz__fail(st != NMZ_OK ? st : NMZ_ERR_SHAPE, "join branch %d, part %d (%s): %s", i + 1, k + 1,
@@ -153,7 +154,7 @@ static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int
             }
             if (s->ops->flags & NMZ_LAYER_PREFIX) b->prefix = nmz__layer_prefix(s);
             rank = s->out_rank;
-            memcpy(shape, s->out_shape, sizeof(int) * (size_t)rank);
+            memcpy(shape, s->out_shape, sizeof *shape * (size_t)rank);
         }
         if (rank != 2 || (i == j->text) != (shape[0] == NMZ_ANY_LENGTH))
             return nmz__fail(NMZ_ERR_SHAPE, "join branch %d does not end with a sequence of positions [L, width]", i + 1);
@@ -169,12 +170,11 @@ static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         j->D = shape[1];
         b->in_size = b->steps = 0;
         if (i != j->text) {
-            size_t sz = 0;
+            int64_t sz = 0;
             if (nmz__shape_size(b->spec.rank, b->spec.shape, &sz) != NMZ_OK) return nmz__last_status();
-            /* (a sample's values and positions are counted in ints) */
-            if (sz > (size_t)(INT_MAX - j->fixed_in) || shape[0] > INT_MAX - j->fixed_steps)
-                return nmz__fail(NMZ_ERR_SHAPE, "join: the images' values or positions are more than an int holds");
-            b->in_size = (int)sz;
+            if (nmz__add64(sz, j->fixed_in) < 0 || nmz__add64(shape[0], j->fixed_steps) < 0)
+                return nmz__fail(NMZ_ERR_SHAPE, "join: the images' values or positions are too many to count");
+            b->in_size = sz;
             b->steps = shape[0];
             j->fixed_in += b->in_size;
             j->fixed_steps += b->steps;
@@ -206,22 +206,22 @@ static nmz_tensor *text_state(const join_layer *j) {
     return t->stateful >= 0 ? t->spec.layers[t->stateful]->ops->state(t->spec.layers[t->stateful]) : NULL;
 }
 
-static int continues(const join_layer *j, int B, int carry) {
+static int continues(const join_layer *j, int64_t B, int carry) {
     const nmz_tensor *st = carry ? text_state(j) : NULL;
     return st && st->size && st->rank >= 1 && st->shape[0] == B;
 }
 
-int nmz__join_out_steps(const nmz_layer *l, int B, int steps, int carry) {
+int64_t nmz__join_out_steps(const nmz_layer *l, int64_t B, int64_t steps, int carry) {
     const join_layer *j = l->self;
     return continues(j, B, carry) ? steps : j->fixed_steps + steps - j->fixed_in;
 }
 
-int nmz__join_in_steps(const nmz_layer *l, int steps) {
+int64_t nmz__join_in_steps(const nmz_layer *l, int64_t steps) {
     const join_layer *j = l->self;
     return j->fixed_in + steps - j->fixed_steps;
 }
 
-int nmz__join_prefix(const nmz_layer *l) { return ((const join_layer *)l->self)->prefix; }
+int64_t nmz__join_prefix(const nmz_layer *l) { return ((const join_layer *)l->self)->prefix; }
 
 /* ------------------------------------------------------------- passes */
 
@@ -260,8 +260,9 @@ static nmz_ctx part_ctx(const join_layer *j, const nmz_ctx *ctx, relay *rl, int 
 }
 
 /* [B, part's shape] with the text's length T where it has NMZ_ANY_LENGTH */
-static nmz_status shape_as(nmz_tensor *t, int B, int T, int rank, const int *s) {
-    int shape[NMZ_MAX_RANK], i;
+static nmz_status shape_as(nmz_tensor *t, int64_t B, int64_t T, int rank, const int64_t *s) {
+    int64_t shape[NMZ_MAX_RANK];
+    int i;
     if (rank + 1 > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_SHAPE, "rank too large");
     shape[0] = B;
     for (i = 0; i < rank; i++) shape[i + 1] = s[i] == NMZ_ANY_LENGTH ? T : s[i];
@@ -269,8 +270,8 @@ static nmz_status shape_as(nmz_tensor *t, int B, int T, int rank, const int *s) 
 }
 
 /* rows x cols floats from src (row stride lds) to dst (ldd), on the pass's backend */
-static nmz_status copy_block(const nmz_ctx *ctx, int rows, size_t cols, const nmz_tensor *src, size_t so, size_t lds,
-                             nmz_tensor *dst, size_t dof, size_t ldd) {
+static nmz_status copy_block(const nmz_ctx *ctx, int64_t rows, size_t cols, const nmz_tensor *src, size_t so,
+                             size_t lds, nmz_tensor *dst, size_t dof, size_t ldd) {
     const float *ps = nmz__r(ctx->backend, src);
     float *pd = nmz__w(ctx->backend, dst);
     if (!ps || !pd) return nmz__op_failed();
@@ -282,26 +283,29 @@ static int runs(const join_layer *j, int i, int cont) { return !cont || i == j->
 
 static nmz_status join_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     join_layer *j = l->self;
-    int B = x->shape[0], W = x->rank > 1 ? x->shape[1] : 1, cont = continues(j, B, ctx->carry), T, i, k, L;
-    size_t in_at = 0, pos = 0;
+    const int64_t B = x->shape[0], W = x->rank > 1 ? x->shape[1] : 1;
+    const int cont = continues(j, B, ctx->carry);
+    int64_t T, L, in_at = 0, pos = 0;
+    int i, k;
     relay rl;
     nmz_status s;
     T = cont ? W : W - j->fixed_in;
     if (T < 1)
-        return nmz__fail(NMZ_ERR_SHAPE, "join: a row holds %d values, its images %d, and the text needs at least one "
-                                        "position", W, j->fixed_in);
+        return nmz__fail(NMZ_ERR_SHAPE, "join: a row holds %" PRId64 " values, its images %" PRId64 ", and the text "
+                                        "needs at least one position", W, j->fixed_in);
     L = cont ? T : j->fixed_steps + T;
     j->cont = cont;
-    if (y->rank != 3 || y->shape[1] != L || y->shape[2] != j->D) return nmz__fail(NMZ_ERR_SHAPE, "join: the output is not [B, %d, %d]", L, j->D);
+    if (y->rank != 3 || y->shape[1] != L || y->shape[2] != j->D)
+        return nmz__fail(NMZ_ERR_SHAPE, "join: the output is not [B, %" PRId64 ", %" PRId64 "]", L, j->D);
     for (i = 0; i < j->n; i++) {
         branch *b = &j->b[i];
-        int n = i == j->text ? T : b->in_size, steps = i == j->text ? T : b->steps;
+        const int64_t n = i == j->text ? T : b->in_size, steps = i == j->text ? T : b->steps;
         const nmz_tensor *in = &b->in;
         if (!runs(j, i, cont)) continue;
         if ((s = shape_as(&b->in, B, T, b->spec.rank, b->spec.shape)) != NMZ_OK ||
-            (s = copy_block(ctx, B, (size_t)n, x, in_at, (size_t)W, &b->in, 0, (size_t)n)) != NMZ_OK)
+            (s = copy_block(ctx, B, (size_t)n, x, (size_t)in_at, (size_t)W, &b->in, 0, (size_t)n)) != NMZ_OK)
             return s;
-        in_at += (size_t)n;
+        in_at += n;
         for (k = 0; k < b->spec.n_layers; k++) {
             nmz_layer *p = b->spec.layers[k];
             nmz_ctx c = part_ctx(j, ctx, &rl, i, k);
@@ -310,13 +314,13 @@ static nmz_status join_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
                 return s;
             in = &b->buf[k];
         }
-        if ((s = copy_block(ctx, B, (size_t)steps * j->D, in, 0, (size_t)steps * j->D, y, pos * j->D, (size_t)L * j->D)) !=
-            NMZ_OK)
+        if ((s = copy_block(ctx, B, (size_t)(steps * j->D), in, 0, (size_t)(steps * j->D), y, (size_t)(pos * j->D),
+                            (size_t)(L * j->D))) != NMZ_OK)
             return s;
-        pos += (size_t)steps;
+        pos += steps;
     }
     if (NMZ_TRACING(ctx)) {
-        nmz_trace_scalar sc[2] = {{"prefix", cont ? 0 : j->prefix}, {"branches", j->n}};
+        nmz_trace_scalar sc[2] = {{"prefix", cont ? 0.0 : (double)j->prefix}, {"branches", j->n}};
         nmz_trace_item it[2] = {{"x", x}, {"y", y}};
         nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "join", "", 2, sc, 2, it);
     }
@@ -326,19 +330,21 @@ static nmz_status join_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
 static nmz_status join_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *dy,
                                 nmz_tensor *dx, const nmz_ctx *ctx) {
     join_layer *j = l->self;
-    int B = x->shape[0], L = y->shape[1], cont = j->cont, i, k;
-    size_t pos = 0;
+    const int64_t B = x->shape[0], L = y->shape[1];
+    const int cont = j->cont;
+    int64_t pos = 0;
+    int i, k;
     relay rl;
     nmz_status s;
     for (i = 0; i < j->n; i++) {
         branch *b = &j->b[i];
-        int steps = i == j->text ? b->buf[b->spec.n_layers - 1].shape[1] : b->steps;
+        const int64_t steps = i == j->text ? b->buf[b->spec.n_layers - 1].shape[1] : b->steps;
         if (!runs(j, i, cont)) continue;
         if ((s = nmz_tensor_reshape(&b->dout, 3, b->buf[b->spec.n_layers - 1].shape)) != NMZ_OK ||
-            (s = copy_block(ctx, B, (size_t)steps * j->D, dy, pos * j->D, (size_t)L * j->D, &b->dout, 0,
-                            (size_t)steps * j->D)) != NMZ_OK)
+            (s = copy_block(ctx, B, (size_t)(steps * j->D), dy, (size_t)(pos * j->D), (size_t)(L * j->D), &b->dout, 0,
+                            (size_t)(steps * j->D))) != NMZ_OK)
             return s;
-        pos += (size_t)steps;
+        pos += steps;
         for (k = b->spec.n_layers - 1; k >= 0; k--) {
             nmz_layer *p = b->spec.layers[k];
             const nmz_tensor *in = k ? &b->buf[k - 1] : &b->in, *dout = k == b->spec.n_layers - 1 ? &b->dout : &b->dbuf[k + 1];
@@ -350,7 +356,7 @@ static nmz_status join_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     if (dx) { /* the inputs (pixels, ids) get no gradient */
         float *pd = nmz__w(ctx->backend, dx);
         if (!pd) return nmz__op_failed();
-        if ((s = ctx->backend->fill(ctx->backend, dx->size, 0.0f, pd)) != NMZ_OK) return s;
+        if ((s = ctx->backend->fill(ctx->backend, (size_t)dx->size, 0.0f, pd)) != NMZ_OK) return s;
     }
     if (NMZ_TRACING(ctx)) {
         nmz_trace_item it[1] = {{"dL/dy", dy}};
@@ -361,7 +367,7 @@ static nmz_status join_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
 
 /* ------------------------------------------------------- the rest */
 
-/* config: u32 branches, u32 the text branch; per branch u32 rank, rank × u32 shape, u32 parts, each part's config
+/* config: u32 branches, u32 the text branch; per branch u32 rank, rank × size shape, u32 parts, each part's config
  * (nmz__save_layer_config); the parts' parameters are the layer's own */
 static nmz_status join_save(const nmz_layer *l, nmz_writer *w) {
     const join_layer *j = l->self;
@@ -370,7 +376,7 @@ static nmz_status join_save(const nmz_layer *l, nmz_writer *w) {
     for (i = 0; i < j->n && s == NMZ_OK; i++) {
         const nmz_join_branch *b = &j->b[i].spec;
         s = nmz_write_u32(w, (uint32_t)b->rank);
-        for (k = 0; k < b->rank && s == NMZ_OK; k++) s = nmz_write_u32(w, (uint32_t)b->shape[k]);
+        for (k = 0; k < b->rank && s == NMZ_OK; k++) s = nmz_write_size(w, b->shape[k]);
         if (s == NMZ_OK) s = nmz_write_u32(w, (uint32_t)b->n_layers);
         for (k = 0; k < b->n_layers && s == NMZ_OK; k++) s = nmz__save_layer_config(w, b->layers[k]);
     }
@@ -409,11 +415,10 @@ static nmz_status join_load(nmz_layer **out, nmz_reader *rd) {
             break;
         }
         b[i].rank = (int)v;
-        for (k = 0; k < v && s == NMZ_OK; k++) { /* (an int: NMZ_ANY_LENGTH, -1, is a text's) */
-            uint32_t d = 0;
-            if ((s = nmz_read_u32(rd, &d)) == NMZ_OK && d > (uint32_t)INT_MAX && d != (uint32_t)NMZ_ANY_LENGTH)
-                s = nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (a branch's input shape)");
-            b[i].shape[k] = (int)d;
+        for (k = 0; k < v && s == NMZ_OK; k++) { /* (NMZ_ANY_LENGTH, 0, is a text's) */
+            int64_t d = 0;
+            s = nmz_read_size(rd, &d);
+            b[i].shape[k] = d;
         }
         if (s == NMZ_OK && ((s = nmz_read_u32(rd, &v)) != NMZ_OK || v < 1 || v > INT_MAX))
             s = s ? s : nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (%u parts)", v);
@@ -441,9 +446,10 @@ static nmz_status join_load(nmz_layer **out, nmz_reader *rd) {
 
 static void shape_text(char *b, size_t n, const nmz_join_branch *s) {
     if (s->shape[0] == NMZ_ANY_LENGTH) snprintf(b, n, "text");
-    else if (s->rank == 3) snprintf(b, n, "image %dx%dx%d", s->shape[0], s->shape[1], s->shape[2]);
+    else if (s->rank == 3)
+        snprintf(b, n, "image %" PRId64 "x%" PRId64 "x%" PRId64, s->shape[0], s->shape[1], s->shape[2]);
     else if (s->rank == 2 && s->shape[0] == 1 && s->shape[1] == NMZ_TIMESTEP_FEATURES) snprintf(b, n, "timestep");
-    else snprintf(b, n, "%d", s->shape[0]);
+    else snprintf(b, n, "%" PRId64, s->shape[0]);
 }
 
 static void join_describe(const nmz_layer *l, char *buf, size_t n) {
@@ -454,8 +460,9 @@ static void join_describe(const nmz_layer *l, char *buf, size_t n) {
         shape_text(s, sizeof s, &j->b[i].spec);
         w += snprintf(buf + w, n - (size_t)w, "%s%s", i ? " + " : "", s);
     }
-    if (w >= 0 && (size_t)w < n) w += snprintf(buf + w, n - (size_t)w, ") -> Tx%d", j->D);
-    if (j->prefix && w >= 0 && (size_t)w < n) snprintf(buf + w, n - (size_t)w, ", prefix %d", j->prefix); /* (the image's, first) */
+    if (w >= 0 && (size_t)w < n) w += snprintf(buf + w, n - (size_t)w, ") -> Tx%" PRId64, j->D);
+    if (j->prefix && w >= 0 && (size_t)w < n) /* (the image's, first) */
+        snprintf(buf + w, n - (size_t)w, ", prefix %" PRId64, j->prefix);
 }
 
 static nmz_tensor *join_state(nmz_layer *l) {
@@ -516,11 +523,12 @@ static int join_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 /* every branch as its pass shapes it: its input's copy, its parts (their outputs, the gradients of their inputs and
  * what they need themselves), the copy of its part of dy; the text at its T − the fixed branches' positions */
-static void join_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void join_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     join_layer *j = l->self;
     const nmz_tensor *io[4];
     size_t n[4];
-    int i, k, Tt = T - j->fixed_steps > 0 ? T - j->fixed_steps : 1;
+    const int64_t Tt = T - j->fixed_steps > 0 ? T - j->fixed_steps : 1;
+    int i, k;
     nmz__plan_get_io(p, io, n);
     for (i = 0; i < j->n; i++) {
         branch *b = &j->b[i];
@@ -534,8 +542,8 @@ static void join_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
             nmz__plan_set_io(p, k ? &b->buf[k - 1] : &b->in, prev, &b->buf[k], out,
                              !training ? NULL : k == b->spec.n_layers - 1 ? &b->dout : &b->dbuf[k + 1],
                              training && k ? &b->dbuf[k] : NULL);
-            if (s->ops->memory) s->ops->memory(s, rows, s->in_rank > 1 || s->in_shape[0] == NMZ_ANY_LENGTH ? Tt : 1,
-                                               training, p);
+            if (s->ops->memory)
+                s->ops->memory(s, rows, s->in_rank > 1 || s->in_shape[0] == NMZ_ANY_LENGTH ? Tt : 1, training, p);
             prev = out;
         }
         if (training) nmz__plan_floats_of(p, &b->dout, prev);
@@ -670,15 +678,17 @@ size_t nmz__join_kinks(const nmz_layer *l, float *out) {
 
 /* ---------------------------------------------- what the engine asks of any layer */
 
-int nmz__layer_out_steps(const nmz_layer *l, int B, int steps, int carry) {
+int64_t nmz__layer_out_steps(const nmz_layer *l, int64_t B, int64_t steps, int carry) {
     return l->ops == &nmz__join_ops ? nmz__join_out_steps(l, B, steps, carry) : steps;
 }
 
-int nmz__layer_in_steps(const nmz_layer *l, int steps) {
+int64_t nmz__layer_in_steps(const nmz_layer *l, int64_t steps) {
     return l->ops == &nmz__join_ops ? nmz__join_in_steps(l, steps) : steps;
 }
 
-int nmz__layer_prefix(const nmz_layer *l) { return l->ops == &nmz__join_ops ? nmz__join_prefix(l) : l->out_shape[0]; }
+int64_t nmz__layer_prefix(const nmz_layer *l) {
+    return l->ops == &nmz__join_ops ? nmz__join_prefix(l) : l->out_shape[0];
+}
 
 nmz_status nmz__input_check_ids(const nmz_layer *first, const float *x, size_t rows, size_t width) {
     if (first->ops == &nmz__join_ops) return nmz__join_check_ids(first, x, rows, width);
@@ -690,7 +700,7 @@ nmz_layer *nmz__layer_embedding(nmz_layer *l) {
     return nmz__join_text_layer(l, &nmz__embedding_ops);
 }
 
-int nmz_net_image_input(const nmz_net *net, int *c, int *h, int *w, int *prefix) {
+int nmz_net_image_input(const nmz_net *net, int64_t *c, int64_t *h, int64_t *w, int64_t *prefix) {
     const nmz_layer *l = net && net->n_layers ? net->layers[0] : NULL;
     int i;
     for (i = 0; i < nmz_layer_join_count(l); i++) {

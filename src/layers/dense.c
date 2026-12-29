@@ -10,23 +10,23 @@
  * same layer works on [B, F] now and on [B, T, F] sequences later. */
 #include "internal.h"
 
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 typedef struct dense_layer {
-    int units;
-    int n_in;
+    int64_t units;
+    int64_t n_in;
     nmz_init init;     /* as requested (may be AUTO) */
     nmz_init resolved; /* what was actually used     */
     nmz_tensor W, b, dW, db;
 } dense_layer;
 
-static nmz_status dense_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank,
-                              int *out_shape) {
+static nmz_status dense_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank,
+                              int64_t *out_shape) {
     dense_layer *d = l->self;
-    int wshape[2], i;
+    int64_t wshape[2];
+    int i;
     nmz_status s;
     if (in_rank < 1) return nmz__fail(NMZ_ERR_SHAPE, "dense needs at least rank-1 input");
     d->n_in = in_shape[in_rank - 1];
@@ -45,7 +45,7 @@ static nmz_status dense_setup(nmz_layer *l, int in_rank, const int *in_shape, in
 static nmz_status dense_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     dense_layer *d = l->self;
     double limit;
-    size_t i;
+    int64_t i;
     nmz_init init = d->init;
     if (init == NMZ_INIT_AUTO) {
         int k = next ? nmz_layer_activation_kind(next) : -1;
@@ -53,9 +53,9 @@ static nmz_status dense_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) 
     }
     d->resolved = init;
     if (init == NMZ_INIT_HE)
-        limit = sqrt(6.0 / d->n_in); /* Var = 2/fan_in */
+        limit = sqrt(6.0 / (double)d->n_in); /* Var = 2/fan_in */
     else
-        limit = sqrt(6.0 / (d->n_in + d->units)); /* Var = 2/(fan_in+fan_out) */
+        limit = sqrt(6.0 / (double)(d->n_in + d->units)); /* Var = 2/(fan_in+fan_out) */
     {
         float *w = nmz__hw(&d->W);
         for (i = 0; i < d->W.size; i++) w[i] = (float)((2.0 * nmz_rng_uniform(rng) - 1.0) * limit);
@@ -66,11 +66,11 @@ static nmz_status dense_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) 
 
 /* The CPU kernels: the reference loops. The forward sums each row in double;
  * the weight gradient adds row by row in float. */
-nmz_status nmz__cpu_dense_forward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
+nmz_status nmz__cpu_dense_forward(const nmz_backend *be, size_t rows, int64_t n_in, int64_t units, const float *x,
                                   const float *W, const float *b, float *y) {
     double stack[1024], *acc = units <= 1024 ? stack : malloc((size_t)units * sizeof *acc);
     size_t r;
-    int i, j, n = n_in, u = units;
+    int64_t i, j, n = n_in, u = units;
     (void)be;
     if (!acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (r = 0; r < rows; r++) {
@@ -88,10 +88,10 @@ nmz_status nmz__cpu_dense_forward(const nmz_backend *be, size_t rows, int n_in, 
     return NMZ_OK;
 }
 
-nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
+nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int64_t n_in, int64_t units, const float *x,
                                    const float *W, const float *dy, float *dW, float *db, float *dx) {
     size_t r;
-    int i, j, n = n_in, u = units;
+    int64_t i, j, n = n_in, u = units;
     (void)be;
     for (r = 0; r < rows; r++) {
         const float *xr = x + r * (size_t)n;
@@ -120,7 +120,7 @@ nmz_status nmz__cpu_dense_backward(const nmz_backend *be, size_t rows, int n_in,
 int nmz__dense_act_fused(nmz_layer *l, const nmz_layer *act, const nmz_tensor *x, nmz_tensor *z, nmz_tensor *a,
                          nmz_status *s) {
     dense_layer *d = l->self;
-    *s = nmz__fast_dense((int)nmz_tensor_rows(x), d->n_in, d->units, nmz__hr(x), nmz__hr(&d->W), nmz__hr(&d->b), nmz__hw(z),
+    *s = nmz__fast_dense(nmz_tensor_rows(x), d->n_in, d->units, nmz__hr(x), nmz__hr(&d->W), nmz__hr(&d->b), nmz__hw(z),
                          nmz__activation_layer_act(act), nmz__activation_layer_alpha(act), nmz__hw(a));
     return 1;
 }
@@ -129,16 +129,16 @@ static nmz_status dense_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y
                                 const nmz_ctx *ctx) {
     dense_layer *d = l->self;
     const nmz_backend *be = ctx->backend;
-    size_t rows = nmz_tensor_rows(x);
-    int n = d->n_in, u = d->units;
+    int64_t rows = nmz_tensor_rows(x);
+    int64_t n = d->n_in, u = d->units;
     const float *px = nmz__r(be, x), *pW = nmz__r(be, &d->W), *pb = nmz__r(be, &d->b);
     float *py = nmz__w(be, y);
     nmz_status s;
     if (!px || !pW || !pb || !py) return nmz__op_failed();
     if (NMZ_FUSED(be, dense_forward))
-        s = be->dense_forward(be, rows, n, u, px, pW, pb, py);
-    else if ((s = be->gemm(be, 0, (int)rows, u, n, px, n, pW, u, py, u)) == NMZ_OK) /* z = x·W + b */
-        s = be->add_bias(be, rows, u, py, pb);
+        s = be->dense_forward(be, (size_t)rows, n, u, px, pW, pb, py);
+    else if ((s = be->gemm(be, 0, rows, u, n, px, n, pW, u, py, u)) == NMZ_OK) /* z = x·W + b */
+        s = be->add_bias(be, (size_t)rows, u, py, pb);
     if (s != NMZ_OK) return s;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_item it[4] = {{"x", x}, {"W", &d->W}, {"b", &d->b}, {"z", y}};
@@ -151,19 +151,20 @@ static nmz_status dense_backward(nmz_layer *l, const nmz_tensor *x, const nmz_te
                                  const nmz_tensor *dy, nmz_tensor *dx, const nmz_ctx *ctx) {
     dense_layer *d = l->self;
     const nmz_backend *be = ctx->backend;
-    size_t rows = nmz_tensor_rows(x);
-    int i, n = d->n_in, u = d->units;
+    int64_t rows = nmz_tensor_rows(x);
+    int64_t n = d->n_in, u = d->units;
+    int i;
     const float *px = nmz__r(be, x), *pW = nmz__r(be, &d->W), *pdy = nmz__r(be, dy);
     float *pdW = nmz__u(be, &d->dW), *pdb = nmz__u(be, &d->db), *pdx = dx ? nmz__w(be, dx) : NULL;
     nmz_status s;
     (void)y;
     if (!px || !pW || !pdy || !pdW || !pdb || (dx && !pdx)) return nmz__op_failed();
     if (NMZ_FUSED(be, dense_backward)) {
-        s = be->dense_backward(be, rows, n, u, px, pW, pdy, pdW, pdb, pdx);
+        s = be->dense_backward(be, (size_t)rows, n, u, px, pW, pdy, pdW, pdb, pdx);
     } else { /* dW += xᵀ·δ, db += Σ δ, dx = δ·Wᵀ */
-        s = be->gemm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, n, u, (int)rows, px, n, pdy, u, pdW, u);
-        if (s == NMZ_OK) s = be->colsum_add(be, rows, u, pdy, pdb);
-        if (s == NMZ_OK && dx) s = be->gemm(be, NMZ_MM_TRANS_B, (int)rows, n, u, pdy, u, pW, u, pdx, n);
+        s = be->gemm(be, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, n, u, rows, px, n, pdy, u, pdW, u);
+        if (s == NMZ_OK) s = be->colsum_add(be, (size_t)rows, u, pdy, pdb);
+        if (s == NMZ_OK && dx) s = be->gemm(be, NMZ_MM_TRANS_B, rows, n, u, pdy, u, pW, u, pdx, n);
     }
     if (s != NMZ_OK) return s;
     if (NMZ_TRACING(ctx)) {
@@ -204,19 +205,20 @@ static nmz_param dense_param(nmz_layer *l, int i) {
 
 static nmz_status dense_save(const nmz_layer *l, nmz_writer *w) {
     const dense_layer *d = l->self;
-    nmz_write_u32(w, (uint32_t)d->units);
+    nmz_write_size(w, d->units);
     nmz_write_u32(w, (uint32_t)d->init);
     return nmz_write_u32(w, (uint32_t)d->resolved);
 }
 
 static nmz_status dense_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t units = 0, init = 0, resolved = 0;
-    nmz_read_u32(r, &units);
+    uint32_t init = 0, resolved = 0;
+    int64_t units = 0;
+    nmz_read_size(r, &units);
     nmz_read_u32(r, &init);
     if (nmz_read_u32(r, &resolved) != NMZ_OK) return r->err;
-    if (units == 0 || units > INT_MAX || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
+    if (units == 0 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt dense layer config");
-    *out = nmz_layer_dense((int)units, (nmz_init)init);
+    *out = nmz_layer_dense(units, (nmz_init)init);
     if (!*out) return NMZ_ERR_NOMEM;
     ((dense_layer *)(*out)->self)->resolved = (nmz_init)resolved;
     return NMZ_OK;
@@ -226,7 +228,7 @@ static void dense_describe(const nmz_layer *l, char *buf, size_t n) {
     const dense_layer *d = l->self;
     const char *init = nmz_init_name(d->resolved);
     if (d->init == NMZ_INIT_AUTO) init = d->resolved == NMZ_INIT_AUTO ? "auto" : init;
-    snprintf(buf, n, "dense %d->%d (%s init)", d->n_in, d->units, init);
+    snprintf(buf, n, "dense %" PRId64 "->%" PRId64 " (%s init)", d->n_in, d->units, init);
 }
 
 static void dense_destroy(nmz_layer *l) {
@@ -240,12 +242,12 @@ static void dense_destroy(nmz_layer *l) {
 }
 
 /* its products: the forward's (fused or a GEMM), the backward's two */
-static void dense_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void dense_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     dense_layer *d = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
-    int n = d->n_in, u = d->units, r = nmz__plan_rows(l, rows, T);
+    int64_t n = d->n_in, u = d->units, r = nmz__plan_rows(l, rows, T);
     if (NMZ_FUSED(be, dense_forward)) {
-        long a[3];
+        int64_t a[3];
         a[0] = r;
         a[1] = n;
         a[2] = u;
@@ -268,8 +270,8 @@ static void dense_memory(nmz_layer *l, int rows, int T, int training, nmz_memory
         it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
         it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
         it[2] = nmz__plan_param("W", &d->W);
-        it[3] = nmz__plan_it("dL/dW", &d->dW, d->W.size);
-        it[4] = nmz__plan_it("dL/db", &d->db, d->b.size);
+        it[3] = nmz__plan_it("dL/dW", &d->dW, (size_t)d->W.size);
+        it[4] = nmz__plan_it("dL/db", &d->db, (size_t)d->b.size);
         it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
         nmz__plan_event(p, NMZ_TRACE_BACKWARD, "dense", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
     }
@@ -291,11 +293,11 @@ int nmz_layer_init_used(const nmz_layer *l) {
     return nmz_layer_dense_init(l);
 }
 
-nmz_layer *nmz_layer_dense(int units, nmz_init init) {
+nmz_layer *nmz_layer_dense(int64_t units, nmz_init init) {
     dense_layer *d;
     nmz_layer *l;
     if (units <= 0) {
-        nmz__fail(NMZ_ERR_ARG, "dense layer needs a positive number of units (got %d)", units);
+        nmz__fail(NMZ_ERR_ARG, "dense layer needs a positive number of units (got %" PRId64 ")", units);
         return NULL;
     }
     if ((int)init < 0 || init >= NMZ_INIT_COUNT) {

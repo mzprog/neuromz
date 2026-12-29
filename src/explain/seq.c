@@ -66,14 +66,14 @@ static void put_col_char(const nmz__units *v, int id) {
     else ex_fputs(ex_cols(c) == 1 ? c : ".");
 }
 
-static double norm_row(const float *v, int n) {
+static double norm_row(const float *v, int64_t n) {
     double s = 0;
-    int i;
+    int64_t i;
     for (i = 0; i < n; i++) s += (double)v[i] * v[i];
     return sqrt(s);
 }
 
-static double norm_t(const nmz_tensor *t) { return t ? norm_row(t->data, (int)t->size) : 0.0; }
+static double norm_t(const nmz_tensor *t) { return t ? norm_row(t->data, (int64_t)t->size) : 0.0; }
 
 int seq_is_recurrent_type(const char *type) {
     return !strcmp(type, "rnn") || !strcmp(type, "lstm") || !strcmp(type, "gru");
@@ -81,7 +81,7 @@ int seq_is_recurrent_type(const char *type) {
 
 /* the nth event of a phase/type/step; type NULL = any, layer < 0 = any */
 static const nmz_trace_event *find(const nmz_trace_recorder *rec, nmz_trace_phase ph, const char *type, int layer,
-                                   int time_step, int nth) {
+                                   int64_t time_step, int nth) {
     size_t i;
     for (i = 0; i < nmz_trace_recorder_count(rec); i++) {
         const nmz_trace_event *e = nmz_trace_recorder_get(rec, i);
@@ -147,8 +147,8 @@ static void top5(const float *p, int V, int *idx, int k) {
 }
 
 /* the unit whose output changes most over the sequence */
-static int busiest_unit(const nmz_tensor *h) {
-    int T = h->shape[1], H = h->shape[2], j, t, best = 0;
+static int64_t busiest_unit(const nmz_tensor *h) {
+    int64_t T = h->shape[1], H = h->shape[2], j, t, best = 0;
     double best_range = -1;
     for (j = 0; j < H; j++) {
         double lo = HUGE_VAL, hi = -HUGE_VAL;
@@ -170,10 +170,14 @@ typedef struct seq_ctx {
     const nmz__units *v;
     const print_opts *o;
     const nmz_tensor *ids, *p, *tg;
-    int T, V, D, H, unit, layer, rows;
+    int64_t T;
+    int V;
+    int64_t D, H, unit;
+    int layer;
+    int64_t rows;
 } seq_ctx;
 
-static int target_at(const seq_ctx *s, int t) {
+static int target_at(const seq_ctx *s, int64_t t) {
     const float *r;
     int k, best = 0;
     if (!s->tg) return -1;
@@ -183,7 +187,7 @@ static int target_at(const seq_ctx *s, int t) {
     return best;
 }
 
-static void print_next(const seq_ctx *s, int t) {
+static void print_next(const seq_ctx *s, int64_t t) {
     const float *pr;
     int top[5], target, k;
     if (!s->p || s->V <= 0) return;
@@ -202,9 +206,9 @@ static void print_next(const seq_ctx *s, int t) {
 }
 
 /* x·W[:, col] for a [n, G] matrix */
-static double dotcol(const float *x, int n, const nmz_tensor *W, int col) {
+static double dotcol(const float *x, int64_t n, const nmz_tensor *W, int64_t col) {
     double a = 0;
-    int i, G = W->shape[1];
+    int64_t i, G = W->shape[1];
     for (i = 0; i < n; i++) a += (double)x[i] * W->data[(size_t)i * G + col];
     return a;
 }
@@ -214,9 +218,9 @@ static double dotcol(const float *x, int n, const nmz_tensor *W, int col) {
 static void unrolled_rnn(const seq_ctx *s, const nmz_trace_event *rnn) {
     const nmz_tensor *h = nmz_trace_find(rnn, "h"), *Wxh = nmz_trace_find(rnn, "W_xh"), *Whh = nmz_trace_find(rnn, "W_hh"),
                      *b = nmz_trace_find(rnn, "b");
-    int t, H = s->H, unit = s->unit;
+    int64_t t, H = s->H, unit = s->unit;
     section("RNN UNROLLED THROUGH TIME   the same weights at every step; h carries the past forward");
-    ex_printf("  h_t = tanh(x_t%sW_xh + h_{t-1}%sW_hh + b)      shown for hidden unit j = %d of %d%s\n", sym("·", "*"),
+    ex_printf("  h_t = tanh(x_t%sW_xh + h_{t-1}%sW_hh + b)      shown for hidden unit j = %" PRId64 " of %" PRId64 "%s\n", sym("·", "*"),
            sym("·", "*"), unit + 1, H, s->o->at_set ? "" : " (the unit that changes most here; choose with --unit J)");
     ex_printf("  x_t = the layer's input at step t, h_{-1} = 0 (or the carried state)\n");
     for (t = 0; t < s->rows; t++) {
@@ -224,16 +228,16 @@ static void unrolled_rnn(const seq_ctx *s, const nmz_trace_event *rnn) {
         const nmz_tensor *xt = st ? nmz_trace_find(st, "x_t") : NULL, *hp = st ? nmz_trace_find(st, "h_prev") : NULL;
         double ax, ah, zj;
         if (!xt || !hp) continue;
-        ax = dotcol(xt->data, (int)xt->size, Wxh, unit);
+        ax = dotcol(xt->data, (int64_t)xt->size, Wxh, unit);
         ah = dotcol(hp->data, H, Whh, unit);
         zj = ax + ah + b->data[unit];
-        ex_printf("\n  t=%-3d input %s h_t[%d] = tanh(%s + %s + %s) = tanh(%s) = %s\n", t,
+        ex_printf("\n  t=%-3" PRId64 " input %s h_t[%" PRId64 "] = tanh(%s + %s + %s) = tanh(%s) = %s\n", t,
                chp(s->v, (int)s->ids->data[t], 4), unit + 1, nm(ax), nm(ah), nm(b->data[unit]), nm(zj),
                nm(h->data[(size_t)t * H + unit]));
         ex_printf("        x_t%sW_xh[:,j]   h_{t-1}%sW_hh[:,j]   b[j]\n", sym("·", "*"), sym("·", "*"));
         print_next(s, t);
     }
-    if (s->rows < s->T) ex_printf("\n  %s %d more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
+    if (s->rows < s->T) ex_printf("\n  %s %" PRId64 " more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
 }
 
 /* ----------------------------------------------------------------- lstm */
@@ -256,13 +260,13 @@ static void gate_line(const char *name, const char *what, const char *fn, double
 static void unrolled_lstm(const seq_ctx *s, const nmz_trace_event *ev) {
     const nmz_tensor *Wx = nmz_trace_find(ev, "W_x"), *Wh = nmz_trace_find(ev, "W_h"), *b = nmz_trace_find(ev, "b");
     const nmz_tensor *c = nmz_trace_find(ev, "c");
-    int t, H = s->H, j = s->unit;
+    int64_t t, H = s->H, j = s->unit;
     double cmax = 1e-9;
     const char *sg = sym("σ", "sig");
     for (t = 0; t < s->T; t++)
         if (fabs(c->data[(size_t)t * H + j]) > cmax) cmax = fabs(c->data[(size_t)t * H + j]);
     section("LSTM UNROLLED THROUGH TIME   gates decide what the cell forgets (f), writes (i, g) and shows (o)");
-    ex_printf("  for cell j = %d of %d%s\n", j + 1, H,
+    ex_printf("  for cell j = %" PRId64 " of %" PRId64 "%s\n", j + 1, H,
            s->o->at_set ? "" : " (the cell whose output changes most here; choose with --unit J)");
     ex_printf("  each gate = %s(x_t%sW_x[:,gate j] + h_{t-1}%sW_h[:,gate j] + bias[gate j]); %s is between 0 (closed) "
            "and 1 (open)\n",
@@ -273,7 +277,7 @@ static void unrolled_lstm(const seq_ctx *s, const nmz_trace_event *ev) {
     for (t = 0; t < s->rows; t++) {
         const nmz_trace_event *st = find(s->rec, NMZ_TRACE_FORWARD, "lstm", s->layer, t, 0);
         const nmz_tensor *xt, *hp, *cp, *gi, *gf, *gg, *go, *ct, *ht;
-        int D;
+        int64_t D;
         if (!st) continue;
         xt = nmz_trace_find(st, "x_t");
         hp = nmz_trace_find(st, "h_prev");
@@ -285,8 +289,8 @@ static void unrolled_lstm(const seq_ctx *s, const nmz_trace_event *ev) {
         ct = nmz_trace_find(st, "c_t");
         ht = nmz_trace_find(st, "h_t");
         if (!xt || !hp || !cp || !gi || !gf || !gg || !go || !ct || !ht) continue;
-        D = (int)xt->size;
-        ex_printf("\n  t=%-3d input %s\n", t, chp(s->v, (int)s->ids->data[t], 4));
+        D = (int64_t)xt->size;
+        ex_printf("\n  t=%-3" PRId64 " input %s\n", t, chp(s->v, (int)s->ids->data[t], 4));
         gate_line("i", "input gate", sg, dotcol(xt->data, D, Wx, j), dotcol(hp->data, H, Wh, j), b->data[j], gi->data[j]);
         gate_line("f", "forget gate", sg, dotcol(xt->data, D, Wx, H + j), dotcol(hp->data, H, Wh, H + j), b->data[H + j],
                   gf->data[j]);
@@ -302,7 +306,7 @@ static void unrolled_lstm(const seq_ctx *s, const nmz_trace_event *ev) {
                n3(tanh(ct->data[j])), n3(ht->data[j]));
         print_next(s, t);
     }
-    if (s->rows < s->T) ex_printf("\n  %s %d more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
+    if (s->rows < s->T) ex_printf("\n  %s %" PRId64 " more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
     ex_printf("\n  (c bars are scaled to this cell's largest |c| here, %s)\n", n3(cmax));
 }
 
@@ -310,10 +314,10 @@ static void unrolled_lstm(const seq_ctx *s, const nmz_trace_event *ev) {
 
 static void unrolled_gru(const seq_ctx *s, const nmz_trace_event *ev) {
     const nmz_tensor *Wx = nmz_trace_find(ev, "W_x"), *Wh = nmz_trace_find(ev, "W_h"), *b = nmz_trace_find(ev, "b");
-    int t, H = s->H, j = s->unit, i;
+    int64_t t, H = s->H, j = s->unit, i;
     const char *sg = sym("σ", "sig");
     section("GRU UNROLLED THROUGH TIME   an update gate z mixes the old state with a candidate");
-    ex_printf("  for unit j = %d of %d%s\n", j + 1, H,
+    ex_printf("  for unit j = %" PRId64 " of %" PRId64 "%s\n", j + 1, H,
            s->o->at_set ? "" : " (the unit whose output changes most here; choose with --unit J)");
     ex_printf("  z, r = %s(x_t%sW_x + h_{t-1}%sW_h + b)   h~ = tanh(x_t%sW_x + (r%sh_{t-1})%sW_h + b)   "
            "h_t = z%sh_{t-1} + (1-z)%sh~\n",
@@ -324,7 +328,7 @@ static void unrolled_gru(const seq_ctx *s, const nmz_trace_event *ev) {
         const nmz_trace_event *st = find(s->rec, NMZ_TRACE_FORWARD, "gru", s->layer, t, 0);
         const nmz_tensor *xt, *hp, *z, *r, *n, *ht;
         double arh = 0;
-        int D;
+        int64_t D;
         if (!st) continue;
         xt = nmz_trace_find(st, "x_t");
         hp = nmz_trace_find(st, "h_prev");
@@ -333,9 +337,9 @@ static void unrolled_gru(const seq_ctx *s, const nmz_trace_event *ev) {
         n = nmz_trace_find(st, "h~");
         ht = nmz_trace_find(st, "h_t");
         if (!xt || !hp || !z || !r || !n || !ht) continue;
-        D = (int)xt->size;
+        D = (int64_t)xt->size;
         for (i = 0; i < H; i++) arh += (double)r->data[i] * hp->data[i] * Wh->data[(size_t)i * 3 * H + 2 * H + j];
-        ex_printf("\n  t=%-3d input %s\n", t, chp(s->v, (int)s->ids->data[t], 4));
+        ex_printf("\n  t=%-3" PRId64 " input %s\n", t, chp(s->v, (int)s->ids->data[t], 4));
         gate_line("z", "update gate", sg, dotcol(xt->data, D, Wx, j), dotcol(hp->data, H, Wh, j), b->data[j], z->data[j]);
         gate_line("r", "reset gate", sg, dotcol(xt->data, D, Wx, H + j), dotcol(hp->data, H, Wh, H + j), b->data[H + j],
                   r->data[j]);
@@ -347,20 +351,20 @@ static void unrolled_gru(const seq_ctx *s, const nmz_trace_event *ev) {
         ex_printf("\n");
         print_next(s, t);
     }
-    if (s->rows < s->T) ex_printf("\n  %s %d more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
+    if (s->rows < s->T) ex_printf("\n  %s %" PRId64 " more steps (use --full)\n", sym("…", "..."), s->T - s->rows);
 }
 
 /* ------------------------------------------------------------- heatmaps */
 
 static void heat_header(const seq_ctx *s, int label_w) {
-    int t;
+    int64_t t;
     ex_printf("  %*s ", label_w, "");
     for (t = 0; t < s->T; t++) put_col_char(s->v, (int)s->ids->data[t]);
     ex_printf("\n");
 }
 
-static void heat_row(const char *label, int label_w, const float *v, int T, int stride, double lo, double hi) {
-    int t;
+static void heat_row(const char *label, int label_w, const float *v, int64_t T, int64_t stride, double lo, double hi) {
+    int64_t t;
     ex_printf("  %-*s ", label_w, label);
     for (t = 0; t < T; t++) ex_putchar(heat_char(v[(size_t)t * stride], lo, hi));
     ex_printf("\n");
@@ -368,27 +372,28 @@ static void heat_row(const char *label, int label_w, const float *v, int T, int 
 
 static void heatmaps(const seq_ctx *s, const nmz_trace_event *ev) {
     const nmz_tensor *h = nmz_trace_find(ev, "h");
-    int H = s->H, j, units = s->o->full || H <= 24 ? H : 24;
+    int64_t H = s->H, j, units = s->o->full || H <= 24 ? H : 24;
     if (!strcmp(ev->layer_type, "rnn")) {
         section("HIDDEN STATE OVER TIME   rows = hidden units, columns = time steps");
         ex_printf("  '%c' = -1 ... '%c' = 0 ... '%c' = +1   (tanh range)\n", heat_char(-1, -1, 1), heat_char(0, -1, 1),
                heat_char(1, -1, 1));
         heat_header(s, 5);
         for (j = 0; j < units; j++) {
-            char lbl[16];
-            snprintf(lbl, sizeof lbl, "%s%4d", j == s->unit ? ">" : " ", j + 1);
+            char lbl[24];
+            snprintf(lbl, sizeof lbl, "%s%4" PRId64, j == s->unit ? ">" : " ", j + 1);
             heat_row(lbl, 5, h->data + j, s->T, H, -1, 1);
         }
-        if (units < H) ex_printf("  %s %d more units (use --full)\n", sym("…", "..."), H - units);
+        if (units < H) ex_printf("  %s %" PRId64 " more units (use --full)\n", sym("…", "..."), H - units);
         return;
     }
     {
         const nmz_tensor *g = nmz_trace_find(ev, "gates"), *c = nmz_trace_find(ev, "c");
-        int lstm = !strcmp(ev->layer_type, "lstm"), G = lstm ? 4 * H : 3 * H, u = s->unit;
+        int lstm = !strcmp(ev->layer_type, "lstm");
+        int64_t G = lstm ? 4 * H : 3 * H, u = s->unit;
         double cm = 1e-9;
-        int t;
+        int64_t t;
         char title[160];
-        snprintf(title, sizeof title, "GATE ACTIVITY OVER TIME   %s %d: one row per gate, columns = time steps",
+        snprintf(title, sizeof title, "GATE ACTIVITY OVER TIME   %s %" PRId64 ": one row per gate, columns = time steps",
                  lstm ? "cell" : "unit", u + 1);
         section(title);
         ex_printf("  gates: '%c' = 0 (closed) ... '%c' = 1 (open);   %s: '%c' = -m ... '%c' = 0 ... '%c' = +m\n",
@@ -416,18 +421,19 @@ static void heatmaps(const seq_ctx *s, const nmz_trace_event *ev) {
                lstm ? "  (light rows forget, dark rows remember)" : "  (dark rows keep their state)");
         heat_header(s, 5);
         for (j = 0; j < units; j++) {
-            char lbl[16];
-            snprintf(lbl, sizeof lbl, "%s%4d", j == u ? ">" : " ", j + 1);
+            char lbl[24];
+            snprintf(lbl, sizeof lbl, "%s%4" PRId64, j == u ? ">" : " ", j + 1);
             heat_row(lbl, 5, g->data + (lstm ? H : 0) + j, s->T, G, 0, 1);
         }
-        if (units < H) ex_printf("  %s %d more units (use --full)\n", sym("…", "..."), H - units);
+        if (units < H) ex_printf("  %s %" PRId64 " more units (use --full)\n", sym("…", "..."), H - units);
     }
 }
 
 /* ------------------------------------------------------------------ BPTT */
 
 static void bptt_table(const seq_ctx *s, const char *type) {
-    int t, lstm = !strcmp(type, "lstm"), gru = !strcmp(type, "gru");
+    int64_t t;
+    int lstm = !strcmp(type, "lstm"), gru = !strcmp(type, "gru");
     section("BACKPROPAGATION THROUGH TIME   from the last step back to the first");
     ex_printf("  at every step:  dL/dh_t = (from the output at t) + (from step t+1)\n");
     if (lstm) {
@@ -460,10 +466,10 @@ static void bptt_table(const seq_ctx *s, const char *type) {
         const nmz_trace_event *st = find(s->rec, NMZ_TRACE_BACKWARD, type, s->layer, t, 0);
         if (!st) continue;
         if (s->o->max_rows > 0 && s->T - 1 - t >= s->o->max_rows) {
-            ex_printf("  %s %d more steps (use --full)\n", sym("…", "..."), t + 1);
+            ex_printf("  %s %" PRId64 " more steps (use --full)\n", sym("…", "..."), t + 1);
             break;
         }
-        ex_printf("  %4d %s %11s %11s %11s", t, chp(s->v, (int)s->ids->data[t], 5),
+        ex_printf("  %4" PRId64 " %s %11s %11s %11s", t, chp(s->v, (int)s->ids->data[t], 5),
                nm(norm_t(nmz_trace_find(st, "dL/dh_out"))), nm(norm_t(nmz_trace_find(st, "dL/dh_next"))),
                nm(norm_t(nmz_trace_find(st, "dL/dh"))));
         if (lstm)
@@ -490,10 +496,10 @@ void nmz_survival_free(nmz_survival *sv) {
     memset(sv, 0, sizeof *sv);
 }
 
-int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int T, nmz_survival *sv) {
+int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int64_t T, nmz_survival *sv) {
     const nmz_trace_event *fw = find_recurrent(rec, layer), *emb;
     size_t k;
-    int t;
+    int64_t t;
     memset(sv, 0, sizeof *sv);
     if (!fw && T >= 1) { /* a Transformer: |dL/dx_t| at the embedding output (attention's direct paths) */
         const nmz_trace_event *at = NULL;
@@ -521,7 +527,8 @@ int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int T, nmz_su
     if (!sv->h || !sv->x) return 1;
     if (strcmp(sv->kind, "rnn") != 0) {
         const nmz_tensor *g = nmz_trace_find(fw, "gates");
-        int lstm = !strcmp(sv->kind, "lstm"), H, G, j;
+        int lstm = !strcmp(sv->kind, "lstm");
+        int64_t H, G, j;
         sv->gate_prod = calloc((size_t)T, sizeof *sv->gate_prod);
         sv->n_keep = calloc((size_t)T, sizeof *sv->n_keep);
         if (lstm) sv->c = calloc((size_t)T, sizeof *sv->c);
@@ -554,7 +561,7 @@ int nmz_survival_collect(const nmz_trace_recorder *rec, int layer, int T, nmz_su
     return 0;
 }
 
-double nmz_survival_rate(const double *v, int T, double *left) {
+double nmz_survival_rate(const double *v, int64_t T, double *left) {
     if (left) *left = NAN;
     if (!v || T < 2 || !(v[T - 1] > 0) || !(v[0] > 0)) return NAN;
     if (left) *left = v[0] / v[T - 1];
@@ -574,7 +581,8 @@ static void log_bar_pad(double v, double lo, double hi, int width) {
 }
 
 static void vanishing(const seq_ctx *s, const nmz_survival *sv) {
-    int t, T = sv->T, lstm = sv->c != NULL, gru = !strcmp(sv->kind, "gru"), w = lstm ? 18 : 30;
+    int64_t t, T = sv->T;
+    int lstm = sv->c != NULL, gru = !strcmp(sv->kind, "gru"), w = lstm ? 18 : 30;
     double mx = 0, mn = HUGE_VAL, lo, decades, per_h, per_c = NAN, left_h, left_c = NAN;
     {
         char title[140];
@@ -609,7 +617,7 @@ static void vanishing(const seq_ctx *s, const nmz_survival *sv) {
             ex_printf("  %s\n", sym("…", "..."));
             break;
         }
-        ex_printf("  t=%-4d %s %10s ", t, chp(s->v, (int)s->ids->data[t], 4), nm(sv->h[t]));
+        ex_printf("  t=%-4" PRId64 " %s %10s ", t, chp(s->v, (int)s->ids->data[t], 4), nm(sv->h[t]));
         if (isnan(r)) ex_printf("%8s  ", "");
         else ex_printf(" x%-6.3f  ", r);
         log_bar_pad(sv->h[t], lo, mx, w);
@@ -629,7 +637,7 @@ static void vanishing(const seq_ctx *s, const nmz_survival *sv) {
     ex_printf("\n  bars: log scale over %.1f decade(s). Each step back multiplies |dL/dh| by %.3f on average", decades,
            per_h);
     if (lstm) ex_printf(" and |dL/dc| by %.3f", per_c);
-    ex_printf(";\n  after %d steps %.2g of the h-gradient is left", T - 1, left_h);
+    ex_printf(";\n  after %" PRId64 " steps %.2g of the h-gradient is left", T - 1, left_h);
     if (lstm) ex_printf(", %.2g of the c-gradient", left_c);
     ex_printf(".\n");
     if (!strcmp(sv->kind, "rnn")) {
@@ -670,7 +678,8 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *v, const p
     const nmz_trace_event *soft, *loss = find(rec, NMZ_TRACE_LOSS, "loss", -1, -1, 0);
     const nmz_tensor *e, *h;
     seq_ctx s;
-    int t, k;
+    int64_t t;
+    int k;
     double L = NAN;
     memset(&s, 0, sizeof s);
     if (!emb || !rl) {
@@ -715,13 +724,13 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *v, const p
         snprintf(title, sizeof title, "EMBEDDING   each %s id selects one row of W (a learned vector)", nmz__units_noun(v, 0));
         section(title);
     }
-    ex_printf("  e_t = W[id_t]        W is %d %s x %d numbers\n", s.V, nmz__units_noun(v, 1), s.D);
+    ex_printf("  e_t = W[id_t]        W is %d %s x %" PRId64 " numbers\n", s.V, nmz__units_noun(v, 1), s.D);
     for (t = 0; t < s.rows; t++) {
-        ex_printf("  t=%-3d %s id %-4d e = [", t, chp(v, (int)s.ids->data[t], 4), (int)s.ids->data[t]);
+        ex_printf("  t=%-3" PRId64 " %s id %-4d e = [", t, chp(v, (int)s.ids->data[t], 4), (int)s.ids->data[t]);
         for (k = 0; k < s.D && k < 6; k++) ex_printf("%s%s", k ? ", " : "", nm(e->data[(size_t)t * s.D + k]));
         ex_printf(s.D > 6 ? ", ...]\n" : "]\n");
     }
-    if (s.rows < s.T) ex_printf("  %s %d more steps (use --full)\n", sym("…", "..."), s.T - s.rows);
+    if (s.rows < s.T) ex_printf("  %s %" PRId64 " more steps (use --full)\n", sym("…", "..."), s.T - s.rows);
 
     if (!strcmp(rl->layer_type, "lstm"))
         unrolled_lstm(&s, rl);
@@ -730,7 +739,7 @@ void print_seq_trace(const nmz_trace_recorder *rec, const nmz__units *v, const p
     else
         unrolled_rnn(&s, rl);
     if (!isnan(L))
-        ex_printf("\n  L = mean over the %d steps of -log p(target) = %s   (perplexity e^L = %s: as unsure as a choice "
+        ex_printf("\n  L = mean over the %" PRId64 " steps of -log p(target) = %s   (perplexity e^L = %s: as unsure as a choice "
                "among %.1f %s)\n",
                s.T, nm(L), nm(exp(L)), exp(L), nmz__units_noun(v, 1));
     heatmaps(&s, rl);

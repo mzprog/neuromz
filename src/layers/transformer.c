@@ -68,13 +68,13 @@ static nmz_ctx sub_ctx(const nmz_ctx *ctx, relay *r, int k) {
     return c;
 }
 
-static nmz_status sub_setup(nmz_layer *sub, int rank, const int *shape) {
+static nmz_status sub_setup(nmz_layer *sub, int rank, const int64_t *shape) {
     sub->in_rank = rank;
-    memcpy(sub->in_shape, shape, sizeof(int) * (size_t)rank);
+    memcpy(sub->in_shape, shape, sizeof *shape * (size_t)rank);
     return sub->ops->setup(sub, rank, shape, &sub->out_rank, sub->out_shape);
 }
 
-static nmz_status block_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status block_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     block_layer *k = l->self;
     int i;
     nmz_status s;
@@ -105,8 +105,8 @@ static nmz_status residual_dropout(const nmz_tensor *o, nmz_tensor *mask, nmz_te
         const float *po = nmz__r(be, o);
         float *pm = nmz__w(be, mask), *pr = nmz__w(be, r);
         if (!po || !pm || !pr) return nmz__op_failed();
-        if ((s = be->dropout_mask(be, o->size, rate, ctx->rng, pm)) != NMZ_OK) return s;
-        return be->mul(be, o->size, po, pm, pr);
+        if ((s = be->dropout_mask(be, (size_t)o->size, rate, ctx->rng, pm)) != NMZ_OK) return s;
+        return be->mul(be, (size_t)o->size, po, pm, pr);
     }
     if ((s = copy_all(be, o, r)) != NMZ_OK) return s;
     mask->size = 0; /* marks "no mask" for backward */
@@ -118,7 +118,7 @@ static nmz_status add_t(const nmz_backend *be, const nmz_tensor *a, const nmz_te
     const float *pa = nmz__r(be, a), *pb = nmz__r(be, b);
     float *po = out == a || out == b ? nmz__u(be, out) : nmz__w(be, out);
     if (!pa || !pb || !po) return nmz__op_failed();
-    return be->add(be, a->size, pa, pb, po);
+    return be->add(be, (size_t)a->size, pa, pb, po);
 }
 
 /* out = a ⊙ mask, or a when there is no mask */
@@ -130,7 +130,7 @@ static nmz_status masked(const nmz_backend *be, const nmz_tensor *a, const nmz_t
     pm = nmz__r(be, mask);
     po = nmz__w(be, out);
     if (!pa || !pm || !po) return nmz__op_failed();
-    return be->mul(be, a->size, pa, pm, po);
+    return be->mul(be, (size_t)a->size, pa, pm, po);
 }
 
 static nmz_status block_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
@@ -247,29 +247,31 @@ static nmz_param block_param(nmz_layer *l, int i) {
 static nmz_status block_save(const nmz_layer *l, nmz_writer *w) {
     const block_layer *k = l->self;
     const ffn_layer *f = k->sub[SUB_FFN]->self;
-    int heads = 0, hd_req = 0;
+    int heads = 0;
+    int64_t hd_req = 0;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
-    nmz_write_u32(w, (uint32_t)heads);
-    nmz_write_u32(w, (uint32_t)hd_req);
-    nmz_write_u32(w, (uint32_t)f->F_req);
+    nmz_write_u32(w, (uint32_t)heads); /* (a count of heads: an int) */
+    nmz_write_size(w, hd_req);
+    nmz_write_size(w, f->F_req);
     nmz_write_u32(w, (uint32_t)f->act);
     nmz_write_f32(w, k->rate);
     return nmz__write_attn_mode(w, nmz__attention_mode(k->sub[SUB_ATTN]));
 }
 
 static nmz_status block_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t heads = 0, hd = 0, F = 0, act = 0;
+    uint32_t heads = 0, act = 0;
+    int64_t hd = 0, F = 0;
     float rate = 0;
     int mode = 0;
     nmz_read_u32(r, &heads);
-    nmz_read_u32(r, &hd);
-    nmz_read_u32(r, &F);
+    nmz_read_size(r, &hd);
+    nmz_read_size(r, &F);
     nmz_read_u32(r, &act);
     if (nmz_read_f32(r, &rate) != NMZ_OK || nmz__read_attn_mode(r, &mode) != NMZ_OK) return r->err;
-    if (heads == 0 || heads > INT_MAX || hd > INT_MAX || F > INT_MAX || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX ||
+    if (heads == 0 || heads > INT_MAX || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX ||
         !(rate >= 0.0f && rate < 1.0f))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt block config");
-    *out = nmz_layer_block((int)heads, (int)hd, (int)F, (nmz_act)act, rate);
+    *out = nmz_layer_block((int)heads, hd, F, (nmz_act)act, rate); /* (heads: checked just above) */
     if (*out) nmz__attention_set_mode(((block_layer *)(*out)->self)->sub[SUB_ATTN], mode);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
@@ -281,11 +283,13 @@ static void block_describe(const nmz_layer *l, char *buf, size_t n) {
     const ffn_layer *f = k->sub[SUB_FFN]->self;
     const int mode = nmz__attention_mode(k->sub[SUB_ATTN]);
     char drop[48] = "", attn[32] = "";
-    int heads = 0, hd = 0;
+    int heads = 0;
+    int64_t hd = 0;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, &hd, NULL);
     if (k->rate > 0.0f) snprintf(drop, sizeof drop, ", dropout %g", (double)k->rate);
     if (mode != NMZ_ATTN_CAUSAL) snprintf(attn, sizeof attn, " attn=%s", nmz_attn_mode_name((nmz_attn_mode)mode));
-    snprintf(buf, n, "block %d%s (%d heads x %d, ffn %d %s%s)", f->D, attn, heads, hd, f->F, nmz_act_name(f->act), drop);
+    snprintf(buf, n, "block %" PRId64 "%s (%d heads x %" PRId64 ", ffn %" PRId64 " %s%s)", f->D, attn, heads, hd, f->F,
+             nmz_act_name(f->act), drop);
 }
 
 static nmz_tensor *block_state(nmz_layer *l) {
@@ -320,7 +324,7 @@ static int block_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 /* its residual buffers (with dropout the copies and masks; the backward's on a device in the shared slots), then
  * what its four parts need, each part's input, output and their gradients as block_forward and block_backward pass
  * them; traced, its own events */
-static void block_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void block_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     block_layer *k = l->self;
     const int drop = training && k->rate > 0.0f;
     const nmz_tensor *bufs[] = {&k->a1, &k->o1, &k->h, &k->a2, &k->o2, &k->r1, &k->r2, &k->m1, &k->m2};
@@ -329,7 +333,8 @@ static void block_memory(nmz_layer *l, int rows, int T, int training, nmz_memory
     const nmz_tensor *part[N_SUB][4]; /* x, y, dy, dx */
     size_t n[4], m;
     nmz__plan_item it[5];
-    int shape[NMZ_MAX_RANK + 1], i;
+    int64_t shape[NMZ_MAX_RANK + 1];
+    int i;
     shape[0] = rows;
     for (i = 0; i < l->in_rank; i++) shape[i + 1] = l->in_shape[i] == NMZ_ANY_LENGTH ? T : l->in_shape[i];
     for (i = 0; i < (drop ? 9 : 5); i++) nmz_plan_tensor(p, bufs[i], l->in_rank + 1, shape);
@@ -367,7 +372,7 @@ const nmz_layer_ops nmz__block_ops = {"block",           block_setup, block_init
                                       block_destroy,     block_state, NMZ_LAYER_BACKEND, NULL,
                                       block_buffers,     block_memory};
 
-nmz_layer *nmz_layer_block(int heads, int head_dim, int ff_hidden, nmz_act act, float dropout) {
+nmz_layer *nmz_layer_block(int heads, int64_t head_dim, int64_t ff_hidden, nmz_act act, float dropout) {
     block_layer *k;
     nmz_layer *l;
     int i;
@@ -410,7 +415,8 @@ nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer
     const block_layer *k = l->self;
     const ffn_layer *f = k->sub[SUB_FFN]->self;
     static const int zero[] = {4, 5, 10, 11};
-    int heads = 0, hd_req = 0, i;
+    int heads = 0, i;
+    int64_t hd_req = 0;
     nmz_layer *b;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
     if (!(b = nmz_layer_block(heads, hd_req, f->F_req, f->act, k->rate))) return NULL;
@@ -423,7 +429,7 @@ nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer
     }
     for (i = 0; i < 4; i++) {
         nmz_tensor *t = block_param(b, zero[i]).value;
-        memset(nmz__hw(t), 0, t->size * sizeof(float));
+        memset(nmz__hw(t), 0, (size_t)t->size * sizeof(float));
     }
     return b;
 }
@@ -432,7 +438,8 @@ nmz_layer *nmz__block_identity(const nmz_layer *l, nmz_rng *rng, const nmz_layer
 size_t nmz__block_measure(const nmz_layer *l) {
     const block_layer *k = l->self;
     const ffn_layer *f = k->sub[SUB_FFN]->self;
-    int heads = 0, hd_req = 0, out_rank = 0, out_shape[NMZ_MAX_RANK];
+    int heads = 0, out_rank = 0;
+    int64_t hd_req = 0, out_shape[NMZ_MAX_RANK];
     nmz_layer *b;
     size_t bytes;
     nmz__attention_dims(k->sub[SUB_ATTN], &heads, NULL, &hd_req);
@@ -451,14 +458,14 @@ size_t nmz__block_measure(const nmz_layer *l) {
 /* ========================================================== tied output */
 
 typedef struct tied_layer {
-    int V, D;
+    int64_t V, D; /* V: up to NMZ_MAX_VOCAB */
     int no_bias; /* GPT-2's LM head: z = x·Eᵀ, no b (and no parameter) */
     nmz_tensor b, db;
     nmz_tensor *E, *dE; /* the embedding's W and its gradient (not owned) */
     int emb_index;
 } tied_layer;
 
-static nmz_status tied_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status tied_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     tied_layer *t = l->self;
     nmz_status s;
     if ((s = need_rank2(in_rank, "tied output")) != NMZ_OK) return s;
@@ -479,9 +486,10 @@ static nmz_status tied_bind(nmz_layer *l, nmz_layer *const *layers, int n_layers
             const nmz_layer *e = nmz__layer_embedding(layers[i]);
             nmz_tensor *W = nmz__param(e, 0).value;
             if (!W || W->rank != 2 || W->shape[0] != t->V || W->shape[1] != t->D)
-                return nmz__fail(NMZ_ERR_SHAPE, "tied output: the embedding is %dx%d, the output needs %dx%d (vocabulary "
-                                                "x features)",
-                                 W ? W->shape[0] : 0, W ? W->shape[1] : 0, t->V, t->D);
+                return nmz__fail(NMZ_ERR_SHAPE,
+                                 "tied output: the embedding is %" PRId64 "x%" PRId64 ", the output needs %" PRId64
+                                 "x%" PRId64 " (vocabulary x features)",
+                                 W ? W->shape[0] : (int64_t)0, W ? W->shape[1] : (int64_t)0, t->V, t->D);
             t->E = W;
             t->dE = nmz__param(e, 0).grad;
             t->emb_index = i;
@@ -500,7 +508,7 @@ static nmz_status tied_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 static nmz_status tied_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     tied_layer *t = l->self;
     const nmz_backend *be = ctx->backend;
-    const int rows = x->shape[0] * x->shape[1];
+    const int64_t rows = x->shape[0] * x->shape[1];
     const float *px, *pE, *pb;
     float *py;
     nmz_status s;
@@ -525,7 +533,7 @@ static nmz_status tied_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
                                 nmz_tensor *dx, const nmz_ctx *ctx) {
     tied_layer *t = l->self;
     const nmz_backend *be = ctx->backend;
-    const int rows = x->shape[0] * x->shape[1];
+    const int64_t rows = x->shape[0] * x->shape[1];
     const float *px, *pdy, *pE;
     float *pdE, *pdb, *pdx = NULL;
     nmz_status s;
@@ -563,7 +571,7 @@ static nmz_param tied_param(nmz_layer *l, int i) {
  * bias are unchanged) */
 static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) {
     const tied_layer *t = l->self;
-    return nmz_write_u32(w, (uint32_t)t->V | (t->no_bias ? 0x80000000u : 0u));
+    return nmz_write_u32(w, (uint32_t)t->V | (t->no_bias ? 0x80000000u : 0u)); /* (V <= NMZ_MAX_VOCAB, 2^24) */
 }
 
 static nmz_status tied_load(nmz_layer **out, nmz_reader *r) {
@@ -572,13 +580,14 @@ static nmz_status tied_load(nmz_layer **out, nmz_reader *r) {
     nb = V >> 31;
     V &= 0x7FFFFFFFu;
     if (V == 0 || V > NMZ_MAX_VOCAB) return nmz__fail(NMZ_ERR_FORMAT, "corrupt tied_output config");
-    *out = nb ? nmz_layer_tied_output_nobias((int)V) : nmz_layer_tied_output((int)V);
+    *out = nb ? nmz_layer_tied_output_nobias(V) : nmz_layer_tied_output(V);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
 static void tied_describe(const nmz_layer *l, char *buf, size_t n) {
     const tied_layer *t = l->self;
-    snprintf(buf, n, "tied output %d->%d (z = x*E^T%s, E = the embedding)", t->D, t->V, t->no_bias ? ", no bias" : " + b");
+    snprintf(buf, n, "tied output %" PRId64 "->%" PRId64 " (z = x*E^T%s, E = the embedding)", t->D, t->V,
+             t->no_bias ? ", no bias" : " + b");
 }
 
 static void tied_destroy(nmz_layer *l) {
@@ -589,9 +598,10 @@ static void tied_destroy(nmz_layer *l) {
     free(t);
 }
 
-static void tied_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) { /* its products */
+static void tied_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) { /* its products */
     tied_layer *t = l->self;
-    const int r = rows * T, traced = nmz__plan_traced(p) && t->E;
+    const int64_t r = plan_mul(rows, T);
+    const int traced = nmz__plan_traced(p) && t->E;
     nmz__plan_item it[4];
     nmz_plan_gemm(p, NMZ_MM_TRANS_B, r, t->V, t->D, t->D, t->D, t->V);
     if (traced) {
@@ -606,7 +616,7 @@ static void tied_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
     nmz_plan_gemm(p, 0, r, t->D, t->V, t->V, t->D, t->D);
     if (traced) {
         it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
-        it[1] = nmz__plan_it("dL/dW", t->dE, t->E->size);
+        it[1] = nmz__plan_it("dL/dW", t->dE, (size_t)t->E->size);
         it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
         nmz__plan_event(p, NMZ_TRACE_BACKWARD, "tied_output", "", 0, nmz__plan_has_dx(p) ? 3 : 2, it);
     }
@@ -617,7 +627,7 @@ const nmz_layer_ops nmz__tied_output_ops = {"tied_output",    tied_setup, tied_i
                                             tied_destroy,     NULL,       NMZ_LAYER_BACKEND, tied_bind, NULL,
                                             tied_memory};
 
-nmz_layer *nmz_layer_tied_output(int vocab) {
+nmz_layer *nmz_layer_tied_output(int64_t vocab) {
     tied_layer *t;
     nmz_layer *l;
     if (vocab < 1 || vocab > NMZ_MAX_VOCAB) {
@@ -636,7 +646,7 @@ nmz_layer *nmz_layer_tied_output(int vocab) {
     return l;
 }
 
-nmz_layer *nmz_layer_tied_output_nobias(int vocab) {
+nmz_layer *nmz_layer_tied_output_nobias(int64_t vocab) {
     nmz_layer *l = nmz_layer_tied_output(vocab);
     if (l) ((tied_layer *)l->self)->no_bias = 1;
     return l;
@@ -695,12 +705,13 @@ int nmz__net_has_blocks(const nmz_net *net) {
     return 0;
 }
 
-int nmz_net_context_length(const nmz_net *net) {
-    int i, best = 0;
+int64_t nmz_net_context_length(const nmz_net *net) {
+    int64_t best = 0;
+    int i;
     if (!net) return 0;
     for (i = 0; i < net->n_layers; i++) {
         const nmz_layer *l = net->layers[i];
-        int m = 0;
+        int64_t m = 0;
         if (l->ops == &nmz__residual_ops) l = nmz__residual_stateful(l);
         if (l && l->ops == &nmz__join_ops) l = nmz__join_text_layer(l, &nmz__posenc_ops); /* its text's positions */
         if (l && l->ops == &nmz__posenc_ops) m = ((const pos_layer *)l->self)->max_len;
@@ -714,7 +725,7 @@ int nmz_net_context_length(const nmz_net *net) {
  * block), so a ±ε step across a kink is recognised */
 size_t nmz__kink_signature(const nmz_layer *l, float *out) {
     const ffn_layer *f;
-    size_t e;
+    int64_t e;
     if (l && l->ops == &nmz__block_ops) return nmz__kink_signature(((const block_layer *)l->self)->sub[SUB_FFN], out);
     if (!l || l->ops != &nmz__ffn_ops) return 0;
     f = l->self;
@@ -723,7 +734,7 @@ size_t nmz__kink_signature(const nmz_layer *l, float *out) {
         const float *z = nmz__hr(&f->z);
         for (e = 0; e < f->z.size; e++) out[e] = z[e] > 0.0f ? 1.0f : 0.0f;
     }
-    return f->z.size;
+    return (size_t)f->z.size;
 }
 
 int nmz__tied_embedding(const nmz_layer *l) {

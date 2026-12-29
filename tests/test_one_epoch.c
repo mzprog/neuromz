@@ -51,7 +51,7 @@ static nmz_dataset *class_data(int n, unsigned seed) {
 
 static nmz_net *class_net(int hidden) {
     nmz_net *net = NULL;
-    const int in = 4;
+    const int64_t in = 4;
     if (nmz_net_create(&net, 1, &in, 5) != NMZ_OK) return NULL;
     if (nmz_net_add_dense(net, hidden, NMZ_ACT_RELU, NMZ_INIT_HE) != NMZ_OK ||
         nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_XAVIER) != NMZ_OK ||

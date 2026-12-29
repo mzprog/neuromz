@@ -57,10 +57,10 @@ static nmz_status check_pair(const nmz_tensor *y, const nmz_tensor *t) {
 }
 
 /* The CPU kernels: the reference loops on raw rows × cols arrays. */
-nmz_status nmz__cpu_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+nmz_status nmz__cpu_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                                const float *t, const float *z, double *out) {
     size_t r, size = rows * (size_t)cols;
-    int k;
+    int64_t k;
     double total = 0.0;
     (void)be;
     if (kind == NMZ_LOSS_MSE) {
@@ -94,10 +94,10 @@ nmz_status nmz__cpu_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows
     return NMZ_OK;
 }
 
-nmz_status nmz__cpu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+nmz_status nmz__cpu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                               const float *t, float *g) {
     size_t r, size = rows * (size_t)cols;
-    int k;
+    int64_t k;
     double inv = 1.0 / (double)rows;
     (void)be;
     if (kind == NMZ_LOSS_MSE) {
@@ -130,7 +130,7 @@ nmz_status nmz__loss_value_queued(const nmz_backend *be, nmz_loss kind, const nm
     pt = nmz__r(be, t);
     if (z && !(pz = nmz__r(be, z))) return nmz__op_failed();
     if (!py || !pt) return nmz__op_failed();
-    return be->loss_value(be, kind, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pt, pz, out);
+    return be->loss_value(be, kind, (size_t)nmz_tensor_rows(y), nmz_tensor_cols(y), py, pt, pz, out);
 }
 
 nmz_status nmz__loss_value(const nmz_backend *be, nmz_loss kind, const nmz_tensor *y, const nmz_tensor *t,
@@ -153,7 +153,7 @@ nmz_status nmz__loss_grad(const nmz_backend *be, nmz_loss kind, const nmz_tensor
     pt = nmz__r(be, t);
     pg = nmz__w(be, g);
     if (!py || !pt || !pg) return nmz__op_failed();
-    return be->loss_grad(be, kind, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pt, pg);
+    return be->loss_grad(be, kind, (size_t)nmz_tensor_rows(y), nmz_tensor_cols(y), py, pt, pg);
 }
 
 int nmz__ce_ids_ok(const nmz_backend *be) {
@@ -176,7 +176,7 @@ nmz_status nmz__ce_ids_value_queued(const nmz_backend *be, const nmz_tensor *y, 
     pi = nmz__r(be, ids);
     if (z && !(pz = nmz__r(be, z))) return nmz__op_failed();
     if (!py || !pi) return nmz__op_failed();
-    return be->ce_ids_value(be, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pz, out);
+    return be->ce_ids_value(be, (size_t)nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pz, out);
 }
 
 nmz_status nmz__ce_ids_grad(const nmz_backend *be, const nmz_tensor *y, const nmz_tensor *ids, nmz_tensor *g) {
@@ -189,5 +189,5 @@ nmz_status nmz__ce_ids_grad(const nmz_backend *be, const nmz_tensor *y, const nm
     pi = nmz__r(be, ids);
     pg = nmz__w(be, g);
     if (!py || !pi || !pg) return nmz__op_failed();
-    return be->ce_ids_grad(be, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pg);
+    return be->ce_ids_grad(be, (size_t)nmz_tensor_rows(y), nmz_tensor_cols(y), py, pi, pg);
 }

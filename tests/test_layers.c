@@ -8,14 +8,14 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 /* distinct values (spacing 0.05, shuffled): max-pool has no near-ties, so a
  * ±eps perturbation never changes which input wins */
 static void fill_distinct(nmz_tensor *t, nmz_rng *r) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(0.05 * (double)i - 0.025 * (double)t->size);
     for (i = t->size - 1; i > 0; i--) {
         size_t j = nmz_rng_below(r, (uint32_t)i + 1);
@@ -32,7 +32,8 @@ static void check(const char *label, nmz_net *net, int batch, int distinct_input
     nmz_gradcheck_result res;
     const nmz_tensor *y;
     nmz_rng r;
-    int i, shape[NMZ_MAX_RANK];
+    int i;
+    int64_t shape[NMZ_MAX_RANK];
     memset(&res, 0, sizeof res);
     nmz_rng_seed(&r, seed, 9);
     CHECK_OK(nmz_net_build(net));
@@ -69,7 +70,7 @@ static void check(const char *label, nmz_net *net, int batch, int distinct_input
 
 static nmz_net *net3(int c, int h, int w, uint64_t seed) {
     nmz_net *net = NULL;
-    int shape[3];
+    int64_t shape[3];
     shape[0] = c;
     shape[1] = h;
     shape[2] = w;
@@ -137,7 +138,7 @@ static void test_gradcheck_pool_flatten(void) {
 
     {
         nmz_net *f = NULL;
-        int in[2] = {3, 4};
+        int64_t in[2] = {3, 4};
         CHECK_OK(nmz_net_create(&f, 2, in, 3));
         CHECK_OK(nmz_net_add(f, nmz_layer_flatten()));
         CHECK_OK(nmz_net_add_dense(f, 3, NMZ_ACT_SIGMOID, NMZ_INIT_AUTO));
@@ -158,7 +159,7 @@ static void test_gradcheck_pool_flatten(void) {
 }
 
 static void test_gradcheck_dropout(void) {
-    int in = 6;
+    int64_t in = 6;
     nmz_net *net = NULL;
     CHECK_OK(nmz_net_create(&net, 1, &in, 5));
     CHECK_OK(nmz_net_add_dense(net, 8, NMZ_ACT_TANH, NMZ_INIT_AUTO));
@@ -175,7 +176,8 @@ static void test_conv_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     nmz_layer *c;
-    int xs[4] = {1, 1, 3, 3}, ts[4] = {1, 1, 2, 2}, i;
+    int i;
+    int64_t xs[4] = {1, 1, 3, 3}, ts[4] = {1, 1, 2, 2};
     float *W, *dW, *dx;
     CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(1, 2, 2, 1, 0, NMZ_INIT_HE)));
     CHECK_OK(nmz_net_build(net));
@@ -210,7 +212,7 @@ static void test_pool_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     static const float v[16] = {1, 9, 2, 3, 4, 0, 8, 7, 5, 5, 6, 1, 2, 3, 0, 6};
-    int xs[4] = {1, 1, 4, 4}, ts[4] = {1, 1, 2, 2};
+    int64_t xs[4] = {1, 1, 4, 4}, ts[4] = {1, 1, 2, 2};
     const float *dx;
     CHECK_OK(nmz_net_add(net, nmz_layer_maxpool2d(2, 2)));
     CHECK_OK(nmz_tensor_init(&x, 4, xs));
@@ -229,11 +231,13 @@ static void test_pool_by_hand(void) {
 }
 
 static void test_dropout_modes(void) {
-    int in = 1000, i, kept = 0, B = 1;
+    int kept = 0, B = 1;
+    int64_t i;
+    int64_t in = 1000;
     nmz_net *a = NULL, *b = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[2];
+    int64_t xs[2];
     float y1[1000];
     xs[0] = B;
     xs[1] = in;
@@ -306,7 +310,7 @@ static void test_dropout_modes(void) {
 
 static void test_shape_errors(void) {
     nmz_net *net = NULL;
-    int in = 10;
+    int64_t in = 10;
     CHECK_OK(nmz_net_create(&net, 1, &in, 1));
     CHECK_STATUS(nmz_net_add(net, nmz_layer_conv2d(2, 3, 3, 1, 0, NMZ_INIT_AUTO)), NMZ_ERR_SHAPE);
     CHECK_STATUS(nmz_net_add(net, nmz_layer_maxpool2d(2, 0)), NMZ_ERR_SHAPE);
@@ -333,7 +337,7 @@ static void test_gradcheck_reports(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result r;
-    int in = 2, xs[2] = {1, 2}, ts[2] = {1, 1};
+    int64_t in = 2, xs[2] = {1, 2}, ts[2] = {1, 1};
     CHECK_OK(nmz_net_create(&net, 1, &in, 3));
     CHECK_OK(nmz_net_add_dense(net, 3, NMZ_ACT_TANH, NMZ_INIT_XAVIER));
     CHECK_OK(nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_XAVIER));
@@ -357,7 +361,7 @@ static void test_gradcheck_kink(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result r;
-    int in = 2, xs[2] = {1, 2}, ts[2] = {1, 1};
+    int64_t in = 2, xs[2] = {1, 2}, ts[2] = {1, 1};
     nmz_layer *d;
     CHECK_OK(nmz_net_create(&net, 1, &in, 1));
     CHECK_OK(nmz_net_add_dense(net, 2, NMZ_ACT_RELU, NMZ_INIT_HE));
@@ -386,8 +390,9 @@ static void test_conv_algos_agree(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *ya, *yb;
     nmz_rng r;
-    int xs[4] = {2, 3, 9, 8}, ts[2], i, j;
-    size_t e;
+    int i, j;
+    int64_t xs[4] = {2, 3, 9, 8}, ts[2];
+    int64_t e;
     double worst = 0;
     nmz_rng_seed(&r, 3, 3);
     CHECK_OK(nmz_net_add(a, nmz_layer_conv2d(4, 3, 2, 2, 1, NMZ_INIT_AUTO)));
@@ -432,7 +437,7 @@ static void test_conv_algos_agree(void) {
  * as it was before (one sample at a time, the same sum orders). */
 
 static void ref_im2col(const nmz_conv_shape *c, const float *xs, float *col) {
-    int ch, ky, kx, oy, ox;
+    int64_t ch, ky, kx, oy, ox;
     size_t P = (size_t)c->OH * c->OW, k = 0;
     for (ch = 0; ch < c->C; ch++)
         for (ky = 0; ky < c->kh; ky++)
@@ -440,9 +445,9 @@ static void ref_im2col(const nmz_conv_shape *c, const float *xs, float *col) {
                 float *row = col + k * P;
                 const float *xc = xs + (size_t)ch * c->H * c->W;
                 for (oy = 0; oy < c->OH; oy++) {
-                    int iy = oy * c->stride + ky - c->pad;
+                    int64_t iy = oy * c->stride + ky - c->pad;
                     for (ox = 0; ox < c->OW; ox++) {
-                        int ix = ox * c->stride + kx - c->pad;
+                        int64_t ix = ox * c->stride + kx - c->pad;
                         row[oy * c->OW + ox] = (iy < 0 || iy >= c->H || ix < 0 || ix >= c->W) ? 0.0f : xc[iy * c->W + ix];
                     }
                 }
@@ -455,7 +460,8 @@ static void ref_conv(const nmz_conv_shape *c, const float *x, const float *Wt, c
     float *col = malloc(K * P * sizeof *col), *dcol = malloc(K * P * sizeof *dcol);
     double *acc = calloc((size_t)c->F * K, sizeof *acc);
     size_t k, p, i;
-    int bi, f, j;
+    int64_t bi, f;
+    int j;
     if (!col || !dcol || !acc) {
         free(col), free(dcol), free(acc);
         return;
@@ -492,17 +498,17 @@ static void ref_conv(const nmz_conv_shape *c, const float *x, const float *Wt, c
             }
         }
         { /* col2im */
-            int ch, ky, kx, oy, ox;
-            float *dxs = dx + bi * in_sample;
+            int64_t ch, ky, kx, oy, ox;
+            float *dxs = dx + (size_t)bi * in_sample;
             k = 0;
             for (ch = 0; ch < c->C; ch++)
                 for (ky = 0; ky < c->kh; ky++)
                     for (kx = 0; kx < c->kw; kx++, k++)
                         for (oy = 0; oy < c->OH; oy++) {
-                            int iy = oy * c->stride + ky - c->pad;
+                            int64_t iy = oy * c->stride + ky - c->pad;
                             if (iy < 0 || iy >= c->H) continue;
                             for (ox = 0; ox < c->OW; ox++) {
-                                int ix = ox * c->stride + kx - c->pad;
+                                int64_t ix = ox * c->stride + kx - c->pad;
                                 if (ix >= 0 && ix < c->W)
                                     dxs[(size_t)ch * c->H * c->W + (size_t)iy * c->W + ix] += dcol[k * P + (size_t)oy * c->OW + ox];
                             }

@@ -478,7 +478,8 @@ static void test_table_f64(void) {
     nmz_dataset *a = NULL, *b = NULL, *c = NULL;
     unsigned char *f1 = NULL, *f2 = NULL;
     size_t n1 = 0, n2 = 0;
-    int k, differs = 0;
+    int differs = 0;
+    int64_t k;
     write_file(test_path("t_gold.csv"), csv);
     CHECK_OK(nmz_table_load(&t, test_path("t_gold.csv"), NULL));
     if (!t) return;
@@ -613,7 +614,7 @@ static void test_table_f64(void) {
  * normalization), evaluation, batch prediction and permutation importance give the same numbers */
 static nmz_net *lazy_net(int window, int ni, int seed) {
     nmz_net *n = NULL;
-    int shape[2] = {window, ni};
+    int64_t shape[2] = {window, ni};
     nmz_train_opts *o;
     if (nmz_net_create(&n, 2, shape, (uint64_t)seed) != NMZ_OK) return NULL;
     nmz_net_add(n, nmz_layer_flatten());
@@ -709,7 +710,8 @@ static void test_table_lazy_windows(void) {
                 { /* importance: every feature a group, two repeats */
                     nmz_importance *ia = NULL, *ib = NULL;
                     nmz_importance_opts io = nmz_importance_defaults();
-                    int *grp = malloc((size_t)a->n_inputs * sizeof(int)), e;
+                    int *grp = malloc((size_t)a->n_inputs * sizeof(int));
+                    int64_t e;
                     io.repeats = 2;
                     for (e = 0; grp && e < a->n_inputs; e++) grp[e] = e % 4;
                     if (grp) {
@@ -717,7 +719,8 @@ static void test_table_lazy_windows(void) {
                         CHECK_OK(nmz_net_importance(nb, b, grp, NULL, 4, &io, &ib));
                         CHECK(ia && ib && ia->base_loss == ib->base_loss && (ia->scale_ratio == ib->scale_ratio || (isnan(ia->scale_ratio) && isnan(ib->scale_ratio))));
                         for (e = 0; ia && ib && e < 4; e++)
-                            CHECK_MSG(ia->delta[e] == ib->delta[e], "configuration %d: importance of group %d differs", cfg, e);
+                            CHECK_MSG(ia->delta[e] == ib->delta[e],
+                                      "configuration %d: importance of group %" PRId64 " differs", cfg, e);
                     }
                     nmz_importance_free(ia);
                     nmz_importance_free(ib);

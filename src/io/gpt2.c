@@ -65,9 +65,9 @@ static nmz_status fill(const nmz__weights *st, const char *name, nmz_tensor *t) 
     if (rank != t->rank) return nmz__fail(NMZ_ERR_SHAPE, "'%s' has rank %d, the NeuroMZ parameter %d", name, rank, t->rank);
     for (k = 0; k < rank; k++)
         if (shape[k] != t->shape[k])
-            return nmz__fail(NMZ_ERR_SHAPE, "'%s' has dimension %d = %lld, the NeuroMZ parameter %d", name, k,
-                             (long long)shape[k], t->shape[k]);
-    return nmz__weights_read_f32(st, i, nmz__hw(t), t->size);
+            return nmz__fail(NMZ_ERR_SHAPE, "'%s' has dimension %d = %" PRId64 ", the NeuroMZ parameter %" PRId64, name, k,
+                             shape[k], t->shape[k]);
+    return nmz__weights_read_f32(st, i, nmz__hw(t), (size_t)t->size);
 }
 
 nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, void *user) {
@@ -110,7 +110,8 @@ nmz_status nmz__import_gpt2_src(nmz_net **out, const nmz__import_src *src, nmz_l
 static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user) {
     char *path = NULL, *vj = NULL, *mt = NULL, *act_name = NULL, *cfg = NULL;
     double v;
-    int L = 0, H = 0, D = 0, P = 0, V = 0, i, pass, shape[1] = {NMZ_ANY_LENGTH}, ok = 1, got;
+    int L = 0, H = 0, V = 0, i, pass, ok = 1, got;
+    int64_t D = 0, P = 0, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-5;
     nmz_act act = NMZ_ACT_GELU_TANH;
     nmz_net *net = NULL;
@@ -124,22 +125,22 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
     free(path);
     path = NULL;
     if (s != NMZ_OK) return s;
-    /* the sizes as int (a number past an int, or not whole, is no configuration) */
+    /* the counts as int, the sizes as int64_t (a number past them, or not whole, is no configuration) */
     if (nmz__json_number(cfg, "n_layer", &v)) ok &= nmz__json_int(v, 1, &L);
     if (nmz__json_number(cfg, "n_head", &v)) ok &= nmz__json_int(v, 1, &H);
-    if (nmz__json_number(cfg, "n_embd", &v)) ok &= nmz__json_int(v, 1, &D);
-    if (nmz__json_number(cfg, "n_positions", &v) || nmz__json_number(cfg, "n_ctx", &v)) ok &= nmz__json_int(v, 1, &P);
+    if (nmz__json_number(cfg, "n_embd", &v)) ok &= nmz__json_size(v, 1, &D);
+    if (nmz__json_number(cfg, "n_positions", &v) || nmz__json_number(cfg, "n_ctx", &v)) ok &= nmz__json_size(v, 1, &P);
     if (nmz__json_number(cfg, "vocab_size", &v)) ok &= nmz__json_int(v, 1, &V);
     if (nmz__json_number(cfg, "layer_norm_epsilon", &v)) eps = v;
     got = nmz__json_string(cfg, "activation_function", &act_name);
     free(cfg);
     if (got < 0) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     /* the weights hold 12 tensors a block and 4 more: a block count past them is no configuration (no fixed
-     * count); the feed-forward's width, 4 x n_embd, is an int */
-    if (!ok || L < 1 || H < 1 || D < 1 || D % H || D > INT_MAX / 4 || P < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
+     * count); the feed-forward's width, 4 x n_embd, fits an int64_t */
+    if (!ok || L < 1 || H < 1 || D < 1 || D % H || D > INT64_MAX / 4 || P < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
         (int64_t)L > ((int64_t)nmz__weights_count(st) - 4) / 12) {
         free(act_name);
-        return nmz__fail(NMZ_ERR_FORMAT, "%s/config.json: not a GPT-2 configuration (n_layer %d, n_head %d, n_embd %d, n_positions %d, "
+        return nmz__fail(NMZ_ERR_FORMAT, "%s/config.json: not a GPT-2 configuration (n_layer %d, n_head %d, n_embd %" PRId64 ", n_positions %" PRId64 ", "
                                          "vocab_size %d; the weights have %d tensors)", dir, L, H, D, P, V,
                          nmz__weights_count(st));
     }
@@ -155,7 +156,7 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
         return s;
     }
     free(act_name);
-    tell(print, user, "configuration: %d layers, %d heads, width %d, context %d, vocabulary %d, %s", L, H, D, P, V,
+    tell(print, user, "configuration: %d layers, %d heads, width %" PRId64 ", context %" PRId64 ", vocabulary %d, %s", L, H, D, P, V,
          nmz_act_name(act));
     /* the net: measured first (its layers shaped, nothing allocated), then built when it fits */
     for (pass = 0; pass < 2; pass++) {
@@ -180,7 +181,7 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
         }
     }
     if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
-    tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
+    tell(print, user, "built: %" PRId64 " parameters", nmz_net_param_count(net));
     /* the weights */
     if ((s = fill(st, "wte.weight", nmz_layer_param_value(nmz_net_layer(net, 0), 0))) != NMZ_OK ||
         (s = fill(st, "wpe.weight", nmz_layer_param_value(nmz_net_layer(net, 1), 0))) != NMZ_OK)

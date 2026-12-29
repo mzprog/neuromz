@@ -12,7 +12,6 @@
  * Positions that fall into the zero padding contribute nothing. */
 #include "internal.h"
 
-#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,10 +20,10 @@
 
 typedef struct conv_layer {
     nmz_conv_algo algo;
-    int filters, kh, kw, stride, pad;
+    int64_t filters, kh, kw, stride, pad;
     int same; /* pad was requested as "same" */
     nmz_init init, resolved;
-    int C, H, W, OH, OW;
+    int64_t C, H, W, OH, OW;
     nmz_tensor Wt, b, dW, db;
     double *acc; /* CPU kernel: dW accumulator (one batch), same size as W */
     float *col;  /* CPU kernel: im2col [C·KH·KW, OH·OW] for one sample */
@@ -32,10 +31,16 @@ typedef struct conv_layer {
     nmz_tensor gcol, gz, gdcol; /* generic path: [K, B·P], [F, B·P], [K, B·P] */
 } conv_layer;
 
-static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank,
-                             int *out_shape) {
+/* a product of sizes in a memory plan: saturating, so that a plan past int64_t asks for more than any memory */
+static int64_t plan_mul(int64_t a, int64_t b) {
+    int64_t v = nmz__mul64(a, b);
+    return v < 0 ? INT64_MAX : v;
+}
+
+static nmz_status conv_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank,
+                             int64_t *out_shape) {
     conv_layer *c = l->self;
-    int ws[4];
+    int64_t ws[4], pad2, ph, pw;
     nmz_status s;
     if (in_rank != 3)
         return nmz__fail(NMZ_ERR_SHAPE, "conv2d needs [channels, height, width] input (got rank %d); "
@@ -49,19 +54,20 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         c->pad = c->kh / 2;
         if (c->kw / 2 != c->pad) return nmz__fail(NMZ_ERR_ARG, "pad=same needs a square kernel");
     }
-    if (c->pad > (INT_MAX - (c->H > c->W ? c->H : c->W)) / 2) /* (the padded input, an int) */
-        return nmz__fail(NMZ_ERR_ARG, "conv2d: the input %dx%d padded by %d is more than an int counts", c->H, c->W,
-                         c->pad);
-    if ((long long)c->kh * c->kw > INT_MAX / c->C) /* (the values a filter reads, C x kh x kw, an int) */
-        return nmz__fail(NMZ_ERR_ARG, "conv2d: %d channels x a %dx%d kernel is more than an int counts", c->C, c->kh,
-                         c->kw);
-    if (c->H + 2 * c->pad < c->kh || c->W + 2 * c->pad < c->kw)
-        return nmz__fail(NMZ_ERR_SHAPE, "conv2d kernel %dx%d is larger than the padded input %dx%d", c->kh, c->kw,
-                         c->H + 2 * c->pad, c->W + 2 * c->pad);
-    c->OH = (c->H + 2 * c->pad - c->kh) / c->stride + 1;
-    c->OW = (c->W + 2 * c->pad - c->kw) / c->stride + 1;
-    if ((long long)c->OH * c->OW > INT_MAX) /* (the positions of a map, an int) */
-        return nmz__fail(NMZ_ERR_ARG, "conv2d: an output map of %dx%d is more than an int counts", c->OH, c->OW);
+    pad2 = nmz__mul64(2, c->pad); /* (a pad from a file may be any size: the padded input must fit int64_t) */
+    ph = pad2 < 0 ? -1 : nmz__add64(c->H, pad2);
+    pw = pad2 < 0 ? -1 : nmz__add64(c->W, pad2);
+    if (ph < 0 || pw < 0)
+        return nmz__fail(NMZ_ERR_ARG, "conv2d: the input %" PRId64 "x%" PRId64 " padded by %" PRId64 " is too large",
+                         c->H, c->W, c->pad);
+    if (ph < c->kh || pw < c->kw)
+        return nmz__fail(NMZ_ERR_SHAPE,
+                         "conv2d kernel %" PRId64 "x%" PRId64 " is larger than the padded input %" PRId64 "x%" PRId64,
+                         c->kh, c->kw, ph, pw);
+    c->OH = (ph - c->kh) / c->stride + 1;
+    c->OW = (pw - c->kw) / c->stride + 1;
+    if (nmz__mul64(c->OH, c->OW) < 0) /* (the positions of a map: their product is computed everywhere) */
+        return nmz__fail(NMZ_ERR_ARG, "conv2d: an output map of %" PRId64 "x%" PRId64 " is too large", c->OH, c->OW);
     ws[0] = c->filters;
     ws[1] = c->C;
     ws[2] = c->kh;
@@ -71,11 +77,11 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     if ((s = nmz_tensor_init(&c->b, 1, &c->filters)) != NMZ_OK) return s;
     if ((s = nmz__tensor_shape_only(&c->db, 1, &c->filters)) != NMZ_OK) return s;
     free(c->acc);
-    c->acc = malloc(c->Wt.size * sizeof *c->acc);
+    c->acc = malloc((size_t)c->Wt.size * sizeof *c->acc);
     if (!c->acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     {
-        size_t K = (size_t)c->C * c->kh * c->kw;
-        size_t P = (size_t)((c->H + 2 * c->pad - c->kh) / c->stride + 1) * (size_t)((c->W + 2 * c->pad - c->kw) / c->stride + 1);
+        size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw; /* (W [F, C, kh, kw] fits: so does C·kh·kw) */
+        size_t P = (size_t)c->OH * (size_t)c->OW;
         free(c->col);
         free(c->dcol);
         c->col = c->dcol = NULL;
@@ -95,8 +101,9 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
 static nmz_status conv_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     conv_layer *c = l->self;
     nmz_init init = c->init;
-    double fan_in = (double)c->C * c->kh * c->kw, fan_out = (double)c->filters * c->kh * c->kw, limit;
-    size_t i;
+    double fan_in = (double)c->C * (double)c->kh * (double)c->kw,
+           fan_out = (double)c->filters * (double)c->kh * (double)c->kw, limit;
+    int64_t i;
     if (init == NMZ_INIT_AUTO) {
         int k = next ? nmz_layer_activation_kind(next) : -1;
         init = (k == NMZ_ACT_TANH || k == NMZ_ACT_SIGMOID) ? NMZ_INIT_XAVIER : NMZ_INIT_HE;
@@ -114,9 +121,9 @@ static nmz_status conv_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 static void emit(const nmz_ctx *ctx, conv_layer *c, nmz_trace_phase ph, int n, const nmz_trace_item *it) {
     nmz_trace_scalar sc[2];
     sc[0].name = "stride";
-    sc[0].value = c->stride;
+    sc[0].value = (double)c->stride;
     sc[1].name = "pad";
-    sc[1].value = c->pad;
+    sc[1].value = (double)c->pad;
     nmz_trace_emit(ctx, ph, "conv2d", "", 2, sc, n, it);
 }
 
@@ -138,21 +145,21 @@ static void emit(const nmz_ctx *ctx, conv_layer *c, nmz_trace_phase ph, int n, c
 #define CONV_PAR_MIN 4e4
 
 static void im2col(const nmz_conv_shape *c, const float *xs, float *col) {
-    const int K = c->C * c->kh * c->kw;
-    const size_t P = (size_t)c->OH * c->OW;
-    int k;
+    const int64_t K = c->C * c->kh * c->kw;
+    const size_t P = (size_t)c->OH * (size_t)c->OW;
+    int64_t k;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)K * (double)P > CONV_PAR_MIN)
 #endif
     for (k = 0; k < K; k++) { /* row k = (channel, ky, kx) */
-        const int ch = k / (c->kh * c->kw), ky = (k / c->kw) % c->kh, kx = k % c->kw;
+        const int64_t ch = k / (c->kh * c->kw), ky = (k / c->kw) % c->kh, kx = k % c->kw;
         float *row = col + (size_t)k * P;
-        const float *xc = xs + (size_t)ch * c->H * c->W;
-        int oy, ox;
+        const float *xc = xs + (size_t)ch * (size_t)c->H * (size_t)c->W;
+        int64_t oy, ox;
         for (oy = 0; oy < c->OH; oy++) {
-            int iy = oy * c->stride + ky - c->pad;
+            int64_t iy = oy * c->stride + ky - c->pad;
             for (ox = 0; ox < c->OW; ox++) {
-                int ix = ox * c->stride + kx - c->pad;
+                int64_t ix = ox * c->stride + kx - c->pad;
                 row[oy * c->OW + ox] = (iy < 0 || iy >= c->H || ix < 0 || ix >= c->W) ? 0.0f : xc[iy * c->W + ix];
             }
         }
@@ -160,23 +167,24 @@ static void im2col(const nmz_conv_shape *c, const float *xs, float *col) {
 }
 
 static void col2im_add(const nmz_conv_shape *c, const float *dcol, float *dxs) {
-    const size_t P = (size_t)c->OH * c->OW;
-    int ch;
+    const size_t P = (size_t)c->OH * (size_t)c->OW;
+    int64_t ch;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->C > 1 && (double)c->C * c->kh * c->kw * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) \
+    if (c->C > 1 && (double)c->C * (double)c->kh * (double)c->kw * (double)P > CONV_PAR_MIN)
 #endif
     for (ch = 0; ch < c->C; ch++) { /* a channel's pixels get only its own rows of dcol */
-        size_t k = (size_t)ch * c->kh * c->kw;
-        float *dxc = dxs + (size_t)ch * c->H * c->W;
-        int ky, kx, oy, ox;
+        size_t k = (size_t)ch * (size_t)c->kh * (size_t)c->kw;
+        float *dxc = dxs + (size_t)ch * (size_t)c->H * (size_t)c->W;
+        int64_t ky, kx, oy, ox;
         for (ky = 0; ky < c->kh; ky++)
             for (kx = 0; kx < c->kw; kx++, k++) {
                 const float *row = dcol + k * P;
                 for (oy = 0; oy < c->OH; oy++) {
-                    int iy = oy * c->stride + ky - c->pad;
+                    int64_t iy = oy * c->stride + ky - c->pad;
                     if (iy < 0 || iy >= c->H) continue;
                     for (ox = 0; ox < c->OW; ox++) {
-                        int ix = ox * c->stride + kx - c->pad;
+                        int64_t ix = ox * c->stride + kx - c->pad;
                         if (ix >= 0 && ix < c->W) dxc[iy * c->W + ix] += row[oy * c->OW + ox];
                     }
                 }
@@ -186,17 +194,18 @@ static void col2im_add(const nmz_conv_shape *c, const float *dcol, float *dxs) {
 
 static void forward_im2col(const nmz_conv_shape *c, const float *x, const float *Wt, const float *bias, float *y,
                            float *col) {
-    int B = c->B, bi, f;
-    const size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW;
-    const size_t in_sample = (size_t)c->C * c->H * c->W;
+    int64_t B = c->B, bi, f;
+    const size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw, P = (size_t)c->OH * (size_t)c->OW;
+    const size_t in_sample = (size_t)c->C * (size_t)c->H * (size_t)c->W;
     for (bi = 0; bi < B; bi++) {
-        im2col(c, x + bi * in_sample, col);
+        im2col(c, x + (size_t)bi * in_sample, col);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) \
+    if (c->F > 1 && (double)c->F * (double)K * (double)P > CONV_PAR_MIN)
 #endif
         for (f = 0; f < c->F; f++) {
             const float *wf = Wt + (size_t)f * K;
-            float *yf = y + ((size_t)bi * c->F + (size_t)f) * P;
+            float *yf = y + ((size_t)bi * (size_t)c->F + (size_t)f) * P;
             size_t k, p;
             for (p = 0; p < P; p++) yf[p] = bias[f];
             for (k = 0; k < K; k++) {
@@ -209,15 +218,16 @@ static void forward_im2col(const nmz_conv_shape *c, const float *x, const float 
 
 static void backward_im2col(const nmz_conv_shape *c, const float *x, const float *Wt, const float *dy, float *db,
                             float *dx, double *acc, float *col, float *dcol) {
-    int B = c->B, bi, f, kk;
-    const size_t K = (size_t)c->C * c->kh * c->kw, P = (size_t)c->OH * c->OW;
-    const size_t in_sample = (size_t)c->C * c->H * c->W;
+    int64_t B = c->B, bi, f, kk;
+    const size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw, P = (size_t)c->OH * (size_t)c->OW;
+    const size_t in_sample = (size_t)c->C * (size_t)c->H * (size_t)c->W;
     for (bi = 0; bi < B; bi++) {
-        const float *gs = dy + (size_t)bi * c->F * P;
-        im2col(c, x + bi * in_sample, col);
+        const float *gs = dy + (size_t)bi * (size_t)c->F * P;
+        im2col(c, x + (size_t)bi * in_sample, col);
         /* db and dW: filter f belongs to one thread */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if (c->F > 1 && (double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) \
+    if (c->F > 1 && (double)c->F * (double)K * (double)P > CONV_PAR_MIN)
 #endif
         for (f = 0; f < c->F; f++) {
             const float *gf = gs + (size_t)f * P;
@@ -241,55 +251,56 @@ static void backward_im2col(const nmz_conv_shape *c, const float *x, const float
         if (!dx) continue;
         /* dcol = Wᵀ·dz: row k belongs to one thread, each element sums the filters in order from 0 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)c->F * K * P > CONV_PAR_MIN)
+#pragma omp parallel for schedule(static) num_threads(nmz_threads()) \
+    if ((double)c->F * (double)K * (double)P > CONV_PAR_MIN)
 #endif
-        for (kk = 0; kk < (int)K; kk++) {
+        for (kk = 0; kk < (int64_t)K; kk++) {
             float *dk = dcol + (size_t)kk * P;
             size_t p;
-            int g;
+            int64_t g;
             for (p = 0; p < P; p++) dk[p] = 0.0f;
             for (g = 0; g < c->F; g++) {
                 const float w = Wt[(size_t)g * K + (size_t)kk], *gf = gs + (size_t)g * P;
                 for (p = 0; p < P; p++) dk[p] += w * gf[p];
             }
         }
-        col2im_add(c, dcol, dx + bi * in_sample);
+        col2im_add(c, dcol, dx + (size_t)bi * in_sample);
     }
 }
 
 nmz_status nmz__cpu_conv_forward(const nmz_backend *be, const nmz_conv_shape *c, int naive, const float *x,
                                  const float *Wt, const float *bias, float *y, float *col) {
-    int B = c->B, bi, f, oy, ox, ch, ky, kx;
-    const size_t in_plane = (size_t)c->H * c->W, in_sample = in_plane * c->C;
-    const size_t out_plane = (size_t)c->OH * c->OW, out_sample = out_plane * c->F;
-    const size_t k_plane = (size_t)c->kh * c->kw, k_filter = k_plane * c->C;
+    int64_t B = c->B, bi, f, oy, ox, ch, ky, kx;
+    const size_t in_plane = (size_t)c->H * (size_t)c->W, in_sample = in_plane * (size_t)c->C;
+    const size_t out_plane = (size_t)c->OH * (size_t)c->OW, out_sample = out_plane * (size_t)c->F;
+    const size_t k_plane = (size_t)c->kh * (size_t)c->kw, k_filter = k_plane * (size_t)c->C;
     (void)be;
     if (!naive) {
         forward_im2col(c, x, Wt, bias, y, col);
         return NMZ_OK;
     }
     for (bi = 0; bi < B; bi++) {
-        const float *xs = x + bi * in_sample;
-        float *ys = y + bi * out_sample;
+        const float *xs = x + (size_t)bi * in_sample;
+        float *ys = y + (size_t)bi * out_sample;
         for (f = 0; f < c->F; f++) {
-            const float *wf = Wt + f * k_filter;
+            const float *wf = Wt + (size_t)f * k_filter;
             for (oy = 0; oy < c->OH; oy++)
                 for (ox = 0; ox < c->OW; ox++) {
                     double acc = bias[f];
-                    int y0 = oy * c->stride - c->pad, x0 = ox * c->stride - c->pad;
+                    int64_t y0 = oy * c->stride - c->pad, x0 = ox * c->stride - c->pad;
                     for (ch = 0; ch < c->C; ch++) {
-                        const float *xc = xs + ch * in_plane, *wc = wf + ch * k_plane;
+                        const float *xc = xs + (size_t)ch * in_plane, *wc = wf + (size_t)ch * k_plane;
                         for (ky = 0; ky < c->kh; ky++) {
-                            int iy = y0 + ky;
+                            int64_t iy = y0 + ky;
                             if (iy < 0 || iy >= c->H) continue;
                             for (kx = 0; kx < c->kw; kx++) {
-                                int ix = x0 + kx;
+                                int64_t ix = x0 + kx;
                                 if (ix < 0 || ix >= c->W) continue;
                                 acc += (double)xc[iy * c->W + ix] * wc[ky * c->kw + kx];
                             }
                         }
                     }
-                    ys[f * out_plane + (size_t)oy * c->OW + ox] = (float)acc;
+                    ys[(size_t)f * out_plane + (size_t)(oy * c->OW + ox)] = (float)acc;
                 }
         }
     }
@@ -299,40 +310,41 @@ nmz_status nmz__cpu_conv_forward(const nmz_backend *be, const nmz_conv_shape *c,
 nmz_status nmz__cpu_conv_backward(const nmz_backend *be, const nmz_conv_shape *c, int naive, const float *x,
                                   const float *Wt, const float *dy, float *dW, float *db, float *dx, double *acc,
                                   float *col, float *dcol) {
-    int B = c->B, bi, f, oy, ox, ch, ky, kx;
-    const size_t in_plane = (size_t)c->H * c->W, in_sample = in_plane * c->C;
-    const size_t out_plane = (size_t)c->OH * c->OW, out_sample = out_plane * c->F;
-    const size_t k_plane = (size_t)c->kh * c->kw, k_filter = k_plane * c->C, wsize = k_filter * c->F;
+    int64_t B = c->B, bi, f, oy, ox, ch, ky, kx;
+    const size_t in_plane = (size_t)c->H * (size_t)c->W, in_sample = in_plane * (size_t)c->C;
+    const size_t out_plane = (size_t)c->OH * (size_t)c->OW, out_sample = out_plane * (size_t)c->F;
+    const size_t k_plane = (size_t)c->kh * (size_t)c->kw, k_filter = k_plane * (size_t)c->C,
+                 wsize = k_filter * (size_t)c->F;
     size_t i;
     (void)be;
     memset(acc, 0, wsize * sizeof *acc);
-    if (dx) memset(dx, 0, in_sample * B * sizeof(float));
+    if (dx) memset(dx, 0, in_sample * (size_t)B * sizeof(float));
     if (!naive) {
         backward_im2col(c, x, Wt, dy, db, dx, acc, col, dcol);
         B = 0; /* skip the naive loop below */
     }
     for (bi = 0; bi < B; bi++) {
-        const float *xs = x + bi * in_sample;
-        const float *gs = dy + bi * out_sample;
-        float *dxs = dx ? dx + bi * in_sample : NULL;
+        const float *xs = x + (size_t)bi * in_sample;
+        const float *gs = dy + (size_t)bi * out_sample;
+        float *dxs = dx ? dx + (size_t)bi * in_sample : NULL;
         for (f = 0; f < c->F; f++) {
-            const float *wf = Wt + f * k_filter;
-            double *af = acc + f * k_filter, bsum = 0.0;
+            const float *wf = Wt + (size_t)f * k_filter;
+            double *af = acc + (size_t)f * k_filter, bsum = 0.0;
             for (oy = 0; oy < c->OH; oy++)
                 for (ox = 0; ox < c->OW; ox++) {
-                    double g = gs[f * out_plane + (size_t)oy * c->OW + ox];
-                    int y0 = oy * c->stride - c->pad, x0 = ox * c->stride - c->pad;
+                    double g = gs[(size_t)f * out_plane + (size_t)(oy * c->OW + ox)];
+                    int64_t y0 = oy * c->stride - c->pad, x0 = ox * c->stride - c->pad;
                     bsum += g;
                     if (g == 0.0) continue; /* e.g. behind a relu or a pool loser */
                     for (ch = 0; ch < c->C; ch++) {
-                        const float *xc = xs + ch * in_plane, *wc = wf + ch * k_plane;
-                        double *ac = af + ch * k_plane;
-                        float *dxc = dxs ? dxs + ch * in_plane : NULL;
+                        const float *xc = xs + (size_t)ch * in_plane, *wc = wf + (size_t)ch * k_plane;
+                        double *ac = af + (size_t)ch * k_plane;
+                        float *dxc = dxs ? dxs + (size_t)ch * in_plane : NULL;
                         for (ky = 0; ky < c->kh; ky++) {
-                            int iy = y0 + ky;
+                            int64_t iy = y0 + ky;
                             if (iy < 0 || iy >= c->H) continue;
                             for (kx = 0; kx < c->kw; kx++) {
-                                int ix = x0 + kx;
+                                int64_t ix = x0 + kx;
                                 if (ix < 0 || ix >= c->W) continue;
                                 ac[ky * c->kw + kx] += g * xc[iy * c->W + ix];
                                 if (dxc) dxc[iy * c->W + ix] += (float)(g * wc[ky * c->kw + kx]);
@@ -347,7 +359,7 @@ nmz_status nmz__cpu_conv_backward(const nmz_backend *be, const nmz_conv_shape *c
     return NMZ_OK;
 }
 
-static nmz_conv_shape conv_shape(const conv_layer *c, int B) {
+static nmz_conv_shape conv_shape(const conv_layer *c, int64_t B) {
     nmz_conv_shape s;
     s.B = B;
     s.C = c->C;
@@ -376,7 +388,7 @@ static nmz_status conv_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col)
                                     : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {
-        int K = c->C * c->kh * c->kw, N = sh.B * c->OH * c->OW, cs[2], zs[2];
+        int64_t K = c->C * c->kh * c->kw, N = sh.B * c->OH * c->OW, cs[2], zs[2]; /* (y [B, F, OH, OW] fits) */
         float *pcol, *pz;
         cs[0] = K;
         cs[1] = N;
@@ -416,7 +428,7 @@ static nmz_status conv_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
                                                          c->acc, c->col, c->dcol)
                                      : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {
-        int K = c->C * c->kh * c->kw, P = c->OH * c->OW, N = sh.B * P, cs[2], zs[2];
+        int64_t K = c->C * c->kh * c->kw, P = c->OH * c->OW, N = sh.B * P, cs[2], zs[2];
         float *pcol, *pz, *pdc = NULL;
         cs[0] = K;
         cs[1] = N;
@@ -467,35 +479,39 @@ static nmz_param conv_param(nmz_layer *l, int i) {
 
 static nmz_status conv_save(const nmz_layer *l, nmz_writer *w) {
     const conv_layer *c = l->self;
-    nmz_write_u32(w, (uint32_t)c->filters);
-    nmz_write_u32(w, (uint32_t)c->kh);
-    nmz_write_u32(w, (uint32_t)c->kw);
-    nmz_write_u32(w, (uint32_t)c->stride);
-    nmz_write_u32(w, (uint32_t)c->pad);
+    nmz_write_size(w, c->filters);
+    nmz_write_size(w, c->kh);
+    nmz_write_size(w, c->kw);
+    nmz_write_size(w, c->stride);
+    nmz_write_size(w, c->pad); /* (never NMZ_PAD_SAME: the flag below says it) */
     nmz_write_u32(w, (uint32_t)c->same);
     nmz_write_u32(w, (uint32_t)c->init);
     return nmz_write_u32(w, (uint32_t)c->resolved);
 }
 
 static nmz_status conv_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t v[8];
+    int64_t v[5];
+    uint32_t e[3];
     int i;
-    for (i = 0; i < 8; i++) nmz_read_u32(r, &v[i]);
+    for (i = 0; i < 5; i++) nmz_read_size(r, &v[i]);
+    for (i = 0; i < 3; i++) nmz_read_u32(r, &e[i]);
     if (r->err) return r->err;
-    if (v[0] == 0 || v[0] > INT_MAX || v[1] == 0 || v[1] > INT_MAX || v[2] == 0 || v[2] > INT_MAX || v[3] == 0 ||
-        v[3] > INT_MAX || v[4] > INT_MAX || v[5] > 1 || v[6] >= NMZ_INIT_COUNT || v[7] >= NMZ_INIT_COUNT)
+    if (v[0] == 0 || v[1] == 0 || v[2] == 0 || v[3] == 0 || e[0] > 1 || e[1] >= NMZ_INIT_COUNT ||
+        e[2] >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt conv2d layer config");
-    *out = nmz_layer_conv2d((int)v[0], (int)v[1], (int)v[2], (int)v[3], v[5] ? NMZ_PAD_SAME : (int)v[4],
-                            (nmz_init)v[6]);
+    *out = nmz_layer_conv2d(v[0], v[1], v[2], v[3], e[0] ? NMZ_PAD_SAME : v[4], (nmz_init)e[1]);
     if (!*out) return NMZ_ERR_NOMEM;
-    ((conv_layer *)(*out)->self)->resolved = (nmz_init)v[7];
+    ((conv_layer *)(*out)->self)->resolved = (nmz_init)e[2];
     return NMZ_OK;
 }
 
 static void conv_describe(const nmz_layer *l, char *buf, size_t n) {
     const conv_layer *c = l->self;
-    snprintf(buf, n, "conv2d %dx%dx%d->%dx%dx%d (%d filters %dx%d, stride %d, pad %d, %s init)", c->C, c->H, c->W,
-             c->filters, c->OH, c->OW, c->filters, c->kh, c->kw, c->stride, c->pad, nmz_init_name(c->resolved));
+    snprintf(buf, n,
+             "conv2d %" PRId64 "x%" PRId64 "x%" PRId64 "->%" PRId64 "x%" PRId64 "x%" PRId64 " (%" PRId64
+             " filters %" PRId64 "x%" PRId64 ", stride %" PRId64 ", pad %" PRId64 ", %s init)",
+             c->C, c->H, c->W, c->filters, c->OH, c->OW, c->filters, c->kh, c->kw, c->stride, c->pad,
+             nmz_init_name(c->resolved));
 }
 
 static void conv_destroy(nmz_layer *l) {
@@ -521,12 +537,12 @@ static int conv_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* the fused ops' work space, or the generic ops' columns and products */
-static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void conv_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     conv_layer *c = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
     nmz_conv_shape sh = conv_shape(c, rows);
-    int K = c->C * c->kh * c->kw, N = rows * c->OH * c->OW, cs[2], zs[2], pass;
-    long a[13];
+    int64_t K = c->C * c->kh * c->kw, N = plan_mul(rows, c->OH * c->OW), cs[2], zs[2], a[13];
+    int pass;
     (void)T;
     a[0] = sh.B, a[1] = sh.C, a[2] = sh.H, a[3] = sh.W, a[4] = sh.F, a[5] = sh.kh, a[6] = sh.kw, a[7] = sh.stride;
     a[8] = sh.pad, a[9] = sh.OH, a[10] = sh.OW, a[11] = c->algo == NMZ_CONV_NAIVE, a[12] = 1;
@@ -559,8 +575,8 @@ static void conv_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_
         it[0] = nmz__plan_io(p, "dL/dz", NMZ__IO_DY);
         it[1] = nmz__plan_io(p, "x", NMZ__IO_X);
         it[2] = nmz__plan_param("W", &c->Wt);
-        it[3] = nmz__plan_it("dL/dW", &c->dW, c->Wt.size);
-        it[4] = nmz__plan_it("dL/db", &c->db, c->b.size);
+        it[3] = nmz__plan_it("dL/dW", &c->dW, (size_t)c->Wt.size);
+        it[4] = nmz__plan_it("dL/db", &c->db, (size_t)c->b.size);
         it[5] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
         nmz__plan_event(p, NMZ_TRACE_BACKWARD, "conv2d", "", 0, nmz__plan_has_dx(p) ? 6 : 5, it);
     }
@@ -580,7 +596,7 @@ nmz_status nmz_layer_conv2d_set_algo(nmz_layer *l, nmz_conv_algo algo) {
 
 int nmz__conv2d_init_used(const nmz_layer *l) { return (int)((const conv_layer *)l->self)->resolved; }
 
-nmz_layer *nmz_layer_conv2d(int filters, int kh, int kw, int stride, int pad, nmz_init init) {
+nmz_layer *nmz_layer_conv2d(int64_t filters, int64_t kh, int64_t kw, int64_t stride, int64_t pad, nmz_init init) {
     conv_layer *c;
     nmz_layer *l;
     if (filters <= 0 || kh <= 0 || kw <= 0 || stride <= 0 || (pad < 0 && pad != NMZ_PAD_SAME)) {

@@ -2,6 +2,7 @@
 #ifndef NMZ_TEST_H
 #define NMZ_TEST_H
 
+#include <inttypes.h> /* PRId64, for the 64-bit sizes the tests print */
 #include <math.h>
 #include <stdio.h>
 
@@ -107,6 +108,7 @@ extern const test_case diffusion_tests[];
 extern const test_case limits_tests[];
 extern const test_case limits_io_tests[];
 extern const test_case limits_text_tests[];
+extern const test_case formats64_tests[];
 
 /* test_limits.c: fn(arg) in a child process whose address space may grow by `extra` bytes past this one's: 1 when it
  * returned non-zero, 0 when it returned 0 or died, -1 when the case cannot run here (AddressSanitizer, not Linux) */
@@ -129,12 +131,13 @@ const char *test_path(const char *name);
  * includes the prime): the least such ratio, *start and *end its two steps. */
 enum { TEST_LONG_LEN = 200, TEST_LONG_GPU_LEN = 992, TEST_LONG_WIN = 32, TEST_LONG_RUNS = 3 };
 nmz_net *test_long_decoder(void);
-nmz_gen_opts test_long_opts(int length);
+nmz_gen_opts test_long_opts(int64_t length);
 /* a long prompt: TEST_PROMPT_LEN characters of the decoder's text (more than a block of the cache's 512 positions),
  * then TEST_PROMPT_GEN greedy characters; free the prime */
 enum { TEST_PROMPT_LEN = 600, TEST_PROMPT_GEN = 12 };
 nmz_gen_opts test_prompt_opts(void);
-double test_long_timing(nmz_net *net, int length, double limit, char **text, double *start, double *end, int *runs);
+double test_long_timing(nmz_net *net, int64_t length, double limit, char **text, double *start, double *end,
+                        int *runs);
 
 /* Print an informational line (shown in the test log). */
 void test_note(const char *fmt, ...)

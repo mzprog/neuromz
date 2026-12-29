@@ -1,0 +1,6 @@
+Written by the library at f562ff6 (2.3.0-dev, before every size became 64-bit), with tests/golden_models.c: the
+fixtures of tests/data loaded and saved again (fixture_*), and models and tables built, trained a little and saved.
+checkpoint.resaved.nmz is checkpoint.nmz read and saved again by that library (a
+model read from a file keeps no checkpoint inside an epoch, so its "resume" section is not written again).
+test_formats64.c checks that this library writes the same files, byte for byte, and reads them back. SHA256SUMS
+holds their checksums.

@@ -47,9 +47,9 @@ const char *nmz_head_kind_name(nmz_head_kind k) {
 
 /* ------------------------------------------------------------------ shapes */
 
-int nmz__net_out_cols(const nmz_net *net) {
+int64_t nmz__net_out_cols(const nmz_net *net) {
     const nmz_layer *l;
-    int c;
+    int64_t c;
     if (!net) return 0;
     if (net->n_layers == 0) {
         c = net->in_shape[net->in_rank - 1];
@@ -60,21 +60,22 @@ int nmz__net_out_cols(const nmz_net *net) {
     return c > 0 ? c : 1;
 }
 
-static int head_outputs(const nmz_loss_head *h, int cols) { return h->count > 0 ? h->count : cols; }
-static int head_targets(const nmz_loss_head *h, int cols) {
-    int c = head_outputs(h, cols);
+static int64_t head_outputs(const nmz_loss_head *h, int64_t cols) { return h->count > 0 ? h->count : cols; }
+static int64_t head_targets(const nmz_loss_head *h, int64_t cols) {
+    int64_t c = head_outputs(h, cols);
     return h->kind == NMZ_HEAD_GAUSS ? c / 2 : c;
 }
 
-int nmz__net_target_cols(const nmz_net *net) {
-    int i, cols = nmz__net_out_cols(net), n = 0;
+int64_t nmz__net_target_cols(const nmz_net *net) {
+    int64_t cols = nmz__net_out_cols(net), n = 0;
+    int i;
     if (!NMZ__HOST_LOSS(net->loss) || net->n_heads == 0) return cols;
     for (i = 0; i < net->n_heads; i++) n += head_targets(&net->heads[i], cols);
     return n;
 }
 
-int nmz_net_target_size(const nmz_net *net) {
-    int cols, out;
+int64_t nmz_net_target_size(const nmz_net *net) {
+    int64_t cols, out;
     if (!net) return 0;
     out = nmz_net_output_size(net);
     if (!NMZ__HOST_LOSS(net->loss)) return out;
@@ -106,16 +107,16 @@ static int head_kind_parse(const char *s, nmz_head_kind *k) {
     return 0;
 }
 
-static int parse_index(const char *s, const char **end, int *out) {
-    int v = 0;
+static int parse_index(const char *s, const char **end, int64_t *out) {
+    int64_t v = 0;
     if (!isdigit((unsigned char)*s)) return 0;
     while (isdigit((unsigned char)*s)) {
         const int digit = *s++ - '0';
-        if (v > (INT_MAX - digit) / 10) return 0; /* (it does not fit in an int) */
+        if (v > (INT64_MAX - digit) / 10) return 0; /* (it does not fit in an int64_t) */
         v = v * 10 + digit;
     }
     *end = s;
-    *out = (int)v;
+    *out = v;
     return 1;
 }
 
@@ -164,7 +165,7 @@ static nmz_status parse_fields(char *buf, int no, nmz_loss_head *h, int *ranged)
         }
         if (field == 1 && isdigit((unsigned char)tok[0])) { /* N or N-M, 0-based, inclusive */
             const char *e;
-            int a, b;
+            int64_t a, b;
             if (!parse_index(tok, &e, &a)) return nmz__fail(NMZ_ERR_ARG, "bad output index in '%s'", buf);
             b = a;
             if (*e == '-' && !parse_index(e + 1, &e, &b))
@@ -386,7 +387,8 @@ nmz_status nmz__loss_check_links(const nmz_net *net) {
 }
 
 nmz_status nmz__loss_check(nmz_net *net) {
-    int cols, i, o, tc = 0, *owner;
+    int64_t cols, o, tc = 0;
+    int i, *owner;
     const char *what = nmz_loss_name(net->loss);
     if (!NMZ__HOST_LOSS(net->loss)) return NMZ_OK;
     if (net->n_heads < 1 || !net->heads) return nmz__fail(NMZ_ERR_STATE, "the loss %s has no heads", what);
@@ -411,16 +413,16 @@ nmz_status nmz__loss_check(nmz_net *net) {
         if (h->first < 0 || h->count < 0 || h->first >= cols || h->count > cols - h->first) {
             char range[48];
             if (h->count == 1)
-                snprintf(range, sizeof range, "%d", h->first);
+                snprintf(range, sizeof range, "%" PRId64, h->first);
             else
-                snprintf(range, sizeof range, "%d-%d", h->first, h->first + h->count - 1);
-            return nmz__fail(NMZ_ERR_SHAPE, "head %d (%s:%s) lies outside the %d outputs (0-%d)", i + 1,
-                             nmz_head_kind_name(h->kind), range, cols, cols - 1);
+                snprintf(range, sizeof range, "%" PRId64 "-%" PRId64, h->first, h->first + h->count - 1);
+            return nmz__fail(NMZ_ERR_SHAPE, "head %d (%s:%s) lies outside the %" PRId64 " outputs (0-%" PRId64 ")",
+                             i + 1, nmz_head_kind_name(h->kind), range, cols, cols - 1);
         }
         if (h->kind == NMZ_HEAD_GAUSS && h->count % 2)
             return nmz__fail(NMZ_ERR_SHAPE,
-                             "the gauss %s (outputs %d-%d) has an odd width %d: it needs K means and then K "
-                             "log-variances (2K outputs for K targets)",
+                             "the gauss %s (outputs %" PRId64 "-%" PRId64 ") has an odd width %" PRId64 ": it needs K "
+                             "means and then K log-variances (2K outputs for K targets)",
                              net->loss == NMZ_LOSS_HEADS ? "head" : "loss", h->first, h->first + h->count - 1,
                              h->count);
         if (h->kind == NMZ_HEAD_CE && h->count < 2)
@@ -439,7 +441,8 @@ nmz_status nmz__loss_check(nmz_net *net) {
             if (owner[o] >= 0) {
                 int j = owner[o];
                 free(owner);
-                return nmz__fail(NMZ_ERR_ARG, "output %d is in head %d (%s) and in head %d (%s): heads must not overlap", o,
+                return nmz__fail(NMZ_ERR_ARG,
+                                 "output %" PRId64 " is in head %d (%s) and in head %d (%s): heads must not overlap", o,
                                  j + 1, nmz_head_kind_name(net->heads[j].kind), i + 1,
                                  nmz_head_kind_name(net->heads[i].kind));
             }
@@ -448,7 +451,9 @@ nmz_status nmz__loss_check(nmz_net *net) {
     for (o = 0; o < cols; o++)
         if (owner[o] < 0) {
             free(owner);
-            return nmz__fail(NMZ_ERR_ARG, "output %d of 0-%d is in no head: every output needs exactly one", o, cols - 1);
+            return nmz__fail(NMZ_ERR_ARG,
+                             "output %" PRId64 " of 0-%" PRId64 " is in no head: every output needs exactly one", o,
+                             cols - 1);
         }
     /* the targets follow the outputs' order; a gauss head reads one per mean */
     for (o = 0; o < cols; o++) {
@@ -478,7 +483,8 @@ static double clamp_logvar(double s) {
 
 /* Σ over the head's part of one row; g (may be NULL) receives ∂ℓ/∂y·scale */
 static double head_row(const nmz_loss_head *h, const float *y, const float *t, float *g, double scale) {
-    int k, c = h->count;
+    int64_t k, c = h->count;
+    const double cd = (double)c; /* (the divisions as before, in double) */
     double l = 0.0;
     switch (h->kind) {
     case NMZ_HEAD_MSE:
@@ -500,15 +506,15 @@ static double head_row(const nmz_loss_head *h, const float *y, const float *t, f
     case NMZ_HEAD_L1:
         for (k = 0; k < c; k++) {
             double e = (double)y[k] - t[k];
-            l += fabs(e) / c;
-            if (g) g[k] = (float)((e > 0 ? 1.0 : e < 0 ? -1.0 : 0.0) / c * scale);
+            l += fabs(e) / cd;
+            if (g) g[k] = (float)((e > 0 ? 1.0 : e < 0 ? -1.0 : 0.0) / cd * scale);
         }
         break;
     case NMZ_HEAD_IMAGE_MSE:
         for (k = 0; k < c; k++) {
             double e = (double)y[k] - t[k];
-            l += e * e / c;
-            if (g) g[k] = (float)(2.0 * e / c * scale);
+            l += e * e / cd;
+            if (g) g[k] = (float)(2.0 * e / cd * scale);
         }
         break;
     case NMZ_HEAD_BCE:
@@ -533,7 +539,7 @@ static double head_row(const nmz_loss_head *h, const float *y, const float *t, f
         break;
     }
     case NMZ_HEAD_GAUSS: {
-        int K = c / 2;
+        int64_t K = c / 2;
         for (k = 0; k < K; k++) {
             double s = clamp_logvar(y[K + k]), iv = exp(-s), e = (double)t[k] - y[k];
             l += 0.5 * (s + e * e * iv);
@@ -552,7 +558,8 @@ static double head_row(const nmz_loss_head *h, const float *y, const float *t, f
 
 nmz_status nmz__heads_loss(const nmz_net *net, size_t rows, const float *y, const float *t, double *total,
                            double *per_head, float *g) {
-    int cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), h;
+    int64_t cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net);
+    int h;
     double inv, sum_all = 0.0;
     size_t r;
     if (!y || !t) return nmz__op_failed();
@@ -562,8 +569,9 @@ nmz_status nmz__heads_loss(const nmz_net *net, size_t rows, const float *y, cons
         const nmz_loss_head *hd = &net->heads[h];
         double sum = 0.0, w = hd->weight;
         for (r = 0; r < rows; r++)
-            sum += head_row(hd, y + r * (size_t)cols + hd->first, t + r * (size_t)tcols + hd->target_first,
-                            g ? g + r * (size_t)cols + hd->first : NULL, w * inv);
+            sum += head_row(hd, y + r * (size_t)cols + (size_t)hd->first,
+                            t + r * (size_t)tcols + (size_t)hd->target_first,
+                            g ? g + r * (size_t)cols + (size_t)hd->first : NULL, w * inv);
         if (per_head) per_head[h] = sum * inv;
         sum_all += w * (sum * inv);
     }
@@ -576,11 +584,14 @@ int nmz__head_classifies(const nmz_net *net, int h) {
 }
 
 /* the decisions a row makes in head h: one per output of a bce head, one for a ce head */
-int nmz__head_decisions(const nmz_net *net, int h) { return net->heads[h].kind == NMZ_HEAD_BCE ? net->heads[h].count : 1; }
+int64_t nmz__head_decisions(const nmz_net *net, int h) {
+    return net->heads[h].kind == NMZ_HEAD_BCE ? net->heads[h].count : 1;
+}
 
-int nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, int max) {
-    int cols, tcols, h, k, first, n = 0, chunk = 256;
-    long *right;
+int64_t nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, int64_t max) {
+    int64_t cols, tcols, k, first, chunk = 256;
+    int h, n = 0;
+    int64_t *right;
     float *x = NULL, *y = NULL;
     nmz_status s = NMZ_OK;
     if (!net || !ds || ds->n_samples < 1 || !NMZ__HOST_LOSS(net->loss)) return 0;
@@ -591,8 +602,8 @@ int nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, in
     tcols = nmz__net_target_cols(net);
     if (ds->time_steps > 0 || ds->n_outputs != tcols || ds->n_inputs != nmz_net_input_size(net)) return 0;
     right = calloc((size_t)cols, sizeof *right);
-    x = malloc((size_t)chunk * ds->n_inputs * sizeof *x);
-    y = malloc((size_t)chunk * cols * sizeof *y);
+    x = malloc((size_t)chunk * (size_t)ds->n_inputs * sizeof *x);
+    y = malloc((size_t)chunk * (size_t)cols * sizeof *y);
     if (!right || !x || !y) {
         free(right);
         free(x);
@@ -600,7 +611,7 @@ int nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, in
         return 0;
     }
     for (first = 0; first < ds->n_samples && s == NMZ_OK; first += chunk) {
-        int b = ds->n_samples - first < chunk ? ds->n_samples - first : chunk, r;
+        int64_t b = ds->n_samples - first < chunk ? ds->n_samples - first : chunk, r;
         if ((s = nmz_dataset_inputs(ds, NULL, first, b, x)) != NMZ_OK || (s = nmz_net_predict_batch(net, x, b, y)) != NMZ_OK)
             break;
         for (r = 0; r < b; r++)
@@ -608,15 +619,16 @@ int nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, in
                 const nmz_loss_head *hd = &net->heads[h];
                 if (hd->kind != NMZ_HEAD_BCE) continue;
                 for (k = 0; k < hd->count; k++)
-                    right[hd->first + k] += (y[(size_t)r * cols + hd->first + k] >= 0.5f) ==
-                                            (ds->y[(size_t)(first + r) * tcols + hd->target_first + k] >= 0.5f);
+                    right[hd->first + k] += (y[r * cols + hd->first + k] >= 0.5f) ==
+                                            (ds->y[(first + r) * tcols + hd->target_first + k] >= 0.5f);
             }
     }
     for (k = 0; k < cols && k < max && acc; k++) acc[k] = NAN;
     for (h = 0; h < net->n_heads && s == NMZ_OK && acc; h++)
         if (net->heads[h].kind == NMZ_HEAD_BCE)
             for (k = 0; k < net->heads[h].count; k++)
-                if (net->heads[h].first + k < max) acc[net->heads[h].first + k] = (double)right[net->heads[h].first + k] / ds->n_samples;
+                if (net->heads[h].first + k < max)
+                    acc[net->heads[h].first + k] = (double)right[net->heads[h].first + k] / (double)ds->n_samples;
     free(right);
     free(x);
     free(y);
@@ -651,9 +663,10 @@ static double auc_of(auc_pt *p, size_t n) {
     return (rank_sum - (double)npos * ((double)npos + 1.0) / 2.0) / ((double)npos * (double)(n - npos));
 }
 
-int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int *first, const int *count, int n,
-                           int chunk, double *auc, double *acc, int max) {
-    int cols, tcols, h, k, i, nb = 0, *col = NULL, *tcol; /* bce output j: its column and its target's */
+int64_t nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int64_t *first, const int64_t *count,
+                               int n, int64_t chunk, double *auc, double *acc, int64_t max) {
+    int64_t cols, tcols, k, nb = 0, *col = NULL, *tcol; /* bce output j: its column and its target's */
+    int h, i;
     size_t rows = 0, at = 0;
     auc_pt *pts = NULL;
     float *x = NULL, *y = NULL;
@@ -663,7 +676,7 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
     tcols = nmz__net_target_cols(net);
     for (h = 0; h < net->n_heads; h++)
         if (net->heads[h].kind == NMZ_HEAD_BCE) {
-            if (net->heads[h].count > INT_MAX / 2 - nb) return 0;
+            if (net->heads[h].count > INT64_MAX / 2 - nb) return 0;
             nb += net->heads[h].count;
         }
     if (!nb) return 0;
@@ -678,11 +691,11 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
     col = malloc((size_t)nb * 2 * sizeof *col);
     tcol = col + nb;
     pts = malloc(nmz__mul_sat(nmz__mul_sat((size_t)nb, rows), sizeof *pts)); /* output j's rows at pts + j * rows */
-    x = malloc((size_t)chunk * nmz_net_input_size(net) * sizeof *x);
-    y = malloc((size_t)chunk * cols * sizeof *y);
+    x = malloc((size_t)chunk * (size_t)nmz_net_input_size(net) * sizeof *x);
+    y = malloc((size_t)chunk * (size_t)cols * sizeof *y);
     if (!col || !pts || !x || !y) goto out;
     for (h = 0, k = 0; h < net->n_heads; h++) { /* output j of the bce outputs: its column and its target's */
-        int o;
+        int64_t o;
         if (net->heads[h].kind != NMZ_HEAD_BCE) continue;
         for (o = 0; o < net->heads[h].count; o++, k++) {
             col[k] = net->heads[h].first + o;
@@ -690,26 +703,26 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
         }
     }
     for (i = 0; i < n && s == NMZ_OK; i++) {
-        int f;
+        int64_t f;
         for (f = first[i]; f < first[i] + count[i] && s == NMZ_OK; f += chunk) {
-            int b = first[i] + count[i] - f < chunk ? first[i] + count[i] - f : chunk, r, j;
+            int64_t b = first[i] + count[i] - f < chunk ? first[i] + count[i] - f : chunk, r, j;
             if ((s = nmz_dataset_inputs(ds[i], NULL, f, b, x)) != NMZ_OK || (s = nmz_net_predict_batch(net, x, b, y)) != NMZ_OK)
                 break;
             for (r = 0; r < b; r++, at++)
                 for (j = 0; j < nb; j++) {
-                    pts[(size_t)j * rows + at].s = y[(size_t)r * cols + col[j]];
-                    pts[(size_t)j * rows + at].pos = ds[i]->y[(size_t)(f + r) * tcols + tcol[j]] >= 0.5f;
+                    pts[(size_t)j * rows + at].s = y[r * cols + col[j]];
+                    pts[(size_t)j * rows + at].pos = ds[i]->y[(f + r) * tcols + tcol[j]] >= 0.5f;
                 }
         }
     }
     if (s == NMZ_OK) {
-        int j;
+        int64_t j;
         for (k = 0; k < cols && k < max; k++) {
             if (auc) auc[k] = NAN;
             if (acc) acc[k] = NAN;
         }
         for (j = 0; j < nb; j++) {
-            int c = col[j];
+            int64_t c = col[j];
             auc_pt *p = pts + (size_t)j * rows;
             size_t r, right = 0;
             for (r = 0; r < rows; r++) right += (p[r].s >= 0.5f) == p[r].pos; /* (predict's p, not the logit) */
@@ -726,9 +739,10 @@ out:
 }
 
 /* dead units, constant outputs and the largest pre-activation over one chunk of ds */
-nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_health *h) {
+nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int64_t rows, nmz_health *h) {
     float *x = NULL, *y = NULL;
-    int i, cols, n;
+    int64_t cols, n, o;
+    int i;
     nmz_status s;
     if (!net || !ds || !h) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     memset(h, 0, sizeof *h);
@@ -737,7 +751,7 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
     n = rows < ds->n_samples ? rows : ds->n_samples;
     if (n < 1 || ds->n_inputs != nmz_net_input_size(net)) return nmz__fail(NMZ_ERR_ARG, "no rows that fit the net");
     cols = nmz_net_output_size(net);
-    x = malloc((size_t)n * ds->n_inputs * sizeof *x);
+    x = malloc((size_t)n * (size_t)ds->n_inputs * sizeof *x);
     y = malloc((size_t)n * (size_t)cols * sizeof *y);
     if (!x || !y) {
         free(x);
@@ -754,11 +768,11 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
         nmz_act act;
         if (strcmp(l->ops->type, "activation")) continue;
         act = nmz__activation_layer_act(l);
-        total = a->size;
+        total = (size_t)a->size;
         if (!total || nmz_tensor_rows(a) == 0) continue;
         per = total / (size_t)nmz_tensor_rows(a); /* units per row (a sequence: per step) */
         if (!(pz = nmz__hr(z)) || !(pa = nmz__hr(a))) continue;
-        for (k = 0; k < z->size; k++)
+        for (k = 0; k < (size_t)z->size; k++)
             if (fabs(pz[k]) > h->max_preact) {
                 h->max_preact = fabs(pz[k]);
                 h->preact_layer = i - 1 >= 0 ? i - 1 : i;
@@ -775,9 +789,10 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
         }
     }
     h->outputs = cols;
-    for (i = 0; i < cols && n >= 2; i++) {
-        int r, same = 1;
-        for (r = 1; r < n && same; r++) same = fabsf(y[(size_t)r * cols + i] - y[i]) <= 1e-6f * (1.0f + fabsf(y[i]));
+    for (o = 0; o < cols && n >= 2; o++) {
+        int64_t r;
+        int same = 1;
+        for (r = 1; r < n && same; r++) same = fabsf(y[r * cols + o] - y[o]) <= 1e-6f * (1.0f + fabsf(y[o]));
         h->const_outputs += same;
     }
 out:
@@ -786,25 +801,27 @@ out:
     return s;
 }
 
-int nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int max) {
-    int first = 0, count = ds ? ds->n_samples : 0;
+int64_t nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int64_t max) {
+    int64_t first = 0, count = ds ? ds->n_samples : 0;
     if (!ds || count < 1) return 0;
     return nmz__output_auc_ranges(net, &ds, &first, &count, 1, 256, auc, NULL, max);
 }
 
-void nmz__heads_correct(const nmz_net *net, size_t rows, const float *y, const float *t, long *correct) {
-    int cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), h, k;
+void nmz__heads_correct(const nmz_net *net, size_t rows, const float *y, const float *t, int64_t *correct) {
+    int64_t cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), k;
+    int h;
     size_t r;
     for (h = 0; h < net->n_heads; h++) {
         const nmz_loss_head *hd = &net->heads[h];
         if (!nmz__head_classifies(net, h)) continue;
         for (r = 0; r < rows; r++) {
-            const float *yr = y + r * (size_t)cols + hd->first, *tr = t + r * (size_t)tcols + hd->target_first;
+            const float *yr = y + r * (size_t)cols + (size_t)hd->first,
+                        *tr = t + r * (size_t)tcols + (size_t)hd->target_first;
             if (hd->kind == NMZ_HEAD_BCE) { /* each output's own decision, z >= 0 <=> p >= 0.5; the caller divides
                                               * by rows x outputs (nmz__head_decisions) */
                 for (k = 0; k < hd->count; k++) correct[h] += (yr[k] >= 0.0f) == (tr[k] >= 0.5f);
             } else {
-                int by = 0, bt = 0;
+                int64_t by = 0, bt = 0;
                 for (k = 1; k < hd->count; k++) {
                     if (yr[k] > yr[by]) by = k;
                     if (tr[k] > tr[bt]) bt = k;
@@ -819,7 +836,7 @@ void nmz__heads_correct(const nmz_net *net, size_t rows, const float *y, const f
 
 nmz_status nmz__host_loss_value(nmz_net *net, const nmz_tensor *t, double *loss) {
     const nmz_tensor *y = &net->acts[net->n_layers];
-    return nmz__heads_loss(net, nmz_tensor_rows(y), nmz__hr(y), nmz__hr(t), loss, NULL, NULL);
+    return nmz__heads_loss(net, (size_t)nmz_tensor_rows(y), nmz__hr(y), nmz__hr(t), loss, NULL, NULL);
 }
 
 nmz_status nmz__host_loss_grad(nmz_net *net, const nmz_tensor *t, double *loss) {
@@ -829,13 +846,14 @@ nmz_status nmz__host_loss_grad(nmz_net *net, const nmz_tensor *t, double *loss) 
     float *pg;
     if ((s = nmz_tensor_reshape(g, y->rank, y->shape)) != NMZ_OK) return s;
     if (!(pg = nmz__hw(g))) return nmz__op_failed();
-    return nmz__heads_loss(net, nmz_tensor_rows(y), nmz__hr(y), nmz__hr(t), loss, NULL, pg);
+    return nmz__heads_loss(net, (size_t)nmz_tensor_rows(y), nmz__hr(y), nmz__hr(t), loss, NULL, pg);
 }
 
 /* ------------------------------------------------------------- predictions */
 
 nmz_status nmz_net_output_links(const nmz_net *net, size_t rows, const float *raw, float *out) {
-    int cols, h, k;
+    int64_t cols, k;
+    int h;
     size_t r;
     if (!net || (!raw && rows) || (!out && rows)) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "the network is not built");
@@ -845,7 +863,7 @@ nmz_status nmz_net_output_links(const nmz_net *net, size_t rows, const float *ra
     for (r = 0; r < rows; r++)
         for (h = 0; h < net->n_heads; h++) {
             const nmz_loss_head *hd = &net->heads[h];
-            float *o = out + r * (size_t)cols + hd->first;
+            float *o = out + r * (size_t)cols + (size_t)hd->first;
             if (hd->kind == NMZ_HEAD_BCE) {
                 for (k = 0; k < hd->count; k++) o[k] = (float)sigmoid(o[k]);
             } else if (hd->kind == NMZ_HEAD_CE) {
@@ -855,7 +873,7 @@ nmz_status nmz_net_output_links(const nmz_net *net, size_t rows, const float *ra
                 for (k = 0; k < hd->count; k++) sum += exp((double)o[k] - mx);
                 for (k = 0; k < hd->count; k++) o[k] = (float)(exp((double)o[k] - mx) / sum);
             } else if (hd->kind == NMZ_HEAD_GAUSS) {
-                int K = hd->count / 2;
+                int64_t K = hd->count / 2;
                 for (k = 0; k < K; k++) o[K + k] = (float)exp(0.5 * clamp_logvar(o[K + k])); /* σ */
             }
         }
@@ -904,9 +922,9 @@ int nmz_net_loss_spec(const nmz_net *net, char *buf, size_t n) {
         const nmz_loss_head *h = &net->heads[i];
         PUT("%s%s", i ? "," : "", nmz_head_kind_name(h->kind));
         if (h->count == 1)
-            PUT(":%d", h->first);
+            PUT(":%" PRId64, h->first);
         else if (h->count > 1)
-            PUT(":%d-%d", h->first, h->first + h->count - 1);
+            PUT(":%" PRId64 "-%" PRId64, h->first, h->first + h->count - 1);
         if (h->weight != 1.0f) PUT(":w=%g", (double)h->weight);
         if (h->kind == NMZ_HEAD_HUBER && h->delta != 1.0f) PUT(":delta=%g", (double)h->delta);
     }
@@ -915,9 +933,9 @@ int nmz_net_loss_spec(const nmz_net *net, char *buf, size_t n) {
 #undef PUT
 
 /* ------------------------------------------------------------- model files
- * "loss": u32 head count H, then per head u32 kind, u32 first output,
- * u32 output count, f32 weight, f32 delta. Written only for
- * huber, gaussian_nll and heads. */
+ * "loss": u32 head count H, then per head u32 kind, first output and
+ * output count as sizes (u32 in format 3, u64 in format 4: nmz_write_size),
+ * f32 weight, f32 delta. Written only for huber, gaussian_nll and heads. */
 
 nmz_status nmz__loss_section_write(const nmz_net *net, nmz_writer *w) {
     int i;
@@ -925,8 +943,8 @@ nmz_status nmz__loss_section_write(const nmz_net *net, nmz_writer *w) {
     for (i = 0; i < net->n_heads; i++) {
         const nmz_loss_head *h = &net->heads[i];
         nmz_write_u32(w, (uint32_t)h->kind);
-        nmz_write_u32(w, (uint32_t)h->first);
-        nmz_write_u32(w, (uint32_t)h->count);
+        nmz_write_size(w, h->first);
+        nmz_write_size(w, h->count);
         nmz_write_f32(w, h->weight);
         s = nmz_write_f32(w, h->delta);
     }
@@ -934,7 +952,8 @@ nmz_status nmz__loss_section_write(const nmz_net *net, nmz_writer *w) {
 }
 
 nmz_status nmz__loss_section_read(nmz_net *net, nmz_reader *r) {
-    uint32_t n = 0, i, kind = 0, first = 0, count = 0, cap = 0;
+    uint32_t n = 0, i, kind = 0, cap = 0;
+    int64_t first = 0, count = 0;
     nmz_loss_head *h = NULL;
     nmz_status s;
     if ((s = nmz_read_u32(r, &n)) != NMZ_OK) return s;
@@ -952,18 +971,18 @@ nmz_status nmz__loss_section_read(nmz_net *net, nmz_reader *r) {
             cap += more;
         }
         nmz_read_u32(r, &kind);
-        nmz_read_u32(r, &first);
-        nmz_read_u32(r, &count);
+        nmz_read_size(r, &first);
+        nmz_read_size(r, &count);
         nmz_read_f32(r, &h[i].weight);
         if ((s = nmz_read_f32(r, &h[i].delta)) != NMZ_OK) break;
-        if (kind >= NMZ_HEAD_COUNT || first > INT_MAX || count > INT_MAX) {
-            s = nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section (head %u: kind %u, outputs %u + %u)", i + 1, kind, first,
-                          count);
+        if (kind >= NMZ_HEAD_COUNT) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section (head %u: kind %u, outputs %" PRId64 " + %" PRId64 ")",
+                          i + 1, kind, first, count);
             break;
         }
         h[i].kind = (nmz_head_kind)kind;
-        h[i].first = (int)first;
-        h[i].count = (int)count;
+        h[i].first = first;
+        h[i].count = count;
     }
     if (s != NMZ_OK) {
         free(h);

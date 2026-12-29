@@ -155,7 +155,7 @@ static void test_bpe_model(void) {
     nmz_gen_opts g = nmz_gen_defaults();
     char *out = NULL, *out2 = NULL;
     size_t nt = 0;
-    int in_shape[1] = {NMZ_ANY_LENGTH};
+    int64_t in_shape[1] = {NMZ_ANY_LENGTH};
     FILE *f;
     if (!b) return;
     snprintf(path, sizeof path, "%s", tp);

@@ -21,14 +21,14 @@
  * The direct path is the GRU's gradient highway: only multiplied by z. */
 #include "internal.h"
 
-#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct gru_layer {
-    int units, D;
+    int64_t units, D;
     nmz_init init, resolved;
     nmz_tensor Wx, Wh, b, dWx, dWh, db;
     nmz_tensor h0;      /* initial state of the last forward, [B, H]   */
@@ -42,9 +42,15 @@ typedef struct gru_layer {
 
 static float sigmoid(double a) { return (float)(1.0 / (1.0 + exp(-a))); }
 
-static nmz_status gru_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+/* a product of sizes in a memory plan: saturating, so that a plan past int64_t asks for more than any memory */
+static int64_t plan_mul(int64_t a, int64_t b) {
+    int64_t v = nmz__mul64(a, b);
+    return v < 0 ? INT64_MAX : v;
+}
+
+static nmz_status gru_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     gru_layer *g = l->self;
-    int s2[2], G = 3 * g->units, H = g->units;
+    int64_t s2[2], G = 3 * g->units, H = g->units;
     nmz_status s;
     if (in_rank != 2)
         return nmz__fail(NMZ_ERR_SHAPE, "gru needs [steps, features] per sample (e.g. after an embedding), got rank %d",
@@ -72,12 +78,13 @@ static nmz_status gru_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 /* The CPU kernels: the reference loops (each row through all its steps, the
  * gate inputs summed in double). With rec, the trace's per-step values are
  * recorded instead of being emitted from inside the loop. */
-nmz_status nmz__cpu_gru_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
+nmz_status nmz__cpu_gru_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                const float *h0,
                                 const float *Wx, const float *Wh, const float *b, float *y, float *gates) {
-    const int G = 3 * H;
+    const int64_t G = 3 * H;
     double stack[1024], *acc = G <= 1024 ? stack : malloc((size_t)G * sizeof *acc);
     float *rh = malloc((size_t)H * sizeof *rh);
-    int bi, t, i, j;
+    int64_t bi, t, i, j;
     (void)be;
     if (!acc || !rh) {
         if (acc != stack) free(acc);
@@ -86,10 +93,10 @@ nmz_status nmz__cpu_gru_forward(const nmz_backend *be, int B, int T, int D, int 
     }
     for (bi = 0; bi < B; bi++)
         for (t = 0; t < T; t++) {
-            size_t row = (size_t)bi * T + (size_t)t;
-            const float *xt = x + row * D;
-            const float *hp = t ? y + (row - 1) * H : h0 + (size_t)bi * H;
-            float *gt = gates + row * G, *ht = y + row * H;
+            size_t row = (size_t)(bi * T + t);
+            const float *xt = x + row * (size_t)D;
+            const float *hp = t ? y + (row - 1) * (size_t)H : h0 + (size_t)(bi * H);
+            float *gt = gates + row * (size_t)G, *ht = y + row * (size_t)H;
             for (j = 0; j < G; j++) acc[j] = b[j];
             for (i = 0; i < D; i++) {
                 const float *w = Wx + (size_t)i * G;
@@ -125,14 +132,15 @@ nmz_status nmz__cpu_gru_forward(const nmz_backend *be, int B, int T, int D, int 
     return NMZ_OK;
 }
 
-nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *y,
+nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                 const float *y,
                                  const float *h0, const float *gates, const float *Wx, const float *Wh,
                                  const float *dy, float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                  const nmz_seq_record *rec) {
-    const int G = 3 * H;
+    const int64_t G = 3 * H;
     float *da = malloc((size_t)G * sizeof *da), *rh = malloc((size_t)H * sizeof *rh);
     float *drh = malloc((size_t)H * sizeof *drh), *direct = malloc((size_t)H * sizeof *direct);
-    int bi, t, i, j;
+    int64_t bi, t, i, j;
     (void)be;
     if (!da || !rh || !drh || !direct) {
         free(da);
@@ -141,14 +149,14 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
         free(direct);
         return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     }
-    memset(dh_next, 0, (size_t)B * H * sizeof(float));
+    memset(dh_next, 0, (size_t)B * (size_t)H * sizeof(float));
     for (t = T - 1; t >= 0; t--) {
         for (bi = 0; bi < B; bi++) {
-            size_t row = (size_t)bi * T + (size_t)t, rb = (size_t)bi * H;
-            const float *xt = x + row * D;
-            const float *hp = t ? y + (row - 1) * H : h0 + rb;
-            const float *gt = gates + row * G;
-            const float *gout = dy + row * H;
+            size_t row = (size_t)(bi * T + t), rb = (size_t)(bi * H);
+            const float *xt = x + row * (size_t)D;
+            const float *hp = t ? y + (row - 1) * (size_t)H : h0 + rb;
+            const float *gt = gates + row * (size_t)G;
+            const float *gout = dy + row * (size_t)H;
             float *dhn = dh_next + rb;
             for (j = 0; j < H; j++) {
                 float z = gt[j], n = gt[2 * H + j];
@@ -158,9 +166,10 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
                 direct[j] = dh * z;
                 rh[j] = gt[H + j] * hp[j];
                 if (rec) {
-                    rec->dh_next[row * H + j] = dhn[j];
-                    rec->dh[row * H + j] = dh;
-                    rec->direct[row * H + j] = direct[j];
+                    size_t e = row * (size_t)H + (size_t)j;
+                    rec->dh_next[e] = dhn[j];
+                    rec->dh[e] = dh;
+                    rec->direct[e] = direct[j];
                 }
             }
             for (i = 0; i < H; i++) /* ∂L/∂(r⊙h_{t−1}) = ∂L/∂a_ĥ·W_hĥᵀ */
@@ -169,7 +178,7 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
                 float r = gt[H + j];
                 da[H + j] = drh[j] * hp[j] * r * (1.0f - r); /* ∂L/∂a_r */
             }
-            if (rec) memcpy(rec->da + row * G, da, (size_t)G * sizeof(float));
+            if (rec) memcpy(rec->da + row * (size_t)G, da, (size_t)G * sizeof(float));
             for (j = 0; j < G; j++) db[j] += da[j];
             for (i = 0; i < D; i++) {
                 float *dw = dWx + (size_t)i * G, xi = xt[i];
@@ -184,14 +193,14 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
                     for (j = 0; j < H; j++) dw[2 * H + j] += ri * da[2 * H + j];
             }
             if (dx) {
-                float *dxt = dx + row * D;
+                float *dxt = dx + row * (size_t)D;
                 for (i = 0; i < D; i++) dxt[i] = (float)nmz__dot(Wx + (size_t)i * G, da, G);
             }
             for (i = 0; i < H; i++) { /* ∂L/∂h_{t−1}: direct + through r⊙h + through the z, r products */
                 double acc = (double)direct[i] + (double)drh[i] * gt[H + i];
                 acc += nmz__dot(Wh + (size_t)i * G, da, 2 * H);
                 dhn[i] = (float)acc;
-                if (rec) rec->dh_prev[row * H + i] = dhn[i];
+                if (rec) rec->dh_prev[row * (size_t)H + (size_t)i] = dhn[i];
             }
         }
     }
@@ -202,7 +211,7 @@ nmz_status nmz__cpu_gru_backward(const nmz_backend *be, int B, int T, int D, int
     return NMZ_OK;
 }
 
-static nmz_rows rows_of(const float *p, int ld) {
+static nmz_rows rows_of(const float *p, int64_t ld) {
     nmz_rows r;
     r.p = (float *)p;
     r.ld = ld;
@@ -212,15 +221,15 @@ static nmz_rows rows_of(const float *p, int ld) {
 static nmz_status gru_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     gru_layer *g = l->self;
     const nmz_backend *be = ctx->backend;
-    int B = x->shape[0], T = x->shape[1], H = g->units, D = g->D, G = 3 * H, t;
-    int shape[3];
+    int64_t B = x->shape[0], T = x->shape[1], H = g->units, D = g->D, G = 3 * H, t;
+    int64_t shape[3];
     const float *px, *pWx, *pWh, *pb, *ph0;
     float *py, *pg;
     nmz_status s;
     shape[0] = B;
     shape[1] = H;
     if ((s = nmz_tensor_reshape(&g->h0, 2, shape)) != NMZ_OK) return s;
-    if (ctx->carry && g->state.size == (size_t)B * H) { /* continue the stream */
+    if (ctx->carry && g->state.size == B * H) { /* continue the stream */
         if ((s = nmz_tensor_copy(&g->h0, &g->state)) != NMZ_OK) return s;
     } else if ((s = nmz__zero_on(be, &g->h0)) != NMZ_OK) {
         return s;
@@ -268,7 +277,7 @@ static nmz_status gru_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
             return s;
     }
     if (NMZ_TRACING(ctx)) {
-        nmz_trace_scalar sc[1] = {{"steps", T}};
+        nmz_trace_scalar sc[1] = {{"steps", (double)T}};
         nmz_trace_item all[7] = {{"x", x},        {"h0", &g->h0}, {"W_x", &g->Wx},       {"W_h", &g->Wh},
                                  {"b", &g->b},    {"gates", &g->gates}, {"h", y}};
         nmz_tensor *tp = g->tmp;
@@ -298,8 +307,8 @@ static nmz_status gru_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
                                nmz_tensor *dx, const nmz_ctx *ctx) {
     gru_layer *g = l->self;
     const nmz_backend *be = ctx->backend;
-    int B = x->shape[0], T = x->shape[1], H = g->units, D = g->D, G = 3 * H, t;
-    int tracing = NMZ_TRACING(ctx), shape[3];
+    int64_t B = x->shape[0], T = x->shape[1], H = g->units, D = g->D, G = 3 * H, t, shape[3];
+    int tracing = NMZ_TRACING(ctx);
     nmz_tensor *tp = g->tmp;
     nmz_seq_record rec = {0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
     const float *px, *py, *ph0, *pg, *pWx, *pWh, *pdy;
@@ -310,7 +319,9 @@ static nmz_status gru_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
     if ((s = nmz_tensor_reshape(&g->dh_next, 2, shape)) != NMZ_OK) return s;
     if (tracing) { /* dh_next dh da direct dh_prev */
         float **slots[5];
-        int widths[5] = {H, H, 0, H, H};
+        int64_t widths[5];
+        widths[0] = widths[1] = widths[3] = widths[4] = H;
+        widths[2] = 0;
         slots[0] = &rec.dh_next;
         slots[1] = &rec.dh;
         slots[2] = &rec.da;
@@ -391,7 +402,7 @@ static nmz_status gru_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
             }
         }
         {
-            nmz_trace_scalar sc[1] = {{"steps", T}};
+            nmz_trace_scalar sc[1] = {{"steps", (double)T}};
             nmz_trace_item all[5] = {{"dL/dW_x", &g->dWx}, {"dL/dW_h", &g->dWh}, {"dL/db", &g->db},
                                      {"W_h", &g->Wh},      {"dL/dx", dx}};
             nmz_trace_emit(ctx, NMZ_TRACE_BACKWARD, "gru", "z r h~", 1, sc, dx ? 5 : 4, all);
@@ -426,19 +437,20 @@ static nmz_param gru_param(nmz_layer *l, int i) {
 
 static nmz_status gru_save(const nmz_layer *l, nmz_writer *w) {
     const gru_layer *g = l->self;
-    nmz_write_u32(w, (uint32_t)g->units);
+    nmz_write_size(w, g->units);
     nmz_write_u32(w, (uint32_t)g->init);
     return nmz_write_u32(w, (uint32_t)g->resolved);
 }
 
 static nmz_status gru_load(nmz_layer **out, nmz_reader *rd) {
-    uint32_t units = 0, init = 0, resolved = 0;
-    nmz_read_u32(rd, &units);
+    uint32_t init = 0, resolved = 0;
+    int64_t units = 0;
+    nmz_read_size(rd, &units);
     nmz_read_u32(rd, &init);
     if (nmz_read_u32(rd, &resolved) != NMZ_OK) return rd->err;
-    if (units == 0 || units > INT_MAX / 3 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
+    if (units == 0 || units > INT64_MAX / 3 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt gru config");
-    *out = nmz_layer_gru((int)units, (nmz_init)init);
+    *out = nmz_layer_gru(units, (nmz_init)init);
     if (!*out) return NMZ_ERR_NOMEM;
     ((gru_layer *)(*out)->self)->resolved = (nmz_init)resolved;
     return NMZ_OK;
@@ -446,7 +458,8 @@ static nmz_status gru_load(nmz_layer **out, nmz_reader *rd) {
 
 static void gru_describe(const nmz_layer *l, char *buf, size_t n) {
     const gru_layer *g = l->self;
-    snprintf(buf, n, "gru %d->%d (gates z r h~, %s init)", g->D, g->units, nmz_init_name(g->resolved));
+    snprintf(buf, n, "gru %" PRId64 "->%" PRId64 " (gates z r h~, %s init)", g->D, g->units,
+             nmz_init_name(g->resolved));
 }
 
 static nmz_tensor *gru_state(nmz_layer *l) { return &((gru_layer *)l->self)->state; }
@@ -483,40 +496,42 @@ static int gru_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 /* a traced pass (gru_forward, gru_backward): the steps' copies on the host (each step's input, state and gates);
  * the backward's records where it computes, read on the host; the events */
-static void gru_trace_memory(gru_layer *g, int B, int T, int backward, nmz_memory_plan *p) {
+static void gru_trace_memory(gru_layer *g, int64_t B, int64_t T, int backward, nmz_memory_plan *p) {
     static const char *const fwd[6] = {"x_t", "h_prev", "z", "r", "h~", "h_t"};
     static const char *const bwd[6] = {"dL/dh_out", "dL/dh_next", "dL/dh", "dL/da", "dL/dh_direct", "dL/dh_prev"};
-    const size_t bh = (size_t)B * g->units, bg = 3 * bh;
+    const size_t bh = nmz__mul_sat((size_t)B, (size_t)g->units), bg = nmz__mul_sat(3, bh),
+                 bhT = nmz__mul_sat(bh, (size_t)T), bgT = nmz__mul_sat(bg, (size_t)T),
+                 bd = nmz__mul_sat((size_t)B, (size_t)g->D);
     nmz__plan_item it[7];
     int i;
     if (!backward) {
-        nmz__plan_host(p, &g->gates, bg * T);
+        nmz__plan_host(p, &g->gates, bgT);
         nmz__plan_host(p, &g->h0, bh);
         it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
         it[1] = nmz__plan_it("h0", &g->h0, bh);
         it[2] = nmz__plan_param("W_x", &g->Wx);
         it[3] = nmz__plan_param("W_h", &g->Wh);
         it[4] = nmz__plan_param("b", &g->b);
-        it[5] = nmz__plan_it("gates", &g->gates, bg * T);
+        it[5] = nmz__plan_it("gates", &g->gates, bgT);
         it[6] = nmz__plan_io(p, "h", NMZ__IO_Y);
         nmz__plan_event(p, NMZ_TRACE_FORWARD, "gru", "z r h~", 0, 7, it);
-        for (i = 0; i < 6; i++) it[i] = nmz__plan_it(fwd[i], &g->tmp[i], i ? bh : (size_t)B * g->D);
+        for (i = 0; i < 6; i++) it[i] = nmz__plan_it(fwd[i], &g->tmp[i], i ? bh : bd);
         for (i = 0; i < 6; i++) nmz__plan_host(p, it[i].t, it[i].n);
         nmz__plan_event(p, NMZ_TRACE_FORWARD, "gru", "z r h~", T, 6, it);
         return;
     }
     for (i = 0; i < 5; i++) { /* dh_next dh da dh_direct dh_prev */
-        nmz__plan_floats_of(p, &g->rec[i], (i == 2 ? bg : bh) * T);
-        nmz__plan_host(p, &g->rec[i], (i == 2 ? bg : bh) * T);
+        nmz__plan_floats_of(p, &g->rec[i], i == 2 ? bgT : bhT);
+        nmz__plan_host(p, &g->rec[i], i == 2 ? bgT : bhT);
     }
     it[0] = nmz__plan_io(p, "", NMZ__IO_DY); /* its steps read on the host */
     nmz__plan_host(p, it[0].t, it[0].n);
     for (i = 0; i < 6; i++) it[i] = nmz__plan_it(bwd[i], &g->tmp[i], i == 3 ? bg : bh);
     for (i = 0; i < 6; i++) nmz__plan_host(p, it[i].t, it[i].n);
     nmz__plan_event(p, NMZ_TRACE_BACKWARD, "gru", "z r h~", T, 6, it);
-    it[0] = nmz__plan_it("dL/dW_x", &g->dWx, g->Wx.size);
-    it[1] = nmz__plan_it("dL/dW_h", &g->dWh, g->Wh.size);
-    it[2] = nmz__plan_it("dL/db", &g->db, g->b.size);
+    it[0] = nmz__plan_it("dL/dW_x", &g->dWx, (size_t)g->Wx.size);
+    it[1] = nmz__plan_it("dL/dW_h", &g->dWh, (size_t)g->Wh.size);
+    it[2] = nmz__plan_it("dL/db", &g->db, (size_t)g->b.size);
     it[3] = nmz__plan_param("W_h", &g->Wh);
     it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
     nmz__plan_event(p, NMZ_TRACE_BACKWARD, "gru", "z r h~", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
@@ -524,12 +539,12 @@ static void gru_trace_memory(gru_layer *g, int B, int T, int backward, nmz_memor
 
 /* the initial state and the gates (with the backward's gradient of the next state), and the fused kernels' work
  * space, or the generic steps' buffers and products when no fused kernel computes them */
-static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void gru_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     gru_layer *g = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
-    const int B = rows, H = g->units, D = g->D, G = 3 * H, BT = B * T;
-    int s2[2], s3[3];
-    long a[5];
+    const int64_t B = rows, H = g->units, D = g->D, G = 3 * H, BT = plan_mul(B, T), TG = plan_mul(T, G),
+                  TH = plan_mul(T, H);
+    int64_t s2[2], s3[3], a[5];
     s2[0] = s3[0] = B;
     s2[1] = H;
     s3[1] = T;
@@ -541,9 +556,9 @@ static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
     if (!NMZ_FUSED(be, gru_forward) || !nmz__plan_scratch(p, NMZ_SCRATCH_GRU_FORWARD, a)) {
         nmz_plan_tensor(p, &g->gdrh, 2, s2);
         nmz_plan_gemm(p, 0, BT, G, D, D, G, G);
-        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, H, G, T * G); /* each step's (the first reads h0) */
-        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, T * H, G, T * G);
-        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, G, T * G);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, H, G, TG); /* each step's (the first reads h0) */
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, 2 * H, H, TH, G, TG);
+        nmz_plan_gemm(p, NMZ_MM_ACCUMULATE, B, H, H, H, G, TG);
     }
     if (nmz__plan_traced(p)) gru_trace_memory(g, B, T, 0, p);
     if (!training) return;
@@ -556,8 +571,8 @@ static void gru_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
     nmz_plan_tensor(p, &g->gprev, 3, s3);
     nmz_plan_tensor(p, &g->gdir, 2, s2);
     nmz_plan_tensor(p, &g->gdrh, 2, s2);
-    nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, H, T * G, G, H);
-    nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, B, H, 2 * H, T * G, G, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B, B, H, H, TG, G, H);
+    nmz_plan_gemm(p, NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, B, H, 2 * H, TG, G, H);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, BT, D, G, G);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, 2 * H, BT, H, G, G);
     nmz_plan_gemm(p, NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, H, BT, H, G, G);
@@ -568,12 +583,12 @@ const nmz_layer_ops nmz__gru_ops = {"gru",          gru_setup, gru_init, gru_for
                                     gru_param,      gru_save,  gru_load, gru_describe, gru_destroy, gru_state,
                                     NMZ_LAYER_BACKEND, NULL, gru_buffers, gru_memory};
 
-nmz_layer *nmz_layer_gru(int units, nmz_init init) {
+nmz_layer *nmz_layer_gru(int64_t units, nmz_init init) {
     gru_layer *g;
     nmz_layer *l;
-    if (units < 1 || units > INT_MAX / 3 || (int)init < 0 || init >= NMZ_INIT_COUNT) { /* (its 3 gates: 3 x units) */
-        nmz__fail(NMZ_ERR_ARG, "gru needs a positive number of units, its 3 gates within an int (at most %d)",
-                  INT_MAX / 3);
+    if (units < 1 || units > INT64_MAX / 3 || (int)init < 0 || init >= NMZ_INIT_COUNT) { /* (its 3 gates: 3 x units) */
+        nmz__fail(NMZ_ERR_ARG, "gru needs a positive number of units, its 3 gates within int64_t (at most %" PRId64 ")",
+                  INT64_MAX / 3);
         return NULL;
     }
     g = calloc(1, sizeof *g);

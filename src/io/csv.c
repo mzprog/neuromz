@@ -47,11 +47,11 @@ static int f32_inexact(double d) { return d == d && (double)(float)d != d; }
 
 /* column c keeps double precision from row i on: rows before i were exact in float32, so their doubles are
  * their floats */
-static int keep_f64(nmz_table *t, int c, int i) {
-    int r;
+static int keep_f64(nmz_table *t, int64_t c, int64_t i) {
+    int64_t r;
     if (t->v64[c]) return 0;
     if (!(t->v64[c] = malloc((size_t)t->rows * sizeof(double) + 1))) return -1;
-    for (r = 0; r < i; r++) t->v64[c][r] = (double)t->v[(size_t)r * t->cols + c];
+    for (r = 0; r < i; r++) t->v64[c][r] = (double)t->v[(size_t)r * (size_t)t->cols + (size_t)c];
     return 0;
 }
 
@@ -60,7 +60,8 @@ static int keep_f64(nmz_table *t, int c, int i) {
 nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_table_opts *o) {
     char *buf = NULL;
     nmz__csv_row *rows = NULL;
-    int n_rows = 0, cols, i, c, first, start, cap;
+    int64_t n_rows = 0, cols, i, c, first, start;
+    int cap;
     nmz_table *t = NULL;
     nmz_status s;
     if (o->delimiter == '\0' || o->delimiter == '\n' || o->delimiter == '"')
@@ -125,7 +126,7 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
         }
         for (c = 0; c < cols; c++) {
             char nm[24];
-            snprintf(nm, sizeof nm, "c%d", c);
+            snprintf(nm, sizeof nm, "c%" PRId64, c);
             if (!(t->names[c] = nmz__strdup(nm))) {
                 s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                 goto done;
@@ -148,8 +149,8 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
             }
         }
     for (i = start; i < n_rows; i++) {
-        const int ri = i - first;
-        float *row = t->v + (size_t)ri * cols;
+        const int64_t ri = i - first;
+        float *row = t->v + (size_t)ri * (size_t)cols;
         for (c = 0; c < cols; c++) {
             double d;
             if (missing_cell(rows[i].f[c])) { /* an empty or nan cell is a missing number, not a label */
@@ -201,7 +202,7 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
                     int nc = cap > INT_MAX / 2 ? INT_MAX : cap * 2;
                     char **names = nc > cap ? realloc(t->classes[c], (size_t)nc * sizeof *names) : NULL;
                     if (!names) {
-                        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (%d classes in column %d)", t->nclass[c], c + 1);
+                        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (%d classes in column %" PRId64 ")", t->nclass[c], c + 1);
                         goto done;
                     }
                     memset(names + cap, 0, (size_t)(nc - cap) * sizeof *names);
@@ -215,7 +216,7 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
                 }
                 k = t->nclass[c]++;
             }
-            t->v[(size_t)(i - first) * cols + c] = (float)k;
+            t->v[(size_t)(i - first) * (size_t)cols + (size_t)c] = (float)k;
         }
     }
     s = NMZ_OK;

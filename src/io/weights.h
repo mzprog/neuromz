@@ -80,11 +80,12 @@ typedef struct nmz__import_src {
 } nmz__import_src;
 /* config.json (import.c): where the value of "key" starts (NULL: no such key); a number; a string, malloc'd into
  * *out as it is written (1, 0 when absent or not a string, -1 out of memory); a number as an int of at least lo
- * (0: not one) */
+ * (0: not one), and as a size (int64_t) of at least lo */
 const char *nmz__json_value(const char *js, const char *key);
 int nmz__json_number(const char *js, const char *key, double *v);
 int nmz__json_string(const char *js, const char *key, char **out);
 int nmz__json_int(double v, int lo, int *out);
+int nmz__json_size(double v, int64_t lo, int64_t *out);
 void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *user); /* import.c */
 int nmz__probe_gpt2(const nmz__import_src *src);  /* the weights hold its tensors */
 int nmz__probe_llama(const nmz__import_src *src);

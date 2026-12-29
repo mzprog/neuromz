@@ -54,10 +54,10 @@ void nmz__dataset_set_part(const nmz_dataset *ds, int part) {
 
 /* rows out[0..n) get their noise: row i the (drawn + i)-th of the dataset's generator in its stream, whichever thread
  * draws it */
-static void add_noise(nmz__noise *nz, float *out, int n, size_t ni) {
+static void add_noise(nmz__noise *nz, float *out, int64_t n, size_t ni) {
     const uint64_t base = nz->drawn;
     const double scale = nz->sigma / 255.0;
-    int i;
+    int64_t i;
     nz->drawn += (uint64_t)n;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)n * (double)ni > 1e5)
@@ -80,14 +80,14 @@ static void add_noise(nmz__noise *nz, float *out, int n, size_t ni) {
     }
 }
 
-nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *out) {
+nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int64_t *idx, int64_t first, int64_t n, float *out) {
     size_t ni = (size_t)ds->n_inputs;
     const nmz__wsrc *w = ds->lazy;
     float *tmp = NULL;
-    int i;
+    int64_t i;
     if (!w) {
         for (i = 0; i < n; i++) {
-            int k = idx ? idx[first + i] : first + i;
+            int64_t k = idx ? idx[first + i] : first + i;
             memcpy(out + (size_t)i * ni, ds->x + (size_t)k * ni, ni * sizeof(float));
         }
         if (ds->noise) add_noise((nmz__noise *)ds->noise, out, n, ni);
@@ -104,7 +104,7 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
     }
     if (!(tmp = malloc(ni * sizeof *tmp + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (i = 0; i < n; i++) { /* permutation importance: one scratch row, on this thread */
-        int k = idx ? idx[first + i] : first + i;
+        int64_t k = idx ? idx[first + i] : first + i;
         size_t e;
         float *o = out + (size_t)i * ni;
         nmz__wsrc_fill(w, k, o);
@@ -118,12 +118,12 @@ nmz_status nmz__dataset_rows(const nmz_dataset *ds, const int *idx, int first, i
     return NMZ_OK;
 }
 
-nmz_status nmz_dataset_inputs(const nmz_dataset *ds, const int *idx, int first, int n, float *out) {
-    int i;
+nmz_status nmz_dataset_inputs(const nmz_dataset *ds, const int64_t *idx, int64_t first, int64_t n, float *out) {
+    int64_t i;
     if (!ds || !out || first < 0 || n < 0 || (!idx && first + n > ds->n_samples) || (!ds->x && !ds->lazy))
         return nmz__fail(NMZ_ERR_ARG, "nmz_dataset_inputs: bad arguments");
     for (i = 0; idx && i < n; i++)
-        if (idx[first + i] < 0 || idx[first + i] >= ds->n_samples) return nmz__fail(NMZ_ERR_ARG, "row %d is out of range", idx[first + i]);
+        if (idx[first + i] < 0 || idx[first + i] >= ds->n_samples) return nmz__fail(NMZ_ERR_ARG, "row %" PRId64 " is out of range", idx[first + i]);
     return nmz__dataset_rows(ds, idx, first, n, out);
 }
 
@@ -138,7 +138,7 @@ size_t nmz_dataset_bytes(const nmz_dataset *ds) {
 }
 
 void nmz_dataset_free(nmz_dataset *ds) {
-    int i;
+    int64_t i;
     if (!ds) return;
     nmz__wsrc_free(ds->lazy);
     free(ds->noise);
@@ -156,9 +156,9 @@ void nmz_dataset_free(nmz_dataset *ds) {
 nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, int n) {
     nmz_dataset *d;
     const nmz_dataset *a;
-    long long total = 0;
+    int64_t total = 0, k;
     size_t yw, ox = 0, oy = 0;
-    int i, k;
+    int i;
     if (!out || !ds || n < 1 || !ds[0]) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
     a = ds[0];
@@ -171,16 +171,15 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "data set %d: sequences with value targets are not joined", i + 1);
         if (b->n_inputs != a->n_inputs || b->n_outputs != a->n_outputs || b->time_steps != a->time_steps ||
             b->y_index != a->y_index || b->n_classes != a->n_classes)
-            return nmz__fail(NMZ_ERR_SHAPE, "data set %d has %d input(s) and %d output(s)%s; the first has %d and %d", i + 1,
+            return nmz__fail(NMZ_ERR_SHAPE, "data set %d has %" PRId64 " input(s) and %" PRId64 " output(s)%s; the first has %" PRId64 " and %" PRId64, i + 1,
                              b->n_inputs, b->n_outputs, b->n_classes != a->n_classes ? " (other classes)" : "",
                              a->n_inputs, a->n_outputs);
         for (k = 0; k < a->n_classes && a->class_names && b->class_names; k++)
             if (strcmp(a->class_names[k], b->class_names[k]))
-                return nmz__fail(NMZ_ERR_SHAPE, "data set %d's class %d is '%s', the first's '%s'", i + 1, k + 1,
+                return nmz__fail(NMZ_ERR_SHAPE, "data set %d's class %" PRId64 " is '%s', the first's '%s'", i + 1, k + 1,
                                  b->class_names[k], a->class_names[k]);
         total += b->n_samples;
     }
-    if (total > 0x7fffffff) return nmz__fail(NMZ_ERR_ARG, "more than 2^31 samples");
     yw = a->y_index ? (size_t)(a->time_steps > 0 ? a->time_steps : 1) : (size_t)a->n_outputs;
     if (!(d = calloc(1, sizeof *d))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     *d = *a; /* the scalars; the pointers are replaced below */
@@ -192,9 +191,9 @@ nmz_status nmz_dataset_concat(nmz_dataset **out, const nmz_dataset *const *ds, i
     d->diffusion = NULL;
     d->n_tokens = d->invalid_utf8 = d->n_removed = 0;
     d->masked = 0;
-    d->n_samples = (int)total;
+    d->n_samples = total;
     {
-        nmz_status cs = nmz__dataset_memory_check(total, (size_t)a->n_inputs, yw);
+        nmz_status cs = nmz__dataset_memory_check((size_t)total, (size_t)a->n_inputs, yw);
         if (cs != NMZ_OK) {
             d->n_classes = 0;
             nmz_dataset_free(d);
@@ -239,7 +238,7 @@ nomem:
     return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 }
 
-nmz_status nmz_dataset_create(nmz_dataset **out, int n_samples, int n_inputs, int n_outputs,
+nmz_status nmz_dataset_create(nmz_dataset **out, int64_t n_samples, int64_t n_inputs, int64_t n_outputs,
                               const float *x, const float *y) {
     nmz_dataset *ds;
     size_t nx, ny;
@@ -355,21 +354,21 @@ nmz_status nmz__csv_read_all(const char *path, char **out) {
     return NMZ_OK;
 }
 
-void nmz__csv_free_rows(nmz__csv_row *rows, int n) {
-    int i;
+void nmz__csv_free_rows(nmz__csv_row *rows, int64_t n) {
+    int64_t i;
     for (i = 0; i < n; i++) free(rows[i].f);
     free(rows);
 }
 
 /* Split the buffer into rows of trimmed fields (pointers into buf). */
-nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int *out_n) {
+nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int64_t *out_n) {
     nmz__csv_row *rows = NULL;
-    int n = 0, cap = 0, line = 0;
+    int64_t n = 0, cap = 0, line = 0;
     char *p = buf;
     while (*p) {
         char *eol = strchr(p, '\n'), *s, *fs;
         nmz__csv_row r;
-        int fcap = 8;
+        int64_t fcap = 8;
         line++;
         if (eol) *eol = '\0';
         s = trim(p);
@@ -423,7 +422,8 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     nmz_csv_opts o = opts ? *opts : nmz_csv_defaults();
     char *buf = NULL;
     nmz__csv_row *rows = NULL;
-    int n_rows = 0, first = 0, n_cols, n_in, i, k, categorical, cap_classes = 0;
+    int64_t n_rows = 0, first = 0, n_cols, n_in, i, k;
+    int categorical, cap_classes = 0;
     int *labels = NULL;
     nmz_dataset *ds = NULL;
     nmz_status s;
@@ -442,14 +442,14 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     n_cols = rows[0].n;
     if (o.n_inputs > 0) {
         if (o.n_inputs >= n_cols) {
-            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s), but %d input column(s) plus at least one target are needed",
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": %" PRId64 " column(s), but %" PRId64 " input column(s) plus at least one target are needed",
                           path, rows[0].line, n_cols, o.n_inputs);
             goto done;
         }
         o.n_targets = n_cols - o.n_inputs;
     }
     if (o.n_targets < 1 || o.n_targets >= n_cols) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s) cannot hold %d target column(s) plus at least one input",
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": %" PRId64 " column(s) cannot hold %" PRId64 " target column(s) plus at least one input",
                       path, rows[0].line, n_cols, o.n_targets);
         goto done;
     }
@@ -468,7 +468,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     }
     for (i = first; i < n_rows; i++)
         if (rows[i].n != n_cols) {
-            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: expected %d columns, found %d", path, rows[i].line, n_cols,
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": expected %" PRId64 " columns, found %" PRId64, path, rows[i].line, n_cols,
                           rows[i].n);
             goto done;
         }
@@ -493,7 +493,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
     ds->n_inputs = n_in;
     if ((s = nmz__dataset_memory_check((size_t)ds->n_samples, (size_t)n_in, categorical ? 1 : (size_t)o.n_targets)) != NMZ_OK)
         goto done;
-    ds->x = malloc((size_t)ds->n_samples * (size_t)n_in * sizeof(float));
+    ds->x = malloc(nmz__mul_sat(nmz__mul_sat((size_t)ds->n_samples, (size_t)n_in), sizeof(float)));
     labels = categorical ? malloc((size_t)ds->n_samples * sizeof *labels) : NULL;
     if (!ds->x || (categorical && !labels)) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -508,10 +508,10 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
         }
     }
     for (i = first; i < n_rows; i++) {
-        int r = i - first;
+        int64_t r = i - first;
         for (k = 0; k < n_in; k++)
-            if (!nmz__csv_value(rows[i].f[k], &ds->x[(size_t)r * n_in + k])) {
-                s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: column %d: '%s' is not a number", path, rows[i].line,
+            if (!nmz__csv_value(rows[i].f[k], &ds->x[(size_t)r * (size_t)n_in + (size_t)k])) {
+                s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": column %" PRId64 ": '%s' is not a number", path, rows[i].line,
                               k + 1, rows[i].f[k]);
                 goto done;
             }
@@ -531,7 +531,7 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
                     cap_classes = nc;
                 }
                 if (!*lab) {
-                    s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: empty class label", path, rows[i].line);
+                    s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": empty class label", path, rows[i].line);
                     goto done;
                 }
                 ds->class_names[ds->n_classes] = nmz__strdup(lab);
@@ -555,13 +555,13 @@ nmz_status nmz_dataset_load_csv(nmz_dataset **out, const char *path, const nmz_c
         goto done;
     }
     for (i = first; i < n_rows; i++) {
-        int r = i - first;
+        int64_t r = i - first;
         if (categorical) {
-            ds->y[(size_t)r * ds->n_outputs + labels[r]] = 1.0f; /* one-hot */
+            ds->y[(size_t)r * (size_t)ds->n_outputs + (size_t)labels[r]] = 1.0f; /* one-hot */
         } else {
             for (k = 0; k < o.n_targets; k++)
-                if (!nmz__csv_value(rows[i].f[n_in + k], &ds->y[(size_t)r * ds->n_outputs + k])) {
-                    s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", path,
+                if (!nmz__csv_value(rows[i].f[n_in + k], &ds->y[(size_t)r * (size_t)ds->n_outputs + (size_t)k])) {
+                    s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": target column %" PRId64 ": '%s' is not a number", path,
                                   rows[i].line, n_in + k + 1, rows[i].f[n_in + k]);
                     goto done;
                 }
@@ -589,7 +589,8 @@ static const char *class_list(const nmz_net *net, nmz__sb *b) {
 }
 
 nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn) {
-    int *map, i, k, width, nc;
+    int *map, i, k, nc;
+    int64_t width;
     nmz_status s = NMZ_OK;
     if (!ds || !net) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     nc = ds->n_classes;
@@ -597,7 +598,8 @@ nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn) {
     if (nmz_net_class_count(net) == 0 && !learn) return NMZ_OK; /* a model without classes: by position, as before */
     if (!(map = malloc((size_t)nc * sizeof *map))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (i = 0; i < nc && s == NMZ_OK; i++) { /* each of the data's labels: the model's class of that name */
-        int have = nmz_net_class_count(net), room = nmz_net_target_size(net);
+        int have = nmz_net_class_count(net);
+        int64_t room = nmz_net_target_size(net);
         for (k = 0; k < have && strcmp(nmz_net_class_name(net, k), ds->class_names[i]); k++) {}
         if (k == have && learn && have < room) { /* a model still learning its classes: the next output takes it */
             char **names = malloc((size_t)(have + 1) * sizeof *names);
@@ -618,7 +620,7 @@ nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn) {
         }
         map[i] = k;
     }
-    width = nmz_net_class_count(net) > nmz_net_target_size(net) ? nmz_net_class_count(net) : nmz_net_target_size(net);
+    width = nmz_net_class_count(net) > nmz_net_target_size(net) ? (int64_t)nmz_net_class_count(net) : nmz_net_target_size(net);
     if (s == NMZ_OK && ds->y_index) { /* class ids (a negative id: not counted) */
         size_t r, m = (size_t)ds->n_samples * (size_t)(ds->time_steps > 0 ? ds->time_steps : 1);
         for (r = 0; r < m; r++)
@@ -657,7 +659,7 @@ nmz_status nmz_dataset_match_classes(nmz_dataset *ds, nmz_net *net, int learn) {
 
 /* ------------------------------------------------------------------- IDX */
 
-nmz_status nmz_dataset_truncate(nmz_dataset *ds, int n) {
+nmz_status nmz_dataset_truncate(nmz_dataset *ds, int64_t n) {
     if (!ds || n < 1) return nmz__fail(NMZ_ERR_ARG, "limit must be >= 1");
     if (n < ds->n_samples) {
         ds->n_samples = n;
@@ -689,8 +691,8 @@ static nmz_status idx_open(const char *path, uint32_t magic, int ndims, uint32_t
         return nmz__fail(NMZ_ERR_FORMAT, "%s: not an IDX file of the expected kind (magic 0x%08x, wanted 0x%08x)",
                          path, m, magic);
     }
-    for (i = 0; i < ndims; i++) /* (each a count of items, or of pixels: an int) */
-        if (!read_be32(f, &dims[i]) || dims[i] == 0 || dims[i] > (uint32_t)INT_MAX) {
+    for (i = 0; i < ndims; i++)
+        if (!read_be32(f, &dims[i]) || dims[i] == 0) {
             fclose(f);
             return nmz__fail(NMZ_ERR_FORMAT, "%s: corrupt IDX header", path);
         }
@@ -698,7 +700,7 @@ static nmz_status idx_open(const char *path, uint32_t magic, int ndims, uint32_t
     return NMZ_OK;
 }
 
-nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, const char *labels_path, int limit) {
+nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, const char *labels_path, int64_t limit) {
     FILE *fi = NULL, *fl = NULL;
     uint32_t di[3] = {0, 0, 0}, dl[1] = {0};
     nmz_dataset *ds = NULL;
@@ -712,10 +714,6 @@ nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, cons
     if ((s = idx_open(labels_path, 0x00000801u, 1, dl, &fl)) != NMZ_OK) goto done;
     if (di[0] != dl[0]) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s has %u images but %s has %u labels", images_path, di[0], labels_path, dl[0]);
-        goto done;
-    }
-    if ((uint64_t)di[1] * di[2] > (uint64_t)INT_MAX) { /* a sample's values are an int (n_inputs) */
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s: images of %ux%u: more pixels than an int counts", images_path, di[1], di[2]);
         goto done;
     }
     { /* a label is a byte of the file: more labels than its bytes are a corrupt header */
@@ -745,16 +743,16 @@ nmz_status nmz_dataset_load_idx(nmz_dataset **out, const char *images_path, cons
     }
     for (i = 0; i < dl[0]; i++)
         if (labels[i] > max_label) max_label = labels[i];
-    ds->n_samples = (int)n;
-    ds->n_inputs = (int)pix;
+    ds->n_samples = (int64_t)n;
+    ds->n_inputs = (int64_t)pix;
     ds->n_classes = max_label + 1 < 2 ? 2 : max_label + 1;
     ds->n_outputs = ds->n_classes;
     ds->sample_rank = 3;
     ds->sample_shape[0] = 1;
-    ds->sample_shape[1] = (int)di[1];
-    ds->sample_shape[2] = (int)di[2];
+    ds->sample_shape[1] = di[1];
+    ds->sample_shape[2] = di[2];
     if ((s = nmz__dataset_memory_check(n, pix, (size_t)ds->n_outputs)) != NMZ_OK) goto done;
-    ds->x = malloc(n * pix * sizeof(float));
+    ds->x = malloc(nmz__mul_sat(nmz__mul_sat(n, pix), sizeof(float)));
     ds->y = calloc(n * (size_t)ds->n_outputs, sizeof(float));
     ds->class_names = calloc((size_t)ds->n_classes, sizeof *ds->class_names);
     if (!ds->x || !ds->y || !ds->class_names) {
@@ -797,7 +795,7 @@ done:
 static const char *const k_cifar10_names[10] = {"airplane", "automobile", "bird", "cat",  "deer",
                                                 "dog",      "frog",       "horse", "ship", "truck"};
 
-nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths, int n_paths, int limit) {
+nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths, int n_paths, int64_t limit) {
     enum { PIX = 3 * 32 * 32, REC = 1 + PIX };
     nmz_dataset *ds = NULL;
     unsigned char *rec = NULL;
@@ -828,17 +826,13 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
         total = nmz__add_sat(total, (size_t)sizes[p]);
     }
     n = limit > 0 && (size_t)limit < total ? (size_t)limit : total;
-    if (n > (size_t)INT_MAX) { /* the samples are an int (n_samples) */
-        free(sizes);
-        return nmz__fail(NMZ_ERR_FORMAT, "%zu CIFAR-10 images: more than an int counts (give a limit)", n);
-    }
     rec = malloc(REC);
     ds = calloc(1, sizeof *ds);
     if (!rec || !ds) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
-    ds->n_samples = (int)n;
+    ds->n_samples = (int64_t)n;
     ds->n_inputs = PIX;
     ds->n_classes = 10;
     ds->n_outputs = 10;
@@ -847,7 +841,7 @@ nmz_status nmz_dataset_load_cifar10(nmz_dataset **out, const char *const *paths,
     ds->sample_shape[1] = 32;
     ds->sample_shape[2] = 32;
     if ((s = nmz__dataset_memory_check(n, PIX, 10)) != NMZ_OK) goto done;
-    ds->x = malloc(n * PIX * sizeof(float));
+    ds->x = malloc(nmz__mul_sat(n, PIX * sizeof(float)));
     ds->y = calloc(n * 10, sizeof(float));
     ds->class_names = calloc(10, sizeof *ds->class_names);
     if (!ds->x || !ds->y || !ds->class_names) {

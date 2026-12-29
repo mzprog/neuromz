@@ -58,7 +58,8 @@ static int cmp_d(const void *a, const void *b) {
 
 int main(int argc, char **argv) {
     const char *kind = argc > 1 ? argv[1] : "", *driver = "native", *graphs = NULL;
-    int steps = 50, i, nums[12], nn = 0, B, in_rank, in_shape[3], n_in, n_out, classes = 0;
+    int steps = 50, i, nums[12], nn = 0, B, in_rank, n_in, n_out, classes = 0;
+    int64_t in_shape[3];
     double lr = 1e-3;
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;

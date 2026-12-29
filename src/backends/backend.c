@@ -446,7 +446,8 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out) {
 static void download_now(nmz_tensor *t) {
     struct nmz_tensor_dev *d = t->dev;
     if (d->where == NMZ__DEVICE && t->size && d->ptr) {
-        if (d->be->download(d->be, t->data, d->ptr, t->size * sizeof(float)) != NMZ_OK) return; /* message set */
+        /* (on failure the message is set) */
+        if (d->be->download(d->be, t->data, d->ptr, (size_t)t->size * sizeof(float)) != NMZ_OK) return;
         d->where = NMZ__BOTH;
     }
 }
@@ -475,8 +476,8 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
         d->where = NMZ__HOST;
         t->dev = d;
     }
-    if (!d->ptr || t->size > d->cap) {
-        size_t n = t->size ? t->size : 1;
+    if (!d->ptr || (size_t)t->size > d->cap) {
+        size_t n = t->size ? (size_t)t->size : 1;
         float *p;
         if (d->ptr) {
             if (!d->borrowed) nmz__dev_release(be, d->ptr, d->cap * sizeof(float));
@@ -490,7 +491,7 @@ float *nmz__acquire(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
         if (d->where == NMZ__BOTH) d->where = NMZ__HOST; /* the new memory holds nothing yet */
     }
     if (mode != NMZ_WRITE && d->where == NMZ__HOST && t->size) {
-        if (be->upload(be, d->ptr, t->data, t->size * sizeof(float)) != NMZ_OK) return NULL;
+        if (be->upload(be, d->ptr, t->data, (size_t)t->size * sizeof(float)) != NMZ_OK) return NULL;
         d->where = NMZ__BOTH;
     }
     if (mode != NMZ_READ) d->where = NMZ__DEVICE;
@@ -534,9 +535,9 @@ float *nmz_tensor_ptr(const nmz_backend *be, nmz_tensor *t, unsigned mode) {
 
 void nmz__tensor_to_host(nmz_tensor *t) { nmz__tensor_drop_device(t, 1); }
 
-nmz_status nmz__tensor_set(nmz_tensor *t, size_t i, float v) {
+nmz_status nmz__tensor_set(nmz_tensor *t, int64_t i, float v) {
     struct nmz_tensor_dev *d;
-    if (!t || i >= t->size) return nmz__fail(NMZ_ERR_ARG, "tensor index out of range");
+    if (!t || i < 0 || i >= t->size) return nmz__fail(NMZ_ERR_ARG, "tensor index out of range");
     d = t->dev;
     if (d && d->where == NMZ__BOTH && d->ptr) { /* both copies current: change one number in each */
         nmz_status s;
@@ -557,7 +558,7 @@ nmz_status nmz__zero_on(const nmz_backend *be, nmz_tensor *t) {
     }
     if (!t->size) return NMZ_OK;
     if (!(p = nmz__w(be, t))) return nmz__op_failed();
-    return be->fill(be, t->size, 0.0f, p);
+    return be->fill(be, (size_t)t->size, 0.0f, p);
 }
 
 void nmz__tensor_drop_device(nmz_tensor *t, int keep) {
@@ -574,7 +575,7 @@ void nmz__tensor_drop_device(nmz_tensor *t, int keep) {
     t->dev = NULL;
 }
 
-nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int *shape, int ws_slot) {
+nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int64_t *shape, int ws_slot) {
     const nmz_backend *be = ctx->backend;
     struct nmz_tensor_dev *d = t->dev;
     float *p;
@@ -585,7 +586,7 @@ nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int
     }
     if (d && !d->borrowed) nmz__tensor_drop_device(t, 0); /* its own device memory goes */
     if ((s = nmz_tensor_reshape(t, rank, shape)) != NMZ_OK) return s;
-    if (!(p = be->workspace(be, ws_slot, t->size ? t->size : 1))) return nmz__op_failed();
+    if (!(p = be->workspace(be, ws_slot, t->size ? (size_t)t->size : 1))) return nmz__op_failed();
     if (!(d = t->dev)) {
         if (!(d = calloc(1, sizeof *d))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         d->borrowed = 1;
@@ -593,7 +594,7 @@ nmz_status nmz__transient(const nmz_ctx *ctx, nmz_tensor *t, int rank, const int
     }
     d->be = be;
     d->ptr = p;
-    d->cap = t->size ? t->size : 1;
+    d->cap = t->size ? (size_t)t->size : 1;
     d->where = NMZ__DEVICE; /* the host copy is stale; the layer writes the device one first */
     return NMZ_OK;
 }

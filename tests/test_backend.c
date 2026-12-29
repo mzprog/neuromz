@@ -56,12 +56,12 @@ static nmz_status fake_move(const nmz_backend *be, void *dst, const void *src, s
 }
 
 /* a lazy dataset's windows cut "on the device" (backend ABI 5): the op as the CUDA kernel does it */
-static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
-                                   float *out) {
-    int i, r, j;
+static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const float *idx,
+                                   int64_t first, float *out) {
+    int64_t i, r, j;
     (void)be;
     for (i = 0; i < rows; i++) {
-        int k = idx ? (int)idx[i] : first + i;
+        int64_t k = idx ? (int64_t)idx[i] : first + i;
         for (r = 0; r < w->window; r++)
             for (j = 0; j < w->inputs; j++) {
                 int64_t p = (int64_t)w->starts[k] + r, c = w->in[j];
@@ -114,14 +114,15 @@ typedef struct model {
 } model;
 
 static void fill_r(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 /* the same net, weights and batch on whatever backend is selected */
 static int make(int k, model *m) {
     nmz_rng r;
-    int i, j, V = 11, shape[4];
+    int i, j, V = 11;
+    int64_t shape[4];
     memset(m, 0, sizeof *m);
     nmz_rng_seed(&r, 77 + (uint64_t)k, 3);
     switch (k) {
@@ -192,13 +193,13 @@ static int make(int k, model *m) {
         nmz_layer *l = nmz_net_layer(m->net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_tensor *v = nmz_layer_param_value(l, j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < v->size; e++) v->data[e] += (float)(0.3 * (2.0 * nmz_rng_uniform(&r) - 1.0));
         }
     }
     if (k >= Z_RNN) {
-        int s3[3] = {3, 6, V};
-        size_t e;
+        int64_t s3[3] = {3, 6, V};
+        int64_t e;
         shape[0] = 3, shape[1] = 6;
         nmz_tensor_init(&m->x, 2, shape);
         nmz_tensor_init(&m->t, 3, s3);
@@ -206,9 +207,9 @@ static int make(int k, model *m) {
         for (e = 0; e < 18; e++) m->t.data[e * V + nmz_rng_below(&r, (uint32_t)V)] = 1.0f;
     } else {
         const nmz_layer *l0 = nmz_net_layer(m->net, 0);
-        const int out = nmz_net_output_size(m->net);
-        int s2[2];
-        size_t rr;
+        const int64_t out = nmz_net_output_size(m->net);
+        int64_t s2[2];
+        int64_t rr;
         shape[0] = 4;
         for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
         nmz_tensor_init(&m->x, l0->in_rank + 1, shape);
@@ -289,7 +290,7 @@ static double rel_diff(const result *a, const result *b) {
 static nmz_net *dec_net(int H, int K, int bias, int gelu) {
     nmz_net *net = NULL;
     nmz_layer *att[2], *ffn[2];
-    int shape[1] = {NMZ_ANY_LENGTH};
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     if (nmz_net_create(&net, 1, shape, 31) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_embedding(11, 8, NMZ_INIT_AUTO));
     att[0] = nmz_layer_rmsnorm(1e-5);
@@ -316,8 +317,10 @@ static int dec_pass(const char *backend, int variant, result *out, size_t *moves
     nmz_tensor x, t;
     nmz_rng r;
     const nmz_tensor *y;
-    int shape[3], i, j;
-    size_t e, m0;
+    int i, j;
+    int64_t shape[3];
+    size_t m0;
+    int64_t e;
     memset(out, 0, sizeof *out);
     if (nmz_backend_select(backend) != NMZ_OK) return 0;
     if (!(net = variant ? dec_net(2, 2, 1, 1) : dec_net(4, 2, 0, 0))) return 0;
@@ -354,8 +357,8 @@ static void test_fake_device_decoder(void) {
     for (variant = 0; variant < 2; variant++) {
         result a, b, c;
         size_t mb = 0, mc = 0;
-        nmz_status (*saved)(const nmz_backend *, size_t, int, double, const float *, const float *, float *, float *,
-                            float *) = g_fake.rmsnorm_forward;
+        nmz_status (*saved)(const nmz_backend *, size_t, int64_t, double, const float *, const float *, float *,
+                            float *, float *) = g_fake.rmsnorm_forward;
         CHECK_MSG(dec_pass("cpu", variant, &a, NULL), "decoder %d on the CPU: %s", variant, nmz_last_error());
         CHECK_MSG(dec_pass("fake-device", variant, &b, &mb), "decoder %d on the fake device: %s", variant,
                   nmz_last_error());
@@ -488,7 +491,8 @@ static unsigned long long train_text(const char *b1, const char *b2, int kind, d
     nmz_train_opts o = nmz_train_defaults();
     nmz_train_result r;
     nmz_net *net = NULL;
-    int shape[1] = {NMZ_ANY_LENGTH}, V;
+    int V;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     unsigned long long h = 0;
     to.items = 1;
     to.seq_len = 12;
@@ -586,7 +590,8 @@ static void test_fake_device_generate(void) {
     net = NULL;
     for (i = 0; i < 3; i++) free(a[i]), free(b[i]), a[i] = b[i] = NULL;
     { /* a small Transformer: the cache, a sliding window, rows that finish */
-        int shape[1] = {NMZ_ANY_LENGTH}, V = 12, j;
+        int V = 12, j;
+        int64_t shape[1] = {NMZ_ANY_LENGTH};
         uint32_t cps[12];
         uint64_t counts[12];
         nmz_vocab *v = NULL;
@@ -632,7 +637,7 @@ static void test_release_device(void) {
     CHECK_OK(nmz_net_load(&net, "tests/data/v3_names_en.nmz"));
     if (!net) return;
     before = nmz_net_host_bytes(net);
-    CHECK_MSG(before >= nmz_net_param_count(net) * sizeof(float), "%zu bytes for %zu parameters", before,
+    CHECK_MSG(before >= nmz_net_param_count(net) * sizeof(float), "%zu bytes for %" PRId64 " parameters", before,
               nmz_net_param_count(net));
     CHECK_OK(nmz_net_release_device(net)); /* on the host: nothing to give back */
     g.length = 30;
@@ -655,7 +660,7 @@ static void test_release_device(void) {
         char *d = NULL;
         size_t full = nmz_net_host_bytes(net);
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-        int sh[2] = {1, 3};
+        int64_t sh[2] = {1, 3};
         const nmz_tensor *y;
         CHECK_OK(nmz_backend_select("cpu-generic"));
         CHECK_OK(nmz_net_drop_training_state(net));
@@ -718,7 +723,7 @@ static void test_lazy_windows_device(void) {
     /* 0 made at once, 1 lazy cut on the device, 2 lazy cut on the host, 3 lazy cut on the device with the scales
      * kept beforehand (nmz_dataset_window_scales) */
     for (k = 0; k < 4 && a && b; k++) {
-        int shape[2] = {10, 2};
+        int64_t shape[2] = {10, 2};
         nmz_train_opts *o;
         size_t before = g_fake_used, m0;
         nmz_backend_select("cpu");
@@ -795,7 +800,7 @@ static void test_thread_peak(void) {
               nmz_backend_thread_used() - base, g_fake_used - fake0);
     peak = nmz_backend_thread_peak();
     CHECK_MSG(peak - base >= nmz_net_param_count(net) * sizeof(float) && peak >= nmz_backend_thread_used(),
-              "peak %zu bytes for %zu parameters", peak - base, nmz_net_param_count(net));
+              "peak %zu bytes for %" PRId64 " parameters", peak - base, nmz_net_param_count(net));
     CHECK_OK(nmz_net_release_device(net));
     CHECK(nmz_backend_thread_used() == base && nmz_backend_thread_peak() == peak); /* the peak stays until a reset */
     nmz_backend_thread_peak_reset();
@@ -814,7 +819,8 @@ static void test_release_device_everything(void) {
     nmz_gen_opts g = nmz_gen_defaults();
     char *a = NULL, *b = NULL;
     size_t held;
-    int shape[1] = {NMZ_ANY_LENGTH}, V = 12, j;
+    int V = 12, j;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     uint32_t cps[12];
     uint64_t counts[12];
     nmz_vocab *v = NULL;
@@ -847,7 +853,7 @@ static void test_release_device_everything(void) {
     nmz_net_free(net);
     net = NULL;
     { /* predict: one sample through the net's own input buffer */
-        int in[1] = {4};
+        int64_t in[1] = {4};
         float x[4] = {0.1f, -0.2f, 0.3f, 0.05f}, y1[3] = {0}, y2[3] = {0};
         nmz_net_create(&net, 1, in, 7);
         nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO));
@@ -876,7 +882,7 @@ static void trace_hash(const nmz_trace_event *ev, void *user) {
     int i;
     for (i = 0; i < ev->n_items; i++) {
         const nmz_tensor *t = ev->items[i].t;
-        size_t e;
+        int64_t e;
         for (e = 0; t && e < t->size; e++) {
             unsigned u;
             memcpy(&u, &t->data[e], sizeof u);
@@ -914,11 +920,11 @@ static void test_fake_device_trace(void) {
 /* a layer written for v2.0 (it reads ->data, no NMZ_LAYER_BACKEND):
  * y = x · s, one parameter s per feature */
 typedef struct scale_layer {
-    int n;
+    int64_t n;
     nmz_tensor s, ds;
 } scale_layer;
 
-static nmz_status sc_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status sc_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     scale_layer *c = l->self;
     int i;
     c->n = in_shape[in_rank - 1];
@@ -929,27 +935,27 @@ static nmz_status sc_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
 }
 static nmz_status sc_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     scale_layer *c = l->self;
-    int i;
+    int64_t i;
     (void)next;
     for (i = 0; i < c->n; i++) c->s.data[i] = (float)(0.5 + nmz_rng_uniform(rng));
     return NMZ_OK;
 }
 static nmz_status sc_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     scale_layer *c = l->self;
-    size_t e;
+    int64_t e;
     (void)ctx;
-    for (e = 0; e < x->size; e++) y->data[e] = x->data[e] * c->s.data[e % (size_t)c->n];
+    for (e = 0; e < x->size; e++) y->data[e] = x->data[e] * c->s.data[e % c->n];
     return NMZ_OK;
 }
 static nmz_status sc_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *dy,
                               nmz_tensor *dx, const nmz_ctx *ctx) {
     scale_layer *c = l->self;
-    size_t e;
+    int64_t e;
     (void)y;
     (void)ctx;
     for (e = 0; e < x->size; e++) {
-        c->ds.data[e % (size_t)c->n] += dy->data[e] * x->data[e];
-        if (dx) dx->data[e] = dy->data[e] * c->s.data[e % (size_t)c->n];
+        c->ds.data[e % c->n] += dy->data[e] * x->data[e];
+        if (dx) dx->data[e] = dy->data[e] * c->s.data[e % c->n];
     }
     return NMZ_OK;
 }
@@ -991,7 +997,7 @@ static void test_host_layer_on_device(void) {
         nmz_dataset *ds = NULL;
         nmz_train_opts o = nmz_train_defaults();
         nmz_train_result r;
-        int shape[1] = {2};
+        int64_t shape[1] = {2};
         static const float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
         nmz_layer *l = nmz_layer_alloc(&k_scale_ops, calloc(1, sizeof(scale_layer)));
         nmz_backend_select(pass ? "fake-device" : "cpu-generic");
@@ -1020,7 +1026,8 @@ static void test_fake_device_oom(void) {
     nmz_dataset *ds = NULL;
     nmz_train_opts o = nmz_train_defaults();
     nmz_train_result r;
-    int shape[1] = {64}, i;
+    int i;
+    int64_t shape[1] = {64};
     float *x = malloc(sizeof(float) * 64 * 512), *y = calloc(512 * 4, sizeof(float));
     nmz_status s;
     if (!use_fake() || !x || !y) {

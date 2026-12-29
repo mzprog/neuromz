@@ -112,14 +112,15 @@ int nmz_layer_activation_kind(const nmz_layer *l) {
 
 /* Product of the dimensions; NMZ_ANY_LENGTH (0) dims count as 1, so for
  * sequence nets sizes are "per time step". */
-static int shape_prod(int rank, const int *shape) {
-    int i, p = 1;
+static int64_t shape_prod(int rank, const int64_t *shape) {
+    int64_t p = 1;
+    int i;
     for (i = 0; i < rank; i++) p *= shape[i] ? shape[i] : 1;
     return p;
 }
 
-int nmz_layer_output_size(const nmz_layer *l) { return l ? shape_prod(l->out_rank, l->out_shape) : 0; }
-int nmz_layer_input_size(const nmz_layer *l) { return l ? shape_prod(l->in_rank, l->in_shape) : 0; }
+int64_t nmz_layer_output_size(const nmz_layer *l) { return l ? shape_prod(l->out_rank, l->out_shape) : 0; }
+int64_t nmz_layer_input_size(const nmz_layer *l) { return l ? shape_prod(l->in_rank, l->in_shape) : 0; }
 
 /* ------------------------------------------------------------- lifecycle */
 
@@ -148,9 +149,9 @@ nmz_train_opts nmz_train_defaults(void) {
     return o;
 }
 
-nmz_status nmz_net_create(nmz_net **out, int input_rank, const int *input_shape, uint64_t seed) {
+nmz_status nmz_net_create(nmz_net **out, int input_rank, const int64_t *input_shape, uint64_t seed) {
     nmz_net *net;
-    size_t n;
+    int64_t n;
     nmz_status s;
     int i;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "out is NULL");
@@ -204,6 +205,7 @@ void nmz__net_forget_opt_file(nmz_net *net) {
     net->opt_file_at = 0;
     net->opt_file_len = 0;
     net->opt_file_crc = 0;
+    net->opt_file_wide = 0;
 }
 
 nmz_status nmz__net_grads(nmz_net *net) {
@@ -253,7 +255,7 @@ void nmz_net_free(nmz_net *net) {
 }
 
 nmz_status nmz_net_add(nmz_net *net, nmz_layer *layer) {
-    const int *in_shape;
+    const int64_t *in_shape;
     int in_rank;
     nmz_status s;
     if (!layer) return nmz__fail(NMZ_ERR_ARG, "layer is NULL (did its factory fail?)");
@@ -284,7 +286,7 @@ nmz_status nmz_net_add(nmz_net *net, nmz_layer *layer) {
         in_shape = prev->out_shape;
     }
     layer->in_rank = in_rank;
-    memcpy(layer->in_shape, in_shape, sizeof(int) * (size_t)in_rank);
+    memcpy(layer->in_shape, in_shape, sizeof *layer->in_shape * (size_t)in_rank);
     s = layer->ops->setup(layer, in_rank, in_shape, &layer->out_rank, layer->out_shape);
     if (s != NMZ_OK) {
         nmz_layer_free(layer);
@@ -294,7 +296,7 @@ nmz_status nmz_net_add(nmz_net *net, nmz_layer *layer) {
     return NMZ_OK;
 }
 
-nmz_status nmz_net_add_dense(nmz_net *net, int units, nmz_act act, nmz_init init) {
+nmz_status nmz_net_add_dense(nmz_net *net, int64_t units, nmz_act act, nmz_init init) {
     nmz_status s = nmz_net_add(net, nmz_layer_dense(units, init));
     if (s != NMZ_OK || act == NMZ_ACT_LINEAR) return s;
     return nmz_net_add(net, nmz_layer_activation(act, 0.0f));
@@ -498,15 +500,15 @@ nmz_layer *nmz_net_layer(nmz_net *net, int i) {
     return net->layers[i];
 }
 
-int nmz_net_input_size(const nmz_net *net) { return net ? shape_prod(net->in_rank, net->in_shape) : 0; }
+int64_t nmz_net_input_size(const nmz_net *net) { return net ? shape_prod(net->in_rank, net->in_shape) : 0; }
 
-int nmz_net_output_size(const nmz_net *net) {
+int64_t nmz_net_output_size(const nmz_net *net) {
     if (!net) return 0;
     if (net->n_layers == 0) return nmz_net_input_size(net);
     return nmz_layer_output_size(net->layers[net->n_layers - 1]);
 }
 
-int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w) {
+int nmz_net_image_output(const nmz_net *net, int64_t *c, int64_t *h, int64_t *w) {
     const nmz_layer *l = net && net->n_layers ? net->layers[net->n_layers - 1] : NULL;
     if (!l || l->out_rank != 3 || l->out_shape[0] == NMZ_ANY_LENGTH) return 0; /* (a dense output has rank 1, a text's 2) */
     if (c) *c = l->out_shape[0];
@@ -517,11 +519,11 @@ int nmz_net_image_output(const nmz_net *net, int *c, int *h, int *w) {
 
 nmz_loss nmz_net_loss_kind(const nmz_net *net) { return net ? net->loss : NMZ_LOSS_MSE; }
 int nmz_net_is_built(const nmz_net *net) { return net ? net->built : 0; }
-long nmz_net_step(const nmz_net *net) { return net ? net->step : 0; }
+int64_t nmz_net_step(const nmz_net *net) { return net ? net->step : 0; }
 nmz_train_opts *nmz_net_train_config(nmz_net *net) { return net ? &net->train : NULL; }
 
-size_t nmz_net_param_count(const nmz_net *net) {
-    size_t total = 0;
+int64_t nmz_net_param_count(const nmz_net *net) {
+    int64_t total = 0;
     int i, j;
     if (!net) return 0;
     for (i = 0; i < net->n_layers; i++)
@@ -531,7 +533,7 @@ size_t nmz_net_param_count(const nmz_net *net) {
 }
 
 size_t nmz_net_param_bytes(const nmz_net *net) {
-    return nmz_net_param_count(net) * sizeof(float); /* (every value is a float) */
+    return (size_t)nmz_net_param_count(net) * sizeof(float); /* (every value is a float) */
 }
 
 nmz_status nmz_net_set_class_names(nmz_net *net, int n, const char *const *names) {
@@ -610,7 +612,7 @@ int nmz_layer_param_decays(const nmz_layer *l, int i, int decay_all) {
 /* Trace events carry the 1-based number of the forward/backward pass they
  * belong to: a forward pass is numbered step+1 (the backward pass that
  * follows it will increment step to that number). */
-static nmz_ctx make_ctx_step(nmz_net *net, int layer, int training, long step) {
+static nmz_ctx make_ctx_step(nmz_net *net, int layer, int training, int64_t step) {
     nmz_ctx c;
     c.backend = net->be;
     c.rng = &net->rng;
@@ -638,8 +640,9 @@ static nmz_ctx make_ctx(nmz_net *net, int layer, int training) {
     return c;
 }
 
-int nmz__net_steps(const nmz_net *net, const nmz_tensor *x) {
-    int i, steps;
+int64_t nmz__net_steps(const nmz_net *net, const nmz_tensor *x) {
+    int64_t steps;
+    int i;
     if (!nmz_net_is_sequence(net) || x->rank < 2) return 1;
     for (i = 0, steps = x->shape[1]; i < net->n_layers; i++)
         steps = nmz__layer_out_steps(net->layers[i], x->shape[0], steps, net->carry);
@@ -647,7 +650,7 @@ int nmz__net_steps(const nmz_net *net, const nmz_tensor *x) {
 }
 
 /* [batch, shape...]; NMZ_ANY_LENGTH dims become `steps` (the actual T). */
-static nmz_status shape_with_batch_t(int batch, int steps, int rank, const int *shape, int *out) {
+static nmz_status shape_with_batch_t(int64_t batch, int64_t steps, int rank, const int64_t *shape, int64_t *out) {
     int i;
     if (rank + 1 > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_SHAPE, "rank too large");
     out[0] = batch;
@@ -655,7 +658,7 @@ static nmz_status shape_with_batch_t(int batch, int steps, int rank, const int *
     return NMZ_OK;
 }
 
-static nmz_status shape_with_batch(int batch, int rank, const int *shape, int *out) {
+static nmz_status shape_with_batch(int64_t batch, int rank, const int64_t *shape, int64_t *out) {
     return shape_with_batch_t(batch, 1, rank, shape, out);
 }
 
@@ -752,7 +755,7 @@ nmz_status nmz_net_drop_training_state(nmz_net *net) {
 
 int nmz_net_is_structure_only(const nmz_net *net) { return net && net->structure_only; }
 
-static size_t tensor_bytes(const nmz_tensor *t) { return t ? t->capacity * sizeof(float) : 0; }
+static size_t tensor_bytes(const nmz_tensor *t) { return t ? (size_t)t->capacity * sizeof(float) : 0; }
 
 size_t nmz_net_host_bytes(const nmz_net *net) {
     size_t b = 0;
@@ -805,8 +808,8 @@ static nmz_status norm_ptrs(nmz_net *net, const nmz_backend *be, const float **o
         *sc = net->norm_scale;
         return NMZ_OK;
     }
-    if (net->norm_t_ver != net->norm_ver || net->norm_t.size != (size_t)2 * net->norm_groups) {
-        int n = 2 * net->norm_groups;
+    if (net->norm_t_ver != net->norm_ver || net->norm_t.size != 2 * net->norm_groups) {
+        int64_t n = 2 * net->norm_groups;
         nmz_status s;
         float *h;
         if ((s = nmz_tensor_reshape(&net->norm_t, 1, &n)) != NMZ_OK) return s;
@@ -828,10 +831,10 @@ static nmz_status norm_apply(nmz_net *net, const nmz_backend *be, nmz_tensor *t,
     int i;
     if (!net->norm_fitted || net->norm == NMZ_NORM_NONE) return NMZ_OK;
     for (i = 0; i < net->in_rank; i++) per *= (size_t)net->in_shape[i];
-    if (net->in_rank == 3 && !net->norm_per_element) div = (size_t)net->in_shape[1] * net->in_shape[2];
+    if (net->in_rank == 3 && !net->norm_per_element) div = (size_t)net->in_shape[1] * (size_t)net->in_shape[2];
     if ((s = norm_ptrs(net, be, &off, &sc)) != NMZ_OK) return s;
     if (!(p = nmz__u(be, t))) return nmz__op_failed();
-    return be->norm_apply(be, t->size, per, div, net->norm_groups, off, sc, p, grad);
+    return be->norm_apply(be, (size_t)t->size, per, div, net->norm_groups, off, sc, p, grad);
 }
 
 /* A layer without NMZ_LAYER_BACKEND is host code: on a device, its input
@@ -852,7 +855,8 @@ static void layer_params_to_host(nmz_layer *l, int grads) {
 
 nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
                             const nmz_tensor **y) {
-    int i, steps, shape[NMZ_MAX_RANK];
+    int64_t steps, shape[NMZ_MAX_RANK];
+    int i;
     nmz_status s;
     if (!net || !x) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (net->structure_only) return nmz__fail(NMZ_ERR_STATE, NMZ__STRUCTURE_ONLY); /* no parameter values */
@@ -862,13 +866,16 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
         if (nmz_net_is_sequence(net))
             return nmz__fail(NMZ_ERR_SHAPE, "a sequence net needs input of shape [batch, steps%s]",
                              net->in_rank > 1 ? ", ..." : "");
-        return nmz__fail(NMZ_ERR_SHAPE, "input must have shape [batch, %d] (got %d values per sample)",
-                         nmz_net_input_size(net), x->rank >= 1 ? (int)(x->size / (size_t)x->shape[0]) : 0);
+        return nmz__fail(NMZ_ERR_SHAPE,
+                         "input must have shape [batch, %" PRId64 "] (got %" PRId64 " values per sample)",
+                         nmz_net_input_size(net), x->rank >= 1 && x->shape[0] > 0 ? x->size / x->shape[0] : 0);
     }
     if (nmz__net_steps(net, x) < 1) { /* a join's row: shorter than its image */
-        int c = 0, h = 0, w = 0;
+        int64_t c = 0, h = 0, w = 0;
         nmz_net_image_input(net, &c, &h, &w, NULL);
-        return nmz__fail(NMZ_ERR_SHAPE, "a row of %d values: the model reads its image's %d values, then the text's ids",
+        return nmz__fail(NMZ_ERR_SHAPE,
+                         "a row of %" PRId64 " values: the model reads its image's %" PRId64 " values, then "
+                         "the text's ids",
                          x->shape[1], c * h * w);
     }
     if (training && !net->inference_only) /* a training pass, its step's state too: refused before it allocates */
@@ -879,7 +886,8 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
     if (s != NMZ_OK) return s;
     net->have_forward = net->have_grads = 0;
     if (!net->be->host_memory && !x->dev && (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) &&
-        (s = nmz__input_check_ids(net->layers[0], x->data, (size_t)x->shape[0], x->size / (size_t)x->shape[0])) != NMZ_OK)
+        (s = nmz__input_check_ids(net->layers[0], x->data, (size_t)x->shape[0], (size_t)(x->size / x->shape[0]))) !=
+            NMZ_OK)
         return s; /* a device kernel cannot report a bad id */
     if ((s = nmz_tensor_copy(&net->acts[0], x)) != NMZ_OK) return s;
     if (net->norm != NMZ_NORM_NONE) {
@@ -893,7 +901,7 @@ nmz_status nmz__net_forward(nmz_net *net, const nmz_tensor *x, int training,
             memset(&off, 0, sizeof off);
             off.rank = 1;
             off.shape[0] = net->norm_groups;
-            off.size = off.capacity = (size_t)net->norm_groups;
+            off.size = off.capacity = net->norm_groups;
             sc = off;
             off.data = net->norm_offset; /* views, never freed */
             sc.data = net->norm_scale;
@@ -951,7 +959,7 @@ nmz_status nmz_net_forward_mode(nmz_net *net, const nmz_tensor *x, int training,
 /* links: apply the loss's output links (huber, gaussian_nll, heads) */
 static nmz_status predict(nmz_net *net, const float *x, float *y, int links) {
     const nmz_tensor *out;
-    int shape[NMZ_MAX_RANK];
+    int64_t shape[NMZ_MAX_RANK];
     nmz_status s;
     if (!net || !x || !y) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (nmz_net_is_sequence(net))
@@ -959,11 +967,11 @@ static nmz_status predict(nmz_net *net, const float *x, float *y, int links) {
                                               "nmz_net_forward with [1, steps] or nmz_net_generate");
     if ((s = shape_with_batch(1, net->in_rank, net->in_shape, shape)) != NMZ_OK) return s;
     if ((s = nmz_tensor_reshape(&net->in1, net->in_rank + 1, shape)) != NMZ_OK) return s;
-    memcpy(nmz__hw(&net->in1), x, net->in1.size * sizeof(float));
+    memcpy(nmz__hw(&net->in1), x, (size_t)net->in1.size * sizeof(float));
     if ((s = nmz_net_forward(net, &net->in1, &out)) != NMZ_OK) return s;
-    memcpy(y, nmz__hr(out), out->size * sizeof(float));
+    memcpy(y, nmz__hr(out), (size_t)out->size * sizeof(float));
     if (links && NMZ__HOST_LOSS(net->loss))
-        return nmz_net_output_links(net, out->size / (size_t)nmz__net_out_cols(net), y, y);
+        return nmz_net_output_links(net, (size_t)(out->size / nmz__net_out_cols(net)), y, y);
     return NMZ_OK;
 }
 
@@ -974,18 +982,19 @@ static nmz_status check_target(const nmz_net *net, const nmz_tensor *t) {
     const nmz_tensor *y = &net->acts[net->n_layers];
     if (!t) return nmz__fail(NMZ_ERR_ARG, "target is NULL");
     if (NMZ__HOST_LOSS(net->loss)) { /* the output's shape with the targets per row last */
-        int shape[NMZ_MAX_RANK], d;
+        int64_t shape[NMZ_MAX_RANK];
+        int d;
         for (d = 0; d < y->rank; d++) shape[d] = y->shape[d];
         if (y->rank > 0) shape[y->rank - 1] = nmz__net_target_cols(net);
         if (!nmz__shape_equal(y->rank, shape, t->rank, t->shape))
-            return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %d]: the loss %s reads %d target(s) per row "
-                                            "(the net has %d outputs)",
+            return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %" PRId64 "]: the loss %s reads %" PRId64
+                                            " target(s) per row (the net has %" PRId64 " outputs)",
                              nmz_net_target_size(net), nmz_loss_name(net->loss), nmz__net_target_cols(net),
                              nmz_net_output_size(net));
         return NMZ_OK;
     }
     if (!nmz__shape_equal(y->rank, y->shape, t->rank, t->shape))
-        return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %d] like the output",
+        return nmz__fail(NMZ_ERR_SHAPE, "target must have shape [batch, %" PRId64 "] like the output",
                          nmz_net_output_size(net));
     return NMZ_OK;
 }
@@ -1048,7 +1057,7 @@ static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
     f = (double)nmz_tensor_rows(&net->acts[net->n_layers]) / net->loss_count;
     *L *= f;
     if (!(p = nmz__u(net->be, g)) && g->size) return nmz__op_failed();
-    n = g->size;
+    n = (size_t)g->size;
     return net->be->scale(net->be, 1, &p, &n, f);
 }
 
@@ -1057,8 +1066,8 @@ static nmz_status masked_scale(nmz_net *net, nmz_tensor *g, double *L) {
 static nmz_status count_right(nmz_net *net, const nmz_tensor *y, const nmz_tensor *t, int ids) {
     const nmz_backend *be = net->be;
     const float *py = nmz__r(be, y), *pt = nmz__r(be, t);
-    size_t rows = nmz_tensor_rows(y);
-    int cols = rows ? (int)(y->size / rows) : 0;
+    size_t rows = (size_t)nmz_tensor_rows(y);
+    int64_t cols = rows ? (int64_t)((size_t)y->size / rows) : 0;
     nmz_status s;
     if (!py || !pt) return nmz__op_failed();
     s = ids ? be->ce_ids_correct(be, rows, cols, py, pt, &net->right_q)
@@ -1181,7 +1190,7 @@ static nmz_status backward_pass(nmz_net *net, const nmz_tensor *t, double *loss,
 
 /* a backward pass that fails (out of memory, a loss that is not finite) is no step: the step counter as before */
 static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, int ids) {
-    long step = net ? net->step : 0;
+    int64_t step = net ? net->step : 0;
     nmz_status s = backward_pass(net, t, loss, ids);
     if (s != NMZ_OK && net && !net->recording) net->step = step;
     return s;
@@ -1190,7 +1199,7 @@ static nmz_status net_backward(nmz_net *net, const nmz_tensor *t, double *loss, 
 nmz_status nmz_net_backward(nmz_net *net, const nmz_tensor *t, double *loss) { return net_backward(net, t, loss, 0); }
 
 nmz_status nmz_net_backward_view(nmz_net *net, const nmz_tensor *t, double *loss) {
-    long step = net ? net->step : 0;
+    int64_t step = net ? net->step : 0;
     nmz_status s = net_backward(net, t, loss, 0);
     if (net) net->step = step; /* a view, not a training step */
     return s;
@@ -1228,7 +1237,7 @@ static nmz_status sgd_param(nmz_net *net, int k, float lr, float mu, int apply, 
         float *pw = nmz__u(be, w), *pu = nmz__u(be, v);
         pg = nmz__r(be, g);
         if (!pw || !pu || !pg) return nmz__op_failed();
-        return be->sgd_update(be, w->size, lr, mu, fresh, pg, pu, pw);
+        return be->sgd_update(be, (size_t)w->size, lr, mu, fresh, pg, pu, pw);
     }
     if (net->trace) {
         /* keep a copy of the old velocity (apply) or compute the new one aside (preview) */
@@ -1243,7 +1252,7 @@ static nmz_status sgd_param(nmz_net *net, int k, float lr, float mu, int apply, 
     pv = nmz__r(be, v_prev);
     pn = v_new == v_prev ? nmz__u(be, v_new) : nmz__w(be, v_new);
     if (!pg || !pv || !pn) return nmz__op_failed();
-    if ((s = be->sgd_velocity(be, w->size, lr, mu, fresh, pg, pv, pn)) != NMZ_OK) return s;
+    if ((s = be->sgd_velocity(be, (size_t)w->size, lr, mu, fresh, pg, pv, pn)) != NMZ_OK) return s;
     if (net->trace) {
         nmz_ctx ctx = make_ctx(net, net->param_refs[k].layer, 1);
         nmz_trace_scalar sc[2] = {{"lr", lr}, {"momentum", mu}};
@@ -1254,14 +1263,14 @@ static nmz_status sgd_param(nmz_net *net, int k, float lr, float mu, int apply, 
         float *pw = nmz__u(be, w);
         const float *pvel = nmz__r(be, v);
         if (!pw || !pvel) return nmz__op_failed();
-        return be->add(be, w->size, pw, pvel, pw);
+        return be->add(be, (size_t)w->size, pw, pvel, pw);
     }
     return NMZ_OK;
 }
 
 /* AdamW (decay > 0): the decoupled weight decay λ·w is added to the Adam
  * step, using the weight before the step: Δ = −η·(m̂/(√v̂ + ε) + λ·w). */
-static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float lr, long t, int apply,
+static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float lr, int64_t t, int apply,
                              int fresh, double decay) {
     const nmz_backend *be = net->be;
     nmz_layer *l = net->layers[net->param_refs[k].layer];
@@ -1283,7 +1292,7 @@ static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float
         pm = nmz__u(be, m);
         pv = nmz__u(be, v);
         if (!pw || !pg || !pm || !pv) return nmz__op_failed();
-        return be->adam_update(be, w->size, (double)lr, b1, b2, eps, bc1, bc2, decay, pw, pg, pm, pv);
+        return be->adam_update(be, (size_t)w->size, (double)lr, b1, b2, eps, bc1, bc2, decay, pw, pg, pm, pv);
     }
     /* traced (or preview): compute m, v, m̂, v̂, Δ aside, emit, then apply */
     for (j = 0; j < 5; j++) {
@@ -1293,8 +1302,8 @@ static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float
     {
         const float *pw = nmz__r(be, w), *pg = nmz__r(be, g), *pm = nmz__r(be, m), *pv = nmz__r(be, v);
         if (!pw || !pg || !pm || !pv) return nmz__op_failed();
-        if ((s = be->adam_preview(be, w->size, (double)lr, b1, b2, eps, bc1, bc2, decay, fresh, pw, pg, pm, pv, sp[0],
-                                  sp[1], sp[2], sp[3], sp[4])) != NMZ_OK)
+        if ((s = be->adam_preview(be, (size_t)w->size, (double)lr, b1, b2, eps, bc1, bc2, decay, fresh, pw, pg, pm, pv,
+                                  sp[0], sp[1], sp[2], sp[3], sp[4])) != NMZ_OK)
             return s;
     }
     {
@@ -1308,7 +1317,7 @@ static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float
                        o->optimizer == NMZ_OPT_ADAMW ? 6 : 5, sc, 7, it);
     }
     if (apply) {
-        size_t n = w->size;
+        size_t n = (size_t)w->size;
         float *pm = nmz__w(be, m), *pv = nmz__w(be, v), *pw = nmz__u(be, w);
         const float *s0 = nmz__r(be, &net->scratch[0]), *s1 = nmz__r(be, &net->scratch[1]),
                     *s4 = nmz__r(be, &net->scratch[4]);
@@ -1322,7 +1331,7 @@ static nmz_status adam_param(nmz_net *net, int k, const nmz_train_opts *o, float
 
 static nmz_status optimize(nmz_net *net, const nmz_train_opts *o, float lr, int apply) {
     int k, fresh;
-    long t;
+    int64_t t;
     nmz_status s;
     if (!net || !o) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (!net->built) return nmz__fail(NMZ_ERR_STATE, "network is not built");
@@ -1410,7 +1419,7 @@ nmz_status nmz_net_preview_update(nmz_net *net, float learning_rate, float momen
     return optimize(net, &o, learning_rate, 0);
 }
 
-int nmz_net_optimizer_state(const nmz_net *net, long *t) {
+int nmz_net_optimizer_state(const nmz_net *net, int64_t *t) {
     if (t) *t = net ? net->opt_t : 0;
     return net ? net->opt_kind : -1;
 }
@@ -1435,7 +1444,7 @@ static nmz_status grads_list(nmz_net *net, const nmz_backend *be, float **stack_
     }
     for (k = 0; k < net->n_params && s == NMZ_OK; k++) {
         nmz_tensor *g = layer_param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad;
-        (*gn)[k] = g->size;
+        (*gn)[k] = (size_t)g->size;
         if (!((*gp)[k] = nmz__u(be, g)) && g->size) s = nmz__op_failed();
     }
     return s;
@@ -1536,16 +1545,16 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int n) {
+void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int64_t n) {
     free(net->item_hash);
     net->item_hash = h;
     net->n_item_hash = h ? n : 0;
 }
 
-nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *const *items, int n_items) {
+nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *const *items, int64_t n_items) {
     char *p = NULL;
     uint64_t *h = NULL;
-    int i, n = 0;
+    int64_t i, n = 0;
     if (!net || n_items < 0 || (n_items > 0 && !items)) return nmz__fail(NMZ_ERR_ARG, "bad data source arguments");
     if ((size_t)n_items > SIZE_MAX / sizeof *h) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (path && !(p = nmz__strdup(path))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -1558,7 +1567,7 @@ nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *c
             if (!items[i]) {
                 free(p);
                 free(h);
-                return nmz__fail(NMZ_ERR_ARG, "item %d is NULL", i);
+                return nmz__fail(NMZ_ERR_ARG, "item %" PRId64 " is NULL", i);
             }
             h[i] = item_hash(items[i]);
         }
@@ -1574,7 +1583,7 @@ nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *c
 
 const char *nmz_net_data_path(const nmz_net *net) { return net ? net->data_path : NULL; }
 
-int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; }
+int64_t nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; }
 
 /* ---------------------------------------------- a text model in a line */
 
@@ -1612,7 +1621,8 @@ static void item_add(line_items *it, char *text) {
 int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     line_items it = {NULL, 0, 0, 0};
     nmz__sb line = {NULL, 0, 0, 0};
-    int i, len, k;
+    int64_t len;
+    int i, k;
     if (n) buf[0] = '\0';
     if (!net || (!net->vocab && !net->bpe) || !nmz_net_is_sequence(net)) return 0;
     len = nmz_net_context_length(net);
@@ -1620,7 +1630,8 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
     for (i = 0; i < net->n_layers && !it.oom; i++) {
         const nmz_layer *l = net->layers[i];
         const char *t = l->ops->type;
-        int last = l->out_rank > 0 ? l->out_shape[l->out_rank - 1] : 0, inw = l->in_rank > 0 ? l->in_shape[l->in_rank - 1] : 0;
+        int64_t last = l->out_rank > 0 ? l->out_shape[l->out_rank - 1] : 0,
+                inw = l->in_rank > 0 ? l->in_shape[l->in_rank - 1] : 0;
         int is_last = i == net->n_layers - 1 || (i == net->n_layers - 2 && !strcmp(net->layers[i + 1]->ops->type, "activation"));
         if (!strcmp(t, "posenc") || !strcmp(t, "dropout") || !strcmp(t, "activation") || !strcmp(t, "join")) continue;
         if ((!strcmp(t, "layernorm") || !strcmp(t, "rmsnorm")) && i + 1 < net->n_layers &&
@@ -1628,29 +1639,34 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
             continue; /* the output's */
         if (!strcmp(t, "dense") && i + 1 < net->n_layers && net->layers[i + 1]->ops == &nmz__unpatch_ops) continue; /* its */
         if (l->ops == &nmz__unpatch_ops)
-            item_add(&it, nmz__aprintf("unpatch %dx%dx%d", l->out_shape[0], l->out_shape[1], l->out_shape[2]));
-        else if (!strcmp(t, "embedding")) item_add(&it, nmz__aprintf("embed %d", last));
+            item_add(&it, nmz__aprintf("unpatch %" PRId64 "x%" PRId64 "x%" PRId64, l->out_shape[0], l->out_shape[1],
+                                       l->out_shape[2]));
+        else if (!strcmp(t, "embedding")) item_add(&it, nmz__aprintf("embed %" PRId64, last));
         else if (!strcmp(t, "block") && nmz_layer_attention_mode(l) != NMZ_ATTN_CAUSAL)
-            item_add(&it, nmz__aprintf("block %d attn=%s", inw, nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(l))));
-        else if (!strcmp(t, "block")) item_add(&it, nmz__aprintf("block %d", inw));
-        else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru")) item_add(&it, nmz__aprintf("%s %d", t, last));
-        else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense"))) item_add(&it, nmz__aprintf("out %d", last));
-        else item_add(&it, nmz__aprintf("%s %d", t, last));
+            item_add(&it, nmz__aprintf("block %" PRId64 " attn=%s", inw,
+                                       nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(l))));
+        else if (!strcmp(t, "block")) item_add(&it, nmz__aprintf("block %" PRId64, inw));
+        else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru"))
+            item_add(&it, nmz__aprintf("%s %" PRId64, t, last));
+        else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense")))
+            item_add(&it, nmz__aprintf("out %" PRId64, last));
+        else item_add(&it, nmz__aprintf("%s %" PRId64, t, last));
     }
     if (nmz_layer_join_count(net->layers[0])) { /* its inputs as written */
         for (i = 0; i < nmz_layer_join_count(net->layers[0]); i++) {
             const nmz_join_branch *b = nmz_layer_join_branch(net->layers[0], i);
             const char *sep = i ? " + " : "join( ";
             if (b->rank == 3)
-                nmz__sb_add(&line, "%simage %dx%dx%d", sep, b->shape[0], b->shape[1], b->shape[2]);
+                nmz__sb_add(&line, "%simage %" PRId64 "x%" PRId64 "x%" PRId64, sep, b->shape[0], b->shape[1],
+                            b->shape[2]);
             else if (b->shape[0] == NMZ_ANY_LENGTH)
-                nmz__sb_add(&line, "%stext %d", sep, len);
+                nmz__sb_add(&line, "%stext %" PRId64, sep, len);
             else
                 nmz__sb_add(&line, "%stimestep", sep);
         }
-        nmz__sb_add(&line, " ) %d", net->layers[0]->out_shape[1]);
+        nmz__sb_add(&line, " ) %" PRId64, net->layers[0]->out_shape[1]);
     } else {
-        nmz__sb_add(&line, "text %d", len);
+        nmz__sb_add(&line, "text %" PRId64, len);
     }
     for (i = 0; i < it.n; i = k) {
         for (k = i + 1; k < it.n && !strcmp(it.item[k], it.item[i]); k++) {
@@ -1677,9 +1693,9 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
 
 /* ------------------------------------------------- generation settings */
 
-nmz_status nmz_net_set_gen_length(nmz_net *net, int length) {
+nmz_status nmz_net_set_gen_length(nmz_net *net, int64_t length) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    if (length < 0) return nmz__fail(NMZ_ERR_ARG, "the output length is >= 1 (0: none), got %d", length);
+    if (length < 0) return nmz__fail(NMZ_ERR_ARG, "the output length is >= 1 (0: none), got %" PRId64, length);
     net->gen_length = length;
     return NMZ_OK;
 }
@@ -1739,7 +1755,7 @@ void nmz_train_checkpoint_request(nmz_net *net) {
     if (net) net->ckpt_request = 1;
 }
 
-int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, long *batch) {
+int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, int64_t *batch) {
     if (!net || !net->resumed.valid) return 0;
     if (epoch) *epoch = net->resumed.epoch;
     if (batch) *batch = net->resumed.batch;
@@ -1749,7 +1765,7 @@ int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, long *batch) {
 const char *nmz_net_chat_user(const nmz_net *net) { return net ? net->chat_user : NULL; }
 const char *nmz_net_chat_agent(const nmz_net *net) { return net ? net->chat_agent : NULL; }
 
-int nmz_net_gen_length(const nmz_net *net) { return net ? net->gen_length : 0; }
+int64_t nmz_net_gen_length(const nmz_net *net) { return net ? net->gen_length : 0; }
 float nmz_net_gen_temperature(const nmz_net *net) { return net ? net->gen_temperature : 0.0f; }
 const char *nmz_net_gen_end(const nmz_net *net) { return net ? net->gen_end : NULL; }
 
@@ -1777,20 +1793,20 @@ int nmz_net_summary(const nmz_net *net, char *buf, size_t n) {
     char *desc;
 #define APPEND(...)                                                                    \
     do {                                                                               \
-        w = snprintf(buf ? buf + (len < (int)n ? len : (int)n) : NULL,                 \
-                     buf && len < (int)n ? n - (size_t)len : 0, __VA_ARGS__);          \
+        w = snprintf(buf ? buf + ((size_t)len < n ? (size_t)len : n) : NULL,           \
+                     buf && (size_t)len < n ? n - (size_t)len : 0, __VA_ARGS__);       \
         if (w > 0) len += w;                                                           \
     } while (0)
     if (!net) return 0;
     if (buf && n) buf[0] = '\0';
-    APPEND("input: %d value(s) per sample\n", nmz_net_input_size(net));
+    APPEND("input: %" PRId64 " value(s) per sample\n", nmz_net_input_size(net));
     for (i = 0; i < net->n_layers; i++) {
         const nmz_layer *l = net->layers[i];
         int p, np = nmz_layer_param_count(l);
         size_t count = 0;
-        for (p = 0; p < np; p++) count += layer_param(l, p).value->size;
+        for (p = 0; p < np; p++) count += (size_t)layer_param(l, p).value->size;
         desc = nmz__layer_describe_dup(l);
-        APPEND("  [%d] %-40s out=%-5d params=%zu\n", i, desc ? desc : "(no memory for its description)",
+        APPEND("  [%d] %-40s out=%-5" PRId64 " params=%zu\n", i, desc ? desc : "(no memory for its description)",
                nmz_layer_output_size(l), count);
         free(desc);
     }
@@ -1803,7 +1819,7 @@ int nmz_net_summary(const nmz_net *net, char *buf, size_t n) {
     } else {
         APPEND("loss: %s\n", nmz_loss_name(net->loss));
     }
-    APPEND("parameters: %zu\n", nmz_net_param_count(net));
+    APPEND("parameters: %" PRId64 "\n", nmz_net_param_count(net));
 #undef APPEND
     return len;
 }

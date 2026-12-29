@@ -310,14 +310,14 @@ static const int adam7[7][4] = {{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0,
 /* one line of n_in values (src[i * ss]) resampled to n_out (dst[o * ds]): a triangle filter as wide as a source
  * pixel, or as an output pixel when it shrinks (every source pixel counts), the weights summing to 1. The same
  * size: the line itself. */
-static void resample_line(const float *src, size_t ss, int n_in, float *dst, size_t ds, int n_out) {
-    double scale = (double)n_in / n_out, support = scale > 1 ? scale : 1;
-    int o, i;
+static void resample_line(const float *src, size_t ss, int64_t n_in, float *dst, size_t ds, int64_t n_out) {
+    double scale = (double)n_in / (double)n_out, support = scale > 1 ? scale : 1;
+    int64_t o, i;
     for (o = 0; o < n_out; o++) {
-        double c = (o + 0.5) * scale - 0.5, sum = 0, wsum = 0;
-        int lo = (int)ceil(c - support), hi = (int)floor(c + support);
+        double c = ((double)o + 0.5) * scale - 0.5, sum = 0, wsum = 0;
+        int64_t lo = (int64_t)ceil(c - support), hi = (int64_t)floor(c + support);
         for (i = lo < 0 ? 0 : lo; i <= hi && i < n_in; i++) {
-            double w = 1 - fabs(i - c) / support;
+            double w = 1 - fabs((double)i - c) / support;
             if (w <= 0) continue;
             sum += w * src[(size_t)i * ss];
             wsum += w;
@@ -328,9 +328,9 @@ static void resample_line(const float *src, size_t ss, int n_in, float *dst, siz
 
 /* img (C x ih x iw) into out (C x H x W): fitted, its aspect ratio kept, centred; the rest is the mean of the
  * image's edge pixels (its background, as a rule). The same size: img itself. */
-static nmz_status fit_image(const float *img, int C, int ih, int iw, int H, int W, float *out) {
-    double sc = (double)W / iw < (double)H / ih ? (double)W / iw : (double)H / ih;
-    int tw = (int)(iw * sc + 0.5), th = (int)(ih * sc + 0.5), ox, oy, k, x, y;
+static nmz_status fit_image(const float *img, int64_t C, int64_t ih, int64_t iw, int64_t H, int64_t W, float *out) {
+    double sc = (double)W / (double)iw < (double)H / (double)ih ? (double)W / (double)iw : (double)H / (double)ih;
+    int64_t tw = (int64_t)((double)iw * sc + 0.5), th = (int64_t)((double)ih * sc + 0.5), ox, oy, k, x, y;
     float *tmp;
     tw = tw < 1 ? 1 : tw > W ? W : tw;
     th = th < 1 ? 1 : th > H ? H : th;
@@ -343,7 +343,7 @@ static nmz_status fit_image(const float *img, int C, int ih, int iw, int H, int 
         double edge = 0;
         for (x = 0; x < iw; x++) edge += pl[x] + pl[(size_t)(ih - 1) * iw + x];
         for (y = 0; y < ih; y++) edge += pl[(size_t)y * iw] + pl[(size_t)y * iw + iw - 1];
-        for (x = 0; x < H * W; x++) o[x] = (float)(edge / (2.0 * (iw + ih)));
+        for (x = 0; x < H * W; x++) o[x] = (float)(edge / (2.0 * (double)(iw + ih)));
         for (y = 0; y < ih; y++) resample_line(pl + (size_t)y * iw, 1, iw, tmp + (size_t)y * tw, 1, tw);
         for (x = 0; x < tw; x++) resample_line(tmp + x, (size_t)tw, ih, o + (size_t)oy * W + ox + x, (size_t)W, th);
     }
@@ -351,7 +351,7 @@ static nmz_status fit_image(const float *img, int C, int ih, int iw, int H, int 
     return NMZ_OK;
 }
 
-nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int resize, float *out) {
+nmz_status nmz_image_decode(const void *data, size_t n, int64_t C, int64_t H, int64_t W, int resize, float *out) {
     png_info pi;
     unsigned char *z = NULL, *px = NULL;
     float *img = NULL;
@@ -359,11 +359,11 @@ nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int
     int pass, passes, k;
     nmz_status s;
     if (!data || !out || (C != 1 && C != 3) || H < 1 || W < 1)
-        return nmz__fail(NMZ_ERR_ARG, "an image is read for 1 (grey) or 3 (RGB) channels, got %d", C);
+        return nmz__fail(NMZ_ERR_ARG, "an image is read for 1 (grey) or 3 (RGB) channels, got %" PRId64, C);
     if ((s = png_chunks(data, n, &pi, &z, &zn)) != NMZ_OK) return s;
-    if ((pi.w != (uint32_t)W || pi.h != (uint32_t)H) && !resize) {
+    if (((int64_t)pi.w != W || (int64_t)pi.h != H) && !resize) {
         free(z);
-        return nmz__fail(NMZ_ERR_FORMAT, "the image is %ux%u (width x height), the model reads %dx%d (--resize fits it)",
+        return nmz__fail(NMZ_ERR_FORMAT, "the image is %ux%u (width x height), the model reads %" PRId64 "x%" PRId64 " (--resize fits it)",
                          pi.w, pi.h, W, H);
     }
     bpp = ((size_t)pi.ns * (size_t)pi.depth + 7) / 8;
@@ -422,12 +422,12 @@ nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int
         off += ph * (stride + 1);
     }
     free(px);
-    s = fit_image(img, C, (int)pi.h, (int)pi.w, H, W, out);
+    s = fit_image(img, C, (int64_t)pi.h, (int64_t)pi.w, H, W, out);
     free(img);
     return s;
 }
 
-nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, float *out) {
+nmz_status nmz_image_load(const char *path, int64_t C, int64_t H, int64_t W, int resize, float *out) {
     FILE *f;
     unsigned char *b = NULL;
     size_t n = 0, cap = 0, got;
@@ -480,16 +480,18 @@ static size_t chunk(unsigned char *p, const char *type, size_t len) {
     return len + 12;
 }
 
-nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char **png, size_t *n) {
+nmz_status nmz_image_encode(const float *px, int64_t C, int64_t H, int64_t W, unsigned char **png, size_t *n) {
     size_t stride, raw_n, blocks, z_n, n_idat, total, at = 8, i, r, k;
     unsigned char *b, *z, *raw;
     uint32_t a1 = 1, a2 = 0;
-    int x, y, c;
+    int64_t x, y, c;
     if (!px || !png || !n) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *png = NULL;
     *n = 0;
-    if ((C != 1 && C != 3) || H < 1 || W < 1) /* (any int size: PNG's sides go to 2^31 - 1) */
-        return nmz__fail(NMZ_ERR_ARG, "a PNG is written from 1 or 3 channels (got %dx%dx%d)", C, H, W);
+    if ((C != 1 && C != 3) || H < 1 || W < 1)
+        return nmz__fail(NMZ_ERR_ARG, "a PNG is written from 1 or 3 channels (got %" PRId64 "x%" PRId64 "x%" PRId64 ")", C, H, W);
+    if (H > 0x7fffffff || W > 0x7fffffff) /* the format's bound: a PNG's sides go to 2^31 - 1 */
+        return nmz__fail(NMZ_ERR_ARG, "a PNG's sides are at most 2147483647 pixels (got %" PRId64 " x %" PRId64 ")", W, H);
     stride = nmz__add_sat(nmz__mul_sat((size_t)W, (size_t)C), 1);
     raw_n = nmz__mul_sat(stride, (size_t)H);
     blocks = raw_n / 65535 + 1; /* (a stored block holds at most 65535 bytes: deflate's) */
@@ -497,7 +499,7 @@ nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char 
     n_idat = z_n / IDAT_MAX + 1;
     total = nmz__add_sat(nmz__add_sat(8 + (12 + 13) + 12, z_n), nmz__mul_sat(n_idat, 12));
     if (nmz__add_sat(total, raw_n) == SIZE_MAX)
-        return nmz__fail(NMZ_ERR_NOMEM, "an image of %d x %d x %d is too large to write", C, H, W);
+        return nmz__fail(NMZ_ERR_NOMEM, "an image of %" PRId64 " x %" PRId64 " x %" PRId64 " is too large to write", C, H, W);
     if (!(b = malloc(total + raw_n))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     raw = b + total;
     for (y = 0; y < H; y++) { /* the rows, each after its filter byte 0; values clipped to 0..1 and rounded */
@@ -511,7 +513,7 @@ nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char 
             }
     }
     memcpy(b, "\x89PNG\r\n\x1a\n", 8);
-    put32(b + at + 8, (uint32_t)W);
+    put32(b + at + 8, (uint32_t)W); /* (both at most 2^31 - 1: checked) */
     put32(b + at + 12, (uint32_t)H);
     b[at + 16] = 8;               /* bit depth */
     b[at + 17] = C == 3 ? 2 : 0;  /* RGB or grey */
@@ -552,7 +554,7 @@ nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char 
     return NMZ_OK;
 }
 
-nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W) {
+nmz_status nmz_image_save(const char *path, const float *px, int64_t C, int64_t H, int64_t W) {
     unsigned char *png;
     size_t n;
     char *abs;

@@ -49,7 +49,7 @@ int mem_case_count(void) {
 }
 
 /* a pass's steps: a sequence's fixed length, else the training's (32 when it has none); 1 without steps */
-static int case_steps(const nmz_net *net, int seq_len) {
+static int64_t case_steps(const nmz_net *net, int64_t seq_len) {
     if (!nmz_net_is_sequence(net)) return 1;
     if (net->in_shape[0] != NMZ_ANY_LENGTH) return net->in_shape[0];
     return seq_len > 0 ? seq_len : 32;
@@ -61,9 +61,11 @@ static void quiet(const char *line, void *user) {
 }
 
 /* embedding, then per block res(rmsnorm, rope_attention), res(rmsnorm, glu_ffn); rmsnorm, the tied output */
-static nmz_status llama(int V, int D, int T, nmz_net **out) {
-    const int blocks = D >= 64 ? 2 : 1, heads = D >= 64 ? 8 : 4, kv = heads / 2, ffn = D * 8 / 3;
-    int shape[1] = {NMZ_ANY_LENGTH}, b;
+static nmz_status llama(int64_t V, int64_t D, int64_t T, nmz_net **out) {
+    const int blocks = D >= 64 ? 2 : 1, heads = D >= 64 ? 8 : 4, kv = heads / 2;
+    const int64_t ffn = D * 8 / 3;
+    int b;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     nmz_net *net = NULL;
     nmz_status s = nmz_net_create(&net, 1, shape, 7);
     if (s == NMZ_OK) s = nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO));
@@ -122,9 +124,10 @@ int mem_case_make(int i, mem_case *c) {
             t.seq_len = c->o.seq_len;
             if (nmz_dataset_load_text(&c->ds, "examples/names_en.txt", &t) != NMZ_OK) return -1;
         } else {
-            const int n = 2 * k->batch, nin = nmz_net_input_size(c->net), nout = nmz_net_output_size(c->net);
-            float *x = malloc(sizeof(float) * (size_t)n * nin), *y = calloc((size_t)n * nout, sizeof(float));
-            int j;
+            const int64_t n = 2 * k->batch, nin = nmz_net_input_size(c->net), nout = nmz_net_output_size(c->net);
+            float *x = malloc(sizeof(float) * (size_t)n * (size_t)nin),
+                  *y = calloc((size_t)n * (size_t)nout, sizeof(float));
+            int64_t j;
             if (!x || !y) {
                 free(x);
                 free(y);
@@ -222,7 +225,8 @@ int mem_pass_case_count(void) { return mem_case_count() + PASS_DECODERS + named_
  * vocabulary of their size */
 static nmz_status decoder(int gpt2, nmz_net **out) {
     const int V = gpt2 ? 50257 : 49152, D = gpt2 ? 768 : 576, blocks = 2;
-    int shape[1] = {NMZ_ANY_LENGTH}, b;
+    int b;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     uint32_t *cps = malloc(sizeof *cps * (size_t)V);
     nmz_vocab *v = NULL;
     nmz_net *net = NULL;
@@ -317,13 +321,14 @@ int mem_case_has_pass(const mem_case *c, mem_pass k) {
  * sample of the input's shape and one target row */
 static nmz_status pass_data(const mem_case *c, int **ids, nmz_tensor *x, nmz_tensor *t) {
     const nmz_net *net = c->net;
-    const int T = c->steps;
-    int shape[NMZ_MAX_RANK + 1], k;
+    const int64_t T = c->steps;
+    int64_t k;
+    int64_t shape[NMZ_MAX_RANK + 1];
     nmz_status s;
     if (is_text(net)) {
-        const int V = nmz_net_output_size(net);
+        const int64_t V = nmz_net_output_size(net);
         if (!(*ids = malloc(sizeof **ids * (size_t)(T + 1)))) return NMZ_ERR_NOMEM;
-        for (k = 0; k <= T; k++) (*ids)[k] = (int)(((long long)k * 7919 + 13) % V);
+        for (k = 0; k <= T; k++) (*ids)[k] = (int)((k * 7919 + 13) % V);
         shape[0] = 1;
         shape[1] = T;
         shape[2] = V;
@@ -337,7 +342,7 @@ static nmz_status pass_data(const mem_case *c, int **ids, nmz_tensor *x, nmz_ten
     shape[0] = 1;
     for (k = 0; k < net->in_rank; k++) shape[k + 1] = net->in_shape[k] == NMZ_ANY_LENGTH ? T : net->in_shape[k];
     if ((s = nmz_tensor_init(x, net->in_rank + 1, shape)) != NMZ_OK) return s;
-    for (k = 0; k < (int)x->size; k++) x->data[k] = (float)((k * 7919) % 100) / 100.0f;
+    for (k = 0; k < x->size; k++) x->data[k] = (float)((k * 7919) % 100) / 100.0f;
     shape[1] = nmz_net_output_size(net);
     if ((s = nmz_tensor_init(t, 2, shape)) != NMZ_OK) return s;
     t->data[0] = 1.0f;

@@ -84,7 +84,8 @@ static void test_passes(void) {
 
 /* the weights of every parameter, in order, into w (n at most); returns how many */
 static size_t weights(nmz_net *net, float *w, size_t n) {
-    size_t k = 0, j;
+    size_t k = 0;
+    int64_t j;
     int i, p;
     for (i = 0; i < nmz_net_layer_count(net); i++) {
         nmz_layer *l = nmz_net_layer(net, i);
@@ -101,7 +102,8 @@ static size_t weights(nmz_net *net, float *w, size_t n) {
 static void test_out_of_memory_step(void) {
     enum { B = 64, SMALL = 8, IN = 32, OUT = 4, MAXW = 4096 };
     static float before[MAXW], after[MAXW];
-    int xs[2] = {B, IN}, ts[2] = {B, OUT}, k, where;
+    int k, where;
+    int64_t xs[2] = {B, IN}, ts[2] = {B, OUT};
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, x1 = NMZ_TENSOR_EMPTY, t1 = NMZ_TENSOR_EMPTY;
     nmz_train_opts o;
     CHECK_OK(nmz_tensor_init(&x, 2, xs));
@@ -117,9 +119,9 @@ static void test_out_of_memory_step(void) {
     for (where = 0; where < 2; where++) { /* 0: the forward's activations do not fit, 1: the backward's gradients */
         nmz_net *net = NULL;
         nmz_trace_pass pass;
-        long t0, opt_t0, opt_t;
+        int64_t t0, opt_t0, opt_t;
         size_t n;
-        int shape[1] = {IN};
+        int64_t shape[1] = {IN};
         CHECK_OK(nmz_net_create(&net, 1, shape, 3));
         if (!net) break;
         CHECK_OK(nmz_net_add_dense(net, 48, NMZ_ACT_RELU, NMZ_INIT_AUTO));
@@ -175,7 +177,8 @@ static void idle_cache_free(int device, size_t need, size_t available, void *use
 
 static void test_reclaim(void) {
     enum { B = 64, B2 = 256, IN = 32, CACHE = 16 << 20 }; /* the cache: 64 MiB */
-    int xs[2] = {B, IN}, xs2[2] = {B2, IN}, cs[1] = {CACHE}, shape[1] = {IN}, k;
+    int k;
+    int64_t xs[2] = {B, IN}, xs2[2] = {B2, IN}, cs[1] = {CACHE}, shape[1] = {IN};
     nmz_tensor x = NMZ_TENSOR_EMPTY, x2 = NMZ_TENSOR_EMPTY;
     nmz_net *net = NULL;
     idle_cache c = {0, 0, NMZ_TENSOR_EMPTY};
@@ -214,7 +217,8 @@ static void test_reclaim(void) {
 static void test_evaluate_fits(void) {
     enum { N = 300, IN = 64, W = 512, OUT = 4 };
     static float x[N * IN], y[N * OUT];
-    int shape[1] = {IN}, k;
+    int64_t k;
+    int64_t shape[1] = {IN};
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
     nmz__pass ps;
@@ -241,7 +245,7 @@ static void test_evaluate_fits(void) {
     CHECK(need16 < need256 && nmz_net_fitting_rows(net, 256, 1) == 256);
     nmz_memory_limit(nmz_memory_used() + (need16 + need256) / 2); /* 256 rows a pass do not fit */
     k = nmz_net_fitting_rows(net, 256, 1);
-    CHECK_MSG(k >= 16 && k < 256, "%d rows", k);
+    CHECK_MSG(k >= 16 && k < 256, "%" PRId64 " rows", k);
     CHECK_STATUS(nmz_net_evaluate_batch(net, ds, 256, &loss, &acc, NULL, NULL), NMZ_ERR_NOMEM);
     CHECK_MSG(nmz_net_evaluate_batch(net, ds, 0, &loss, &acc, NULL, NULL) == NMZ_OK, "%s", nmz_last_error());
     CHECK_NEAR(loss, ref, 1e-6 * ref);

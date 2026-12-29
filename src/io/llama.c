@@ -80,6 +80,14 @@ static int int_setting(const nmz__import_src *src, const char *key, const char *
     return r;
 }
 
+/* the same for a size (int64_t) */
+static int size_setting(const nmz__import_src *src, const char *key, const char *gkey, int64_t lo, int64_t *out, int *bad) {
+    double v;
+    int r = setting(src, key, gkey, &v);
+    if (r < 0 || (r && !nmz__json_size(v, lo, out))) return *bad = 1, -1;
+    return r;
+}
+
 typedef struct names {
     int gguf;
     char buf[160]; /* the longest role below, "model.layers.", an int and a dot: bounded by this file's names */
@@ -96,8 +104,8 @@ static const char *tname(names *n, const char *hf, const char *gg, int i) {
 /* tensor `name` into param t: vectors as they are, [out, in] matrices transposed into [in, out]. heads > 0: a
  * GGUF q or k whose rows are put back in Hugging Face's order first (heads of t->shape[1]/heads rows) */
 static nmz_status fill(const nmz__weights *w, const char *name, nmz_tensor *t, int transpose, int heads) {
-    int i = nmz__weights_find(w, name), rank = 0, r, c;
-    int64_t shape[W_RANK];
+    int i = nmz__weights_find(w, name), rank = 0;
+    int64_t shape[W_RANK], r, c;
     float *tmp, *dst = nmz__hw(t);
     nmz_status s;
     if (i < 0) return nmz__fail(NMZ_ERR_FORMAT, "the checkpoint has no tensor '%s'", name);
@@ -105,24 +113,24 @@ static nmz_status fill(const nmz__weights *w, const char *name, nmz_tensor *t, i
     if (!transpose) {
         if (rank != t->rank || (int64_t)t->size != (rank == 1 ? shape[0] : shape[0] * shape[1]) ||
             (rank == 2 && (shape[0] != t->shape[0] || shape[1] != t->shape[1])) || (rank == 1 && shape[0] != t->shape[0]))
-            return nmz__fail(NMZ_ERR_SHAPE, "'%s' has %d dimension(s) (%lld ...), the NeuroMZ parameter %d values", name, rank,
-                             (long long)shape[0], (int)t->size);
-        return nmz__weights_read_f32(w, i, dst, t->size);
+            return nmz__fail(NMZ_ERR_SHAPE, "'%s' has %d dimension(s) (%" PRId64 " ...), the NeuroMZ parameter %" PRId64 " values", name,
+                             rank, shape[0], t->size);
+        return nmz__weights_read_f32(w, i, dst, (size_t)t->size);
     }
     if (rank != 2 || t->rank != 2 || shape[0] != t->shape[1] || shape[1] != t->shape[0])
-        return nmz__fail(NMZ_ERR_SHAPE, "'%s' is [%lld, %lld], the NeuroMZ parameter [%d, %d] transposed", name,
-                         (long long)shape[0], rank > 1 ? (long long)shape[1] : 0LL, t->shape[0], t->shape[1]);
-    if (!(tmp = malloc(t->size * sizeof *tmp))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    if ((s = nmz__weights_read_f32(w, i, tmp, t->size)) != NMZ_OK) {
+        return nmz__fail(NMZ_ERR_SHAPE, "'%s' is [%" PRId64 ", %" PRId64 "], the NeuroMZ parameter [%" PRId64 ", %" PRId64 "] transposed",
+                         name, shape[0], rank > 1 ? shape[1] : (int64_t)0, t->shape[0], t->shape[1]);
+    if (!(tmp = malloc((size_t)t->size * sizeof *tmp))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    if ((s = nmz__weights_read_f32(w, i, tmp, (size_t)t->size)) != NMZ_OK) {
         free(tmp);
         return s;
     }
     {
-        const int out = (int)shape[0], in = (int)shape[1], d = heads > 0 ? out / heads : 0;
+        const int64_t out = shape[0], in = shape[1], d = heads > 0 ? out / heads : 0;
         for (r = 0; r < out; r++) {
-            int from = r;
+            int64_t from = r;
             if (heads > 0) { /* Hugging Face row h·d + t·d/2 + j is GGUF's row h·d + 2j + t */
-                const int h = r / d, rest = r % d, tt = rest / (d / 2), j = rest % (d / 2);
+                const int64_t h = r / d, rest = r % d, tt = rest / (d / 2), j = rest % (d / 2);
                 from = h * d + 2 * j + tt;
             }
             for (c = 0; c < in; c++) dst[(size_t)c * out + r] = tmp[(size_t)from * in + c];
@@ -194,7 +202,7 @@ static int used(const char *name, int L, int gguf, int tied, int bias) {
                                        "ffn_down.weight", "attn_q.bias", "attn_k.bias", "attn_v.bias"};
     const char *rest;
     char *end;
-    long i;
+    int64_t i;
     int r;
     size_t n = strlen(name);
     if (!strcmp(name, gguf ? "token_embd.weight" : "model.embed_tokens.weight") ||
@@ -203,7 +211,7 @@ static int used(const char *name, int L, int gguf, int tied, int bias) {
     if (!strcmp(name, gguf ? "output.weight" : "lm_head.weight")) return 1; /* untied: read; tied: a copy, left */
     if (n > 19 && !strcmp(name + n - 19, "rotary_emb.inv_freq")) return 1;
     if (strncmp(name, gguf ? "blk." : "model.layers.", gguf ? 4 : 13)) return 0;
-    i = strtol(name + (gguf ? 4 : 13), &end, 10);
+    i = strtoll(name + (gguf ? 4 : 13), &end, 10);
     if (end == name + (gguf ? 4 : 13) || *end != '.' || i < 0 || i >= L) return 0;
     rest = end + 1;
     for (r = 0; r < (bias ? 12 : 9); r++)
@@ -215,7 +223,8 @@ static int used(const char *name, int L, int gguf, int tied, int bias) {
 nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line_fn print, void *user) {
     const nmz__weights *w = src->w;
     double v;
-    int L = 0, D = 0, H = 0, K = 0, F = 0, P = 0, V = 0, hd = 0, i, pass, tied, bias = 0, shape[1] = {NMZ_ANY_LENGTH};
+    int L = 0, H = 0, K = 0, V = 0, i, pass, tied, bias = 0;
+    int64_t D = 0, F = 0, P = 0, hd = 0, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-6, theta = 10000.0;
     char *act_cfg = NULL;
     const char *act = "silu";
@@ -229,15 +238,15 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     nm.gguf = src->gguf;
     /* the settings */
     int_setting(src, "num_hidden_layers", "block_count", 1, &L, &bad);
-    int_setting(src, "hidden_size", "embedding_length", 1, &D, &bad);
+    size_setting(src, "hidden_size", "embedding_length", 1, &D, &bad);
     int_setting(src, "num_attention_heads", "attention.head_count", 1, &H, &bad);
     K = H;
     int_setting(src, "num_key_value_heads", "attention.head_count_kv", 1, &K, &bad);
-    int_setting(src, "intermediate_size", "feed_forward_length", 1, &F, &bad);
-    int_setting(src, "max_position_embeddings", "context_length", 0, &P, &bad);
+    size_setting(src, "intermediate_size", "feed_forward_length", 1, &F, &bad);
+    size_setting(src, "max_position_embeddings", "context_length", 0, &P, &bad);
     if (setting(src, "rms_norm_eps", "attention.layer_norm_rms_epsilon", &v) > 0) eps = v;
     if (setting(src, "rope_theta", "rope.freq_base", &v) > 0) theta = v;
-    int_setting(src, "head_dim", "rope.dimension_count", 1, &hd, &bad);
+    size_setting(src, "head_dim", "rope.dimension_count", 1, &hd, &bad);
     if (src->gguf) {
         char *const *tok;
         int64_t nt = nmz__weights_meta_strs(w, "tokenizer.ggml.tokens", &tok);
@@ -256,7 +265,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
         if (!(k = gguf_key(src, "attention.sliding_window"))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         r = nmz__weights_meta_num(w, k, &v);
         free(k);
-        if (r && v > 0 && (P <= 0 || v < P))
+        if (r && v > 0 && (P <= 0 || v < (double)P))
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "an attention window of %g positions: NeuroMZ's attention sees every earlier "
                                                   "position", v);
     } else {
@@ -270,7 +279,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
         tied = cfg_bool(src->cfg, "tie_word_embeddings");
         if (tied < 0) tied = nmz__weights_find(w, "lm_head.weight") < 0; /* not said: tied when there is no lm_head */
         bias = nmz__weights_find(w, "model.layers.0.self_attn.q_proj.bias") >= 0; /* the weights say it */
-        if (cfg_num(src->cfg, "sliding_window", &v) && v > 0 && (P <= 0 || v < P) && cfg_bool(src->cfg, "use_sliding_window") != 0) {
+        if (cfg_num(src->cfg, "sliding_window", &v) && v > 0 && (P <= 0 || v < (double)P) && cfg_bool(src->cfg, "use_sliding_window") != 0) {
             free(act_cfg);
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s/config.json: an attention window of %g positions (sliding_window): "
                                                   "NeuroMZ's attention sees every earlier position", src->dir, v);
@@ -286,8 +295,8 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     if (bad || L < 1 || D < 1 || H < 1 || K < 1 || H % K || hd < 2 || hd % 2 || F < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
         P < 0 || !(eps > 0 && eps < 1) || !(theta > 1) || (int64_t)L > ((int64_t)nmz__weights_count(w) - 2) / 9) {
         free(act_cfg);
-        return nmz__fail(NMZ_ERR_FORMAT, "not a configuration NeuroMZ can build (layers %d, width %d, heads %d, key/value heads %d, "
-                                         "head size %d, feed-forward %d, vocabulary %d; the weights have %d tensors)", L, D, H, K,
+        return nmz__fail(NMZ_ERR_FORMAT, "not a configuration NeuroMZ can build (layers %d, width %" PRId64 ", heads %d, key/value heads %d, "
+                                         "head size %" PRId64 ", feed-forward %" PRId64 ", vocabulary %d; the weights have %d tensors)", L, D, H, K,
                          hd, F, V, nmz__weights_count(w));
     }
     if (strcmp(act, "silu") && strcmp(act, "swish") && strcmp(act, "gelu_pytorch_tanh") && strcmp(act, "gelu_new")) {
@@ -298,7 +307,8 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     gelu = act[0] == 'g';
     free(act_cfg);
     act = gelu ? "gelu" : "silu";
-    tell(print, user, "configuration: %d layers, %d heads (%d key/value) x %d, width %d, feed-forward %d, context %d, "
+    tell(print, user, "configuration: %d layers, %d heads (%d key/value) x %" PRId64 ", width %" PRId64 ", feed-forward %" PRId64
+                      ", context %" PRId64 ", "
                       "vocabulary %d, rope theta %g, %s output",
          L, H, K, hd, D, F, P, V, theta, tied ? "tied" : "separate");
     /* the net: measured first (its layers shaped, nothing allocated), then built when it fits */
@@ -337,7 +347,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
         }
     }
     if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
-    tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
+    tell(print, user, "built: %" PRId64 " parameters", nmz_net_param_count(net));
     /* the weights */
     if ((s = fill(w, tname(&nm, "model.embed_tokens.weight", "token_embd.weight", -1), nmz_layer_param_value(nmz_net_layer(net, 0), 0), 0,
                   0)) != NMZ_OK)
@@ -366,15 +376,16 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
             int which;
             for (which = 0; which < 2; which++) {
                 nmz_tensor *t = nmz_layer_param_value(at, 4 + which);
-                const int heads = which ? K : H, n = (int)t->size, d = n / heads;
+                const int heads = which ? K : H;
+                const int64_t n = t->size, d = n / heads;
                 float *b = nmz__hw(t), *c = malloc((size_t)n * sizeof *c);
-                int r;
+                int64_t r;
                 if (!c) {
                     s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                     goto done;
                 }
                 for (r = 0; r < n; r++) {
-                    const int h = r / d, rest = r % d, tt = rest / (d / 2), j = rest % (d / 2);
+                    const int64_t h = r / d, rest = r % d, tt = rest / (d / 2), j = rest % (d / 2);
                     c[r] = b[h * d + 2 * j + tt];
                 }
                 memcpy(b, c, (size_t)n * sizeof *c);

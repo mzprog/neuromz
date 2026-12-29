@@ -76,7 +76,7 @@ nmz_status nmz_wscale_parse(const char *s, nmz_wscale *out) {
 }
 
 void nmz_table_free(nmz_table *t) {
-    int c;
+    int64_t c;
     if (!t) return;
     for (c = 0; t->classes && c < t->cols; c++) free_strs(t->classes[c], t->nclass ? t->nclass[c] : 0);
     for (c = 0; t->v64 && c < t->cols; c++) free(t->v64[c]);
@@ -95,30 +95,31 @@ void nmz_table_free(nmz_table *t) {
     free(t);
 }
 
-int nmz_table_rows(const nmz_table *t) { return t ? t->rows : 0; }
-int nmz_table_cols(const nmz_table *t) { return t ? t->cols : 0; }
+int64_t nmz_table_rows(const nmz_table *t) { return t ? t->rows : 0; }
+int64_t nmz_table_cols(const nmz_table *t) { return t ? t->cols : 0; }
 int nmz_table_header_known(const nmz_table *t) { return t && !t->undecided; }
 
-const char *nmz_table_col_name(const nmz_table *t, int col) {
+const char *nmz_table_col_name(const nmz_table *t, int64_t col) {
     if (!t || col < 0 || col >= t->cols) return NULL;
     if (t->names) return t->names[col];
     return t->row0 ? t->row0[col] : NULL; /* undecided: the first row, if it is a header */
 }
 
-int nmz_table_col_classes(const nmz_table *t, int col) {
+int nmz_table_col_classes(const nmz_table *t, int64_t col) {
     return t && col >= 0 && col < t->cols && t->nclass ? t->nclass[col] : 0;
 }
 
-const char *nmz_table_class_name(const nmz_table *t, int col, int k) {
+const char *nmz_table_class_name(const nmz_table *t, int64_t col, int k) {
     if (!t || col < 0 || col >= t->cols || !t->nclass || k < 0 || k >= t->nclass[col]) return NULL;
     return t->classes[col][k];
 }
 
 size_t nmz_table_bytes(const nmz_table *t) {
     size_t b;
-    int c, k;
+    int64_t c;
+    int k;
     if (!t) return 0;
-    b = sizeof *t + (size_t)t->rows * (size_t)t->cols * sizeof(float) + (t->line ? (size_t)t->rows * sizeof(int) : 0);
+    b = sizeof *t + (size_t)t->rows * (size_t)t->cols * sizeof(float) + (t->line ? (size_t)t->rows * sizeof *t->line : 0);
     for (c = 0; c < t->cols; c++) {
         b += 64;
         if (t->v64 && t->v64[c]) b += (size_t)t->rows * sizeof(double);
@@ -130,7 +131,7 @@ size_t nmz_table_bytes(const nmz_table *t) {
 }
 
 /* the per-column arrays, all zero */
-nmz_status nmz__table_alloc(nmz_table **out, int rows, int cols, const char *path) {
+nmz_status nmz__table_alloc(nmz_table **out, int64_t rows, int64_t cols, const char *path) {
     nmz_table *t = calloc(1, sizeof *t);
     if (!t) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     t->rows = rows;
@@ -153,10 +154,10 @@ nmz_status nmz__table_alloc(nmz_table **out, int rows, int cols, const char *pat
     return NMZ_OK;
 }
 
-nmz_status nmz_table_create(nmz_table **out, int rows, int cols, const float *values, const char *const *names) {
+nmz_status nmz_table_create(nmz_table **out, int64_t rows, int64_t cols, const float *values, const char *const *names) {
     nmz_table *t = NULL;
     nmz_status s;
-    int c;
+    int64_t c;
     if (!out || rows < 1 || cols < 1 || !values) return nmz__fail(NMZ_ERR_ARG, "a table needs rows, columns and values");
     *out = NULL;
     if ((s = nmz__table_alloc(&t, rows, cols, "")) != NMZ_OK) return s;
@@ -167,7 +168,7 @@ nmz_status nmz_table_create(nmz_table **out, int rows, int cols, const float *va
     }
     for (c = 0; c < cols; c++) {
         char nm[24];
-        snprintf(nm, sizeof nm, "c%d", c);
+        snprintf(nm, sizeof nm, "c%" PRId64, c);
         if (!(t->names[c] = nmz__strdup(names && names[c] ? names[c] : nm))) {
             nmz_table_free(t);
             return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -178,7 +179,7 @@ nmz_status nmz_table_create(nmz_table **out, int rows, int cols, const float *va
 }
 
 /* the class order with row 0 as data: shared with the .nmzd writer */
-nmz_status nmz__table_remap_with_row0(const nmz_table *t, int c, int *map, char ***names, int *n_out) {
+nmz_status nmz__table_remap_with_row0(const nmz_table *t, int64_t c, int *map, char ***names, int *n_out) {
     int nc = t->nclass[c], k, j, at = class_of(t->classes[c], nc, t->row0[c]);
     char **nm = calloc((size_t)nc + 1u, sizeof *nm);
     int *seen;
@@ -225,31 +226,31 @@ typedef struct view {
     const char *name;
 } view;
 
-static const char *col_name(const view *v, int c, char *buf, size_t n) {
+static const char *col_name(const view *v, int64_t c, char *buf, size_t n) {
     if (v->t->names) return v->t->names[c];
     if (v->header) return v->t->row0[c];
-    snprintf(buf, n, "c%d", c);
+    snprintf(buf, n, "c%" PRId64, c);
     return buf;
 }
 
-static int line_of(const view *v, int r) { return v->t->line ? v->t->line[r] : r + 1; }
+static int64_t line_of(const view *v, int64_t r) { return v->t->line ? v->t->line[r] : r + 1; }
 
-/* s[0..n) as a whole number 0..INT_MAX (any length: leading zeros too) */
-static int is_int(const char *s, size_t n, long *out) {
-    long x = 0;
+/* s[0..n) as a whole number 0..INT64_MAX (any length: leading zeros too) */
+static int is_int(const char *s, size_t n, int64_t *out) {
+    int64_t x = 0;
     size_t i;
     if (n == 0) return 0;
     for (i = 0; i < n; i++) {
         if (s[i] < '0' || s[i] > '9') return 0;
-        if (x > (INT_MAX - (s[i] - '0')) / 10) return 0;
+        if (x > (INT64_MAX - (s[i] - '0')) / 10) return 0;
         x = x * 10 + (s[i] - '0');
     }
     *out = x;
     return 1;
 }
 
-static int find_name(const view *v, const char *s, size_t n) {
-    int c;
+static int64_t find_name(const view *v, const char *s, size_t n) {
+    int64_t c;
     char buf[24];
     for (c = 0; c < v->t->cols; c++) {
         const char *nm = col_name(v, c, buf, sizeof buf);
@@ -272,22 +273,22 @@ static int spec_has_names(const char *spec) {
     return 0;
 }
 
-static nmz_status parse_spec(const view *v, const char *spec, int *cols, int max, int *n_out) {
+static nmz_status parse_spec(const view *v, const char *spec, int64_t *cols, int64_t max, int64_t *n_out) {
     const char *p = spec;
-    int n = 0;
+    int64_t n = 0;
     if (!spec || !*spec) return nmz__fail(NMZ_ERR_ARG, "an empty column list");
     while (*p) {
         const char *e = strchr(p, ','), *dots, *dash;
         size_t len = e ? (size_t)(e - p) : strlen(p);
-        int a = -1, b = -1, c;
-        long x, y;
+        int64_t a = -1, b = -1, c, x, y;
+        size_t j;
         while (len && *p == ' ') p++, len--;
         while (len && p[len - 1] == ' ') len--;
         if (!len) return nmz__fail(NMZ_ERR_ARG, "an empty item in the column list '%s'", spec);
         dots = NULL;
-        for (c = 0; c + 1 < (int)len; c++)
-            if (p[c] == '.' && p[c + 1] == '.') {
-                dots = p + c;
+        for (j = 0; j + 1 < len; j++)
+            if (p[j] == '.' && p[j + 1] == '.') {
+                dots = p + j;
                 break;
             }
         dash = memchr(p, '-', len);
@@ -298,10 +299,10 @@ static nmz_status parse_spec(const view *v, const char *spec, int *cols, int max
                 return nmz__fail(NMZ_ERR_ARG, "no column named '%.*s'", (int)(a < 0 ? (size_t)(dots - p) : len - (size_t)(dots - p) - 2),
                                  a < 0 ? p : dots + 2);
         } else if (is_int(p, len, &x)) {
-            a = b = (int)x;
+            a = b = x;
         } else if (dash && is_int(p, (size_t)(dash - p), &x) && is_int(dash + 1, len - (size_t)(dash - p) - 1, &y)) {
-            a = (int)x;
-            b = (int)y;
+            a = x;
+            b = y;
         } else {
             a = b = find_name(v, p, len);
             if (a < 0) {
@@ -312,7 +313,7 @@ static nmz_status parse_spec(const view *v, const char *spec, int *cols, int max
             }
         }
         if (a < 0 || b < 0 || a >= v->t->cols || b >= v->t->cols)
-            return nmz__fail(NMZ_ERR_ARG, "column %.*s is out of range (the file has %d columns: 0..%d)", (int)len, p,
+            return nmz__fail(NMZ_ERR_ARG, "column %.*s is out of range (the file has %" PRId64 " columns: 0..%" PRId64 ")", (int)len, p,
                              v->t->cols, v->t->cols - 1);
         if (b < a) return nmz__fail(NMZ_ERR_ARG, "the range %.*s runs backwards", (int)len, p);
         for (c = a; c <= b; c++) {
@@ -327,14 +328,15 @@ static nmz_status parse_spec(const view *v, const char *spec, int *cols, int max
 
 /* the header rule for spec selections: a selected numeric column whose
  * first field is no number, or a first row of no numbers at all */
-static int auto_header(const nmz_table *t, const int *cols, int n) {
-    int c, all = 1, any = 0;
+static int auto_header(const nmz_table *t, const int64_t *cols, int64_t n) {
+    int64_t c;
+    int all = 1, any = 0;
     for (c = 0; c < t->cols; c++) all &= !row0_number(t, c);
     for (c = 0; c < n; c++) any |= !t->nclass[cols[c]] && !row0_number(t, cols[c]);
     return all || any;
 }
 
-nmz_status nmz_table_columns(const nmz_table *t, int header, const char *spec, int *cols, int max, int *n) {
+nmz_status nmz_table_columns(const nmz_table *t, int header, const char *spec, int64_t *cols, int64_t max, int64_t *n) {
     view v;
     if (!t || !spec || !cols || !n) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     v.t = t;
@@ -358,7 +360,7 @@ static void labels_free(labels *l) {
     memset(l, 0, sizeof *l);
 }
 
-static nmz_status labels_get(const view *v, int c, labels *l) {
+static nmz_status labels_get(const view *v, int64_t c, labels *l) {
     memset(l, 0, sizeof *l);
     l->row0_id = -1;
     if (v->t->undecided && !v->header) { /* row 0 is data */
@@ -377,29 +379,31 @@ static nmz_status labels_get(const view *v, int c, labels *l) {
     return NMZ_OK;
 }
 
-static int label_id(const view *v, const labels *l, int c, int r) {
+static int label_id(const view *v, const labels *l, int64_t c, int64_t r) {
+    const float id = v->t->v[(size_t)r * (size_t)v->t->cols + (size_t)c];
     if (r == 0 && v->t->undecided) return l->row0_id;
-    return l->map ? l->map[(int)v->t->v[(size_t)r * v->t->cols + c]] : (int)v->t->v[(size_t)r * v->t->cols + c];
+    return l->map ? l->map[(int)id] : (int)id;
 }
 
 /* the value at row r of a numeric column */
-static float num_at(const view *v, int c, int r) { return v->t->v[(size_t)r * v->t->cols + c]; }
+static float num_at(const view *v, int64_t c, int64_t r) { return v->t->v[(size_t)r * (size_t)v->t->cols + (size_t)c]; }
 /* the value in double precision: a float64 column's own, else the float32 one */
-static double num64_at(const view *v, int c, int r) {
-    return v->t->v64[c] ? v->t->v64[c][r] : (double)v->t->v[(size_t)r * v->t->cols + c];
+static double num64_at(const view *v, int64_t c, int64_t r) {
+    return v->t->v64[c] ? v->t->v64[c][r] : (double)v->t->v[(size_t)r * (size_t)v->t->cols + (size_t)c];
 }
 
 /* the earliest field of these columns that is no number: its line and text */
-static int first_bad(const view *v, const int *cols, int n, int *line, const char **text, int *col) {
-    int k, best = 0;
+static int first_bad(const view *v, const int64_t *cols, int64_t n, int64_t *line, const char **text, int64_t *col) {
+    int64_t k;
+    int best = 0;
     for (k = 0; k < n; k++) {
-        int c = cols[k], ln = 0;
+        int64_t c = cols[k], ln = 0;
         const char *tx = NULL;
         if (v->t->undecided && !v->header && !row0_value(v->t, c)) {
             ln = line_of(v, 0);
             tx = v->t->row0[c];
         } else if (v->t->nclass[c] && !v->t->bad_line[c]) { /* a .nmzd label column: no line to name */
-            ln = INT_MAX;
+            ln = INT64_MAX;
             tx = v->t->classes[c][0];
         } else if (v->t->nclass[c] || v->t->bad_line[c]) {
             ln = v->t->bad_line[c];
@@ -417,17 +421,17 @@ static int first_bad(const view *v, const int *cols, int n, int *line, const cha
 
 /* "FILE:LINE: column N: 'x' is not a number" (a CSV), or for a .nmzd's
  * label column, which has no line, that the column holds labels */
-static nmz_status bad_field(const view *v, const char *what, int line, int col, const char *text) {
+static nmz_status bad_field(const view *v, const char *what, int64_t line, int64_t col, const char *text) {
     char buf[24];
-    if (line == INT_MAX)
-        return nmz__fail(NMZ_ERR_FORMAT, "%s: %s %d ('%s') holds class labels ('%s', ...), not numbers", v->name, what,
+    if (line == INT64_MAX)
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: %s %" PRId64 " ('%s') holds class labels ('%s', ...), not numbers", v->name, what,
                          col + 1, col_name(v, col, buf, sizeof buf), text);
-    return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %s %d: '%s' is not a number", v->name, line, what, col + 1, text);
+    return nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": %s %" PRId64 ": '%s' is not a number", v->name, line, what, col + 1, text);
 }
 
 /* the dataset's input names: the chosen columns' */
-static nmz_status set_input_names(const view *v, const int *ic, int ni, nmz_dataset *ds) {
-    int k;
+static nmz_status set_input_names(const view *v, const int64_t *ic, int64_t ni, nmz_dataset *ds) {
+    int64_t k;
     char buf[24];
     ds->input_names = calloc((size_t)ni, sizeof *ds->input_names);
     if (!ds->input_names) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -438,9 +442,9 @@ static nmz_status set_input_names(const view *v, const int *ic, int ni, nmz_data
 }
 
 /* fill a dataset's targets from the chosen columns (one-hot for one label column) */
-static nmz_status make_targets(const view *v, const int *tc, int nt, int one_hot, nmz_dataset *ds, const int *rows,
-                               int n_rows) {
-    int k, r;
+static nmz_status make_targets(const view *v, const int64_t *tc, int64_t nt, int one_hot, nmz_dataset *ds, const int64_t *rows,
+                               int64_t n_rows) {
+    int64_t k, r;
     if (one_hot) {
         labels l;
         nmz_status s = labels_get(v, tc[0], &l);
@@ -451,12 +455,12 @@ static nmz_status make_targets(const view *v, const int *tc, int nt, int one_hot
         }
         if (v->t->undecided && !v->header && !v->t->row0[tc[0]][0]) { /* row 0 comes first */
             labels_free(&l);
-            return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: empty class label", v->name, line_of(v, 0));
+            return nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": empty class label", v->name, line_of(v, 0));
         }
         if (v->t->empty_line[tc[0]]) {
-            int ln = v->t->empty_line[tc[0]];
+            int64_t ln = v->t->empty_line[tc[0]];
             labels_free(&l);
-            return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: empty class label", v->name, ln);
+            return nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": empty class label", v->name, ln);
         }
         ds->n_outputs = ds->n_classes = l.n;
         ds->class_names = calloc((size_t)l.n, sizeof *ds->class_names);
@@ -470,15 +474,15 @@ static nmz_status make_targets(const view *v, const int *tc, int nt, int one_hot
                 labels_free(&l);
                 return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             }
-        for (r = 0; r < n_rows; r++) ds->y[(size_t)r * l.n + (size_t)label_id(v, &l, tc[0], rows[r])] = 1.0f;
+        for (r = 0; r < n_rows; r++) ds->y[(size_t)r * (size_t)l.n + (size_t)label_id(v, &l, tc[0], rows[r])] = 1.0f;
         labels_free(&l);
         return NMZ_OK;
     }
     ds->n_outputs = nt;
-    ds->y = malloc((size_t)ds->n_samples * (size_t)nt * sizeof(float) + 1);
+    ds->y = malloc(nmz__add_sat(nmz__mul_sat(nmz__mul_sat((size_t)ds->n_samples, (size_t)nt), sizeof(float)), 1));
     if (!ds->y) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (r = 0; r < n_rows; r++)
-        for (k = 0; k < nt; k++) ds->y[(size_t)r * nt + k] = num_at(v, tc[k], rows[r]);
+        for (k = 0; k < nt; k++) ds->y[(size_t)r * (size_t)nt + (size_t)k] = num_at(v, tc[k], rows[r]);
     return NMZ_OK;
 }
 
@@ -490,7 +494,7 @@ static nmz_status view_make(const nmz_table *t, const nmz_select *sel, view *v) 
         if (sel->header == 1 || sel->header == 0) {
             v->header = sel->header;
         } else if (!sel->inputs && !sel->targets) { /* nmz_dataset_load_csv's rule: an input field of row 1 */
-            int c, n_in = sel->n_inputs > 0 ? sel->n_inputs : t->cols - (sel->n_targets > 0 ? sel->n_targets : 1);
+            int64_t c, n_in = sel->n_inputs > 0 ? sel->n_inputs : t->cols - (sel->n_targets > 0 ? sel->n_targets : 1);
             for (c = 0; c < n_in && c < t->cols; c++)
                 if (!row0_number(t, c)) v->header = 1;
         } else if (spec_has_names(sel->inputs) || spec_has_names(sel->targets)) {
@@ -504,8 +508,8 @@ static nmz_status view_make(const nmz_table *t, const nmz_select *sel, view *v) 
 }
 
 /* the inputs and targets of a spec selection */
-static nmz_status spec_columns(view *v, const nmz_select *sel, int **ic, int *ni, int **tc, int *nt) {
-    int *in = NULL, *tg = NULL, n_in = 0, n_tg = 0, c, k;
+static nmz_status spec_columns(view *v, const nmz_select *sel, int64_t **ic, int64_t *ni, int64_t **tc, int64_t *nt) {
+    int64_t *in = NULL, *tg = NULL, n_in = 0, n_tg = 0, c, k;
     nmz_status s;
     char *used;
     if (!sel->inputs && !sel->targets) return nmz__fail(NMZ_ERR_ARG, "choose the columns: inputs and targets");
@@ -521,18 +525,18 @@ static nmz_status spec_columns(view *v, const nmz_select *sel, int **ic, int *ni
     if (sel->targets && (s = parse_spec(v, sel->targets, tg, v->t->cols, &n_tg)) != NMZ_OK) goto fail;
     for (k = 0; k < n_in; k++) {
         if (used[in[k]]) {
-            s = nmz__fail(NMZ_ERR_ARG, "column %d is chosen twice as an input", in[k]);
+            s = nmz__fail(NMZ_ERR_ARG, "column %" PRId64 " is chosen twice as an input", in[k]);
             goto fail;
         }
         used[in[k]] = 1;
     }
     for (k = 0; k < n_tg; k++) {
         if (used[tg[k]] == 2) {
-            s = nmz__fail(NMZ_ERR_ARG, "column %d is chosen twice as a target", tg[k]);
+            s = nmz__fail(NMZ_ERR_ARG, "column %" PRId64 " is chosen twice as a target", tg[k]);
             goto fail;
         }
         if (used[tg[k]] == 1) {
-            s = nmz__fail(NMZ_ERR_ARG, "column %d is both an input and a target", tg[k]);
+            s = nmz__fail(NMZ_ERR_ARG, "column %" PRId64 " is both an input and a target", tg[k]);
             goto fail;
         }
         used[tg[k]] = 2;
@@ -544,12 +548,12 @@ static nmz_status spec_columns(view *v, const nmz_select *sel, int **ic, int *ni
         for (c = 0; c < v->t->cols; c++)
             if (!used[c]) in[n_in++] = c;
     if (n_in < 1 || (n_tg < 1 && !sel->inputs_only)) {
-        s = nmz__fail(NMZ_ERR_ARG, "%s: %d input and %d target column(s): at least one of each is needed", v->name, n_in,
+        s = nmz__fail(NMZ_ERR_ARG, "%s: %" PRId64 " input and %" PRId64 " target column(s): at least one of each is needed", v->name, n_in,
                       n_tg);
         goto fail;
     }
     if (v->t->undecided && sel->header == -1 && !spec_has_names(sel->inputs) && !spec_has_names(sel->targets)) {
-        int *all = malloc((size_t)(n_in + n_tg) * sizeof *all);
+        int64_t *all = malloc((size_t)(n_in + n_tg) * sizeof *all);
         if (!all) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto fail;
@@ -576,7 +580,8 @@ fail:
 nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dataset **out) {
     nmz_select sel = selp ? *selp : nmz_select_defaults();
     view v;
-    int *ic = NULL, *tc = NULL, ni = 0, nt = 0, *rows = NULL, n, r, k, one_hot = 0, line, col;
+    int64_t *ic = NULL, *tc = NULL, ni = 0, nt = 0, *rows = NULL, n, r, k, line, col;
+    int one_hot = 0;
     const char *text;
     nmz_dataset *ds = NULL;
     nmz_status s;
@@ -584,17 +589,17 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     *out = NULL;
     view_make(t, &sel, &v);
     if (!sel.inputs && !sel.targets) { /* the legacy split, with its messages */
-        int n_targets = sel.n_targets, n_in;
+        int64_t n_targets = sel.n_targets, n_in;
         if (sel.inputs_only && sel.n_inputs == t->cols) { /* inputs only: prediction */
             n_targets = 0;
         } else if (sel.n_inputs > 0) {
             if (sel.n_inputs >= t->cols)
-                return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s), but %d input column(s) plus at least one target are "
+                return nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": %" PRId64 " column(s), but %" PRId64 " input column(s) plus at least one target are "
                                                  "needed", v.name, line_of(&v, 0), t->cols, sel.n_inputs);
             n_targets = t->cols - sel.n_inputs;
         }
         if (n_targets != 0 && (n_targets < 1 || n_targets >= t->cols))
-            return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: %d column(s) cannot hold %d target column(s) plus at least one input",
+            return nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": %" PRId64 " column(s) cannot hold %" PRId64 " target column(s) plus at least one input",
                              v.name, line_of(&v, 0), t->cols, n_targets);
         n_in = t->cols - n_targets;
         ic = malloc((size_t)t->cols * sizeof *ic);
@@ -616,7 +621,8 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
         goto done;
     }
     if (t->broken_line) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: expected %d columns, found %d", v.name, t->broken_line, t->cols, t->broken_n);
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": expected %" PRId64 " columns, found %" PRId64, v.name, t->broken_line, t->cols,
+                      t->broken_n);
         goto done;
     }
     if (first_bad(&v, ic, ni, &line, &text, &col)) { /* inputs are numbers */
@@ -627,7 +633,7 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
         /* inputs only */
     } else if (nt == 1 && (t->nclass[tc[0]] || (t->undecided && !v.header && !row0_value(t, tc[0])))) {
         if (!t->nclass[tc[0]]) { /* a first-row label in a column of numbers: not a class list */
-            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: target column %d: '%s' is not a number", v.name, line_of(&v, 0),
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": target column %" PRId64 ": '%s' is not a number", v.name, line_of(&v, 0),
                           tc[0] + 1, t->row0[tc[0]]);
             goto done;
         }
@@ -646,13 +652,13 @@ nmz_status nmz_table_dataset(const nmz_table *t, const nmz_select *selp, nmz_dat
     ds->n_samples = n;
     ds->n_inputs = ni;
     if ((s = nmz__dataset_memory_check((size_t)n, (size_t)ni, (size_t)(nt > 0 ? nt : 1))) != NMZ_OK) goto done;
-    ds->x = malloc((size_t)n * (size_t)ni * sizeof(float) + 1);
+    ds->x = malloc(nmz__add_sat(nmz__mul_sat(nmz__mul_sat((size_t)n, (size_t)ni), sizeof(float)), 1));
     if (!ds->x) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
     for (r = 0; r < n; r++)
-        for (k = 0; k < ni; k++) ds->x[(size_t)r * ni + k] = num_at(&v, ic[k], rows[r]);
+        for (k = 0; k < ni; k++) ds->x[(size_t)r * (size_t)ni + (size_t)k] = num_at(&v, ic[k], rows[r]);
     s = make_targets(&v, tc, nt, one_hot, ds, rows, n);
     if (s == NMZ_OK) s = set_input_names(&v, ic, ni, ds); /* the header's names, or c0, c1, ... */
 done:
@@ -668,7 +674,7 @@ done:
 
 /* the value that names a row's series: a number, or a label's class (row 0
  * of an undecided table holds no id: its label's id, or -1 if it is new) */
-static float series_key(const view *v, int c, int r) {
+static float series_key(const view *v, int64_t c, int64_t r) {
     if (r == 0 && v->t->undecided && v->t->nclass[c]) return (float)class_of(v->t->classes[c], v->t->nclass[c], v->t->row0[c]);
     return num_at(v, c, r);
 }
@@ -676,15 +682,15 @@ static float series_key(const view *v, int c, int r) {
 /* --- a set of windows' series: its values, a window's scale, a window's inputs */
 size_t nmz__wsrc_bytes(const nmz__wsrc *x) {
     size_t b = 0;
-    int k;
+    int64_t k;
     if (!x) return 0;
     for (k = 0; k < x->ncol; k++) b += (size_t)x->rows * (x->cd[k] ? sizeof(double) : sizeof(float));
     if (x->scales) b += 2 * (size_t)x->n_win * sizeof(double);
-    return b + (size_t)x->n_win * sizeof(int) + sizeof *x;
+    return b + (size_t)x->n_win * sizeof *x->starts + sizeof *x;
 }
 
 void nmz__wsrc_free(nmz__wsrc *x) {
-    int k;
+    int64_t k;
     if (!x || !x->owned) return;
     for (k = 0; x->cf && k < x->ncol; k++) {
         free(x->cf[k]);
@@ -700,12 +706,12 @@ void nmz__wsrc_free(nmz__wsrc *x) {
 }
 
 /* x' = (x - off) * mul for the window starting at row p (as nmz_table_windows always computed it) */
-void nmz__wsrc_scale(const nmz__wsrc *w, int p, double *offp, double *mulp) {
+void nmz__wsrc_scale(const nmz__wsrc *w, int64_t p, double *offp, double *mulp) {
     double off = 0.0, mul = 1.0;
-    int r, j;
+    int64_t r, j;
     if (w->scale == NMZ_WSCALE_MINMAX || w->scale == NMZ_WSCALE_ZSCORE) {
         double lo = HUGE_VAL, hi = -HUGE_VAL, sum = 0.0, sq = 0.0;
-        long cnt = 0;
+        int64_t cnt = 0;
         for (r = p; r < p + w->window; r++)
             for (j = 0; j < w->ns; j++) {
                 double x = nmz__wsrc_val(w, w->sc[j], r);
@@ -741,8 +747,8 @@ void nmz__wsrc_scale(const nmz__wsrc *w, int p, double *offp, double *mulp) {
 }
 
 /* window k's inputs, [window, ni] row-major */
-void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs) {
-    int p = w->starts[k], r, j;
+void nmz__wsrc_fill(const nmz__wsrc *w, int64_t k, float *xs) {
+    int64_t p = w->starts[k], r, j;
     double off, mul;
     nmz__wsrc_scale(w, p, &off, &mul);
     for (r = 0; r < w->window; r++)
@@ -750,17 +756,18 @@ void nmz__wsrc_fill(const nmz__wsrc *w, int k, float *xs) {
             double x = nmz__wsrc_val(w, w->ic[j], p + r);
             if (w->scale != NMZ_WSCALE_NONE && w->in_mode[j] == 1) x = w->add ? (x - off) * mul + w->add : (x - off) * mul;
             else if (w->in_mode[j] == 2) x = x * mul; /* scale only */
-            xs[(size_t)r * w->ni + j] = (float)x;
+            xs[(size_t)r * (size_t)w->ni + (size_t)j] = (float)x;
         }
 }
 
 /* the series of a set of windows: the columns they read, copied once from the table in the
  * precision it holds them (a float64 column as double, else float: nmz__wsrc_val gives num64_at's double) */
-static nmz_status wsrc_make(const view *v, const int *ic, int ni, const int *sc, int ns, const int *so, int nso, int ref,
-                            const nmz_window_opts *w, int *starts, int n_win, nmz__wsrc **out) {
+static nmz_status wsrc_make(const view *v, const int64_t *ic, int64_t ni, const int64_t *sc, int64_t ns, const int64_t *so,
+                            int64_t nso, int64_t ref, const nmz_window_opts *w, int64_t *starts, int64_t n_win,
+                            nmz__wsrc **out) {
     const nmz_table *t = v->t;
     nmz__wsrc *x = calloc(1, sizeof *x);
-    int *map = malloc((size_t)t->cols * sizeof *map), c, k, r;
+    int64_t *map = malloc((size_t)t->cols * sizeof *map), c, k, r;
     if (!x || !map) goto oom;
     for (c = 0; c < t->cols; c++) map[c] = -1;
     x->rows = t->rows;
@@ -792,21 +799,21 @@ static nmz_status wsrc_make(const view *v, const int *ic, int ni, const int *sc,
     for (k = 0; k < ns; k++) x->sc[k] = map[sc[k]];
     x->ref = ref >= 0 ? map[ref] : -1;
     for (k = 0; k < ni; k++) { /* 1 = a scale column, 2 = scale only (as before: is_sc of the input's column) */
-        int j;
+        int64_t j;
         for (j = 0; j < ns; j++)
             if (sc[j] == ic[k]) x->in_mode[k] = 1;
         for (j = 0; j < nso; j++)
             if (so[j] == ic[k]) x->in_mode[k] = 2;
     }
     for (c = 0; c < t->cols; c++) {
-        int m = map[c];
+        int64_t m = map[c];
         if (m < 0) continue;
         if (t->v64[c]) {
             if (!(x->cd[m] = malloc((size_t)t->rows * sizeof(double) + 1))) goto oom;
             for (r = 0; r < t->rows; r++) x->cd[m][r] = num64_at(v, c, r);
         } else {
             if (!(x->cf[m] = malloc((size_t)t->rows * sizeof(float) + 1))) goto oom;
-            for (r = 0; r < t->rows; r++) x->cf[m][r] = t->v[(size_t)r * t->cols + c];
+            for (r = 0; r < t->rows; r++) x->cf[m][r] = t->v[(size_t)r * (size_t)t->cols + (size_t)c];
         }
     }
     free(map);
@@ -823,8 +830,9 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     nmz_select sel = selp ? *selp : nmz_select_defaults();
     nmz_window_opts w = wp ? *wp : nmz_window_defaults();
     view v;
-    int *ic = NULL, *tc = NULL, *sc = NULL, ni = 0, nt = 0, ns = 0, ref = -1, series = -1, one_hot = 0, line, col;
-    int *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1, *tmode = NULL;
+    int64_t *ic = NULL, *tc = NULL, *sc = NULL, ni = 0, nt = 0, ns = 0, ref = -1, series = -1, line, col, span;
+    int64_t *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1;
+    int one_hot = 0, *tmode = NULL;
     const char *text;
     char text_buf[64];
     nmz_dataset *ds = NULL;
@@ -848,7 +856,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     view_make(t, &sel, &v);
     if ((s = spec_columns(&v, &sel, &ic, &ni, &tc, &nt)) != NMZ_OK) return s;
     if (t->broken_line) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%d: expected %d columns, found %d", v.name, t->broken_line, t->cols, t->broken_n);
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s:%" PRId64 ": expected %" PRId64 " columns, found %" PRId64, v.name, t->broken_line, t->cols,
+                      t->broken_n);
         goto done;
     }
     sc = malloc((size_t)t->cols * sizeof *sc);
@@ -865,7 +874,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         }
         if (w.scale == NMZ_WSCALE_LAST) {
             if (w.scale_ref) {
-                int one;
+                int64_t one;
                 if ((s = parse_spec(&v, w.scale_ref, &ref, 1, &one)) != NMZ_OK) goto done;
             } else {
                 ref = sc[ns - 1];
@@ -873,11 +882,11 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         }
     }
     if (w.series) {
-        int one;
+        int64_t one;
         if ((s = parse_spec(&v, w.series, &series, 1, &one)) != NMZ_OK) goto done;
     }
     if (w.rows) {
-        int one;
+        int64_t one;
         if ((s = parse_spec(&v, w.rows, &mark, 1, &one)) != NMZ_OK) goto done;
         if (first_bad(&v, &mark, 1, &line, &text, &col)) {
             s = bad_field(&v, "window-end column", line, col, text);
@@ -914,7 +923,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     for (k = 0; k < (nt > 0 ? nt : 1); k++) tmode[k] = w.scale != NMZ_WSCALE_NONE ? w.scale_targets : 0;
     if (w.target_modes) { /* one per target, or one for all */
         const char *p = w.target_modes;
-        int n = 0, all;
+        int64_t n = 0;
+        int all;
         while (*p) {
             const char *c = strchr(p, ',');
             size_t len = c ? (size_t)(c - p) : strlen(p);
@@ -925,12 +935,13 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                 goto done;
             }
             if (n < nt || n == 0) tmode[n] = m;
-            if (n < INT_MAX) n++; /* (more than the targets: refused below) */
+            n++; /* (more than the targets: refused below) */
             p = c ? c + 1 : p + len;
         }
         all = n == 1;
         if (!all && n != nt) {
-            s = nmz__fail(NMZ_ERR_ARG, "%d target scaling modes for %d target columns (give one, or one per target)", n, nt);
+            s = nmz__fail(NMZ_ERR_ARG, "%" PRId64 " target scaling modes for %" PRId64 " target columns (give one, or one per target)", n,
+                          nt);
             goto done;
         }
         for (k = 1; all && k < nt; k++) tmode[k] = tmode[0];
@@ -957,9 +968,11 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         s = bad_field(&v, "target column", line, col, text);
         goto done;
     }
-    /* the windows: within each run of the series column's value */
+    /* the windows: within each run of the series column's value; a window and its horizon span rows [p, p + span] */
+    span = nmz__add64(w.window - 1, w.horizon);
+    if (span < 0) span = INT64_MAX; /* (more rows than any series has) */
     for (r = v.r0; r < t->rows;) {
-        int end = r + 1, p;
+        int64_t end = r + 1, p;
         if (series >= 0) {
             float a = series_key(&v, series, r);
             while (end < t->rows) {
@@ -970,13 +983,13 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         } else {
             end = t->rows;
         }
-        for (p = r; (long long)p + w.window - 1 + w.horizon < end; p = w.stride < end - p ? p + w.stride : end) {
+        for (p = r; span < end - p; p = w.stride < end - p ? p + w.stride : end) {
             if (mark >= 0) { /* only the rows the column marks end a window */
                 double m = num_at(&v, mark, p + w.window - 1);
                 if (m == 0.0 || isnan(m)) continue;
             }
             if (n_win == cap) {
-                int *q = realloc(starts, (size_t)(cap = cap ? (cap > INT_MAX / 2 ? INT_MAX : cap * 2) : 1024) * sizeof *q);
+                int64_t *q = realloc(starts, (size_t)(cap = cap ? cap * 2 : 1024) * sizeof *q);
                 if (!q) {
                     s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                     goto done;
@@ -988,12 +1001,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         r = end;
     }
     if (n_win < 1) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no window of %d row(s)%s fits (%d data rows%s)", v.name, w.window,
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: no window of %" PRId64 " row(s)%s fits (%" PRId64 " data rows%s)", v.name, w.window,
                       w.horizon ? " plus the horizon" : "", t->rows - v.r0, series >= 0 ? ", within each series" : "");
-        goto done;
-    }
-    if ((double)w.window * ni > (double)INT_MAX) {
-        s = nmz__fail(NMZ_ERR_ARG, "a window of %d x %d values is too large", w.window, ni);
         goto done;
     }
     /* the series the windows are cut from: the input, scale, reference and scale-only columns,
@@ -1007,22 +1016,22 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         double bytes = w.lazy ? lazy_bytes : win_bytes;
         char what[200];
         if (bytes > (double)SIZE_MAX / 2) {
-            s = nmz__fail(NMZ_ERR_ARG, "%d windows of %d x %d values are too many", n_win, w.window, ni);
+            s = nmz__fail(NMZ_ERR_ARG, "%" PRId64 " windows of %" PRId64 " x %" PRId64 " values are too many", n_win, w.window, ni);
             goto done;
         }
         if (w.lazy)
-            snprintf(what, sizeof what, "the series of %d rows x %d column(s) and the targets of %d windows", t->rows,
+            snprintf(what, sizeof what, "the series of %" PRId64 " rows x %" PRId64 " column(s) and the targets of %" PRId64 " windows", t->rows,
                      src->ncol, n_win);
         else
-            snprintf(what, sizeof what, "%d windows of %d x %d values", n_win, w.window, ni);
+            snprintf(what, sizeof what, "%" PRId64 " windows of %" PRId64 " x %" PRId64 " values", n_win, w.window, ni);
         if ((s = nmz__host_memory_check((size_t)bytes, what)) != NMZ_OK) goto done;
     }
     if (w.scale == NMZ_WSCALE_LAST) /* every window's reference, checked now (the first bad one, in order) */
         for (k = 0; k < n_win; k++) {
-            int er = src->starts[k] + w.window - 1;
+            int64_t er = src->starts[k] + w.window - 1;
             double rv = nmz__wsrc_val(src, src->ref, er);
             if (rv == 0.0 || !isfinite(rv)) {
-                s = nmz__fail(NMZ_ERR_NUMERIC, "%s:%d: the reference value of the window ending here is %g", v.name,
+                s = nmz__fail(NMZ_ERR_NUMERIC, "%s:%" PRId64 ": the reference value of the window ending here is %g", v.name,
                               line_of(&v, er), rv);
                 goto done;
             }
@@ -1043,7 +1052,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         goto done;
     }
     {
-        int *trow = malloc((size_t)n_win * sizeof *trow), scaled = 0;
+        int64_t *trow = malloc((size_t)n_win * sizeof *trow);
+        int scaled = 0;
         if (!trow) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto done;
@@ -1057,8 +1067,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             double off = 0.0, mul = 1.0;
             if (!w.lazy) nmz__wsrc_fill(src, k, ds->x + (size_t)k * ds->n_inputs);
             if (scaled) { /* from the targets' values in double precision too, with the window's own scale */
-                float *ys = ds->y + (size_t)k * nt;
-                const int tr = src->starts[k] + w.window - 1 + w.horizon;
+                float *ys = ds->y + (size_t)k * (size_t)nt;
+                const int64_t tr = src->starts[k] + w.window - 1 + w.horizon;
                 nmz__wsrc_scale(src, src->starts[k], &off, &mul);
                 for (j = 0; j < nt; j++) {
                     int m = tmode[j];

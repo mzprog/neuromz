@@ -33,6 +33,7 @@
  *     is free, and to try a smaller batch. */
 #include <cuda_runtime.h>
 
+#include <limits.h>
 #include <math.h>
 #include <atomic>
 #include <mutex>
@@ -157,6 +158,14 @@ typedef cublasStatus_t(CUBLASWINAPI *pf_set_workspace)(cublasHandle_t, void *, s
 typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
                                                    const float *, const float *, int, long long, const float *, int,
                                                    long long, const float *, float *, int, long long, int);
+/* their 64-bit forms (cuBLAS 12+): a size past an int */
+typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm64)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int64_t,
+                                                  int64_t, int64_t, const float *, const float *, int64_t,
+                                                  const float *, int64_t, const float *, float *, int64_t);
+typedef cublasStatus_t(CUBLASWINAPI *pf_sgemm_sb64)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int64_t,
+                                                     int64_t, int64_t, const float *, const float *, int64_t,
+                                                     long long, const float *, int64_t, long long, const float *,
+                                                     float *, int64_t, long long, int64_t);
 
 #define MAX_PENDING 64
 #define GSCAL_RING 16 /* graph_run's blocks of step numbers: a run does not wait for the one before */
@@ -179,6 +188,8 @@ static struct {
     pf_set_stream set_stream;
     pf_sgemm sgemm;
     pf_sgemm_sb sgemm_sb; /* strided batched: attention, one GEMM per head */
+    pf_sgemm64 sgemm64;       /* cublasSgemm_v2_64 (cuBLAS 12+), or NULL: then sgemm splits a product past an int */
+    pf_sgemm_sb64 sgemm_sb64; /* cublasSgemmStridedBatched_64 (cuBLAS 12+), or NULL */
     pf_set_workspace set_workspace; /* cublasSetWorkspace_v2 (cuBLAS 11.6+), or NULL */
     int blas_version;
     size_t used, peak;
@@ -240,7 +251,7 @@ struct cu_thread {
     double *sring = NULL;             /* mapped pinned memory: the host's address ...                    */
     double *sring_d = NULL;           /* ... and the device's                                              */
     cudaEvent_t sev[NMZ_STEP_RING] = {}; /* step_mark's events, by k % NMZ_STEP_RING                        */
-    long smark[NMZ_STEP_RING] = {};   /* the check each event marks + 1 (0: none)                          */
+    int64_t smark[NMZ_STEP_RING] = {}; /* the check each event marks + 1 (0: none)                        */
 };
 /* the calling thread's claim on a state: its end gives the state back */
 struct cu_claim {
@@ -888,8 +899,8 @@ __global__ void k_colsum_finish(int parts, int cols, const double *part, float *
     }
 }
 
-__global__ void k_rowsum(int rows, size_t cols, const float *a, float *out) {
-    for (size_t r = WARP_ID(); r < (size_t)rows; r += WARP_STRIDE()) {
+__global__ void k_rowsum(size_t rows, size_t cols, const float *a, float *out) {
+    for (size_t r = WARP_ID(); r < rows; r += WARP_STRIDE()) {
         int lane = threadIdx.x & 31;
         double s = 0;
         for (size_t c = lane; c < cols; c += 32) s += a[r * cols + c];
@@ -1118,7 +1129,13 @@ __global__ void k_correct_ids(size_t rows, int cols, const float *y, const float
 
 /* ---------------------------------------------------------- convolution */
 
-template <typename I> __global__ void k_im2col(nmz_conv_shape s, const float *x, float *col) {
+/* a convolution's shape in ints, as the kernels take it (cu_im2col and cu_col2im check that every field fits): the
+ * indexes within a sample stay 32-bit arithmetic */
+struct conv32 {
+    int B, C, H, W, F, kh, kw, stride, pad, OH, OW;
+};
+
+template <typename I> __global__ void k_im2col(conv32 s, const float *x, float *col) {
     const I P = (I)s.OH * s.OW, N = (I)s.B * P, K = (I)s.C * s.kh * s.kw;
     GRID_STRIDE_T(I, i, K * N) {
         I k = i / N, n = i % N, b = n / P, p = n % P;
@@ -1129,7 +1146,7 @@ template <typename I> __global__ void k_im2col(nmz_conv_shape s, const float *x,
     }
 }
 /* gather: each input pixel sums the column entries that copied it */
-template <typename I> __global__ void k_col2im(nmz_conv_shape s, const float *col, float *dx) {
+template <typename I> __global__ void k_col2im(conv32 s, const float *col, float *dx) {
     const I P = (I)s.OH * s.OW, N = (I)s.B * P, n = (I)s.B * s.C * s.H * s.W;
     GRID_STRIDE_T(I, i, n) {
         int ix = (int)(i % (I)s.W), iy = (int)((i / (I)s.W) % (I)s.H), ch = (int)((i / ((I)s.W * s.H)) % (I)s.C);
@@ -1152,7 +1169,7 @@ template <typename I> __global__ void k_col2im(nmz_conv_shape s, const float *co
     }
 }
 template <typename I>
-__global__ void k_pool_fwd(int planes, int H, int W, int size, int stride, int OH, int OW, const float *x, float *y,
+__global__ void k_pool_fwd(size_t planes, int H, int W, int size, int stride, int OH, int OW, const float *x, float *y,
                            float *am) {
     const I n = (I)planes * OH * OW;
     GRID_STRIDE_T(I, i, n) {
@@ -1170,7 +1187,7 @@ __global__ void k_pool_fwd(int planes, int H, int W, int size, int stride, int O
 }
 /* gather: an input pixel adds the gradient of every window it won */
 template <typename I>
-__global__ void k_pool_bwd(int planes, int H, int W, int size, int stride, int OH, int OW, const float *dy,
+__global__ void k_pool_bwd(size_t planes, int H, int W, int size, int stride, int OH, int OW, const float *dy,
                            const float *am, float *dx) {
     const I n = (I)planes * H * W;
     GRID_STRIDE_T(I, i, n) {
@@ -1227,14 +1244,15 @@ __global__ void k_embed_bwd_atomic(size_t n, int V, int D, const float *ids, con
         if (id >= 0 && id < V) atomicAdd(&dW[(size_t)id * D + i % D], dy[i]);
     }
 }
-__global__ void k_posenc_fwd(int B, int T, int D, int off0, const int *off, const float *x, const float *P, float *y) {
+__global__ void k_posenc_fwd(int B, int T, int D, int64_t off0, const int64_t *off, const float *x, const float *P,
+                             float *y) {
     GRID_STRIDE(i, (size_t)B * T * D) {
         size_t k = i % D, bt = i / D, b = bt / T, t = bt % T;
-        int o = off ? off[b] : off0;
+        int64_t o = off ? off[b] : off0;
         y[i] = x[i] + P[((size_t)o + t) * D + k];
     }
 }
-__global__ void k_posenc_bwd_same(int B, int T, int D, int off0, const float *dy, float *dP) {
+__global__ void k_posenc_bwd_same(int B, int T, int D, int64_t off0, const float *dy, float *dP) {
     GRID_STRIDE(i, (size_t)T * D) { /* every row at the same offset: sum over rows in order */
         size_t k = i % D, t = i / D;
         float s = 0.0f;
@@ -1242,7 +1260,7 @@ __global__ void k_posenc_bwd_same(int B, int T, int D, int off0, const float *dy
         dP[((size_t)off0 + t) * D + k] += s;
     }
 }
-__global__ void k_posenc_bwd_atomic(int B, int T, int D, const int *off, const float *dy, float *dP) {
+__global__ void k_posenc_bwd_atomic(int B, int T, int D, const int64_t *off, const float *dy, float *dP) {
     GRID_STRIDE(i, (size_t)B * T * D) {
         size_t k = i % D, bt = i / D, b = bt / T, t = bt % T;
         atomicAdd(&dP[((size_t)off[b] + t) * D + k], dy[i]);
@@ -1394,7 +1412,7 @@ __global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const f
     for (size_t w = WARP_ID(); w < (size_t)a.B * H * T; w += WARP_STRIDE()) {
         int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = attn_last(a.Tp, a.Tf, t);
         int lane = threadIdx.x & 31;
-        const float *q = Q + q_at(a, b, t, h), *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        const float *q = Q + q_at(a, b, t, h), *keys = KV + kv_at(a, b, 0, h / (int)a.G), *vals = keys + a.vo;
         float *p = P + p_at(a, b, h, t);
         float mx = -INFINITY, sum = 0.0f;
         for (int j = lane; j <= last; j += 32) {
@@ -1414,7 +1432,7 @@ __global__ void k_attn_fwd(nmz_attn_dims a, float scale, const float *Q, const f
         }
         sum = warp_sum(sum);
         for (int j = lane; j <= last; j += 32) p[j] = p[j] / sum;
-        for (int j = last + 1 + lane; j < a.Tk; j += 32) p[j] = 0.0f; /* masked */
+        for (int j = last + 1 + lane; j < (int)a.Tk; j += 32) p[j] = 0.0f; /* masked */
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
             const float *v = vals + c;
@@ -1471,7 +1489,7 @@ __global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const 
     extern __shared__ float sh[];
     __shared__ float red[TPB / 32 + 1], stat[2 * ATTN_GROUP];
     __shared__ int last_block;
-    const int d = a.d, T = a.T, G = a.G, nkv = a.H / G, splits = (G + ATTN_GROUP - 1) / ATTN_GROUP;
+    const int d = a.d, T = a.T, G = a.G, nkv = (int)a.H / G, splits = (G + ATTN_GROUP - 1) / ATTN_GROUP;
     const int ng = G < ATTN_GROUP ? G : ATTN_GROUP, CH = (int)blockDim.x, tid = (int)threadIdx.x;
     const int groups = CH / d, grp = tid / d, c = tid % d;
     const size_t w = blockIdx.x, ps = (size_t)T * a.Tk, pn = (size_t)ng * (d + 2);
@@ -1558,7 +1576,7 @@ __global__ void k_attn_fwd_rows(nmz_attn_dims a, float scale, int chunks, const 
         for (int i = 0; i < n; i++) { /* the weights; the keys not seen masked */
             float *p = p0 + i * ps;
             const float M = stat[i], s = stat[ATTN_GROUP + i];
-            for (int jj = tid; jj < a.Tk; jj += CH) p[jj] = jj <= last ? expf(__ldcg(p + jj) - M) / s : 0.0f;
+            for (int jj = tid; jj < (int)a.Tk; jj += CH) p[jj] = jj <= last ? expf(__ldcg(p + jj) - M) / s : 0.0f;
         }
     }
 }
@@ -1571,7 +1589,7 @@ __global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, cons
         int t = (int)(w % T), h = (int)((w / T) % H), b = (int)(w / ((size_t)T * H)), last = attn_last(a.Tp, a.Tf, t);
         int lane = threadIdx.x & 31;
         const float *dc = DC + c_at(a, b, t, h), *p = P + p_at(a, b, h, t);
-        const float *keys = KV + kv_at(a, b, 0, h / a.G), *vals = keys + a.vo;
+        const float *keys = KV + kv_at(a, b, 0, h / (int)a.G), *vals = keys + a.vo;
         float *dp = dP + p_at(a, b, h, t);
         float dot = 0.0f;
         for (int j = lane; j <= last; j += 32) {
@@ -1583,7 +1601,7 @@ __global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, cons
         }
         dot = warp_sum(dot);
         for (int j = lane; j <= last; j += 32) dp[j] = p[j] * (dp[j] - dot);
-        for (int j = last + 1 + lane; j < a.Tk; j += 32) dp[j] = 0.0f;
+        for (int j = last + 1 + lane; j < (int)a.Tk; j += 32) dp[j] = 0.0f;
         __syncwarp();
         for (int c = lane; c < d; c += 32) {
             const float *k = keys + c;
@@ -1597,15 +1615,15 @@ __global__ void k_attn_bwd_q(nmz_attn_dims a, float scale, const float *KV, cons
  * those from j − Tp on), the G heads one after another */
 __global__ void k_attn_bwd_kv(nmz_attn_dims a, float scale, const float *Q, const float *P, const float *DC,
                               const float *dP, float *DKV) {
-    const int Tk = a.Tk, nkv = a.H / a.G;
+    const int Tk = a.Tk, nkv = (int)a.H / (int)a.G;
     for (size_t w = WARP_ID(); w < (size_t)a.B * nkv * Tk; w += WARP_STRIDE()) {
         int j = (int)(w % Tk), kh = (int)((w / Tk) % nkv), b = (int)(w / ((size_t)Tk * nkv));
-        int lane = threadIdx.x & 31, t0 = j < a.Tf || j < a.Tp ? 0 : j - a.Tp;
+        int lane = threadIdx.x & 31, t0 = j < (int)a.Tf || j < (int)a.Tp ? 0 : j - (int)a.Tp;
         float *dk = DKV + kv_at(a, b, j, kh), *dv = dk + a.vo;
-        for (int c = lane; c < a.d; c += 32) {
+        for (int c = lane; c < (int)a.d; c += 32) {
             float sk = 0.0f, sv = 0.0f;
-            for (int h = kh * a.G; h < (kh + 1) * a.G; h++)
-                for (int t = t0; t < a.T; t++) {
+            for (int h = kh * (int)a.G; h < (kh + 1) * (int)a.G; h++)
+                for (int t = t0; t < (int)a.T; t++) {
                     size_t pi = p_at(a, b, h, t) + j;
                     sv += P[pi] * DC[c_at(a, b, t, h) + c];
                     sk += dP[pi] * Q[q_at(a, b, t, h) + c];
@@ -2052,20 +2070,21 @@ __global__ void k_norm(size_t n, size_t per, size_t div, int groups, const float
         x[i] = grad ? x[i] * sc[gi] : (x[i] - off[gi]) * sc[gi];
     }
 }
-__global__ void k_gather(int rows, size_t width, const float *idx, const float *src, float *dst) {
-    GRID_STRIDE(i, (size_t)rows * width) {
+__global__ void k_gather(size_t rows, size_t width, const float *idx, const float *src, float *dst) {
+    GRID_STRIDE(i, rows * width) {
         size_t r = i / width;
         dst[i] = src[(size_t)idx[r] * width + i % width];
     }
 }
 /* a lazy dataset's windows: each value as nmz__wsrc_fill computes it on the host, in double and
  * with no fused multiply-add (the intrinsics round each step, whatever the flags), so the floats are the same */
-__global__ void k_windows(nmz_window_src w, int rows, const float *idx, int first, float *out) {
+__global__ void k_windows(nmz_window_src w, size_t rows, const float *idx, int64_t first, float *out) {
     size_t per = (size_t)w.window * (size_t)w.inputs;
-    GRID_STRIDE(e, (size_t)rows * per) {
+    GRID_STRIDE(e, rows * per) {
         size_t i = e / per, rem = e % per;
         int r = (int)(rem / (size_t)w.inputs), j = (int)(rem % (size_t)w.inputs);
-        int k = idx ? (int)idx[i] : first + (int)i, m = w.mode[j];
+        int64_t k = idx ? (int64_t)idx[i] : first + (int64_t)i;
+        int m = w.mode[j];
         int64_t p = (int64_t)w.starts[k] + r, c = w.in[j];
         double x = c >= 0 ? (double)w.f[c + p] : w.d[-1 - c + p];
         if (w.scaled && m == 1) {
@@ -2085,6 +2104,80 @@ __global__ void k_onehot(size_t n, int V, const float *ids, float *out) {
 }
 
 /* ======================================================= the ops (host) */
+
+/* The kernels take each dimension in an int (their element counts and offsets are 64-bit): an op with a dimension
+ * past an int is refused, by name, before anything runs (DIMS); an op its layer composes instead when it is declined
+ * is declined (DIMS_OR_DECLINE: NMZ_ERR_UNSUPPORTED, no message) */
+static int past_int(const int64_t *d, size_t n, int64_t *v) {
+    for (size_t i = 0; i < n; i++)
+        if (d[i] > INT_MAX || d[i] < INT_MIN) {
+            *v = d[i];
+            return 1;
+        }
+    return 0;
+}
+static nmz_status too_large(const char *op, int64_t v) {
+    return nmz_backend_error(NMZ_ERR_UNSUPPORTED,
+                             "CUDA %s: a size of %lld is more than the GPU kernels take (%d at most)", op,
+                             (long long)v, INT_MAX);
+}
+#define DIMS(op, ...)                                                                                                \
+    do {                                                                                                             \
+        const int64_t d_[] = {__VA_ARGS__};                                                                          \
+        int64_t v_;                                                                                                  \
+        if (past_int(d_, sizeof d_ / sizeof d_[0], &v_)) return too_large(op, v_);                                   \
+    } while (0)
+#define DIMS_OR_DECLINE(...)                                                                                         \
+    do {                                                                                                             \
+        const int64_t d_[] = {__VA_ARGS__};                                                                          \
+        int64_t v_;                                                                                                  \
+        if (past_int(d_, sizeof d_ / sizeof d_[0], &v_)) return NMZ_ERR_UNSUPPORTED;                                 \
+    } while (0)
+
+static const char *cublas_lib(void);
+
+/* row-major C = α·op(A)·op(B) + β·C (strided batched over batch ≥ 1 products; 0: one), as the column-major
+ * Cᵀ = op(B)ᵀ·op(A)ᵀ: the operands swapped. Sizes that fit an int take the 32-bit call (the numbers as before);
+ * past an int, cuBLAS 12's 64-bit forms, or without them parts that fit: the batch, then C's rows, in parts */
+static nmz_status sgemm(int ta, int tb, int64_t M, int64_t N, int64_t K, float alpha, const float *A, int64_t lda,
+                        long long sa, const float *B, int64_t ldb, long long sb, float beta, float *C, int64_t ldc,
+                        long long sc, int64_t batch) {
+    const cublasOperation_t oa = ta ? CUBLAS_OP_T : CUBLAS_OP_N, ob = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const int64_t part = (int64_t)1 << 30;
+    cublasStatus_t st;
+    nmz_status s;
+    if (M <= INT_MAX && N <= INT_MAX && K <= INT_MAX && lda <= INT_MAX && ldb <= INT_MAX && ldc <= INT_MAX &&
+        batch <= INT_MAX)
+        st = batch ? g.sgemm_sb(TS->blas, ob, oa, (int)N, (int)M, (int)K, &alpha, B, (int)ldb, sb, A, (int)lda, sa,
+                                &beta, C, (int)ldc, sc, (int)batch)
+                   : g.sgemm(TS->blas, ob, oa, (int)N, (int)M, (int)K, &alpha, B, (int)ldb, A, (int)lda, &beta, C,
+                             (int)ldc);
+    else if (batch ? g.sgemm_sb64 != NULL : g.sgemm64 != NULL)
+        st = batch ? g.sgemm_sb64(TS->blas, ob, oa, N, M, K, &alpha, B, ldb, sb, A, lda, sa, &beta, C, ldc, sc, batch)
+                   : g.sgemm64(TS->blas, ob, oa, N, M, K, &alpha, B, ldb, A, lda, &beta, C, ldc);
+    else if (N > INT_MAX || K > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX)
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "cuBLAS SGEMM of %lldx%lldx%lld: a size past %d needs the 64-bit "
+                                 "GEMM of cuBLAS 12 or later, which %s lacks", (long long)M, (long long)N, (long long)K,
+                                 INT_MAX, cublas_lib());
+    else if (batch > INT_MAX) { /* the batch in parts */
+        for (int64_t b0 = 0; b0 < batch; b0 += part)
+            if ((s = sgemm(ta, tb, M, N, K, alpha, A + b0 * sa, lda, sa, B + b0 * sb, ldb, sb, beta, C + b0 * sc, ldc,
+                           sc, batch - b0 < part ? batch - b0 : part)) != NMZ_OK)
+                return s;
+        return NMZ_OK;
+    } else { /* C's rows in parts (A's rows: not transposed, as lda fits an int and M does not) */
+        for (int64_t i = 0; i < M; i += part)
+            if ((s = sgemm(ta, tb, M - i < part ? M - i : part, N, K, alpha, A + i * lda, lda, sa, B, ldb, sb, beta,
+                           C + i * ldc, ldc, sc, batch)) != NMZ_OK)
+                return s;
+        return NMZ_OK;
+    }
+    if (st != CUBLAS_STATUS_SUCCESS)
+        return batch ? nmz_backend_error(NMZ_ERR_STATE, "cuBLAS strided batched SGEMM failed (status %d)", (int)st)
+                     : nmz_backend_error(NMZ_ERR_STATE, "cuBLAS SGEMM failed (status %d) for %lldx%lldx%lld", (int)st,
+                                         (long long)M, (long long)N, (long long)K);
+    return NMZ_OK;
+}
 
 static nmz_status cu_fill(const nmz_backend *be, size_t n, float v, float *x) {
     (void)be;
@@ -2129,11 +2222,11 @@ static nmz_status cu_mul(const nmz_backend *be, size_t n, const float *a, const 
 }
 
 /* row-major C = op(A)·op(B) is column-major Cᵀ = op(B)ᵀ·op(A)ᵀ: swap the operands */
-static nmz_status cu_gemm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
-                          const float *B, int ldb, float *C, int ldc) {
-    const float one = 1.0f, beta = (flags & NMZ_MM_ACCUMULATE) ? 1.0f : 0.0f;
+static nmz_status cu_gemm(const nmz_backend *be, unsigned flags, int64_t M, int64_t N, int64_t K, const float *A,
+                          int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc) {
+    const float beta = (flags & NMZ_MM_ACCUMULATE) ? 1.0f : 0.0f;
     int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
-    cublasStatus_t st;
+    nmz_status s;
     (void)be;
     if (M <= 0 || N <= 0) return NMZ_OK;
     if (ta && tb) return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "gemm: A and B cannot both be transposed");
@@ -2146,24 +2239,23 @@ static nmz_status cu_gemm(const nmz_backend *be, unsigned flags, int M, int N, i
         return NMZ_OK;
     }
     NEED(A && B);
-    st = g.sgemm(TS->blas, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &one, B, ldb, A, lda,
-                 &beta, C, ldc);
-    if (st != CUBLAS_STATUS_SUCCESS)
-        return nmz_backend_error(NMZ_ERR_STATE, "cuBLAS SGEMM failed (status %d) for %dx%dx%d", (int)st, M, N, K);
+    if ((s = sgemm(ta, tb, M, N, K, 1.0f, A, lda, 0, B, ldb, 0, beta, C, ldc, 0, 0)) != NMZ_OK) return s;
     return check("gemm");
 }
 
-static nmz_status cu_add_bias(const nmz_backend *be, size_t rows, int cols, float *y, const float *b) {
+static nmz_status cu_add_bias(const nmz_backend *be, size_t rows, int64_t cols, float *y, const float *b) {
     (void)be;
+    DIMS("add_bias", cols);
     if (!rows || cols <= 0) return NMZ_OK;
     NEED(y && b);
     k_add_bias<<<blocks_for(rows * cols), TPB, 0, TS->stream>>>(rows * cols, cols, y, b);
     return check("add_bias");
 }
 
-static nmz_status cu_add_bias3(const nmz_backend *be, int A, int B, int C, float *y, const float *bias) {
+static nmz_status cu_add_bias3(const nmz_backend *be, int64_t A, int64_t B, int64_t C, float *y, const float *bias) {
     size_t n = (size_t)A * B * C;
     (void)be;
+    DIMS("add_bias3", B, C);
     if (!n) return NMZ_OK;
     NEED(y && bias);
     if (FITS32(n))
@@ -2174,35 +2266,36 @@ static nmz_status cu_add_bias3(const nmz_backend *be, int A, int B, int C, float
 }
 
 /* out[j] += Σ_r a[r][j] (·b[r][j]), two deterministic passes */
-static nmz_status colsum(size_t rows, int cols, const float *a, const float *b, float *out) {
-    int gy = (int)((rows + 255) / 256);
+static nmz_status colsum(size_t rows, int64_t cols, const float *a, const float *b, float *out) {
+    int gy = (int)((rows + 255) / 256 < 256 ? (rows + 255) / 256 : 256);
     double *part;
+    DIMS("column sums", cols);
     if (!rows || cols <= 0) return NMZ_OK;
-    if (gy > 256) gy = 256;
     if (!(part = (double *)scratch((size_t)gy * cols * sizeof(double)))) return nmz__op_failed();
     k_colsum_part<<<dim3((unsigned)((cols + 31) / 32), (unsigned)gy), dim3(32, 8), 0, TS->stream>>>(rows, cols, a, b, part);
     k_colsum_finish<<<(unsigned)((cols + 127) / 128), 128, 0, TS->stream>>>(gy, cols, part, out);
     return check("column sums");
 }
 
-static nmz_status cu_colsum_add(const nmz_backend *be, size_t rows, int cols, const float *a, float *out) {
+static nmz_status cu_colsum_add(const nmz_backend *be, size_t rows, int64_t cols, const float *a, float *out) {
     (void)be;
     if (!rows || cols <= 0) return NMZ_OK;
     NEED(a && out);
     return colsum(rows, cols, a, NULL, out);
 }
 
-static nmz_status cu_rowsum_add(const nmz_backend *be, int rows, size_t cols, const float *a, float *out) {
+static nmz_status cu_rowsum_add(const nmz_backend *be, int64_t rows, size_t cols, const float *a, float *out) {
     (void)be;
     if (rows <= 0) return NMZ_OK;
     NEED(a && out);
-    k_rowsum<<<warps_blocks((size_t)rows), TPB, 0, TS->stream>>>(rows, cols, a, out);
+    k_rowsum<<<warps_blocks((size_t)rows), TPB, 0, TS->stream>>>((size_t)rows, cols, a, out);
     return check("row sums");
 }
 
-static nmz_status cu_transpose3(const nmz_backend *be, int A, int B, int C, const float *in, float *out) {
+static nmz_status cu_transpose3(const nmz_backend *be, int64_t A, int64_t B, int64_t C, const float *in, float *out) {
     size_t n = (size_t)A * B * C;
     (void)be;
+    DIMS("transpose", A, B, C);
     if (!n) return NMZ_OK;
     NEED(in && out);
     if (FITS32(n))
@@ -2229,17 +2322,19 @@ static nmz_status cu_act_backward(const nmz_backend *be, nmz_act act, float alph
     return check("activation backward");
 }
 
-static nmz_status cu_softmax_forward(const nmz_backend *be, size_t rows, int cols, const float *z, float *p) {
+static nmz_status cu_softmax_forward(const nmz_backend *be, size_t rows, int64_t cols, const float *z, float *p) {
     (void)be;
+    DIMS("softmax", cols);
     if (!rows) return NMZ_OK;
     NEED(z && p);
     k_softmax<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, z, p);
     return check("softmax");
 }
 
-static nmz_status cu_softmax_backward(const nmz_backend *be, size_t rows, int cols, const float *p, const float *dy,
+static nmz_status cu_softmax_backward(const nmz_backend *be, size_t rows, int64_t cols, const float *p, const float *dy,
                                       float *dz) {
     (void)be;
+    DIMS("softmax backward", cols);
     if (!rows) return NMZ_OK;
     NEED(p && dy && dz);
     k_softmax_bwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, cols, p, dy, dz);
@@ -2258,10 +2353,11 @@ static nmz_status cu_softmax_backward(const nmz_backend *be, size_t rows, int co
         return scalar_send();                                                                                        \
     } while (0)
 
-static nmz_status cu_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+static nmz_status cu_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                                 const float *t, const float *z, double *out) {
     size_t n = rows * (size_t)cols;
     (void)be;
+    DIMS("loss", cols);
     NEED(y && t && out);
     if (!rows) return nmz_backend_error(NMZ_ERR_ARG, "loss of an empty batch");
     if (kind == NMZ_LOSS_MSE) {
@@ -2280,9 +2376,10 @@ static nmz_status cu_loss_value(const nmz_backend *be, nmz_loss kind, size_t row
     }
 }
 
-static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+static nmz_status cu_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                                const float *t, float *gr) {
     (void)be;
+    DIMS("loss gradient", cols);
     if (!rows) return NMZ_OK;
     NEED(y && t && gr);
     if (kind == NMZ_LOSS_MSE)
@@ -2299,11 +2396,12 @@ static void count_ids(size_t rows, int cols, const float *ids, unsigned nb, doub
     k_sum_partials<<<1, 1, 0, TS->stream>>>(part, (int)nb, 1.0, n, 0);
 }
 
-static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int64_t cols, const float *y, const float *ids,
                                   const float *z, double *out) {
     unsigned nb = blocks_for(rows);
     double *part, *row_loss, *n, *slot;
     (void)be;
+    DIMS("loss", cols);
     NEED(y && ids && out);
     if (!rows) return nmz_backend_error(NMZ_ERR_ARG, "loss of an empty batch");
     /* the loss's partials, each row's loss, the count's partials, the count */
@@ -2319,11 +2417,12 @@ static nmz_status cu_ce_ids_value(const nmz_backend *be, size_t rows, int cols, 
     return scalar_send();
 }
 
-static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int64_t cols, const float *y, const float *ids,
                                  float *gr) {
     unsigned nb = blocks_for(rows);
     double *part;
     (void)be;
+    DIMS("loss gradient", cols);
     if (!rows) return NMZ_OK;
     NEED(y && ids && gr);
     if (!(part = (double *)scratch(((size_t)nb + 1) * sizeof(double)))) return nmz__op_failed();
@@ -2332,11 +2431,12 @@ static nmz_status cu_ce_ids_grad(const nmz_backend *be, size_t rows, int cols, c
     return check("loss gradient");
 }
 
-static nmz_status cu_ce_ids_correct(const nmz_backend *be, size_t rows, int cols, const float *y, const float *ids,
+static nmz_status cu_ce_ids_correct(const nmz_backend *be, size_t rows, int64_t cols, const float *y, const float *ids,
                                     double *out) {
     unsigned nb = blocks_for(rows);
     double *part, *ok, *slot;
     (void)be;
+    DIMS("accuracy", cols);
     NEED(y && ids && out);
     if (!rows) {
         *out = 0;
@@ -2351,53 +2451,72 @@ static nmz_status cu_ce_ids_correct(const nmz_backend *be, size_t rows, int cols
     return scalar_send();
 }
 
+/* the shape in ints (NMZ_OK), or the refusal of a field past an int */
+static nmz_status conv_ints(const char *op, const nmz_conv_shape *s, conv32 *c) {
+    DIMS(op, s->B, s->C, s->H, s->W, s->F, s->kh, s->kw, s->stride, s->pad, s->OH, s->OW);
+    c->B = (int)s->B, c->C = (int)s->C, c->H = (int)s->H, c->W = (int)s->W, c->F = (int)s->F, c->kh = (int)s->kh;
+    c->kw = (int)s->kw, c->stride = (int)s->stride, c->pad = (int)s->pad, c->OH = (int)s->OH, c->OW = (int)s->OW;
+    return NMZ_OK;
+}
+
 static nmz_status cu_im2col(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col) {
     size_t n = (size_t)s->C * s->kh * s->kw * s->B * s->OH * s->OW;
+    conv32 c;
+    nmz_status st;
     (void)be;
     if (!n) return NMZ_OK;
     NEED(x && col);
+    if ((st = conv_ints("im2col", s, &c)) != NMZ_OK) return st;
     if (FITS32(n) && FITS32((size_t)s->B * s->C * s->H * s->W))
-        k_im2col<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, x, col);
+        k_im2col<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(c, x, col);
     else
-        k_im2col<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, x, col);
+        k_im2col<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(c, x, col);
     return check("im2col");
 }
 
 static nmz_status cu_col2im(const nmz_backend *be, const nmz_conv_shape *s, const float *col, float *dx) {
     size_t n = (size_t)s->B * s->C * s->H * s->W;
+    conv32 c;
+    nmz_status st;
     (void)be;
     if (!n) return NMZ_OK;
     NEED(col && dx);
+    if ((st = conv_ints("col2im", s, &c)) != NMZ_OK) return st;
     if (FITS32(n) && FITS32((size_t)s->C * s->kh * s->kw * s->B * s->OH * s->OW))
-        k_col2im<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, col, dx);
+        k_col2im<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(c, col, dx);
     else
-        k_col2im<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(*s, col, dx);
+        k_col2im<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(c, col, dx);
     return check("col2im");
 }
 
-static nmz_status cu_pool_fwd(const nmz_backend *be, int planes, int H, int W, int size, int stride, int OH, int OW,
-                              const float *x, float *y, float *am) {
+static nmz_status cu_pool_fwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride,
+                              int64_t OH, int64_t OW, const float *x, float *y, float *am) {
     size_t n = (size_t)planes * OH * OW;
     (void)be;
+    DIMS("max-pool", H, W, OH, OW, H * W, OH * OW, size, stride);
     if (!n) return NMZ_OK;
     NEED(x && y && am);
     if (FITS32(n) && FITS32((size_t)planes * H * W))
-        k_pool_fwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, x, y, am);
+        k_pool_fwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, size, stride, OH, OW, x, y,
+                                                                    am);
     else
-        k_pool_fwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, x, y, am);
+        k_pool_fwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, size, stride, OH, OW, x, y, am);
     return check("max-pool");
 }
 
-static nmz_status cu_pool_bwd(const nmz_backend *be, int planes, int H, int W, int size, int stride, int OH, int OW,
-                              const float *dy, const float *am, float *dx) {
+static nmz_status cu_pool_bwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride,
+                              int64_t OH, int64_t OW, const float *dy, const float *am, float *dx) {
     size_t n = (size_t)planes * H * W;
     (void)be;
+    DIMS("max-pool backward", H, W, OH, OW, H * W, OH * OW, size, stride);
     if (!n) return NMZ_OK;
     NEED(dy && am && dx);
     if (FITS32(n) && FITS32((size_t)planes * OH * OW))
-        k_pool_bwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, dy, am, dx);
+        k_pool_bwd<unsigned><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, size, stride, OH, OW, dy,
+                                                                    am, dx);
     else
-        k_pool_bwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>(planes, H, W, size, stride, OH, OW, dy, am, dx);
+        k_pool_bwd<size_t><<<blocks_for(n), TPB, 0, TS->stream>>>((size_t)planes, H, W, size, stride, OH, OW, dy, am,
+                                                                  dx);
     return check("max-pool backward");
 }
 
@@ -2412,18 +2531,20 @@ static nmz_status cu_dropout_mask(const nmz_backend *be, size_t n, float rate, n
     return check("dropout");
 }
 
-static nmz_status cu_embed_forward(const nmz_backend *be, size_t n, int V, int D, const float *ids, const float *W,
-                                   float *y) {
+static nmz_status cu_embed_forward(const nmz_backend *be, size_t n, int64_t V, int64_t D, const float *ids,
+                                   const float *W, float *y) {
     (void)be;
+    DIMS("embedding", V, D);
     if (!n) return NMZ_OK;
     NEED(ids && W && y);
     k_embed_fwd<<<blocks_for(n * D), TPB, 0, TS->stream>>>(n, V, D, ids, W, y);
     return check("embedding");
 }
 
-static nmz_status cu_embed_backward(const nmz_backend *be, size_t n, int V, int D, const float *ids, const float *dy,
-                                    float *dW) {
+static nmz_status cu_embed_backward(const nmz_backend *be, size_t n, int64_t V, int64_t D, const float *ids,
+                                    const float *dy, float *dW) {
     (void)be;
+    DIMS("embedding backward", V, D);
     if (!n) return NMZ_OK;
     NEED(ids && dy && dW);
     if ((double)V * (double)n <= 16777216.0)
@@ -2434,29 +2555,30 @@ static nmz_status cu_embed_backward(const nmz_backend *be, size_t n, int V, int 
 }
 
 /* NULL when every row has the same offset (then *off0 is it); else a device copy */
-static int *offsets(int B, const int *off, int *off0, nmz_status *s) {
-    int b, *d;
+static int64_t *offsets(int64_t B, const int64_t *off, int64_t *off0, nmz_status *s) {
+    int64_t b, *d;
     *s = NMZ_OK;
     *off0 = off[0];
     for (b = 1; b < B; b++)
         if (off[b] != off[0]) break;
     if (b == B) return NULL;
-    d = (int *)scratch((size_t)B * sizeof(int));
+    d = (int64_t *)scratch((size_t)B * sizeof(int64_t));
     if (!d) {
         *s = nmz__op_failed();
         return NULL;
     }
     if (TS->capturing) TS->capture_unsafe = 1; /* host offsets in a graph */
-    if (cudaMemcpyAsync(d, off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
+    if (cudaMemcpyAsync(d, off, (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, TS->stream) != cudaSuccess)
         *s = check("offsets");
     return d;
 }
 
-static nmz_status cu_posenc_forward(const nmz_backend *be, int B, int T, int D, const int *off, const float *x,
-                                    const float *P, float *y) {
+static nmz_status cu_posenc_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off,
+                                    const float *x, const float *P, float *y) {
     nmz_status s;
-    int o0, *d;
+    int64_t o0, *d;
     (void)be;
+    DIMS("position encoding", B, T, D);
     if (!B || !T) return NMZ_OK;
     NEED(x && P && y);
     d = offsets(B, off, &o0, &s);
@@ -2465,11 +2587,12 @@ static nmz_status cu_posenc_forward(const nmz_backend *be, int B, int T, int D, 
     return check("position encoding");
 }
 
-static nmz_status cu_posenc_backward(const nmz_backend *be, int B, int T, int D, const int *off, const float *dy,
-                                     float *dP) {
+static nmz_status cu_posenc_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off,
+                                     const float *dy, float *dP) {
     nmz_status s;
-    int o0, *d;
+    int64_t o0, *d;
     (void)be;
+    DIMS("position encoding backward", B, T, D);
     if (!B || !T) return NMZ_OK;
     NEED(dy && dP);
     d = offsets(B, off, &o0, &s);
@@ -2481,19 +2604,21 @@ static nmz_status cu_posenc_backward(const nmz_backend *be, int B, int T, int D,
     return check("position encoding backward");
 }
 
-static nmz_status cu_ln_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x, const float *gn,
-                                const float *b, float *y, float *xh, float *mean, float *rstd) {
+static nmz_status cu_ln_forward(const nmz_backend *be, size_t rows, int64_t D, float eps, const float *x,
+                                const float *gn, const float *b, float *y, float *xh, float *mean, float *rstd) {
     (void)be;
+    DIMS("layernorm", D);
     if (!rows) return NMZ_OK;
     NEED(x && gn && b && y && xh && mean && rstd);
     k_ln_fwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, eps, x, gn, b, y, xh, mean, rstd);
     return check("layernorm");
 }
 
-static nmz_status cu_ln_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xh,
+static nmz_status cu_ln_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy, const float *xh,
                                  const float *rstd, const float *gn, float *dx, float *dg, float *db, float *dxhat) {
     nmz_status s;
     (void)be;
+    DIMS("layernorm backward", D);
     if (!rows) return NMZ_OK;
     NEED(dy && xh && rstd && gn && dg && db);
     k_ln_bwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, dy, xh, rstd, gn, dx, dxhat);
@@ -2503,19 +2628,21 @@ static nmz_status cu_ln_backward(const nmz_backend *be, size_t rows, int D, cons
 }
 
 /* ---- the decoder layers' ops (backend ABI 6) */
-static nmz_status cu_rms_forward(const nmz_backend *be, size_t rows, int D, double eps, const float *x, const float *gn,
-                                 float *y, float *xn, float *r) {
+static nmz_status cu_rms_forward(const nmz_backend *be, size_t rows, int64_t D, double eps, const float *x,
+                                 const float *gn, float *y, float *xn, float *r) {
     (void)be;
+    DIMS("rmsnorm", D);
     if (!rows) return NMZ_OK;
     NEED(x && gn && y && xn && r);
     k_rms_fwd<<<warps_blocks(rows), TPB, 0, TS->stream>>>(rows, D, eps, x, gn, y, xn, r);
     return check("rmsnorm");
 }
 
-static nmz_status cu_rms_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+static nmz_status cu_rms_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy, const float *xn,
                                   const float *r, const float *gn, float *dx, float *dg) {
     nmz_status s;
     (void)be;
+    DIMS("rmsnorm backward", D);
     if (!rows) return NMZ_OK;
     NEED(dy && xn && r && gn && dg);
     if (dx) {
@@ -2525,10 +2652,11 @@ static nmz_status cu_rms_backward(const nmz_backend *be, size_t rows, int D, con
     return colsum(rows, D, dy, xn, dg); /* dg += Σ dy ⊙ xn */
 }
 
-static nmz_status cu_rope_rotate(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
-                                 size_t ld, int sign) {
+static nmz_status cu_rope_rotate(const nmz_backend *be, int64_t B, int64_t T, int64_t n, int64_t d, int64_t p0,
+                                 const float *cs, float *x, size_t ld, int sign) {
     const size_t pairs = (size_t)B * T * n * (d / 2);
     (void)be;
+    DIMS("rotary positions", T, n, d, p0);
     if (!pairs) return NMZ_OK;
     NEED(cs && x);
     k_rope<<<blocks_for(pairs), TPB, 0, TS->stream>>>(pairs, T, n, d, p0, cs, x, ld, sign < 0 ? -1.0f : 1.0f);
@@ -2553,13 +2681,10 @@ static nmz_status cu_glu_backward(const nmz_backend *be, nmz_act act, size_t n, 
 }
 
 /* row-major, strided batched: C_i = α·op(A_i)·op(B_i) + β·C_i, i = 0 … batch−1 */
-static nmz_status gemm_sb(int ta, int tb, int M, int N, int K, float alpha, const float *A, int lda, long long sa,
-                          const float *B, int ldb, long long sb, float beta, float *C, int ldc, long long sc, int batch) {
-    cublasStatus_t st = g.sgemm_sb(TS->blas, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &alpha,
-                                   B, ldb, sb, A, lda, sa, &beta, C, ldc, sc, batch);
-    if (st != CUBLAS_STATUS_SUCCESS)
-        return nmz_backend_error(NMZ_ERR_STATE, "cuBLAS strided batched SGEMM failed (status %d)", (int)st);
-    return NMZ_OK;
+static nmz_status gemm_sb(int ta, int tb, int64_t M, int64_t N, int64_t K, float alpha, const float *A, int64_t lda,
+                          long long sa, const float *B, int64_t ldb, long long sb, float beta, float *C, int64_t ldc,
+                          long long sc, int64_t batch) {
+    return sgemm(ta, tb, M, N, K, alpha, A, lda, sa, B, ldb, sb, beta, C, ldc, sc, batch);
 }
 
 /* Attention on the GPU (nmz_attn_dims). Long query blocks (training, a prompt): the products of all (row, head)
@@ -2584,13 +2709,13 @@ typedef struct bh_stride {
 /* the product for every (row, query head) pair: one strided batched call per query head (batched over the rows), or
  * per row and place in a group (batched over the key | value heads), whichever makes fewer calls — each call costs
  * a launch, 10–20 µs under WDDM. Both add a key | value head's G products into its gradient (β = 1) in head order. */
-static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int M, int N, int K, float alpha, const float *A,
-                          int lda, bh_stride sa, const float *Bm, int ldb, bh_stride sb, float beta, float *C, int ldc,
-                          bh_stride sc) {
-    const int G = a->G, nkv = a->H / G;
+static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int64_t M, int64_t N, int64_t K, float alpha,
+                          const float *A, int64_t lda, bh_stride sa, const float *Bm, int64_t ldb, bh_stride sb,
+                          float beta, float *C, int64_t ldc, bh_stride sc) {
+    const int64_t G = a->G, nkv = a->H / G;
     nmz_status s;
     if (a->H <= a->B * G) {
-        for (int h = 0; h < a->H; h++) {
+        for (int64_t h = 0; h < a->H; h++) {
             const size_t oa = sa.heads * (sa.kv ? h / G : h), ob = sb.heads * (sb.kv ? h / G : h),
                          oc = sc.heads * (sc.kv ? h / G : h);
             if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)sa.rows, Bm + ob, ldb, (long long)sb.rows,
@@ -2599,8 +2724,8 @@ static nmz_status gemm_bh(const nmz_attn_dims *a, int ta, int tb, int M, int N, 
         }
         return NMZ_OK;
     }
-    for (int b = 0; b < a->B; b++)
-        for (int i = 0; i < G; i++) { /* query head kh·G + i of every key | value head kh */
+    for (int64_t b = 0; b < a->B; b++)
+        for (int64_t i = 0; i < G; i++) { /* query head kh·G + i of every key | value head kh */
             const size_t oa = b * sa.rows + (sa.kv ? 0 : i * sa.heads), ob = b * sb.rows + (sb.kv ? 0 : i * sb.heads),
                          oc = b * sc.rows + (sc.kv ? 0 : i * sc.heads);
             if ((s = gemm_sb(ta, tb, M, N, K, alpha, A + oa, lda, (long long)(sa.kv ? sa.heads : G * sa.heads), Bm + ob,
@@ -2626,12 +2751,13 @@ __global__ void k_heads_unstack(size_t n, int rows, int heads, int d, const floa
         *o = add ? *o + y[i] : y[i];
     }
 }
-static nmz_status heads_stack(int B, int rows, int heads, int d, const float *x, size_t ld, float *y) {
+static nmz_status heads_stack(int64_t B, int64_t rows, int64_t heads, int64_t d, const float *x, size_t ld, float *y) {
     const size_t n = (size_t)B * heads * rows * d;
     k_heads_stack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, x, ld, y);
     return check("attention heads");
 }
-static nmz_status heads_unstack(int B, int rows, int heads, int d, const float *y, float *x, size_t ld, int add) {
+static nmz_status heads_unstack(int64_t B, int64_t rows, int64_t heads, int64_t d, const float *y, float *x, size_t ld,
+                                int add) {
     const size_t n = (size_t)B * heads * rows * d;
     k_heads_unstack<<<blocks_for(n), TPB, 0, TS->stream>>>(n, rows, heads, d, y, x, ld, add);
     return check("attention heads");
@@ -2639,7 +2765,7 @@ static nmz_status heads_unstack(int B, int rows, int heads, int d, const float *
 
 /* a long block stacks its heads (G > 1); its buffer (floats): the queries (the forward's context after them) and the
  * keys and values, and in the backward the context's gradient (∂L/∂q after it) */
-static int stacked_heads(int G, int T) { return G > 1 && T >= ATTN_GEMM_MIN_T; }
+static int stacked_heads(int64_t G, int64_t T) { return G > 1 && T >= ATTN_GEMM_MIN_T; }
 static size_t stacked_floats(size_t B, size_t H, size_t G, size_t T, size_t Tk, size_t d, int backward) {
     return (backward ? 2 : 1) * B * H * T * d + 2 * B * (H / G) * Tk * d;
 }
@@ -2663,7 +2789,7 @@ static unsigned *attn_counters(void) {
  * together); one strided batched call per product over the B·K heads */
 static nmz_status stacked_forward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, float *P,
                                   float *S, float *ctx) {
-    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const int64_t B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
     const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
     float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 0)), *Kh, *V;
     nmz_status s;
@@ -2684,7 +2810,7 @@ static nmz_status stacked_forward(const nmz_attn_dims *a, float scale, const flo
  * into the stacked buffer whose input it no longer needs, and added to the gradients where they are */
 static nmz_status stacked_backward(const nmz_attn_dims *a, float scale, const float *q, const float *kv, const float *P,
                                    const float *dctx, float *dP, float *dq, float *dkv) {
-    const int B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
+    const int64_t B = a->B, H = a->H, K = H / a->G, T = a->T, Tk = a->Tk, d = a->d, M = a->G * T;
     const long long sq = (long long)M * d, skv = (long long)Tk * d, sp = (long long)M * Tk;
     float *Q = work(WORK_HEADS, stacked_floats(B, H, a->G, T, Tk, d, 1)), *DC, *Kh, *V;
     nmz_status s;
@@ -2711,18 +2837,22 @@ static nmz_status stacked_backward(const nmz_attn_dims *a, float scale, const fl
 
 /* dP NULL (backward): the thread's own buffer (a layer keeps no dP of its own when it is not traced: one buffer for
  * every layer); the forward's few-rows kernel keeps its chunks' partial results in that buffer too */
+/* the attention kernels take its dimensions in ints */
+#define ATTN_DIMS(op) DIMS(op, a->B, a->H, a->G, a->T, a->Tk, a->Tp, a->Tf, a->d)
+
 static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
                                   float *P, float *S, float *ctx) {
-    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
+    const int64_t B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
     const float scale = (float)(1.0 / sqrt((double)d));
     const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
                     sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
     nmz_status s;
     (void)be;
+    ATTN_DIMS("attention");
     if (!B || !T) return NMZ_OK;
     NEED(q && kv && P && ctx && a->G >= 1 && H % a->G == 0);
     if (T < ATTN_GEMM_MIN_T && (size_t)B * H * T < ATTN_ROW_BLOCKS && d <= TPB) {
-        const int ng = a->G < ATTN_GROUP ? a->G : ATTN_GROUP, chunks = (Tk + TPB - 1) / TPB;
+        const int ng = (int)(a->G < ATTN_GROUP ? a->G : ATTN_GROUP), chunks = (int)((Tk + TPB - 1) / TPB);
         const size_t blocks = (size_t)B * (H / a->G) * ((a->G + ATTN_GROUP - 1) / ATTN_GROUP) * T * chunks;
         const size_t shared = (size_t)ng * (d + TPB + (TPB / d) * d) * sizeof(float);
         float *part = work(WORK_ATTN, blocks * ng * (d + 2));
@@ -2737,24 +2867,25 @@ static nmz_status cu_attn_forward(const nmz_backend *be, const nmz_attn_dims *a,
     }
     if (stacked_heads(a->G, T)) return stacked_forward(a, scale, q, kv, P, S, ctx);
     /* scores S = Q·Kᵀ/√d, [T, Tk] per (row, head); then the masked softmax */
-    if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int)a->qs, sq, kv, (int)a->kvs, skv, 0.0f, S ? S : P, Tk, sp)) !=
-        NMZ_OK)
+    if ((s = gemm_bh(a, 0, 1, T, Tk, d, scale, q, (int64_t)a->qs, sq, kv, (int64_t)a->kvs, skv, 0.0f, S ? S : P, Tk,
+                     sp)) != NMZ_OK)
         return s;
     k_attn_softmax<<<warps_blocks((size_t)B * H * T), TPB, 0, TS->stream>>>((size_t)B * H * T, T, Tk, a->Tp, a->Tf, S ? S : P, P);
     if ((s = check("attention softmax")) != NMZ_OK) return s;
     /* context = weights · values, the heads side by side */
-    return gemm_bh(a, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + a->vo, (int)a->kvs, skv, 0.0f, ctx, (int)a->cs, sc);
+    return gemm_bh(a, 0, 0, T, d, Tk, 1.0f, P, Tk, sp, kv + a->vo, (int64_t)a->kvs, skv, 0.0f, ctx, (int64_t)a->cs, sc);
 }
 
 static nmz_status cu_attn_backward(const nmz_backend *be, const nmz_attn_dims *a, const float *q, const float *kv,
                                    const float *P, const float *dctx, float *dP, float *dq, float *dkv) {
-    const int B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
+    const int64_t B = a->B, H = a->H, T = a->T, Tk = a->Tk, d = a->d;
     const float scale = (float)(1.0 / sqrt((double)d));
     const bh_stride sq = {(size_t)T * a->qs, (size_t)d, 0}, skv = {(size_t)Tk * a->kvs, (size_t)d, 1},
                     sp = {(size_t)H * T * Tk, (size_t)T * Tk, 0}, sc = {(size_t)T * a->cs, (size_t)d, 0};
-    const int qs = (int)a->qs, kvs = (int)a->kvs, cs = (int)a->cs;
+    const int64_t qs = (int64_t)a->qs, kvs = (int64_t)a->kvs, cs = (int64_t)a->cs;
     nmz_status s;
     (void)be;
+    ATTN_DIMS("attention backward");
     if (!B || !T) return NMZ_OK;
     if (!dP && !(dP = work(WORK_ATTN, (size_t)B * H * T * Tk))) return nmz__op_failed();
     NEED(q && kv && P && dctx && dq && dkv && a->G >= 1 && H % a->G == 0);
@@ -2783,57 +2914,67 @@ static nmz_seq_record rec_of(const nmz_seq_record *r) {
 }
 
 #define CELL(n) blocks_for((size_t)(n)), TPB, 0, TS->stream
-static nmz_status cu_rnn_cell_forward(const nmz_backend *be, int B, int H, nmz_rows z, nmz_rows h) {
+static nmz_status cu_rnn_cell_forward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows z, nmz_rows h) {
     (void)be;
+    DIMS("rnn cell", B, H);
     NEED(z.p && h.p);
     k_rnn_fwd<<<CELL(B * H)>>>(B, H, z, h);
     return check("rnn cell");
 }
-static nmz_status cu_rnn_cell_backward(const nmz_backend *be, int B, int H, nmz_rows h, nmz_rows dy, nmz_rows dh_next,
-                                       nmz_rows dz, const nmz_seq_record *rec, int t) {
+static nmz_status cu_rnn_cell_backward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows h, nmz_rows dy,
+                                       nmz_rows dh_next, nmz_rows dz, const nmz_seq_record *rec, int64_t t) {
     (void)be;
+    DIMS("rnn cell backward", B, H, t);
     NEED(h.p && dy.p && dh_next.p && dz.p);
     k_rnn_bwd<<<CELL(B * H)>>>(B, H, h, dy, dh_next, dz, rec_of(rec), t);
     return check("rnn cell backward");
 }
-static nmz_status cu_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,
-                                       nmz_rows h) {
+static nmz_status cu_lstm_cell_forward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows c_prev,
+                                       nmz_rows c, nmz_rows h) {
     (void)be;
+    DIMS("lstm cell", B, H);
     NEED(a.p && c_prev.p && c.p && h.p);
     k_lstm_fwd<<<CELL(B * H)>>>(B, H, a, c_prev, c, h);
     return check("lstm cell");
 }
-static nmz_status cu_lstm_cell_backward(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows c,
+static nmz_status cu_lstm_cell_backward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows c,
                                         nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows dc_next, nmz_rows da,
-                                        const nmz_seq_record *rec, int t) {
+                                        const nmz_seq_record *rec, int64_t t) {
     (void)be;
+    DIMS("lstm cell backward", B, H, t);
     NEED(gates.p && c.p && c_prev.p && dy.p && dh_next.p && dc_next.p && da.p);
     k_lstm_bwd<<<CELL(B * H)>>>(B, H, gates, c, c_prev, dy, dh_next, dc_next, da, rec_of(rec), t);
     return check("lstm cell backward");
 }
-static nmz_status cu_gru_cell_forward1(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
+static nmz_status cu_gru_cell_forward1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev,
+                                       nmz_rows rh) {
     (void)be;
+    DIMS("gru cell", B, H);
     NEED(a.p && h_prev.p && rh.p);
     k_gru_fwd1<<<CELL(B * H)>>>(B, H, a, h_prev, rh);
     return check("gru cell");
 }
-static nmz_status cu_gru_cell_forward2(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows h) {
+static nmz_status cu_gru_cell_forward2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev,
+                                       nmz_rows h) {
     (void)be;
+    DIMS("gru cell", B, H);
     NEED(a.p && h_prev.p && h.p);
     k_gru_fwd2<<<CELL(B * H)>>>(B, H, a, h_prev, h);
     return check("gru cell");
 }
-static nmz_status cu_gru_cell_backward1(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev,
+static nmz_status cu_gru_cell_backward1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev,
                                         nmz_rows dy, nmz_rows dh_next, nmz_rows da, nmz_rows direct, nmz_rows rh,
-                                        const nmz_seq_record *rec, int t) {
+                                        const nmz_seq_record *rec, int64_t t) {
     (void)be;
+    DIMS("gru cell backward", B, H, t);
     NEED(gates.p && h_prev.p && dy.p && dh_next.p && da.p && direct.p && rh.p);
     k_gru_bwd1<<<CELL(B * H)>>>(B, H, gates, h_prev, dy, dh_next, da, direct, rh, rec_of(rec), t);
     return check("gru cell backward");
 }
-static nmz_status cu_gru_cell_backward2(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev,
+static nmz_status cu_gru_cell_backward2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev,
                                         nmz_rows drh, nmz_rows direct, nmz_rows da, nmz_rows dh_next) {
     (void)be;
+    DIMS("gru cell backward", B, H);
     NEED(gates.p && h_prev.p && drh.p && direct.p && da.p && dh_next.p);
     k_gru_bwd2<<<CELL(B * H)>>>(B, H, gates, h_prev, drh, direct, da, dh_next);
     return check("gru cell backward");
@@ -2842,10 +2983,10 @@ static nmz_status cu_gru_cell_backward2(const nmz_backend *be, int B, int H, nmz
 
 /* ------------------------------------------------- fused sequences (host) */
 
-static unsigned seq_threads(int n) { return (unsigned)((n + 31) / 32 * 32); }
+static unsigned seq_threads(int64_t n) { return (unsigned)((n + 31) / 32 * 32); }
 
 /* W [H, G] → WhT [G, H] (work buffer 0) */
-static float *transposed(const float *W, int H, int G) {
+static float *transposed(const float *W, int64_t H, int64_t G) {
     float *t = work(0, (size_t)G * H);
     if (t && FITS32((size_t)G * H))
         k_transpose3<unsigned><<<blocks_for((size_t)G * H), TPB, 0, TS->stream>>>(H, G, 1, W, t);
@@ -2856,8 +2997,9 @@ static float *transposed(const float *W, int H, int G) {
 
 /* the weight gradients of all steps at once, as in the layers' composition:
  * dWx += xᵀ·dA, dWh (columns c0 … c0+n) += prevᵀ·dA, db += Σ dA, dx = dA·Wxᵀ */
-static nmz_status seq_grads(int B, int T, int D, int H, int G, const float *x, const float *y, const float *h0,
-                            const float *Wx, const float *dA, float *dWx, float *dWh, float *db, float *dx, int cols) {
+static nmz_status seq_grads(int64_t B, int64_t T, int64_t D, int64_t H, int64_t G, const float *x, const float *y,
+                            const float *h0, const float *Wx, const float *dA, float *dWx, float *dWh, float *db,
+                            float *dx, int64_t cols) {
     float *prev = work(2, (size_t)B * T * H);
     nmz_status s;
     if (!prev) return nmz__op_failed();
@@ -2871,11 +3013,13 @@ static nmz_status seq_grads(int B, int T, int D, int H, int G, const float *x, c
     return dx ? cu_gemm(&g_be, NMZ_MM_TRANS_B, B * T, D, G, dA, G, Wx, G, dx, D) : NMZ_OK;
 }
 
-static nmz_status cu_rnn_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
-                                 const float *Wxh, const float *Whh, const float *b, float *y, float *z) {
+static nmz_status cu_rnn_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                 const float *h0, const float *Wxh, const float *Whh, const float *b, float *y,
+                                 float *z) {
     nmz_status s;
     (void)be;
     if (H > 1024) return NMZ_ERR_UNSUPPORTED; /* one block per row: the layer composes it instead */
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && h0 && Wxh && Whh && b && y);
     if (!z && !(z = work(1, (size_t)B * T * H))) return nmz__op_failed();
@@ -2886,13 +3030,15 @@ static nmz_status cu_rnn_forward(const nmz_backend *be, int B, int T, int D, int
     return check("rnn sequence");
 }
 
-static nmz_status cu_rnn_backward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *y,
-                                  const float *h0, const float *Wxh, const float *Whh, const float *dy, float *dWxh,
-                                  float *dWhh, float *db, float *dx, float *dh_next, const nmz_seq_record *rec) {
+static nmz_status cu_rnn_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                  const float *y, const float *h0, const float *Wxh, const float *Whh, const float *dy,
+                                  float *dWxh, float *dWhh, float *db, float *dx, float *dh_next,
+                                  const nmz_seq_record *rec) {
     float *WhT, *dz;
     nmz_status s;
     (void)be;
     if (H > 1024) return NMZ_ERR_UNSUPPORTED;
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && y && h0 && Wxh && Whh && dy && dWxh && dWhh && db && dh_next);
     if (!(WhT = transposed(Whh, H, H)) || !(dz = work(1, (size_t)B * T * H))) return nmz__op_failed();
@@ -2902,13 +3048,14 @@ static nmz_status cu_rnn_backward(const nmz_backend *be, int B, int T, int D, in
     return seq_grads(B, T, D, H, H, x, y, h0, Wxh, dz, dWxh, dWhh, db, dx, H);
 }
 
-static nmz_status cu_lstm_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
-                                  const float *c0, const float *Wx, const float *Wh, const float *b, float *y,
-                                  float *gates, float *c) {
-    const int G = 4 * H;
+static nmz_status cu_lstm_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                  const float *h0, const float *c0, const float *Wx, const float *Wh, const float *b,
+                                  float *y, float *gates, float *c) {
+    const int64_t G = 4 * H;
     nmz_status s;
     (void)be;
     if (G > 1024) return NMZ_ERR_UNSUPPORTED;
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && h0 && c0 && Wx && Wh && b && y && gates && c);
     if ((s = cu_gemm(&g_be, 0, B * T, G, D, x, D, Wx, G, gates, G)) != NMZ_OK ||
@@ -2919,15 +3066,16 @@ static nmz_status cu_lstm_forward(const nmz_backend *be, int B, int T, int D, in
     return check("lstm sequence");
 }
 
-static nmz_status cu_lstm_backward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *y,
-                                   const float *h0, const float *c0, const float *gates, const float *c,
+static nmz_status cu_lstm_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                   const float *y, const float *h0, const float *c0, const float *gates, const float *c,
                                    const float *Wx, const float *Wh, const float *dy, float *dWx, float *dWh,
                                    float *db, float *dx, float *dh_next, float *dc_next, const nmz_seq_record *rec) {
-    const int G = 4 * H;
+    const int64_t G = 4 * H;
     float *WhT, *dA;
     nmz_status s;
     (void)be;
     if (G > 1024) return NMZ_ERR_UNSUPPORTED;
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && y && h0 && c0 && gates && c && Wx && Wh && dy && dWx && dWh && db && dh_next && dc_next);
     if (!(WhT = transposed(Wh, H, G)) || !(dA = work(1, (size_t)B * T * G))) return nmz__op_failed();
@@ -2937,12 +3085,14 @@ static nmz_status cu_lstm_backward(const nmz_backend *be, int B, int T, int D, i
     return seq_grads(B, T, D, H, G, x, y, h0, Wx, dA, dWx, dWh, db, dx, G);
 }
 
-static nmz_status cu_gru_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
-                                 const float *Wx, const float *Wh, const float *b, float *y, float *gates) {
-    const int G = 3 * H;
+static nmz_status cu_gru_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                 const float *h0, const float *Wx, const float *Wh, const float *b, float *y,
+                                 float *gates) {
+    const int64_t G = 3 * H;
     nmz_status s;
     (void)be;
     if (2 * H > 1024) return NMZ_ERR_UNSUPPORTED;
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && h0 && Wx && Wh && b && y && gates);
     if ((s = cu_gemm(&g_be, 0, B * T, G, D, x, D, Wx, G, gates, G)) != NMZ_OK ||
@@ -2952,15 +3102,16 @@ static nmz_status cu_gru_forward(const nmz_backend *be, int B, int T, int D, int
     return check("gru sequence");
 }
 
-static nmz_status cu_gru_backward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *y,
-                                  const float *h0, const float *gates, const float *Wx, const float *Wh,
+static nmz_status cu_gru_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                  const float *y, const float *h0, const float *gates, const float *Wx, const float *Wh,
                                   const float *dy, float *dWx, float *dWh, float *db, float *dx, float *dh_next,
                                   const nmz_seq_record *rec) {
-    const int G = 3 * H;
+    const int64_t G = 3 * H;
     float *WhT, *dA, *RH;
     nmz_status s;
     (void)be;
     if (G > 1024) return NMZ_ERR_UNSUPPORTED;
+    DIMS_OR_DECLINE(B, T);
     if (!B || !T) return NMZ_OK;
     NEED(x && y && h0 && gates && Wx && Wh && dy && dWx && dWh && db && dh_next);
     if (!(WhT = transposed(Wh, H, G)) || !(dA = work(1, (size_t)B * T * G)) || !(RH = work(3, (size_t)B * T * H)))
@@ -3049,36 +3200,39 @@ static nmz_status cu_scale(const nmz_backend *be, int k, float *const *x, const 
     return check("scale");
 }
 
-static nmz_status cu_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int groups,
+static nmz_status cu_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int64_t groups,
                                 const float *offset, const float *scale, float *x, int grad) {
     (void)be;
+    DIMS("normalization", groups);
     if (!n || !per) return NMZ_OK;
     NEED(offset && scale && x);
     k_norm<<<blocks_for(n), TPB, 0, TS->stream>>>(n, per, div, groups, offset, scale, x, grad);
     return check("normalization");
 }
 
-static nmz_status cu_gather_rows(const nmz_backend *be, int rows, size_t width, const float *idx, const float *src,
+static nmz_status cu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const float *idx, const float *src,
                                  float *dst) {
     (void)be;
     if (rows <= 0 || !width) return NMZ_OK;
     NEED(idx && src && dst);
-    k_gather<<<blocks_for((size_t)rows * width), TPB, 0, TS->stream>>>(rows, width, idx, src, dst);
+    k_gather<<<blocks_for((size_t)rows * width), TPB, 0, TS->stream>>>((size_t)rows, width, idx, src, dst);
     return check("gather");
 }
 
-static nmz_status cu_window_rows(const nmz_backend *be, const nmz_window_src *w, int rows, const float *idx, int first,
-                                 float *out) {
+static nmz_status cu_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const float *idx,
+                                 int64_t first, float *out) {
     (void)be;
     if (rows <= 0 || !w || w->window <= 0 || w->inputs <= 0) return NMZ_OK;
     NEED(w->in && w->mode && w->starts && w->off && w->mul && out);
-    k_windows<<<blocks_for((size_t)rows * (size_t)w->window * (size_t)w->inputs), TPB, 0, TS->stream>>>(*w, rows, idx,
-                                                                                                          first, out);
+    DIMS("windows", w->window, w->inputs);
+    k_windows<<<blocks_for((size_t)rows * (size_t)w->window * (size_t)w->inputs), TPB, 0, TS->stream>>>(
+        *w, (size_t)rows, idx, first, out);
     return check("windows");
 }
 
-static nmz_status cu_onehot(const nmz_backend *be, size_t n, int V, const float *ids, float *out) {
+static nmz_status cu_onehot(const nmz_backend *be, size_t n, int64_t V, const float *ids, float *out) {
     (void)be;
+    DIMS("one-hot", V);
     if (!n) return NMZ_OK;
     NEED(ids && out);
     if (cudaMemsetAsync(out, 0, n * (size_t)V * sizeof(float), TS->stream) != cudaSuccess) return check("one-hot");
@@ -3086,11 +3240,12 @@ static nmz_status cu_onehot(const nmz_backend *be, size_t n, int V, const float 
     return check("one-hot");
 }
 
-static nmz_status cu_count_correct(const nmz_backend *be, int mode, size_t rows, int cols, const float *y,
+static nmz_status cu_count_correct(const nmz_backend *be, int mode, size_t rows, int64_t cols, const float *y,
                                    const float *t, double *out) {
     unsigned nb = blocks_for(rows);
     double *part, *ok, *slot;
     (void)be;
+    DIMS("accuracy", cols);
     NEED(y && t && out);
     if (!rows) {
         *out = 0;
@@ -3316,29 +3471,69 @@ static void *dnn_workspace(cu_thread *t, size_t bytes) {
     return t->dnn_ws;
 }
 
+/* a · b, or INT_MAX + 1 past an int (a, b in 0 … INT_MAX + 1) */
+static int64_t dnn_mul(int64_t a, int64_t b) { return a && b > INT_MAX / a ? (int64_t)INT_MAX + 1 : a * b; }
+
+/* cuDNN takes a tensor's dimensions and its element count in ints: the samples it computes at once (the batch, or
+ * parts of it whose tensors fit); 0: a field or one sample alone does not fit, and cuDNN declines the shape */
+static int64_t dnn_chunk(const nmz_conv_shape *s) {
+    const int64_t f[] = {s->B, s->C, s->H, s->W, s->F, s->kh, s->kw, s->stride, s->pad, s->OH, s->OW};
+    int64_t xs, ys;
+    for (size_t i = 0; i < sizeof f / sizeof f[0]; i++)
+        if (f[i] < 0 || (i > 0 && f[i] > INT_MAX)) return 0;
+    xs = dnn_mul(dnn_mul(s->C, s->H), s->W), ys = dnn_mul(dnn_mul(s->F, s->OH), s->OW);
+    if (xs > INT_MAX || ys > INT_MAX || dnn_mul(dnn_mul(s->F, s->C), dnn_mul(s->kh, s->kw)) > INT_MAX) return 0;
+    xs = xs > ys ? xs : ys;
+    return xs && s->B > INT_MAX / xs ? INT_MAX / xs : s->B;
+}
+
 /* the convolution and its gradients by cuDNN when the thread's driver is "cudnn" and cuDNN has a
  * deterministic algorithm for the shape; otherwise NMZ_ERR_UNSUPPORTED before anything is touched,
- * and conv2d composes the native ops (im2col, cuBLAS) */
-static cu_thread *dnn_ready(const nmz_conv_shape *s, dnn_conv **c) {
+ * and conv2d composes the native ops (im2col, cuBLAS). A batch whose tensors do not fit cuDNN's ints runs in
+ * parts of *chunk samples: *c the parts' shape, *cr the last part's when it is smaller (else NULL) */
+static cu_thread *dnn_ready(const nmz_conv_shape *s, dnn_conv **c, dnn_conv **cr, int64_t *chunk) {
     cu_thread *t;
-    if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load()) return NULL;
+    nmz_conv_shape p = *s;
+    if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load() || !(*chunk = dnn_chunk(s))) return NULL;
     t = TS;
-    if (!t->stream || !dnn_handle(t) || !(*c = dnn_entry(t, s))) return NULL;
+    p.B = *chunk;
+    if (!t->stream || !dnn_handle(t) || !(*c = dnn_entry(t, &p))) return NULL;
+    *cr = NULL;
+    if (s->B % *chunk) { /* (the entry just used is the newest: this one does not replace it) */
+        p.B = s->B % *chunk;
+        if (!(*cr = dnn_entry(t, &p))) return NULL;
+    }
     return t;
+}
+
+/* the workspace of a backward call (with the input's gradient: data) */
+static size_t dnn_bwd_ws(const dnn_conv *c, int data) {
+    return c->ws_filter > (data ? c->ws_data : 0) ? c->ws_filter : (data ? c->ws_data : 0);
 }
 
 static nmz_status cu_conv_fwd(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x, const float *W,
                               const float *b, float *y, float *col) {
     const float one = 1.0f, zero = 0.0f;
-    dnn_conv *c = NULL;
-    cu_thread *t = dnn_ready(s, &c);
+    dnn_conv *c = NULL, *cr = NULL;
+    int64_t chunk = 0;
+    cu_thread *t = dnn_ready(s, &c, &cr, &chunk);
+    size_t need, xs, ys;
     void *ws = NULL;
     cudnnStatus_t st;
     (void)be, (void)naive, (void)col;
-    if (!t || c->fwd < 0 || (c->ws_fwd && !(ws = dnn_workspace(t, c->ws_fwd)))) return NMZ_ERR_UNSUPPORTED;
-    if ((st = g_dnn.fwd(t->dnn, &one, c->x, x, c->w, W, c->c, c->fwd, ws, c->ws_fwd, &zero, c->y, y)) != DNN_OK)
-        return dnn_fail("cudnnConvolutionForward", st);
-    if ((st = g_dnn.add(t->dnn, &one, c->b, b, &one, c->y, y)) != DNN_OK) return dnn_fail("cudnnAddTensor (the bias)", st);
+    if (!t || c->fwd < 0 || (cr && cr->fwd < 0)) return NMZ_ERR_UNSUPPORTED;
+    need = cr && cr->ws_fwd > c->ws_fwd ? cr->ws_fwd : c->ws_fwd;
+    if (need && !(ws = dnn_workspace(t, need))) return NMZ_ERR_UNSUPPORTED;
+    xs = (size_t)(s->C * s->H * s->W), ys = (size_t)(s->F * s->OH * s->OW); /* a sample's (they fit an int) */
+    for (int64_t b0 = 0; b0 < s->B; b0 += chunk) {
+        const dnn_conv *e = s->B - b0 < chunk ? cr : c;
+        float *yb = y + (size_t)b0 * ys;
+        if ((st = g_dnn.fwd(t->dnn, &one, e->x, x + (size_t)b0 * xs, e->w, W, e->c, e->fwd, ws, e->ws_fwd, &zero, e->y,
+                            yb)) != DNN_OK)
+            return dnn_fail("cudnnConvolutionForward", st);
+        if ((st = g_dnn.add(t->dnn, &one, e->b, b, &one, e->y, yb)) != DNN_OK)
+            return dnn_fail("cudnnAddTensor (the bias)", st);
+    }
     g_dnn_calls++;
     return check("conv2d forward (cuDNN)");
 }
@@ -3347,23 +3542,31 @@ static nmz_status cu_conv_fwd(const nmz_backend *be, const nmz_conv_shape *s, in
 static nmz_status cu_conv_bwd(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x, const float *W,
                               const float *dy, float *dW, float *db, float *dx, double *acc, float *col, float *dcol) {
     const float one = 1.0f, zero = 0.0f;
-    dnn_conv *c = NULL;
-    cu_thread *t = dnn_ready(s, &c);
-    size_t need;
+    dnn_conv *c = NULL, *cr = NULL;
+    int64_t chunk = 0;
+    cu_thread *t = dnn_ready(s, &c, &cr, &chunk);
+    size_t need, xs, ys;
     void *ws = NULL;
     cudnnStatus_t st;
     (void)be, (void)naive, (void)acc, (void)col, (void)dcol;
-    if (!t || c->bwd_filter < 0 || (dx && c->bwd_data < 0)) return NMZ_ERR_UNSUPPORTED;
-    need = c->ws_filter > (dx ? c->ws_data : 0) ? c->ws_filter : (dx ? c->ws_data : 0);
+    if (!t || c->bwd_filter < 0 || (dx && c->bwd_data < 0) || (cr && (cr->bwd_filter < 0 || (dx && cr->bwd_data < 0))))
+        return NMZ_ERR_UNSUPPORTED;
+    need = dnn_bwd_ws(c, dx != NULL);
+    if (cr && dnn_bwd_ws(cr, dx != NULL) > need) need = dnn_bwd_ws(cr, dx != NULL);
     if (need && !(ws = dnn_workspace(t, need))) return NMZ_ERR_UNSUPPORTED;
-    if ((st = g_dnn.bwd_bias(t->dnn, &one, c->y, dy, &one, c->b, db)) != DNN_OK)
-        return dnn_fail("cudnnConvolutionBackwardBias", st);
-    if ((st = g_dnn.bwd_filter(t->dnn, &one, c->x, x, c->y, dy, c->c, c->bwd_filter, ws, c->ws_filter, &one, c->w, dW)) !=
-        DNN_OK)
-        return dnn_fail("cudnnConvolutionBackwardFilter", st);
-    if (dx && (st = g_dnn.bwd_data(t->dnn, &one, c->w, W, c->y, dy, c->c, c->bwd_data, ws, c->ws_data, &zero, c->x, dx)) !=
-                  DNN_OK)
-        return dnn_fail("cudnnConvolutionBackwardData", st);
+    xs = (size_t)(s->C * s->H * s->W), ys = (size_t)(s->F * s->OH * s->OW); /* a sample's (they fit an int) */
+    for (int64_t b0 = 0; b0 < s->B; b0 += chunk) { /* db and dW add each part's sums */
+        const dnn_conv *e = s->B - b0 < chunk ? cr : c;
+        const float *xb = x + (size_t)b0 * xs, *dyb = dy + (size_t)b0 * ys;
+        if ((st = g_dnn.bwd_bias(t->dnn, &one, e->y, dyb, &one, e->b, db)) != DNN_OK)
+            return dnn_fail("cudnnConvolutionBackwardBias", st);
+        if ((st = g_dnn.bwd_filter(t->dnn, &one, e->x, xb, e->y, dyb, e->c, e->bwd_filter, ws, e->ws_filter, &one, e->w,
+                                   dW)) != DNN_OK)
+            return dnn_fail("cudnnConvolutionBackwardFilter", st);
+        if (dx && (st = g_dnn.bwd_data(t->dnn, &one, e->w, W, e->y, dyb, e->c, e->bwd_data, ws, e->ws_data, &zero, e->x,
+                                       dx + (size_t)b0 * xs)) != DNN_OK)
+            return dnn_fail("cudnnConvolutionBackwardData", st);
+    }
     g_dnn_calls++;
     return check("conv2d backward (cuDNN)");
 }
@@ -3590,22 +3793,23 @@ static nmz_status cu_step_check(const nmz_backend *be, double *dst) {
     return check("step_check");
 }
 
-static nmz_status cu_step_mark(const nmz_backend *be, long k) {
+static nmz_status cu_step_mark(const nmz_backend *be, int64_t k) {
     cu_thread *t = TS;
     int slot = (int)(k % NMZ_STEP_RING);
     (void)be;
-    if (t->capturing || !t->sring || k < 0) return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_mark %ld", k);
+    if (t->capturing || !t->sring || k < 0)
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_mark %lld", (long long)k);
     if (cudaEventRecord(t->sev[slot], t->stream) != cudaSuccess) return cuda_fail(cudaGetLastError(), "step_mark");
     t->smark[slot] = k + 1;
     return NMZ_OK;
 }
 
-static nmz_status cu_step_wait(const nmz_backend *be, long k, double *value) {
+static nmz_status cu_step_wait(const nmz_backend *be, int64_t k, double *value) {
     cu_thread *t = TS;
     int slot = (int)(k % NMZ_STEP_RING);
     (void)be;
     if (t->capturing || !t->sring || k < 0 || t->smark[slot] != k + 1)
-        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_wait: check %ld is not marked", k);
+        return nmz_backend_error(NMZ_ERR_STATE, "CUDA: step_wait: check %lld is not marked", (long long)k);
     if (cudaEventSynchronize(t->sev[slot]) != cudaSuccess) return cuda_fail(cudaGetLastError(), "a kernel failed");
     if (value) *value = ((volatile double *)t->sring)[slot];
     return NMZ_OK;
@@ -3681,6 +3885,8 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     g.set_stream = (pf_set_stream)symbol(g.lib, "cublasSetStream_v2");
     g.sgemm = (pf_sgemm)symbol(g.lib, "cublasSgemm_v2");
     g.sgemm_sb = (pf_sgemm_sb)symbol(g.lib, "cublasSgemmStridedBatched");
+    g.sgemm64 = (pf_sgemm64)symbol(g.lib, "cublasSgemm_v2_64"); /* (optional: cuBLAS 12+) */
+    g.sgemm_sb64 = (pf_sgemm_sb64)symbol(g.lib, "cublasSgemmStridedBatched_64");
     get_version = (pf_get_version)symbol(g.lib, "cublasGetVersion_v2");
     g.set_workspace = (pf_set_workspace)symbol(g.lib, "cublasSetWorkspace_v2");
     if (!g.create || !g.destroy || !g.set_stream || !g.sgemm || !g.sgemm_sb) {
@@ -3740,27 +3946,38 @@ static size_t colsum_bytes(size_t rows, size_t cols) {
 
 /* cuDNN's workspace for a convolution (bytes), as dnn_entry picks it; -1: cuDNN declines it (the native code)
  * or does not run it on this thread. A shape this thread has not run yet counts the most dnn_entry allows. */
-static long long dnn_need(const long *a, int backward) {
+static long long dnn_need(const int64_t *a, int backward) {
     const cu_thread *t = t_claim.t;
     nmz_conv_shape s;
-    size_t fr = 0, tot = 0;
-    int i;
+    size_t fr = 0, tot = 0, most = 0;
+    int64_t chunk, parts[2];
+    int i, j, seen = 0;
     if (nmz__gpu_driver() != NMZ_GPU_CUDNN || !dnn_load()) return -1;
-    s.B = (int)a[0], s.C = (int)a[1], s.H = (int)a[2], s.W = (int)a[3], s.F = (int)a[4], s.kh = (int)a[5];
-    s.kw = (int)a[6], s.stride = (int)a[7], s.pad = (int)a[8], s.OH = (int)a[9], s.OW = (int)a[10];
-    for (i = 0; t && t->started && i < t->n_convs; i++) {
-        const dnn_conv *c = &t->convs[i];
-        if (memcmp(&c->s, &s, sizeof s)) continue;
-        if (!backward) return c->fwd < 0 ? -1 : (long long)c->ws_fwd;
-        if (c->bwd_filter < 0 || (a[12] && c->bwd_data < 0)) return -1;
-        return (long long)(c->ws_filter > (a[12] ? c->ws_data : 0) ? c->ws_filter : (a[12] ? c->ws_data : 0));
+    s.B = a[0], s.C = a[1], s.H = a[2], s.W = a[3], s.F = a[4], s.kh = a[5];
+    s.kw = a[6], s.stride = a[7], s.pad = a[8], s.OH = a[9], s.OW = a[10];
+    if (!(chunk = dnn_chunk(&s))) return -1; /* cuDNN declines it */
+    parts[0] = chunk, parts[1] = s.B % chunk; /* the shapes dnn_ready runs: the parts', the last part's */
+    for (j = 0; j < 2 && parts[j]; j++) {
+        s.B = parts[j];
+        for (i = 0; t && t->started && i < t->n_convs; i++) {
+            const dnn_conv *c = &t->convs[i];
+            size_t need;
+            if (memcmp(&c->s, &s, sizeof s)) continue;
+            if (!backward && c->fwd < 0) return -1;
+            if (backward && (c->bwd_filter < 0 || (a[12] && c->bwd_data < 0))) return -1;
+            need = backward ? dnn_bwd_ws(c, a[12] != 0) : c->ws_fwd;
+            if (need > most) most = need;
+            seen++;
+            break;
+        }
     }
+    if (seen == (parts[1] ? 2 : 1)) return (long long)most;
     cudaMemGetInfo(&fr, &tot);
     (void)cudaGetLastError();
     return (long long)(fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX);
 }
 
-static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+static int cu_scratch(const nmz_backend *be, int op, const int64_t *a, size_t *blocks, int max) {
     size_t b[SB_COUNT], reduce = 65536; /* scratch()'s least */
     int i;
     (void)be;
@@ -3817,8 +4034,9 @@ static int cu_scratch(const nmz_backend *be, int op, const long *a, size_t *bloc
         }
         case NMZ_SCRATCH_ATTENTION_FORWARD:
         case NMZ_SCRATCH_ATTENTION_BACKWARD: /* B, H, G, T, Tk, d: a long block's stacked heads */
-            if (stacked_heads((int)a[2], (int)a[3]))
-                b[SB_HEADS] = stacked_floats(a[0], a[1], a[2], a[3], a[4], a[5], op == NMZ_SCRATCH_ATTENTION_BACKWARD);
+            if (stacked_heads(a[2], a[3]))
+                b[SB_HEADS] = stacked_floats((size_t)a[0], (size_t)a[1], (size_t)a[2], (size_t)a[3], (size_t)a[4],
+                                             (size_t)a[5], op == NMZ_SCRATCH_ATTENTION_BACKWARD);
             break;
         default: /* a product (cuBLAS's workspace) or an op of the engine's own */
             break;
@@ -3927,10 +4145,12 @@ __global__ void k_pool2d_bwd(I planes, int H, int W, int kh, int kw, int sh, int
     }
 }
 
-static nmz_status cu_pool2d_fwd(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
-                                int OH, int OW, int avg, const float *x, float *y, float *arg) {
+static nmz_status cu_pool2d_fwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw,
+                                int64_t sh, int64_t sw, int64_t OH, int64_t OW, int avg, const float *x, float *y,
+                                float *arg) {
     size_t n = (size_t)planes * OH * OW;
     (void)be;
+    DIMS_OR_DECLINE(H, W, OH, OW, kh, kw, H * W, OH * OW, kh * kw, sh, sw);
     if (!n) return NMZ_OK;
     NEED(x && y && (avg || arg));
     if (FITS32(n) && FITS32((size_t)planes * H * W))
@@ -3942,10 +4162,12 @@ static nmz_status cu_pool2d_fwd(const nmz_backend *be, int planes, int H, int W,
     return check("pool2d");
 }
 
-static nmz_status cu_pool2d_bwd(const nmz_backend *be, int planes, int H, int W, int kh, int kw, int sh, int sw,
-                                int OH, int OW, int avg, const float *dy, const float *arg, float *dx) {
+static nmz_status cu_pool2d_bwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw,
+                                int64_t sh, int64_t sw, int64_t OH, int64_t OW, int avg, const float *dy,
+                                const float *arg, float *dx) {
     size_t n = (size_t)planes * H * W;
     (void)be;
+    DIMS_OR_DECLINE(H, W, OH, OW, kh, kw, H * W, OH * OW, kh * kw, sh, sw);
     if (!n) return NMZ_OK;
     NEED(dy && dx && (avg || arg));
     if (FITS32(n) && FITS32((size_t)planes * OH * OW))
@@ -3982,16 +4204,20 @@ __global__ void k_steps_bwd(int B, int T, int H, int mean, const float *dy, floa
     }
 }
 
-static nmz_status cu_steps_fwd(const nmz_backend *be, int B, int T, int H, int mean, const float *x, float *y) {
+static nmz_status cu_steps_fwd(const nmz_backend *be, int64_t B, int64_t T, int64_t H, int mean, const float *x,
+                               float *y) {
     (void)be;
+    DIMS_OR_DECLINE(B, T, H);
     if (!B || !H) return NMZ_OK;
     NEED(x && y && T > 0);
     k_steps_fwd<<<blocks_for((size_t)B * H), TPB, 0, TS->stream>>>(B, T, H, mean, x, y);
     return check(mean ? "tmean" : "last");
 }
 
-static nmz_status cu_steps_bwd(const nmz_backend *be, int B, int T, int H, int mean, const float *dy, float *dx) {
+static nmz_status cu_steps_bwd(const nmz_backend *be, int64_t B, int64_t T, int64_t H, int mean, const float *dy,
+                               float *dx) {
     (void)be;
+    DIMS_OR_DECLINE(B, T, H);
     if (!B || !T || !H) return NMZ_OK;
     NEED(dy && dx);
     k_steps_bwd<<<blocks_for((size_t)B * T * H), TPB, 0, TS->stream>>>(B, T, H, mean, dy, dx);
@@ -4101,34 +4327,37 @@ __global__ void k_bn_dx(size_t n, int F, size_t inner, const float *dy, const fl
 }
 #undef BN_X
 
-static nmz_status cu_bn_fwd(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats, double momentum,
-                            double eps, const float *x, const float *gamma, const float *beta, float *y, float *xhat,
-                            float *mean, float *var, float *rstd, float *rmean, float *rvar) {
+static nmz_status cu_bn_fwd(const nmz_backend *be, size_t outer, int64_t F, size_t inner, int batch_stats,
+                            double momentum, double eps, const float *x, const float *gamma, const float *beta,
+                            float *y, float *xhat, float *mean, float *var, float *rstd, float *rmean, float *rvar) {
     size_t n = outer * (size_t)F * inner;
     double *d;
     (void)be;
+    DIMS_OR_DECLINE(F);
     if (!n) return NMZ_OK;
     NEED(x && gamma && beta && y && xhat && mean && var && rstd && rmean && rvar);
     NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
     if (batch_stats)
-        k_bn_stats<<<F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar, d,
-                                              TS->capturing ? TS->gscal + 3 : NULL);
+        k_bn_stats<<<(unsigned)F, TPB, 0, TS->stream>>>(outer, F, inner, momentum, eps, x, mean, var, rstd, rmean, rvar,
+                                                        d, TS->capturing ? TS->gscal + 3 : NULL);
     else
         k_bn_running<<<blocks_for((size_t)F), TPB, 0, TS->stream>>>(F, eps, rmean, rvar, mean, var, rstd, d);
     k_bn_apply<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, x, gamma, beta, d, xhat, y);
     return check("batchnorm");
 }
 
-static nmz_status cu_bn_bwd(const nmz_backend *be, size_t outer, int F, size_t inner, int batch_stats, const float *dy,
-                            const float *xhat, const float *rstd, const float *gamma, float *dgamma, float *dbeta,
-                            float *dx, float *dxhat) {
+static nmz_status cu_bn_bwd(const nmz_backend *be, size_t outer, int64_t F, size_t inner, int batch_stats,
+                            const float *dy, const float *xhat, const float *rstd, const float *gamma, float *dgamma,
+                            float *dbeta, float *dx, float *dxhat) {
     size_t n = outer * (size_t)F * inner;
     double *d;
     (void)be;
+    DIMS_OR_DECLINE(F);
     if (!n) return NMZ_OK;
     NEED(dy && xhat && rstd && gamma && dgamma && dbeta);
     NEED(d = (double *)scratch(2 * (size_t)F * sizeof(double)));
-    k_bn_grad_sums<<<F, TPB, 0, TS->stream>>>(outer, F, inner, batch_stats, dy, xhat, gamma, dgamma, dbeta, d);
+    k_bn_grad_sums<<<(unsigned)F, TPB, 0, TS->stream>>>(outer, F, inner, batch_stats, dy, xhat, gamma, dgamma, dbeta,
+                                                        d);
     if (dx || dxhat) k_bn_dx<<<blocks_for(n), TPB, 0, TS->stream>>>(n, F, inner, dy, xhat, rstd, gamma, d, dx, dxhat);
     return check("batchnorm backward");
 }

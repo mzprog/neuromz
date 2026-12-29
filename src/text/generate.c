@@ -80,8 +80,9 @@ nmz_status nmz_net_generate_check(const nmz_net *net) {
     return NMZ_OK;
 }
 
-int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
-    int i, attn = 0, L, np = 1, *ids = NULL; /* no prime: one token (the end of a text) starts it */
+int64_t nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
+    int i, attn = 0, *ids = NULL;
+    int64_t L, need, np = 1; /* no prime: one token (the end of a text) starts it */
     if (!net || !opts || nmz_net_image_input(net, NULL, NULL, NULL, NULL)) return 0; /* (a text after an image: never) */
     for (i = 0; i < net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
     L = opts->context > 0 ? opts->context : nmz_net_context_length(net);
@@ -89,16 +90,17 @@ int nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
     if (opts->prime && *opts->prime && nmz_net_encode(net, opts->prime, strlen(opts->prime), &ids, &np, NULL) != NMZ_OK)
         np = 1; /* a prime the model refuses: generation says so */
     free(ids);
-    return (long long)(np > 0 ? np : 1) + (opts->length > 0 ? opts->length : 0) > L ? L : 0;
+    need = nmz__add64(np > 0 ? np : 1, opts->length > 0 ? opts->length : 0); /* (-1: past int64_t) */
+    return need < 0 || need > L ? L : 0;
 }
 
 /* logits of the last time step of row r of the last forward (softmax
  * input if the net ends in softmax, else the outputs themselves) */
-static const float *last_logits(const nmz_net *net, int r, int *V) {
+static const float *last_logits(const nmz_net *net, int64_t r, int64_t *V) {
     const nmz_tensor *z = nmz__net_fused_ce_possible(net) ? &net->acts[net->n_layers - 1] : &net->acts[net->n_layers];
-    int T = z->shape[1];
+    int64_t T = z->shape[1];
     *V = z->shape[2];
-    return nmz__hr(z) + ((size_t)r * T + (size_t)(T - 1)) * (size_t)*V; /* from the device, if there */
+    return nmz__hr(z) + ((size_t)r * (size_t)T + (size_t)(T - 1)) * (size_t)*V; /* from the device, if there */
 }
 
 int nmz__sample_next(const float *z, int V, double temperature, int top_k, nmz_rng *rng, double *probs) {
@@ -150,7 +152,7 @@ static void compact_states(nmz_net *net, int B, const int *keep, int n) {
         nmz_layer *l = net->layers[i];
         nmz_tensor *st = l->ops->state ? l->ops->state(l) : NULL;
         size_t per;
-        int shape[NMZ_MAX_RANK];
+        int64_t shape[NMZ_MAX_RANK];
         float *d;
         if (!st || st->size == 0 || st->rank < 1 || st->shape[0] != B) continue;
         per = st->size / (size_t)B;
@@ -337,8 +339,9 @@ static int stream_out(gen_row *g, const nmz_gen_opts *o, const stops *st) {
 struct nmz_gen_session {
     nmz_net *net;
     int *ids; /* the tokens whose keys and values are in the cache, from position 0 */
-    int n, cap, valid, reused;
-    long step, opt_t; /* the net's counters when the cache was left: weights changed since = no reuse */
+    int64_t n, cap, reused;
+    int valid;
+    int64_t step, opt_t; /* the net's counters when the cache was left: weights changed since = no reuse */
 };
 
 /* 1: every carried state of the net is a KV cache of n positions (attention) or a position counter at n,
@@ -349,18 +352,19 @@ struct nmz_gen_session {
 /* positions from … to − 1 of rows ids + map[k]·stride (map NULL: row k) into the net, in blocks of at most block
  * positions, each carrying the state of the one before; x holds the last block, whose outputs are the net's. From
  * position 0, the npre values pre (a join's image) go first in every row */
-static nmz_status feed(nmz_net *net, nmz_tensor *x, int rows, const int *map, const int *ids, size_t stride, int from,
-                       int to, int block, const float *pre, int npre) {
+static nmz_status feed(nmz_net *net, nmz_tensor *x, int rows, const int *map, const int *ids, size_t stride, int64_t from,
+                       int64_t to, int64_t block, const float *pre, int64_t npre) {
     nmz_status s = NMZ_OK;
-    int at, n, k, j, shape[2];
+    int64_t at, n, j, shape[2];
+    int k;
     for (at = from; at < to && s == NMZ_OK; at += n) {
-        int p = at == 0 ? npre : 0;
+        int64_t p = at == 0 ? npre : 0;
         n = to - at < block ? to - at : block;
         shape[0] = rows;
         shape[1] = p + n;
         if ((s = nmz_tensor_reshape(x, 2, shape)) != NMZ_OK) return s;
         for (k = 0; k < rows; k++) {
-            const int *row = ids + (size_t)(map ? map[k] : k) * stride + at;
+            const int *row = ids + (size_t)(map ? map[k] : k) * stride + (size_t)at;
             float *xr = x->data + (size_t)k * (size_t)(p + n);
             if (p) memcpy(xr, pre, (size_t)p * sizeof *xr);
             for (j = 0; j < n; j++) xr[p + j] = (float)row[j];
@@ -370,7 +374,7 @@ static nmz_status feed(nmz_net *net, nmz_tensor *x, int rows, const int *map, co
     return s;
 }
 
-static int cache_is(nmz_net *net, int n) {
+static int cache_is(nmz_net *net, int64_t n) {
     int i, kv = 0;
     for (i = 0; i < net->n_layers; i++) {
         nmz_layer *l = net->layers[i];
@@ -380,7 +384,7 @@ static int cache_is(nmz_net *net, int n) {
             if (st->rank != 3 || st->shape[0] != 1 || st->shape[1] != n) return 0;
             kv = 1;
         } else if (l->ops == &nmz__posenc_ops) {
-            if (st->size != 1 || (int)nmz__hr(st)[0] != n) return 0;
+            if (st->size != 1 || (int64_t)nmz__hr(st)[0] != n) return 0;
         } else if (st->size) {
             return 0; /* a recurrent layer's state cannot be cut back */
         }
@@ -389,14 +393,14 @@ static int cache_is(nmz_net *net, int n) {
 }
 
 /* every KV cache cut to its first m positions, every position counter set to m */
-static void cache_cut(nmz_net *net, int m) {
+static void cache_cut(nmz_net *net, int64_t m) {
     int i;
     for (i = 0; i < net->n_layers; i++) {
         nmz_layer *l = net->layers[i];
         nmz_tensor *st = l->ops->state ? l->ops->state(l) : NULL;
         if (!st || !st->size) continue;
         if (nmz_layer_has_attention(l)) {
-            int shape[3];
+            int64_t shape[3];
             shape[0] = 1;
             shape[1] = m;
             shape[2] = st->shape[2];
@@ -423,9 +427,9 @@ void nmz_gen_session_reset(nmz_gen_session *g) {
     g->n = 0;
 }
 
-int nmz_gen_session_reused(const nmz_gen_session *g) { return g ? g->reused : 0; }
+int64_t nmz_gen_session_reused(const nmz_gen_session *g) { return g ? g->reused : 0; }
 
-int nmz_gen_session_cached(const nmz_gen_session *g) { return g && g->valid ? g->n : 0; }
+int64_t nmz_gen_session_cached(const nmz_gen_session *g) { return g && g->valid ? g->n : 0; }
 
 void nmz_gen_session_free(nmz_gen_session *g) {
     if (!g) return;
@@ -457,8 +461,9 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     nmz_trace_fn saved = NULL;
     uint32_t *pcp = NULL;
     size_t np = 0, bad = 0, i;
-    int *ids = NULL, *act = NULL, *keep = NULL, V, id, end_id, r, n_act, k, VS;
-    int attn = 0, L = 0, K = 0, wlen = 0, full = 0, reuse = 0, slid = 0, keep_cache = 0, block, npx = 0, ic, ih, iw;
+    int *ids = NULL, *act = NULL, *keep = NULL, id, end_id, r, n_act, k, VS;
+    int attn = 0, full = 0, slid = 0, keep_cache = 0;
+    int64_t V, L = 0, K = 0, wlen = 0, reuse = 0, block, npx = 0, ic, ih, iw;
     int *win = NULL; /* Transformers: the last ≤ L ids of every row (row r at win + r·(L+1)) */
     double *probs = NULL;
     gen_pair *pairs = NULL;
@@ -495,9 +500,9 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     for (i = 0; i < (size_t)net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
     if (o.context < 0) return nmz__fail(NMZ_ERR_ARG, "context must be >= 0");
     if (attn) {
-        int model = nmz_net_context_length(net);
+        int64_t model = nmz_net_context_length(net);
         if (o.context > 0 && model > 0 && o.context > model)
-            return nmz__fail(NMZ_ERR_ARG, "context %d is longer than the model's context window (%d positions)", o.context,
+            return nmz__fail(NMZ_ERR_ARG, "context %" PRId64 " is longer than the model's context window (%" PRId64 " positions)", o.context,
                              model);
         L = o.context > 0 ? o.context : model;
     }
@@ -589,18 +594,20 @@ primed:
     for (r = 1; r < count; r++) memcpy(ids + (size_t)r * np, ids, np * sizeof *ids); /* every row: same prime */
     if (seen)
         for (r = 0; r < count; r++)
-            for (i = 0; i < np; i++) seen[(size_t)r * VS + (size_t)ids[i]] = 1; /* the prime is part of the text */
+            for (i = 0; i < np; i++) seen[(size_t)r * (size_t)VS + (size_t)ids[i]] = 1; /* the prime is part of the text */
     if (npx && L > 0) { /* after an image: the text ends at the model's text length at the latest (as it trained) */
         if (np >= (size_t)L) {
-            s = nmz__fail(NMZ_ERR_ARG, "the text (%zu positions with its start) fills the model's text length (%d)", np, L);
+            s = nmz__fail(NMZ_ERR_ARG, "the text (%zu positions with its start) fills the model's text length (%" PRId64 ")", np, L);
             goto done;
         }
-        if ((size_t)o.length > L - np) o.length = (int)(L - np);
+        if ((size_t)o.length > (size_t)L - np) o.length = (int64_t)((size_t)L - np);
     }
     if (attn) {
-        /* no window of its own: the whole text (at most an int's positions, the type's bound; past it the text
-         * slides) */
-        if (L == 0) L = np + (size_t)o.length < (size_t)INT_MAX ? (int)(np + (size_t)o.length) : INT_MAX - 1;
+        /* no window of its own: the whole text (past int64_t's positions, which no memory holds, the text slides) */
+        if (L == 0) {
+            int64_t all = nmz__add64((int64_t)np, o.length);
+            L = all >= 0 && all < INT64_MAX ? all : INT64_MAX - 1;
+        }
         K = L / 2 > 0 ? L / 2 : 1;
         win = (size_t)L + 1 <= SIZE_MAX / sizeof *win / (size_t)count
                   ? malloc((size_t)count * ((size_t)L + 1) * sizeof *win)
@@ -610,9 +617,10 @@ primed:
             goto done;
         }
         /* the prime fills the window; a prime longer than L keeps its newest K characters */
-        wlen = np > (size_t)L ? K : (int)np;
+        wlen = np > (size_t)L ? K : (int64_t)np;
         slid = np > (size_t)L;
-        for (r = 0; r < count; r++) memcpy(win + (size_t)r * (L + 1), ids + np - (size_t)wlen, (size_t)wlen * sizeof *win);
+        for (r = 0; r < count; r++)
+            memcpy(win + (size_t)r * (size_t)(L + 1), ids + np - (size_t)wlen, (size_t)wlen * sizeof *win);
     }
     for (r = 0; r < count; r++) { /* row r = what a single run with seed + r would give */
         nmz_rng_seed(&rows[r].rng, o.seed + (uint64_t)r, 0x67656eULL /* "gen" */);
@@ -623,7 +631,7 @@ primed:
     /* a session: the longest prefix of this window that the cache already holds is not fed again */
     if (ss && attn && !slid && !o.no_cache && ss->valid && ss->step == net->step && ss->opt_t == net->opt_t &&
         cache_is(net, ss->n)) {
-        int m = 0;
+        int64_t m = 0;
         while (m < ss->n && m < wlen && ss->ids[m] == win[m]) m++;
         if (m >= wlen) m = wlen - 1; /* at least one token goes in: its logits pick the next */
         if (m > 0) {
@@ -637,9 +645,9 @@ primed:
     net->trace = NULL;
     if (!reuse) nmz_net_reset_state(net);
     net->carry = 1;
-    block = o.no_cache ? INT_MAX : GEN_BLOCK;
+    block = o.no_cache ? INT64_MAX : GEN_BLOCK;
     s = attn ? feed(net, &x, count, NULL, win, (size_t)L + 1, reuse, wlen, block, o.image, npx)
-             : feed(net, &x, count, NULL, ids, np, 0, (int)np, block, o.image, npx);
+             : feed(net, &x, count, NULL, ids, np, 0, (int64_t)np, block, o.image, npx);
     if (s != NMZ_OK) goto done;
     /* act[k] = the output row of batch row k; finished rows leave the batch */
     n_act = o.length > 0 ? count : 0;
@@ -651,11 +659,11 @@ primed:
             gen_row *g = &rows[act[k]];
             const float *z = last_logits(net, k, &V);
             if (V != VS) {
-                s = nmz__fail(NMZ_ERR_STATE, "the model has %d outputs but the %s has %d", V, bp ? "tokenizer" : "vocabulary", VS);
+                s = nmz__fail(NMZ_ERR_STATE, "the model has %" PRId64 " outputs but the %s has %d", V, bp ? "tokenizer" : "vocabulary", VS);
                 goto done;
             }
-            id = sample_token(z, V, &o, seen ? seen + (size_t)act[k] * VS : NULL, &g->rng, probs, pairs);
-            if (seen) seen[(size_t)act[k] * VS + (size_t)id] = 1;
+            id = sample_token(z, VS, &o, seen ? seen + (size_t)act[k] * (size_t)VS : NULL, &g->rng, probs, pairs);
+            if (seen) seen[(size_t)act[k] * (size_t)VS + (size_t)id] = 1;
             if (bp) {
                 size_t tl = 0;
                 const unsigned char *tb = nmz_bpe_token(bp, id, &tl);
@@ -697,7 +705,7 @@ primed:
             }
             keep[n_keep] = k;
             x.data[n_keep++] = (float)id; /* the next input of this row (n_keep <= k: safe in place) */
-            if (attn) win[(size_t)act[k] * (L + 1) + wlen] = id;
+            if (attn) win[(size_t)act[k] * (size_t)(L + 1) + (size_t)wlen] = id;
         }
         (void)cancel;
         if (n_keep == 0) break;
@@ -706,7 +714,7 @@ primed:
             full = o.no_cache;
             if (wlen > L) { /* slide: keep the newest K characters, re-encode them from position 0 */
                 for (k = 0; k < n_keep; k++) {
-                    int *w = win + (size_t)act[keep[k]] * (L + 1);
+                    int *w = win + (size_t)act[keep[k]] * (size_t)(L + 1);
                     memmove(w, w + wlen - K, (size_t)K * sizeof *w);
                 }
                 wlen = K;
@@ -723,7 +731,7 @@ primed:
             nmz_net_reset_state(net);
             if ((s = feed(net, &x, n_act, act, win, (size_t)L + 1, 0, wlen, block, o.image, npx)) != NMZ_OK) goto done;
         } else {
-            int shape[2];
+            int64_t shape[2];
             shape[0] = n_act;
             shape[1] = 1;
             if ((s = nmz_tensor_reshape(&x, 2, shape)) != NMZ_OK) goto done;

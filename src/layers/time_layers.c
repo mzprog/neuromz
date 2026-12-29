@@ -18,7 +18,7 @@
 
 typedef struct time_layer {
     int mean; /* 0 last_step, 1 time_mean */
-    int H;
+    int64_t H;
 } time_layer;
 
 static const char *t_type(const time_layer *t) { return t->mean ? "time_mean" : "last_step"; }
@@ -42,7 +42,7 @@ static nmz_status no_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     return NMZ_OK;
 }
 
-static nmz_status t_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status t_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     time_layer *t = l->self;
     if (in_rank != 2)
         return nmz__fail(NMZ_ERR_SHAPE,
@@ -55,18 +55,19 @@ static nmz_status t_setup(nmz_layer *l, int in_rank, const int *in_shape, int *o
     return NMZ_OK;
 }
 
-static void t_emit(const nmz_ctx *ctx, const time_layer *t, nmz_trace_phase ph, int T, int n,
+static void t_emit(const nmz_ctx *ctx, const time_layer *t, nmz_trace_phase ph, int64_t T, int n,
                    const nmz_trace_item *it) {
-    nmz_trace_scalar sc[1] = {{"steps", T}};
+    nmz_trace_scalar sc[1] = {{"steps", (double)T}};
     nmz_trace_emit(ctx, ph, t_type(t), "", 1, sc, n, it);
 }
 
 static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     time_layer *t = l->self;
-    const int B = x->shape[0], T = x->shape[1], H = t->H;
+    const int64_t B = x->shape[0], T = x->shape[1], H = t->H;
     const float *px;
     float *py;
-    int b, s, h, done = 0;
+    int64_t b, s, h;
+    int done = 0;
     if (T < 1) return nmz__fail(NMZ_ERR_SHAPE, "%s: the sequence has no steps", t->mean ? "mean" : "last");
     if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_forward)) { /* a device kernel */
         const nmz_backend *be = ctx->backend;
@@ -90,7 +91,7 @@ static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, co
         for (h = 0; h < H; h++) {
             double sum = 0.0;
             for (s = 0; s < T; s++) sum += xb[(size_t)s * H + h];
-            yb[h] = (float)(sum / T);
+            yb[h] = (float)(sum / (double)T);
         }
     }
     if (NMZ_TRACING(ctx)) {
@@ -103,10 +104,11 @@ static nmz_status t_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, co
 static nmz_status t_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *dy,
                              nmz_tensor *dx, const nmz_ctx *ctx) {
     time_layer *t = l->self;
-    const int B = x->shape[0], T = x->shape[1], H = t->H;
+    const int64_t B = x->shape[0], T = x->shape[1], H = t->H;
     const float *pdy;
     float *pdx;
-    int b, s, h, done = 0;
+    int64_t b, s, h;
+    int done = 0;
     (void)y;
     if (!dx) return NMZ_OK;
     if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, steps_backward)) { /* a device kernel */
@@ -121,7 +123,7 @@ static nmz_status t_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor
     }
     pdy = done ? NULL : nmz__hr(dy);
     pdx = done ? NULL : nmz__hw(dx);
-    if (!done && !t->mean) memset(pdx, 0, dx->size * sizeof(float));
+    if (!done && !t->mean) memset(pdx, 0, (size_t)dx->size * sizeof(float));
     for (b = 0; !done && b < B; b++) {
         const float *gb = pdy + (size_t)b * H;
         float *db = pdx + (size_t)b * T * H;
@@ -160,17 +162,18 @@ static nmz_status mean_load(nmz_layer **out, nmz_reader *r) {
 static void t_describe(const nmz_layer *l, char *buf, size_t n) {
     const time_layer *t = l->self;
     if (l->in_rank == 2 && l->in_shape[0] != NMZ_ANY_LENGTH)
-        snprintf(buf, n, "%s %dx%d->%d (%s)", t_type(t), l->in_shape[0], t->H, t->H,
+        snprintf(buf, n, "%s %" PRId64 "x%" PRId64 "->%" PRId64 " (%s)", t_type(t), l->in_shape[0], t->H, t->H,
                  t->mean ? "mean over the steps" : "the last step");
     else
-        snprintf(buf, n, "%s Tx%d->%d (%s)", t_type(t), t->H, t->H, t->mean ? "mean over the steps" : "the last step");
+        snprintf(buf, n, "%s Tx%" PRId64 "->%" PRId64 " (%s)", t_type(t), t->H, t->H,
+                 t->mean ? "mean over the steps" : "the last step");
 }
 
 static void t_destroy(nmz_layer *l) { free(l->self); }
 
 /* a device without the steps' kernels: the host path (its input, output and their gradients there); traced, the
  * events */
-static void t_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void t_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     const time_layer *t = l->self;
     const nmz_backend *be = nmz__plan_backend(p);
     nmz__plan_item it[2];

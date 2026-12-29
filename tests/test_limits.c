@@ -76,7 +76,7 @@ static void test_long_error(void) {
 /* ------------------------------------------------------------ helpers */
 
 /* a net of input shape in[0..rank) and the given layers, built (NULL: the error is set) */
-static nmz_net *net_of(int rank, const int *in, nmz_layer *const *layers, int n) {
+static nmz_net *net_of(int rank, const int64_t *in, nmz_layer *const *layers, int n) {
     nmz_net *net = NULL;
     int i;
     if (nmz_net_create(&net, rank, in, 7) != NMZ_OK) {
@@ -96,12 +96,23 @@ static nmz_net *net_of(int rank, const int *in, nmz_layer *const *layers, int n)
     return net;
 }
 
+/* net_of under a memory limit of 64 MiB more than is held now: a layer whose weights are larger is refused by the
+ * memory check (NMZ_ERR_NOMEM) before anything of that size is allocated */
+static nmz_net *net_of_limited(int rank, const int64_t *in, nmz_layer *l) {
+    nmz_net *net;
+    nmz_memory_limit(nmz_memory_used() + ((size_t)64 << 20));
+    net = net_of(rank, in, &l, 1);
+    nmz_memory_limit(0);
+    return net;
+}
+
 /* one forward pass of B samples of random values; 1 when it ran and the output is finite */
 static int forward_ok(nmz_net *net, int B) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y = NULL;
-    int shape[NMZ_MAX_RANK + 1], i, ok;
-    size_t k;
+    int i, ok;
+    int64_t shape[NMZ_MAX_RANK + 1];
+    int64_t k;
     shape[0] = B;
     for (i = 0; i < net->in_rank; i++) shape[1 + i] = net->in_shape[i];
     if (nmz_tensor_init(&x, net->in_rank + 1, shape) != NMZ_OK) return 0;
@@ -116,12 +127,12 @@ static int forward_ok(nmz_net *net, int B) {
 
 /* an embedding of 70,000 entries (2.2: 65,536 at most), dim 1 */
 static void test_embedding_70000(void) {
-    int in = NMZ_ANY_LENGTH;
+    int64_t in = NMZ_ANY_LENGTH;
     nmz_layer *l = nmz_layer_embedding(70000, 1, NMZ_INIT_AUTO);
     nmz_net *net;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y = NULL;
-    int shape[2] = {1, 2};
+    int64_t shape[2] = {1, 2};
     CHECK(l != NULL);
     if (!l) return;
     net = net_of(1, &in, &l, 1);
@@ -139,7 +150,7 @@ static void test_embedding_70000(void) {
 
 /* 1,025 attention heads of head_dim 1 (2.2: 1,024 at most), and a block of them */
 static void test_attention_1025_heads(void) {
-    int in[2] = {3, 4};
+    int64_t in[2] = {3, 4};
     nmz_layer *l = nmz_layer_attention(1025, 1);
     nmz_net *net;
     CHECK(l != NULL);
@@ -147,7 +158,8 @@ static void test_attention_1025_heads(void) {
     net = net_of(2, in, &l, 1);
     CHECK(net != NULL);
     if (net) {
-        int heads = 0, hd = 0;
+        int heads = 0;
+        int64_t hd = 0;
         nmz__attention_dims(nmz_net_layer(net, 0), &heads, &hd, NULL);
         CHECK(heads == 1025 && hd == 1);
         CHECK(forward_ok(net, 2));
@@ -159,18 +171,26 @@ static void test_attention_1025_heads(void) {
         CHECK(forward_ok(net, 1));
         nmz_net_free(net);
     }
-    /* 3 x heads x head_dim past an int: refused with a message, no overflow */
+    /* 3 x heads x head_dim past an int (2.2 refused it): set up; its 48 GiB of weights are refused by the memory
+     * check, nothing of that size allocated */
     l = nmz_layer_attention(1 << 20, 1 << 10);
     CHECK(l != NULL);
     if (l) {
-        CHECK(net_of(2, in, &l, 1) == NULL);
-        CHECK(strstr(nmz_last_error(), "more than an int") != NULL);
+        CHECK(net_of_limited(2, in, l) == NULL);
+        CHECK_MSG(strstr(nmz_last_error(), "memory") != NULL, "%s", nmz_last_error());
+    }
+    /* past int64_t: refused with a message, no overflow */
+    l = nmz_layer_attention(INT_MAX, INT64_MAX / 2);
+    CHECK(l != NULL);
+    if (l) {
+        CHECK(net_of_limited(2, in, l) == NULL);
+        CHECK_MSG(strstr(nmz_last_error(), "too many to count") != NULL, "%s", nmz_last_error());
     }
 }
 
 /* 100,001 conv filters of 1x1 on a 1x1 image (2.2: 100,000 at most) */
 static void test_conv_100001_filters(void) {
-    int in[3] = {1, 1, 1};
+    int64_t in[3] = {1, 1, 1};
     nmz_layer *l = nmz_layer_conv2d(100001, 1, 1, 1, 0, NMZ_INIT_AUTO);
     nmz_net *net;
     CHECK(l != NULL);
@@ -188,25 +208,40 @@ static void test_conv_100001_filters(void) {
         CHECK(nmz_net_layer(net, nmz_net_layer_count(net) - 1)->out_shape[1] == 1003 && nmz_net_layer(net, nmz_net_layer_count(net) - 1)->out_shape[2] == 2003);
         nmz_net_free(net);
     }
-    /* padding past an int: a message, no overflow */
+    /* padding past an int (2.2 refused it): an output map of 2^62 positions, whose columns no memory holds: refused
+     * for memory, nothing of that size allocated */
     l = nmz_layer_conv2d(1, 1, 1, 1, INT_MAX / 2 + 1, NMZ_INIT_AUTO);
     CHECK(l != NULL);
     if (l) {
-        CHECK(net_of(3, in, &l, 1) == NULL);
-        CHECK(strstr(nmz_last_error(), "more than an int") != NULL);
+        CHECK(net_of_limited(3, in, l) == NULL);
+        CHECK_MSG(strstr(nmz_last_error(), "memory") != NULL, "%s", nmz_last_error());
+    }
+    /* padding past int64_t: a message, no overflow */
+    l = nmz_layer_conv2d(1, 1, 1, 1, INT64_MAX / 2 + 1, NMZ_INIT_AUTO);
+    CHECK(l != NULL);
+    if (l) {
+        CHECK(net_of_limited(3, in, l) == NULL);
+        CHECK_MSG(strstr(nmz_last_error(), "too large") != NULL, "%s", nmz_last_error());
     }
 }
 
-/* lstm units past the old 100,000, and its 4 gates past an int refused at creation */
+/* lstm units past the old 100,000; its 4 gates (gru: 3) past an int, which 2.2 refused at creation, made (not set
+ * up: no memory yet); past int64_t refused, when made or when set up, with no overflow */
 static void test_recurrent_units(void) {
+    const int64_t in[2] = {2, 3};
     nmz_layer *l = nmz_layer_lstm(100001, NMZ_INIT_AUTO, 1.0f);
     CHECK(l != NULL);
     nmz_layer_free(l);
-    CHECK(nmz_layer_lstm(INT_MAX / 4 + 1, NMZ_INIT_AUTO, 1.0f) == NULL);
-    CHECK(nmz_layer_gru(INT_MAX / 3 + 1, NMZ_INIT_AUTO) == NULL);
-    l = nmz_layer_gru(INT_MAX / 3, NMZ_INIT_AUTO); /* (made, not set up: no memory yet) */
+    l = nmz_layer_lstm(INT_MAX / 4 + 1, NMZ_INIT_AUTO, 1.0f);
     CHECK(l != NULL);
     nmz_layer_free(l);
+    l = nmz_layer_gru(INT_MAX / 3 + 1, NMZ_INIT_AUTO);
+    CHECK(l != NULL);
+    nmz_layer_free(l);
+    l = nmz_layer_lstm(INT64_MAX / 4 + 1, NMZ_INIT_AUTO, 1.0f);
+    if (l) CHECK(net_of_limited(2, in, l) == NULL);
+    l = nmz_layer_gru(INT64_MAX / 3 + 1, NMZ_INIT_AUTO);
+    if (l) CHECK(net_of_limited(2, in, l) == NULL);
     l = nmz_layer_posenc(NMZ_POS_SINUSOIDAL, 100001);
     CHECK(l != NULL);
     nmz_layer_free(l);
@@ -217,7 +252,8 @@ static void test_recurrent_units(void) {
 
 /* res( ) of 70 parts (2.2: 64 at most), nested 9 deep (2.2: 8), through a file */
 static void test_res_parts_depth(void) {
-    int in = 3, i;
+    int i;
+    int64_t in = 3;
     nmz_layer *parts[70], *l, *back_l;
     nmz_net *net, *back = NULL;
     for (i = 0; i < 70; i++) parts[i] = nmz_layer_dense(3, NMZ_INIT_AUTO);
@@ -262,7 +298,9 @@ static void test_join_9_branches(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y = NULL;
-    int i, in = NMZ_ANY_LENGTH, xs[2] = {1, 8 * 4 + 3};
+    int64_t i;
+    int64_t in = NMZ_ANY_LENGTH;
+    int64_t xs[2] = {1, 8 * 4 + 3};
     for (i = 0; i < 9; i++) {
         memset(&b[i], 0, sizeof b[i]);
         if (i < 8) { /* an image 1x2x2: one square, to a width of 4 */
@@ -297,7 +335,7 @@ static void test_join_9_branches(void) {
 
 /* a layer whose memory is too large for the address space: NMZ_ERR_NOMEM, not a crash */
 static int conv_too_large(void *arg) {
-    int in[3] = {1, 1, 1};
+    int64_t in[3] = {1, 1, 1};
     nmz_layer *l = nmz_layer_conv2d(200000000, 1, 1, 1, 0, NMZ_INIT_AUTO); /* 800 MB of weights */
     nmz_net *net = NULL;
     nmz_status s;
@@ -324,7 +362,8 @@ static void test_text_line_1002_blocks(void) {
     static const uint32_t cps[3] = {'a', 'b', 'c'};
     nmz_vocab *v = NULL;
     nmz_net *net = NULL;
-    int in = NMZ_ANY_LENGTH, i, n;
+    int i, n;
+    int64_t in = NMZ_ANY_LENGTH;
     char *line;
     CHECK_OK(nmz_vocab_build(&v, cps, 3));
     if (!v) return;
@@ -380,7 +419,8 @@ static void test_describe_length(void) {
 /* a dense net of 40 batchnorm layers: 80 running statistics (2.2's gradient check kept 64 and left the rest
  * changed); all of them come back as they were */
 static void test_gradcheck_80_stats(void) {
-    int in = 2, xs[2] = {4, 2}, i, same = 1;
+    int i, same = 1;
+    int64_t in = 2, xs[2] = {4, 2};
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
@@ -419,7 +459,8 @@ out:
 
 /* the layers' buffers past 64 (2.2 kept 64): a res( ) of 80 parts, its memory counted and freed whole */
 static void test_buffers_80(void) {
-    int in = 3, i, k;
+    int i, k;
+    int64_t in = 3;
     size_t bytes[2] = {0, 0};
     for (k = 0; k < 2; k++) {
         int np = k ? 80 : 40;
@@ -457,7 +498,8 @@ static void test_loss_70_heads(void) {
     char *spec = heads_spec(70, "mse"), *bce = heads_spec(70, "bce"), *got = NULL;
     nmz_loss kind;
     nmz_loss_head *h;
-    int n = 0, in = 2, i;
+    int n = 0, i;
+    int64_t in = 2;
     nmz_net *net = NULL, *back = NULL;
     nmz_dataset *ds = NULL;
     float *x, *y;
@@ -547,9 +589,16 @@ static void test_train_options(void) {
     CHECK(o.batch_size == 2000000000 && o.max_epochs == 2000000000);
     CHECK_OK(nmz_lr_steps_parse("0.1x2000000,0.01", &o));
     CHECK(o.n_lr_steps == 2 && o.lr_step_epochs[0] == 2000000);
-    { /* past an int: refused */
+    { /* past an int (2.2 refused it): taken; past int64_t: refused */
         char *argv[2] = {"--seq-len", "3000000000"};
         int at = 0;
+        CHECK(nmz_train_option(2, argv, &at, &o, &mask) == 1 && o.seq_len == INT64_C(3000000000));
+        argv[0] = "--batch";
+        at = 0;
+        CHECK(nmz_train_option(2, argv, &at, &o, &mask) == 1 && o.batch_size == INT64_C(3000000000));
+        argv[0] = "--seq-len";
+        argv[1] = "9223372036854775808";
+        at = 0;
         CHECK(nmz_train_option(2, argv, &at, &o, &mask) < 0);
     }
 }
@@ -666,7 +715,8 @@ static void test_importance(void) {
     float x[8] = {0, 1, 1, 0, 0.5f, 0.2f, 0.9f, 0.4f}, y[4] = {0, 1, 1, 0};
     nmz_dataset *ds = NULL;
     nmz_net *net = NULL;
-    int in = 2, *group_of = NULL, ng = 0, i;
+    int *group_of = NULL, ng = 0, i;
+    int64_t in = 2;
     char **names = NULL, spec[160], name[101];
     nmz_importance_opts o = nmz_importance_defaults();
     nmz_importance *imp = NULL;

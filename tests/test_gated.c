@@ -9,17 +9,17 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 static void fill_ids(nmz_tensor *t, nmz_rng *r, int V) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)nmz_rng_below(r, (uint32_t)V);
 }
 
 static void onehot_targets(nmz_tensor *t, nmz_rng *r, int from) {
-    int B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
+    int64_t B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
     nmz_tensor_zero(t);
     for (b = 0; b < B; b++)
         for (s = from; s < T; s++) t->data[((size_t)b * T + s) * V + nmz_rng_below(r, (uint32_t)V)] = 1.0f;
@@ -43,7 +43,8 @@ static void test_lstm_by_hand(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1}, s;
+    int s;
+    int64_t in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1};
     /* gates i f g o */
     const double wx[4] = {0.5, -0.3, 0.8, 0.2}, wh[4] = {0.1, 0.4, -0.6, 0.7}, b[4] = {0.0, 1.0, 0.1, -0.2};
     const double xv[3] = {1.0, -2.0, 0.5};
@@ -77,7 +78,8 @@ static void test_gru_by_hand(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1}, s;
+    int s;
+    int64_t in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1};
     /* gates z r ĥ */
     const double wx[3] = {0.5, -0.3, 0.8}, wh[3] = {0.4, 0.9, -0.6}, b[3] = {0.2, -0.1, 0.1};
     const double xv[3] = {1.0, -2.0, 0.5};
@@ -120,7 +122,7 @@ static void test_gradcheck_multistep(void) {
         nmz_net *net = NULL;
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
         nmz_gradcheck_result res;
-        int in[2] = {NMZ_ANY_LENGTH, 3}, xs[3] = {2, 6, 3}, ts[3] = {2, 6, 2};
+        int64_t in[2] = {NMZ_ANY_LENGTH, 3}, xs[3] = {2, 6, 3}, ts[3] = {2, 6, 2};
         char label[64];
         nmz_rng r;
         nmz_rng_seed(&r, 11, (uint64_t)kind);
@@ -145,7 +147,8 @@ static void test_gradcheck_multistep(void) {
 /* embedding → layers... → dense(V) → softmax, cross-entropy */
 static nmz_net *char_net2(int V, int D, const int *kinds, int n, int H, float drop, uint64_t seed) {
     nmz_net *net = NULL;
-    int in = NMZ_ANY_LENGTH, k;
+    int k;
+    int64_t in = NMZ_ANY_LENGTH;
     if (nmz_net_create(&net, 1, &in, seed) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO));
     for (k = 0; k < n; k++) {
@@ -166,7 +169,8 @@ static void char_case(const char *label, const int *kinds, int n, float drop, in
     nmz_net *net = char_net2(V, 3, kinds, n, 4, drop, 21);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int xs[2], ts[3], k;
+    int k;
+    int64_t xs[2], ts[3];
     nmz_rng r;
     CHECK(net != NULL);
     if (!net) return;
@@ -231,7 +235,8 @@ static void state_grad_case(int kind) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY, keep = NMZ_TENSOR_EMPTY;
     nmz_trace_recorder *rec = NULL;
     const nmz_tensor *dh = NULL, *dc = NULL;
-    int in[2] = {NMZ_ANY_LENGTH, 2}, xs[3] = {2, 5, 2}, ts[3] = {2, 5, 3}, H = 3, B = 2, bi, j, part;
+    int H = 3, B = 2, bi, j, part;
+    int64_t in[2] = {NMZ_ANY_LENGTH, 2}, xs[3] = {2, 5, 2}, ts[3] = {2, 5, 3};
     nmz_layer *l;
     nmz_tensor *st;
     double worst = 0;
@@ -320,7 +325,8 @@ static void test_orthogonal_init(void) {
     int kind, g;
     for (kind = 0; kind < 3; kind++) {
         nmz_net *net = NULL;
-        int in[2] = {NMZ_ANY_LENGTH, D}, G = kind == 0 ? 4 : kind == 1 ? 3 : 1;
+        int G = kind == 0 ? 4 : kind == 1 ? 3 : 1;
+        int64_t in[2] = {NMZ_ANY_LENGTH, D};
         nmz_layer *l = kind == 0 ? nmz_layer_lstm(H, NMZ_INIT_AUTO, 1.0f)
                                  : kind == 1 ? nmz_layer_gru(H, NMZ_INIT_AUTO) : nmz_layer_rnn(H, NMZ_INIT_AUTO);
         const nmz_tensor *Wh;
@@ -344,7 +350,7 @@ static void test_orthogonal_init(void) {
     {
         /* the old option is still there and is NOT orthogonal */
         nmz_net *net = NULL;
-        int in[2] = {NMZ_ANY_LENGTH, D};
+        int64_t in[2] = {NMZ_ANY_LENGTH, D};
         CHECK_OK(nmz_net_create(&net, 2, in, 77));
         CHECK_OK(nmz_net_add(net, nmz_layer_rnn(H, NMZ_INIT_XAVIER)));
         CHECK_OK(nmz_net_build(net));
@@ -367,7 +373,8 @@ static void test_forget_bias_and_saveload(void) {
     nmz_net *net = NULL, *back = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int in = NMZ_ANY_LENGTH, xs[2] = {2, 7}, j;
+    int j;
+    int64_t in = NMZ_ANY_LENGTH, xs[2] = {2, 7};
     float *before;
     nmz_rng r;
     char d[160];
@@ -393,7 +400,7 @@ static void test_forget_bias_and_saveload(void) {
     CHECK_OK(nmz_net_save(net, test_path("t_gated.nmz")));
     CHECK_OK(nmz_net_load(&back, test_path("t_gated.nmz")));
     if (back && before) {
-        size_t k;
+        int64_t k;
         double worst = 0;
         CHECK(nmz_net_layer_count(back) == nmz_net_layer_count(net));
         CHECK(!strcmp(nmz_layer_type(nmz_net_layer(back, 1)), "lstm") && !strcmp(nmz_layer_type(nmz_net_layer(back, 3)), "gru"));
@@ -422,7 +429,8 @@ static void test_carry_continues_stream(void) {
         nmz_tensor x = NMZ_TENSOR_EMPTY, a = NMZ_TENSOR_EMPTY, b = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
         nmz_layer *l;
-        int xs[2] = {1, T}, hs[2] = {1, T / 2}, s;
+        int s;
+        int64_t xs[2] = {1, T}, hs[2] = {1, T / 2};
         nmz_rng r;
         double worst = 0;
         kinds[0] = kind;
@@ -445,7 +453,7 @@ static void test_carry_continues_stream(void) {
             memcpy(last, y->data + (size_t)(T - 1) * V, (size_t)V * sizeof(float));
             nmz_net_set_carry(net, 1);
             CHECK_OK(nmz_net_forward(net, &a, NULL));
-            CHECK(l->ops->state(l)->size == (size_t)(kind == 0 ? 2 * H : H)); /* lstm: h | c */
+            CHECK(l->ops->state(l)->size == (kind == 0 ? 2 * H : H)); /* lstm: h | c */
             CHECK_OK(nmz_net_forward(net, &b, &y));
             for (s = 0; s < V; s++)
                 if (fabs(y->data[(size_t)(T / 2 - 1) * V + s] - last[s]) > worst)
@@ -607,7 +615,7 @@ static void test_val_file(void) {
     nmz_net *net = NULL;
     nmz_train_opts o;
     nmz_train_result res;
-    int sizes[3] = {4, 8, 3};
+    int64_t sizes[3] = {4, 8, 3};
     double L = 0, acc = 0;
     CHECK_OK(nmz_dataset_load_csv(&tr, "examples/iris_train.csv", &co));
     CHECK_OK(nmz_dataset_load_csv(&te, "examples/iris_test.csv", &co));

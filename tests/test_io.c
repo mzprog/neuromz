@@ -40,7 +40,7 @@ static void spit(const char *p, const unsigned char *b, long n) {
 
 static nmz_net *make_net(void) {
     nmz_net *net = NULL;
-    int in = 4;
+    int64_t in = 4;
     const char *names[3] = {"setosa", "versicolor", "virginica"};
     nmz_train_opts *o;
     if (nmz_net_create(&net, 1, &in, 1234) != NMZ_OK) return NULL;
@@ -181,7 +181,7 @@ static void test_train_after_load(void) {
     nmz_dataset *ds = NULL;
     nmz_net *a = NULL, *b = NULL;
     nmz_train_result ra, rb;
-    int sizes[3] = {2, 3, 1};
+    int64_t sizes[3] = {2, 3, 1};
     nmz_train_opts o;
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
     CHECK_OK(nmz_net_create_quick(&a, 3, sizes, 5, NULL));
@@ -302,7 +302,7 @@ static void test_structure_only(void) {
         nmz_vocab *v = NULL;
         nmz_net *tm = NULL;
         const uint32_t chars[5] = {'a', 'b', 'c', 'd', 'e'};
-        int in = 1;
+        int64_t in = 1;
         nmz_tensor xs;
         CHECK_OK(nmz_vocab_build(&v, chars, 5));
         CHECK_OK(nmz_net_create(&tm, 1, &in, 7));
@@ -317,7 +317,7 @@ static void test_structure_only(void) {
             CHECK(tb && nmz_net_vocab(tb) && nmz_net_vocab(tb)->size == 5);
             memset(&xs, 0, sizeof xs);
             {
-                int shape[2] = {1, 3};
+                int64_t shape[2] = {1, 3};
                 CHECK_OK(nmz_tensor_init(&xs, 2, shape));
                 CHECK(tb && nmz_net_forward(tb, &xs, &out) == NMZ_ERR_STATE);
                 nmz_tensor_free(&xs);
@@ -336,7 +336,7 @@ static void test_missing_cells(void) {
     nmz_csv_opts co = nmz_csv_defaults();
     nmz_net *net = NULL;
     nmz_train_result res;
-    int two = 2;
+    int64_t two = 2;
     FILE *f = fopen(p, "wb");
     if (!f) {
         CHECK(f != NULL);
@@ -430,7 +430,8 @@ static void test_large_tensors(void) {
     nmz_train_opts o;
     nmz_train_result r0, ra, rb;
     const char *p = test_path("t_large.nmz"), *q = test_path("t_large2.nmz");
-    int in = IN, i, j, same = 1;
+    int i, j, same = 1;
+    int64_t in = IN;
     unsigned x = 88172645u;
     for (i = 0; i < ROWS * IN; i++) {
         x ^= x << 13;
@@ -555,7 +556,7 @@ static void test_optimizer_checked_when_read(void) {
     nmz_train_opts o;
     unsigned char *buf = NULL, *old = NULL;
     long n = 0, at, crc_at, values, len, n_old;
-    int in = 2;
+    int64_t in = 2;
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
     CHECK_OK(nmz_net_create(&a, 1, &in, 5));
     if (!a || !ds) goto done;

@@ -15,7 +15,8 @@ static double now(void) {
 
 static nmz_net *cnn(nmz_conv_algo algo) {
     nmz_net *net = NULL;
-    int shape[3] = {1, 28, 28}, i;
+    int64_t shape[3] = {1, 28, 28};
+    int i;
     nmz_net_create(&net, 3, shape, 42);
     nmz_net_add(net, nmz_layer_conv2d(8, 3, 3, 1, 0, NMZ_INIT_AUTO));
     nmz_net_add(net, nmz_layer_activation(NMZ_ACT_RELU, 0));
@@ -58,7 +59,7 @@ int main(int argc, char **argv) {
         }
         times[a] = now() - t0;
         losses[a] = r.loss;
-        printf("%-7s %6.2f s for 1 epoch on %d images (incl. whole-set loss), loss %.6f\n", a ? "naive" : "im2col",
+        printf("%-7s %6.2f s for 1 epoch on %" PRId64 " images (incl. whole-set loss), loss %.6f\n", a ? "naive" : "im2col",
                times[a], ds->n_samples, r.loss);
         nmz_net_free(net);
     }

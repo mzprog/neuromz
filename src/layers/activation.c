@@ -103,8 +103,8 @@ typedef struct act_layer {
 nmz_act nmz__activation_layer_act(const nmz_layer *l) { return ((const act_layer *)l->self)->act; }
 float nmz__activation_layer_alpha(const nmz_layer *l) { return ((const act_layer *)l->self)->alpha; }
 
-static nmz_status act_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank,
-                            int *out_shape) {
+static nmz_status act_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank,
+                            int64_t *out_shape) {
     int i;
     if (in_rank < 1) return nmz__fail(NMZ_ERR_SHAPE, "activation needs at least rank-1 input");
     (void)l;
@@ -119,9 +119,9 @@ static nmz_status act_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 }
 
 /* The CPU kernels (the reference loops). */
-nmz_status nmz__cpu_softmax_forward(const nmz_backend *be, size_t rows, int cols, const float *z, float *p) {
+nmz_status nmz__cpu_softmax_forward(const nmz_backend *be, size_t rows, int64_t cols, const float *z, float *p) {
     size_t r;
-    int k;
+    int64_t k;
     (void)be;
     for (r = 0; r < rows; r++) {
         const float *zr = z + r * (size_t)cols;
@@ -136,10 +136,10 @@ nmz_status nmz__cpu_softmax_forward(const nmz_backend *be, size_t rows, int cols
 }
 
 /* Jacobian-vector product: dz_i = a_i (g_i − Σ_j g_j a_j) */
-nmz_status nmz__cpu_softmax_backward(const nmz_backend *be, size_t rows, int cols, const float *p, const float *dy,
+nmz_status nmz__cpu_softmax_backward(const nmz_backend *be, size_t rows, int64_t cols, const float *p, const float *dy,
                                      float *dz) {
     size_t r;
-    int k;
+    int64_t k;
     (void)be;
     for (r = 0; r < rows; r++) {
         const float *ar = p + r * (size_t)cols, *gr = dy + r * (size_t)cols;
@@ -179,9 +179,9 @@ static nmz_status act_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     nmz_status s;
     if (!px || !py) return nmz__op_failed();
     if (a->act == NMZ_ACT_SOFTMAX)
-        s = be->softmax_forward(be, nmz_tensor_rows(x), nmz_tensor_cols(x), px, py);
+        s = be->softmax_forward(be, (size_t)nmz_tensor_rows(x), nmz_tensor_cols(x), px, py);
     else
-        s = be->act_forward(be, a->act, a->alpha, x->size, px, py);
+        s = be->act_forward(be, a->act, a->alpha, (size_t)x->size, px, py);
     if (s != NMZ_OK) return s;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_item it[2] = {{"z", x}, {"a", y}};
@@ -204,7 +204,8 @@ static nmz_status act_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
         const float *py = nmz__r(be, y);
         pdx = nmz__w(be, dx);
         if (!py || !pdy || !pdx) return nmz__op_failed();
-        if ((s = be->softmax_backward(be, nmz_tensor_rows(y), nmz_tensor_cols(y), py, pdy, pdx)) != NMZ_OK) return s;
+        if ((s = be->softmax_backward(be, (size_t)nmz_tensor_rows(y), nmz_tensor_cols(y), py, pdy, pdx)) != NMZ_OK)
+            return s;
         if (tracing) {
             nmz_trace_item it[2] = {{"dL/da", dy}, {"dL/dz", dx}};
             nmz_trace_emit(ctx, NMZ_TRACE_BACKWARD, "activation", "softmax", 0, NULL, 2, it);
@@ -220,7 +221,7 @@ static nmz_status act_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
         const float *px = nmz__r(be, x);
         pdx = nmz__w(be, dx);
         if (!px || !pdy || !pdx) return nmz__op_failed();
-        if ((s = be->act_backward(be, a->act, a->alpha, x->size, px, pdy, pdx, pf)) != NMZ_OK) return s;
+        if ((s = be->act_backward(be, a->act, a->alpha, (size_t)x->size, px, pdy, pdx, pf)) != NMZ_OK) return s;
     }
     if (tracing) {
         nmz_trace_item it[3] = {{"dL/da", dy}, {"f'(z)", &a->fprime}, {"dL/dz", dx}};
@@ -277,7 +278,7 @@ static int act_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* nothing of its own untraced; traced, its derivative and the events */
-static void act_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void act_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     act_layer *a = l->self;
     const char *name = nmz_act_name(a->act);
     nmz__plan_item it[3];

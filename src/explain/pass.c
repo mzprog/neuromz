@@ -60,7 +60,7 @@ static nmz_status view_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor 
     nmz_trace_recorder *rec = NULL;
     nmz__view_keep keep = nmz__view_keep_make(net, NMZ__VIEW_PASS, NULL, NULL);
     nmz_status s;
-    int T = x->shape[1], V = t->shape[2], k;
+    int64_t T = x->shape[1], V = t->shape[2], k;
     size_t i;
     keep.layer = layer;
     if ((s = nmz_trace_recorder_create(&rec)) != NMZ_OK ||
@@ -80,7 +80,7 @@ static nmz_status view_pass(nmz_net *net, const nmz_tensor *x, const nmz_tensor 
         for (i = 0; i < nmz_trace_recorder_count(rec); i++) {
             const nmz_trace_event *ev = nmz_trace_recorder_get(rec, i);
             const nmz_tensor *de = nmz_trace_find(ev, "dL/de");
-            int d;
+            int64_t d;
             if (ev->phase != NMZ_TRACE_BACKWARD || strcmp(ev->layer_type, "embedding") || !de || de->rank != 3) continue;
             for (k = 0; k < T; k++) {
                 double sq = 0;
@@ -160,14 +160,15 @@ nmz_status nmz_net_trace_view(nmz_net *net, const nmz_tensor *x, const nmz_tenso
     return trace_pass(net, x, t, o, apply, NMZ_PASS_RECORD | NMZ_PASS_VIEWS, view.layer, &view, out);
 }
 
-nmz_status nmz_net_survival(nmz_net *net, const int *ids, int T, int layer_n, nmz_survival *sv, double *loss) {
+nmz_status nmz_net_survival(nmz_net *net, const int *ids, int64_t T, int layer_n, nmz_survival *sv, double *loss) {
     const nmz__units u = nmz__net_units(net);
     const int V = nmz__units_count(&u);
     nmz_trace_recorder *rec = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz__view_keep keep;
     nmz__pass ps;
-    int xs[2], ts[3], k, layer, ctx;
+    int64_t xs[2], ts[3], k, ctx;
+    int layer;
     nmz_status s;
     if (sv) memset(sv, 0, sizeof *sv);
     if (!net || !ids || !sv || !loss || T < 2 || !V || !nmz_net_is_sequence(net))
@@ -175,7 +176,8 @@ nmz_status nmz_net_survival(nmz_net *net, const int *ids, int T, int layer_n, nm
     layer = recurrent_layer(net, layer_n);
     ctx = nmz_net_context_length(net);
     if (layer < 0 && !has_attention(net)) return nmz__fail(NMZ_ERR_ARG, "the model has no recurrent layer number %d", layer_n);
-    if (ctx > 0 && T > ctx) return nmz__fail(NMZ_ERR_ARG, "the text has %d steps but the model sees at most %d positions", T, ctx);
+    if (ctx > 0 && T > ctx)
+        return nmz__fail(NMZ_ERR_ARG, "the text has %" PRId64 " steps but the model sees at most %" PRId64 " positions", T, ctx);
     xs[0] = ts[0] = 1;
     xs[1] = ts[1] = T;
     ts[2] = V;

@@ -2,6 +2,7 @@
  * and how its views show them, the activity of its gates (LSTM, GRU) and the patterns of its attention heads. A program computes them where
  * the model is (the command-line program for its own models, a server for its models) and prints the numbers;
  * the same code on both sides gives the same numbers. */
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,7 @@
 
 /* --------------------------------------------------------------- encoding */
 
-nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int **ids, int *n_ids, uint32_t *bad) {
+nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int **ids, int64_t *n_ids, uint32_t *bad) {
     uint32_t *cp = NULL;
     size_t m = 0, i, j = 0;
     nmz_status s;
@@ -28,10 +29,6 @@ nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int 
         cp[j++] = cp[i];
     }
     m = nmz_text_normalize(cp, j, v->normalize);
-    if (m > 0x7fffffff) {
-        free(cp);
-        return nmz__fail(NMZ_ERR_ARG, "the text is too long");
-    }
     if (!(*ids = malloc((m ? m : 1) * sizeof **ids))) {
         free(cp);
         return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -51,7 +48,7 @@ nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int 
         (*ids)[i] = id;
     }
     free(cp);
-    *n_ids = (int)m;
+    *n_ids = (int64_t)m;
     return NMZ_OK;
 }
 
@@ -150,7 +147,7 @@ int nmz__unit_starts_word(const nmz__units *u, int id) {
     return b && len > 1 && (b[0] == ' ' || b[0] == '\n' || b[0] == '\t') && !nmz__unit_is_sep(u, id);
 }
 
-nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **ids, int *n_ids, uint32_t *bad) {
+nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **ids, int64_t *n_ids, uint32_t *bad) {
     nmz__units u = nmz__net_units(net);
     size_t m = 0;
     nmz_status s;
@@ -161,12 +158,7 @@ nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **
     if (!u.bpe || (!text && n) || !ids || !n_ids)
         return nmz__fail(NMZ_ERR_ARG, "nmz_net_encode: a text model and a text are needed");
     if ((s = nmz_bpe_encode(u.bpe, text ? text : "", n, 0, ids, &m)) != NMZ_OK) return s;
-    if (m > 0x7fffffff) {
-        free(*ids);
-        *ids = NULL;
-        return nmz__fail(NMZ_ERR_ARG, "the text is too long");
-    }
-    *n_ids = (int)m;
+    *n_ids = (int64_t)m;
     return NMZ_OK;
 }
 
@@ -205,7 +197,7 @@ static void restore_trace(nmz_net *net, const saved_trace *s) {
 
 /* a statistics view's passes, checked before the first: forward passes of `steps` positions of one stream, traced
  * (the view reads its events as they come), its input on the host; the state carried from pass to pass (carry) */
-static nmz_status view_check(nmz_net *net, int steps, int carry) {
+static nmz_status view_check(nmz_net *net, int64_t steps, int carry) {
     nmz__pass ps;
     nmz_status s;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
@@ -232,7 +224,8 @@ static void gate_trace(const nmz_trace_event *ev, void *user) {
     nmz_gate_stats *gs = ((gate_ctx *)user)->s;
     const nmz_tensor *g;
     nmz_gate_layer *a = NULL;
-    int i, T, G, t, k, j;
+    int i, k;
+    int64_t T, G, t, j;
     if (ev->phase != NMZ_TRACE_FORWARD || ev->time_step != -1) return;
     if (strcmp(ev->layer_type, "lstm") && strcmp(ev->layer_type, "gru")) return;
     g = nmz_trace_find(ev, "gates");
@@ -246,7 +239,7 @@ static void gate_trace(const nmz_trace_event *ev, void *user) {
         for (k = 0; k < (a->lstm ? 4 : 3); k++) {
             if (k == 2) continue; /* g (lstm) and h~ (gru) are candidates, not gates */
             for (j = 0; j < a->units; j++) {
-                double v = g->data[(size_t)t * G + (size_t)k * a->units + j];
+                double v = g->data[t * G + k * a->units + j];
                 int bin = v < 0.1 ? 0 : v < 0.5 ? 1 : v < 0.9 ? 2 : 3;
                 a->unit_sum[(size_t)k * a->units + j] += v;
                 a->hist[k][bin]++;
@@ -263,12 +256,13 @@ void nmz_gate_stats_free(nmz_gate_stats *s) {
     memset(s, 0, sizeof *s);
 }
 
-nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stats *out) {
+nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int64_t n, nmz_gate_stats *out) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     saved_trace sv;
     gate_ctx ctx;
     nmz_status s = NMZ_OK;
-    int i, pos, count = 0;
+    int i, count = 0;
+    int64_t pos;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_gate_stats: bad arguments");
     memset(out, 0, sizeof *out);
     if (!net || !ids || n < 1) return nmz__fail(NMZ_ERR_ARG, "nmz_net_gate_stats: bad arguments (an empty text?)");
@@ -303,7 +297,7 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
     nmz_net_set_carry(net, 1); /* one stream: the state runs through the chunks */
     nmz_net_set_trace(net, gate_trace, &ctx);
     for (pos = 0; pos < n && s == NMZ_OK; pos += GATE_CHUNK) {
-        int len = n - pos < GATE_CHUNK ? n - pos : GATE_CHUNK, shape[2], k;
+        int64_t len = n - pos < GATE_CHUNK ? n - pos : GATE_CHUNK, shape[2], k;
         shape[0] = 1;
         shape[1] = len;
         if ((s = nmz_tensor_reshape(&x, 2, shape)) != NMZ_OK) break;
@@ -321,7 +315,7 @@ nmz_status nmz_net_gate_stats(nmz_net *net, const int *ids, int n, nmz_gate_stat
 /* -------------------------------------------------------------- attention */
 
 /* key position j belongs to pattern p of query t */
-static int in_pattern(int p, const int *ids, int t, int j, int word, int sep) {
+static int in_pattern(int p, const int *ids, int64_t t, int64_t j, int64_t word, int64_t sep) {
     switch (p) {
     case NMZ_ATTN_SELF: return j == t;
     case NMZ_ATTN_PREV: return j == t - 1;
@@ -378,30 +372,32 @@ int nmz__is_attention_event(const nmz_trace_event *ev) {
 }
 
 /* the positions of an attention event that saw one another (its "prefix": an attn=full or attn=prefix layer's) */
-static int event_prefix(const nmz_trace_event *ev) {
+static int64_t event_prefix(const nmz_trace_event *ev) {
     int i;
     for (i = 0; i < ev->n_scalars; i++)
-        if (!strcmp(ev->scalars[i].name, "prefix")) return (int)ev->scalars[i].value;
+        if (!strcmp(ev->scalars[i].name, "prefix")) return (int64_t)ev->scalars[i].value;
     return 0;
 }
 
 nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u) {
     const nmz_tensor *w;
     nmz_attn_layer *a;
-    int H, T, Tk, Tf, b, h, t, j, p;
+    int64_t T, Tk, Tf, b, t, j;
+    int H, h, p;
     if (!s || !ev || !ids || !nmz__units_count(u)) return nmz__fail(NMZ_ERR_ARG, "nmz_attn_stats_add: bad arguments");
     if (!nmz__is_attention_event(ev)) return NMZ_OK;
     w = nmz_trace_find(ev, "weights");
     if (!w || w->rank != 4) return NMZ_OK;
-    H = w->shape[1];
+    if (w->shape[1] > INT_MAX) return NMZ_OK; /* (a layer's heads are an int) */
+    H = (int)w->shape[1];
     T = w->shape[2];
     Tk = w->shape[3];
     if (Tk != T) return NMZ_OK; /* a cached pass: its positions are not the window's */
     if (!(a = attn_layer(s, ev->layer, H))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     Tf = event_prefix(ev);
     for (b = 0; b < w->shape[0]; b++) {
-        const int *id = ids + (size_t)b * T;
-        int word = -1, sep = -1;
+        const int *id = ids + b * T;
+        int64_t word = -1, sep = -1;
         for (t = 0; t < T; t++) {
             const int prev_sep = t > 0 && nmz__unit_is_sep(u, id[t - 1]);
             if (prev_sep) sep = t - 1;
@@ -409,8 +405,8 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
             else if (t == 0 || prev_sep || nmz__unit_starts_word(u, id[t])) word = t; /* a new word starts here */
             if (t < 2) continue; /* positions 0 and 1 have almost no choice: not counted */
             for (h = 0; h < H; h++) {
-                const float *row = w->data + (((size_t)b * H + h) * T + t) * Tk;
-                const int seen = t + 1 > Tf ? t + 1 : Tf; /* the keys it saw: 0 … max(t, Tf − 1) */
+                const float *row = w->data + ((b * H + h) * T + t) * Tk;
+                const int64_t seen = t + 1 > Tf ? t + 1 : Tf; /* the keys it saw: 0 … max(t, Tf − 1) */
                 double e = 0, mx = 0;
                 for (j = 0; j < seen; j++) {
                     if (row[j] > 0) e -= row[j] * log(row[j]);
@@ -418,7 +414,7 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
                     for (p = 0; p < NMZ_ATTN_PATTERNS; p++)
                         if (in_pattern(p, id, t, j, word, sep)) {
                             a->mass[h * NMZ_ATTN_PATTERNS + p] += row[j];
-                            a->base[h * NMZ_ATTN_PATTERNS + p] += 1.0 / seen; /* what uniform attention gives */
+                            a->base[h * NMZ_ATTN_PATTERNS + p] += 1.0 / (double)seen; /* what uniform attention gives */
                         }
                 }
                 a->entropy[h] += e;
@@ -434,11 +430,12 @@ nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *e
 static void attn_trace(const nmz_trace_event *ev, void *user) {
     attn_ctx *c = user;
     const nmz_tensor *w;
-    int H, T;
+    int H;
+    int64_t T;
     if (c->err != NMZ_OK || !nmz__is_attention_event(ev)) return;
     w = nmz_trace_find(ev, "weights");
-    if (!w || w->rank != 4 || w->shape[3] != w->shape[2]) return;
-    H = w->shape[1];
+    if (!w || w->rank != 4 || w->shape[3] != w->shape[2] || w->shape[1] > INT_MAX) return; /* (heads: an int) */
+    H = (int)w->shape[1];
     T = w->shape[2];
     if (!c->grabbed && ev->layer == c->want_layer) { /* the first window of the chosen layer and head */
         c->grabbed = 1;
@@ -449,7 +446,8 @@ static void attn_trace(const nmz_trace_event *ev, void *user) {
                 c->err = NMZ_ERR_NOMEM;
                 return;
             }
-            memcpy(c->s->weights, w->data + (size_t)c->want_head * T * T, (size_t)T * (size_t)T * sizeof(float));
+            memcpy(c->s->weights, w->data + (size_t)c->want_head * (size_t)T * (size_t)T,
+                   (size_t)T * (size_t)T * sizeof(float));
         }
     }
     if (nmz__attn_stats_add_units(c->s, ev, c->ids, &c->u) != NMZ_OK) c->err = NMZ_ERR_NOMEM;
@@ -469,12 +467,12 @@ void nmz_attn_stats_free(nmz_attn_stats *s) {
     memset(s, 0, sizeof *s);
 }
 
-nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int layer, int head, nmz_attn_stats *out) {
+nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int64_t n, int layer, int head, nmz_attn_stats *out) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     saved_trace sv;
     attn_ctx c;
     nmz_status s = NMZ_OK;
-    int s0, ctx;
+    int64_t s0, ctx;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "nmz_net_attention_stats: bad arguments");
     memset(out, 0, sizeof *out);
     memset(&c, 0, sizeof c);
@@ -496,7 +494,7 @@ nmz_status nmz_net_attention_stats(nmz_net *net, const int *ids, int n, int laye
     nmz_net_set_carry(net, 0);
     nmz_net_set_trace(net, attn_trace, &c);
     for (s0 = 0; s0 < n && s == NMZ_OK && c.err == NMZ_OK; s0 += out->window) { /* windows, each from position 0 */
-        int len = n - s0 < out->window ? n - s0 : out->window, shape[2], i;
+        int64_t len = n - s0 < out->window ? n - s0 : out->window, shape[2], i;
         if (len < 3) break;
         shape[0] = 1;
         shape[1] = len;

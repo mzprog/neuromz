@@ -91,13 +91,13 @@ void print_rule(void) {
                  : "────────────────────────────────────────────────────────────────────────");
 }
 
-static int width(const nmz_tensor *t) { return t ? nmz_tensor_cols(t) : 0; }
-static float at(const nmz_tensor *t, int i) { return t->data[i]; }
+static int64_t width(const nmz_tensor *t) { return t ? nmz_tensor_cols(t) : 0; }
+static float at(const nmz_tensor *t, int64_t i) { return t->data[i]; }
 
 /* returns 1 if the row limit was hit (caller prints the ellipsis line) */
-static int over_limit(int i, int n, const print_opts *o) {
+static int over_limit(int64_t i, int64_t n, const print_opts *o) {
     if (o->max_rows > 0 && i >= o->max_rows && n > o->max_rows) {
-        ex_printf("    %s %d more row(s) not shown (use --full)\n", S_DOTS, n - o->max_rows);
+        ex_printf("    %s %" PRId64 " more row(s) not shown (use --full)\n", S_DOTS, n - o->max_rows);
         return 1;
     }
     return 0;
@@ -107,33 +107,34 @@ static void title(const nmz_trace_event *ev, const char *what) {
     ex_printf("\n[layer %d] %s\n", ev->layer, what);
 }
 
-void print_matrix(const char *name, const nmz_tensor *t, int max_rows) { print_matrix_cols(name, t, max_rows, 12); }
+void print_matrix(const char *name, const nmz_tensor *t, int64_t max_rows) { print_matrix_cols(name, t, max_rows, 12); }
 
 /* max_cols 0: every column, in blocks of 12 (show weights --full) */
-void print_matrix_cols(const char *name, const nmz_tensor *t, int max_rows, int max_cols) {
-    int rows, cols, i, j, j0, block = 12;
+void print_matrix_cols(const char *name, const nmz_tensor *t, int64_t max_rows, int64_t max_cols) {
+    int64_t rows, cols, i, j, j0, block = 12;
     if (!t) return;
     cols = nmz_tensor_cols(t);
-    rows = (int)nmz_tensor_rows(t);
-    if (name) ex_printf("  %s  (%d x %d)\n", name, rows, cols);
+    rows = nmz_tensor_rows(t);
+    if (name) ex_printf("  %s  (%" PRId64 " x %" PRId64 ")\n", name, rows, cols);
     for (j0 = 0; j0 < cols; j0 += block) {
-        int j1 = j0 + block < cols ? j0 + block : cols, more = max_cols > 0 && cols > max_cols;
+        int64_t j1 = j0 + block < cols ? j0 + block : cols;
+        int more = max_cols > 0 && cols > max_cols;
         if (max_cols > 0 && j0 >= max_cols) break;
-        if (max_cols == 0 && cols > block) ex_printf("  columns j=%d..%d of %d\n", j0 + 1, j1, cols);
+        if (max_cols == 0 && cols > block) ex_printf("  columns j=%" PRId64 "..%" PRId64 " of %" PRId64 "\n", j0 + 1, j1, cols);
         ex_printf("  %6s", "");
         for (j = j0; j < j1; j++) {
-            char h[16];
-            snprintf(h, sizeof h, "j=%d", j + 1);
+            char h[24];
+            snprintf(h, sizeof h, "j=%" PRId64, j + 1);
             ex_printf(" %10s", h);
         }
-        if (more) ex_printf("  %s (%d more columns: --full shows them, --csv FILE writes them)", S_DOTS, cols - max_cols);
+        if (more) ex_printf("  %s (%" PRId64 " more columns: --full shows them, --csv FILE writes them)", S_DOTS, cols - max_cols);
         ex_printf("\n");
         for (i = 0; i < rows; i++) {
             if (max_rows > 0 && i >= max_rows) {
-                ex_printf("    %s %d more row(s)\n", S_DOTS, rows - max_rows);
+                ex_printf("    %s %" PRId64 " more row(s)\n", S_DOTS, rows - max_rows);
                 break;
             }
-            ex_printf("  i=%-4d", i + 1);
+            ex_printf("  i=%-4" PRId64, i + 1);
             for (j = j0; j < j1; j++) ex_printf(" %10s", num(t->data[(size_t)i * cols + j]));
             if (more) ex_printf("  %s", S_DOTS);
             ex_printf("\n");
@@ -146,22 +147,22 @@ void print_matrix_cols(const char *name, const nmz_tensor *t, int max_rows, int 
 static void dense_forward(const nmz_trace_event *ev, const print_opts *o) {
     const nmz_tensor *x = nmz_trace_find(ev, "x"), *W = nmz_trace_find(ev, "W"), *b = nmz_trace_find(ev, "b"),
                      *z = nmz_trace_find(ev, "z");
-    int n = width(x), u = width(z), i, j;
+    int64_t n = width(x), u = width(z), i, j;
     char what[96];
-    snprintf(what, sizeof what, "dense %d %s %d   (forward)", n, S_RARROW, u);
+    snprintf(what, sizeof what, "dense %" PRId64 " %s %" PRId64 "   (forward)", n, S_RARROW, u);
     title(ev, what);
     ex_printf("  z_j = b_j + %s_i x_i%sW_ij        x = this layer's input, W_ij = weight from input i to unit j\n",
            S_SUM, S_DOT);
     for (j = 0; j < u; j++) {
         sb line = {0};
         if (over_limit(j, u, o)) break;
-        sb_add(&line, "  z_%d = %s", j + 1, num(at(b, j)));
+        sb_add(&line, "  z_%" PRId64 " = %s", j + 1, num(at(b, j)));
         for (i = 0; i < n; i++) {
             if (o->max_terms > 0 && i >= o->max_terms && n > o->max_terms + 1) {
                 double rest = 0;
-                int k;
+                int64_t k;
                 for (k = i; k < n; k++) rest += (double)at(x, k) * W->data[(size_t)k * u + j];
-                sb_add(&line, " + [%d more terms = %s]", n - i, num(rest));
+                sb_add(&line, " + [%" PRId64 " more terms = %s]", n - i, num(rest));
                 break;
             }
             sb_add(&line, " + %s%s%s", pnum(at(x, i)), S_DOT, pnum(W->data[(size_t)i * u + j]));
@@ -184,7 +185,7 @@ static const char *act_formula(const char *act) {
 
 static void act_forward(const nmz_trace_event *ev, const print_opts *o) {
     const nmz_tensor *z = nmz_trace_find(ev, "z"), *a = nmz_trace_find(ev, "a");
-    int n = width(z), j;
+    int64_t n = width(z), j;
     char what[96];
     snprintf(what, sizeof what, "activation %s   (forward)", ev->detail);
     title(ev, what);
@@ -198,7 +199,7 @@ static void act_forward(const nmz_trace_event *ev, const print_opts *o) {
         ex_printf("  %s_j e^(z_j %s m) = %s\n", S_SUM, S_MINUS, num(sum));
         for (j = 0; j < n; j++) {
             if (over_limit(j, n, o)) break;
-            ex_printf("  a_%d = e^(%s %s %s) / %s = %s / %s = %s\n", j + 1, num(at(z, j)), S_MINUS, num(mx), num(sum),
+            ex_printf("  a_%" PRId64 " = e^(%s %s %s) / %s = %s / %s = %s\n", j + 1, num(at(z, j)), S_MINUS, num(mx), num(sum),
                    num(exp((double)at(z, j) - mx)), num(sum), num(at(a, j)));
         }
         return;
@@ -206,7 +207,7 @@ static void act_forward(const nmz_trace_event *ev, const print_opts *o) {
     ex_printf("  %s\n", act_formula(ev->detail));
     for (j = 0; j < n; j++) {
         if (over_limit(j, n, o)) break;
-        ex_printf("  a_%d = %s(%s) = %s\n", j + 1, !strcmp(ev->detail, "sigmoid") ? S_SIG : ev->detail,
+        ex_printf("  a_%" PRId64 " = %s(%s) = %s\n", j + 1, !strcmp(ev->detail, "sigmoid") ? S_SIG : ev->detail,
                num(at(z, j)), num(at(a, j)));
     }
 }
@@ -228,9 +229,10 @@ static nmz_loss_head *heads_new(const char *spec) {
     return h;
 }
 
-static int heads_of(const char *spec, int n, nmz_loss_head *h) {
+static int heads_of(const char *spec, int64_t n, nmz_loss_head *h) {
     nmz_loss kind;
-    int nh = 0, i, tc = 0;
+    int nh = 0, i;
+    int64_t tc = 0;
     if (!spec || !h || !strcmp(spec, "mse") || !strcmp(spec, "cross_entropy")) return 0;
     if (nmz_loss_spec_parse(spec, &kind, h, (int)(strlen(spec) + 1), &nh) != NMZ_OK || nh < 1) return 0;
     for (i = 0; i < nh; i++) {
@@ -250,7 +252,8 @@ static double sigm(double z) { return z >= 0 ? 1.0 / (1.0 + exp(-z)) : exp(z) / 
 /* a heads loss, head by head, on the raw outputs (bce reads logits, it is not a softmax) */
 static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, int nh, const print_opts *o) {
     const nmz_tensor *y = nmz_trace_find(ev, "y"), *t = nmz_trace_find(ev, "t");
-    int i, k;
+    int i;
+    int64_t k;
     double L = NAN;
     nmz_trace_scalar_get(ev, "L", &L);
     ex_printf("\nLOSS  (%s)   on the raw outputs y (logits for bce and ce); L = %s_h w_h%s%s_h\n", ev->detail, S_SUM, S_DOT,
@@ -258,12 +261,12 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
     for (i = 0; i < nh; i++) {
         const nmz_loss_head *hd = &h[i];
         double l = 0;
-        int shown = 0;
+        int64_t shown = 0;
         if (hd->count == 1)
-            ex_printf("  head %d: %s, output %d, w = %g\n", i + 1, nmz_head_kind_name(hd->kind), hd->first + 1,
+            ex_printf("  head %d: %s, output %" PRId64 ", w = %g\n", i + 1, nmz_head_kind_name(hd->kind), hd->first + 1,
                    hd->weight > 0 ? (double)hd->weight : 1.0);
         else
-            ex_printf("  head %d: %s, outputs %d-%d, w = %g\n", i + 1, nmz_head_kind_name(hd->kind), hd->first + 1,
+            ex_printf("  head %d: %s, outputs %" PRId64 "-%" PRId64 ", w = %g\n", i + 1, nmz_head_kind_name(hd->kind), hd->first + 1,
                    hd->first + hd->count, hd->weight > 0 ? (double)hd->weight : 1.0);
         if (hd->kind == NMZ_HEAD_BCE) {
             ex_printf("    %s = %s_k max(z,0) %s z%st + log(1 + e^%s|z|)      (= %st%slog p %s (1%st)%slog(1%sp), p = %s(z))\n",
@@ -273,7 +276,7 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
                 double lk = (z > 0 ? z : 0) - z * tt + log1p(exp(-fabs(z)));
                 l += lk;
                 if (o->max_rows > 0 && shown++ >= o->max_rows) continue;
-                ex_printf("    output %d: z = %s, t = %s, p = %s(z) = %s, %s = %s\n", hd->first + k + 1, num(z), num(tt),
+                ex_printf("    output %" PRId64 ": z = %s, t = %s, p = %s(z) = %s, %s = %s\n", hd->first + k + 1, num(z), num(tt),
                        S_SIG, num(sigm(z)), sym("ℓ", "l"), num(lk));
             }
         } else if (hd->kind == NMZ_HEAD_CE) {
@@ -286,11 +289,11 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
                 double z = at(y, hd->first + k), tt = at(t, hd->target_first + k), p = exp(z - mx) / sum;
                 l -= tt * log(p > 1e-300 ? p : 1e-300);
                 if (o->max_rows > 0 && shown++ >= o->max_rows) continue;
-                ex_printf("    output %d: z = %s, p = %s, t = %s\n", hd->first + k + 1, num(z), num(p), num(tt));
+                ex_printf("    output %" PRId64 ": z = %s, p = %s, t = %s\n", hd->first + k + 1, num(z), num(p), num(tt));
             }
         } else if (hd->kind == NMZ_HEAD_GAUSS) {
-            int K = hd->count / 2;
-            ex_printf("    %s = %s_k %s(s_k + (t_k %s %s_k)%s e^%ss_k)    %s = outputs %d-%d, s = log %s%s = outputs %d-%d\n",
+            int64_t K = hd->count / 2;
+            ex_printf("    %s = %s_k %s(s_k + (t_k %s %s_k)%s e^%ss_k)    %s = outputs %" PRId64 "-%" PRId64 ", s = log %s%s = outputs %" PRId64 "-%" PRId64 "\n",
                    sym("ℓ", "l"), S_SUM, S_HALF, S_MINUS, sym("μ", "mu"), S_SQ, S_MINUS, sym("μ", "mu"), hd->first + 1,
                    hd->first + K, sym("σ", "sigma"), S_SQ, hd->first + K + 1, hd->first + hd->count);
             for (k = 0; k < K; k++) {
@@ -298,7 +301,7 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
                 double lk = 0.5 * (sv + (tt - mu) * (tt - mu) * exp(-sv));
                 l += lk;
                 if (o->max_rows > 0 && shown++ >= o->max_rows) continue;
-                ex_printf("    target %d: %s = %s, s = %s, t = %s, %s = %s\n", k + 1, sym("μ", "mu"), num(mu), num(sv), num(tt),
+                ex_printf("    target %" PRId64 ": %s = %s, s = %s, t = %s, %s = %s\n", k + 1, sym("μ", "mu"), num(mu), num(sv), num(tt),
                        sym("ℓ", "l"), num(lk));
             }
         } else { /* mse, huber */
@@ -313,10 +316,10 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
                 double lk = fabs(e) <= d ? 0.5 * e * e : d * (fabs(e) - 0.5 * d);
                 l += lk;
                 if (o->max_rows > 0 && shown++ >= o->max_rows) continue;
-                ex_printf("    output %d: y = %s, t = %s, %s = %s\n", hd->first + k + 1, num(yy), num(tt), sym("ℓ", "l"), num(lk));
+                ex_printf("    output %" PRId64 ": y = %s, t = %s, %s = %s\n", hd->first + k + 1, num(yy), num(tt), sym("ℓ", "l"), num(lk));
             }
         }
-        if (o->max_rows > 0 && shown > o->max_rows) ex_printf("    %s %d more\n", S_DOTS, shown - o->max_rows);
+        if (o->max_rows > 0 && shown > o->max_rows) ex_printf("    %s %" PRId64 " more\n", S_DOTS, shown - o->max_rows);
         ex_printf("    %s_%d = %s\n", sym("ℓ", "l"), i + 1, num(l));
     }
     ex_printf("  L = %s   (the mean over the batch's rows)\n", num(L));
@@ -324,7 +327,7 @@ static void heads_loss_event(const nmz_trace_event *ev, const nmz_loss_head *h, 
 
 static void loss_event(const nmz_trace_event *ev, const print_opts *o) {
     const nmz_tensor *y = nmz_trace_find(ev, "y"), *t = nmz_trace_find(ev, "t");
-    int n = width(y), k;
+    int64_t n = width(y), k;
     double L = NAN, sum = 0;
     nmz_loss_head *h = heads_new(ev->detail);
     int nh = heads_of(ev->detail, n, h);
@@ -342,17 +345,17 @@ static void loss_event(const nmz_trace_event *ev, const print_opts *o) {
             double e = (double)at(y, k) - at(t, k);
             sum += e * e;
             if (o->max_rows > 0 && k >= o->max_rows) continue;
-            ex_printf("  (y_%d %s t_%d)%s = (%s %s %s)%s = %s\n", k + 1, S_MINUS, k + 1, S_SQ, num(at(y, k)), S_MINUS,
+            ex_printf("  (y_%" PRId64 " %s t_%" PRId64 ")%s = (%s %s %s)%s = %s\n", k + 1, S_MINUS, k + 1, S_SQ, num(at(y, k)), S_MINUS,
                    num(at(t, k)), S_SQ, num(e * e));
         }
-        if (o->max_rows > 0 && n > o->max_rows) ex_printf("    %s %d more\n", S_DOTS, n - o->max_rows);
+        if (o->max_rows > 0 && n > o->max_rows) ex_printf("    %s %" PRId64 " more\n", S_DOTS, n - o->max_rows);
         ex_printf("  L = %s %s %s = %s\n", S_HALF, S_DOT, num(sum), num(L));
     } else {
         ex_printf("  L = %s%s_k t_k%slog(p_k)       p = softmax output, t = target (one-hot)\n", S_MINUS, S_SUM,
                S_DOT);
         for (k = 0; k < n; k++) {
             if (at(t, k) == 0.0f) continue;
-            ex_printf("  %st_%d%slog(p_%d) = %s%s%slog(%s) = %s\n", S_MINUS, k + 1, S_DOT, k + 1, S_MINUS, num(at(t, k)),
+            ex_printf("  %st_%" PRId64 "%slog(p_%" PRId64 ") = %s%s%slog(%s) = %s\n", S_MINUS, k + 1, S_DOT, k + 1, S_MINUS, num(at(t, k)),
                    S_DOT, num(at(y, k)), num(-(double)at(t, k) * log(fmax((double)at(y, k), 1e-300))));
         }
         ex_printf("  L = %s\n", num(L));
@@ -362,7 +365,7 @@ static void loss_event(const nmz_trace_event *ev, const print_opts *o) {
 /* -------------------------------------------------------------- backward */
 
 static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
-    int k, n;
+    int64_t k, n;
     if (!strcmp(ev->detail, "softmax+cross_entropy")) {
         const nmz_tensor *p = nmz_trace_find(ev, "p"), *t = nmz_trace_find(ev, "t"), *d = nmz_trace_find(ev, "dL/dz");
         n = width(p);
@@ -371,7 +374,7 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
                S_DELTA, S_D, S_D, S_MINUS);
         for (k = 0; k < n; k++) {
             if (over_limit(k, n, o)) break;
-            ex_printf("  %s_%d = %s %s %s = %s\n", S_DELTA, k + 1, num(at(p, k)), S_MINUS, num(at(t, k)), num(at(d, k)));
+            ex_printf("  %s_%" PRId64 " = %s %s %s = %s\n", S_DELTA, k + 1, num(at(p, k)), S_MINUS, num(at(t, k)), num(at(d, k)));
         }
     } else {
         const nmz_tensor *y = nmz_trace_find(ev, "y"), *t = nmz_trace_find(ev, "t"), *g = nmz_trace_find(ev, "dL/dy");
@@ -384,7 +387,7 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
             for (i = 0; i < nh; i++) {
                 const nmz_loss_head *hd = &h[i];
                 double w = hd->weight > 0 ? hd->weight : 1.0;
-                int K = hd->kind == NMZ_HEAD_GAUSS ? hd->count / 2 : hd->count;
+                int64_t K = hd->kind == NMZ_HEAD_GAUSS ? hd->count / 2 : hd->count;
                 if (hd->kind == NMZ_HEAD_BCE) ex_printf("  head %d (bce): %sL/%sz_k = w%s(%s(z_k) %s t_k)\n", i + 1, S_D, S_D, S_DOT, S_SIG, S_MINUS);
                 else if (hd->kind == NMZ_HEAD_CE) ex_printf("  head %d (ce): %sL/%sz_k = w%s(p_k %s t_k)\n", i + 1, S_D, S_D, S_DOT, S_MINUS);
                 else if (hd->kind == NMZ_HEAD_GAUSS)
@@ -394,17 +397,17 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
                 else if (hd->kind == NMZ_HEAD_HUBER) ex_printf("  head %d (huber): %sL/%sy_k = w%sclamp(y_k %s t_k, %s%s, %s)\n", i + 1, S_D, S_D, S_DOT, S_MINUS, S_MINUS, S_DELTA, S_DELTA);
                 else ex_printf("  head %d (mse): %sL/%sy_k = w%s(y_k %s t_k)\n", i + 1, S_D, S_D, S_DOT, S_MINUS);
                 for (k = 0; k < hd->count; k++) {
-                    int c = hd->first + k;
+                    int64_t c = hd->first + k;
                     double z = at(y, c), tt = at(t, hd->target_first + (k < K ? k : k - K));
                     if (over_limit(k, hd->count, o)) break;
                     if (hd->kind == NMZ_HEAD_BCE)
-                        ex_printf("    %sL/%sz_%d = %g%s(%s %s %s) = %s\n", S_D, S_D, c + 1, w, S_DOT, num(sigm(z)), S_MINUS, num(tt),
+                        ex_printf("    %sL/%sz_%" PRId64 " = %g%s(%s %s %s) = %s\n", S_D, S_D, c + 1, w, S_DOT, num(sigm(z)), S_MINUS, num(tt),
                                num(at(g, c)));
                     else if (hd->kind == NMZ_HEAD_MSE)
-                        ex_printf("    %sL/%sy_%d = %g%s(%s %s %s) = %s\n", S_D, S_D, c + 1, w, S_DOT, num(z), S_MINUS, num(tt),
+                        ex_printf("    %sL/%sy_%" PRId64 " = %g%s(%s %s %s) = %s\n", S_D, S_D, c + 1, w, S_DOT, num(z), S_MINUS, num(tt),
                                num(at(g, c)));
                     else
-                        ex_printf("    %sL/%sy_%d = %s\n", S_D, S_D, c + 1, num(at(g, c)));
+                        ex_printf("    %sL/%sy_%" PRId64 " = %s\n", S_D, S_D, c + 1, num(at(g, c)));
                 }
             }
             free(h);
@@ -415,7 +418,7 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
         ex_printf("  %sL/%sy_k = (y_k %s t_k) / B        B = batch size = 1\n", S_D, S_D, S_MINUS);
         for (k = 0; k < n; k++) {
             if (over_limit(k, n, o)) break;
-            ex_printf("  %sL/%sy_%d = %s %s %s = %s\n", S_D, S_D, k + 1, num(at(y, k)), S_MINUS, num(at(t, k)),
+            ex_printf("  %sL/%sy_%" PRId64 " = %s %s %s = %s\n", S_D, S_D, k + 1, num(at(y, k)), S_MINUS, num(at(t, k)),
                    num(at(g, k)));
         }
     }
@@ -425,7 +428,7 @@ static void act_backward(const nmz_trace_event *ev, const nmz_trace_event *fwd, 
     const nmz_tensor *g = nmz_trace_find(ev, "dL/da"), *fp = nmz_trace_find(ev, "f'(z)"),
                      *d = nmz_trace_find(ev, "dL/dz");
     const nmz_tensor *z = fwd ? nmz_trace_find(fwd, "z") : NULL, *a = fwd ? nmz_trace_find(fwd, "a") : NULL;
-    int n = width(g), j;
+    int64_t n = width(g), j;
     char what[96];
     snprintf(what, sizeof what, "activation %s   (backward)", ev->detail);
     title(ev, what);
@@ -436,7 +439,7 @@ static void act_backward(const nmz_trace_event *ev, const nmz_trace_event *fwd, 
                S_DOT, S_D, S_D, S_MINUS, S_SUM, S_D, S_D, S_DOT, S_SUM, S_D, S_D, S_DOT, num(dot));
         for (j = 0; j < n; j++) {
             if (over_limit(j, n, o)) break;
-            ex_printf("  %s_%d = %s %s (%s %s %s) = %s\n", S_DELTA, j + 1, a ? num(at(a, j)) : "?", S_DOT, num(at(g, j)),
+            ex_printf("  %s_%" PRId64 " = %s %s (%s %s %s) = %s\n", S_DELTA, j + 1, a ? num(at(a, j)) : "?", S_DOT, num(at(g, j)),
                    S_MINUS, num(dot), num(at(d, j)));
         }
         return;
@@ -450,12 +453,12 @@ static void act_backward(const nmz_trace_event *ev, const nmz_trace_event *fwd, 
     for (j = 0; j < n; j++) {
         if (over_limit(j, n, o)) break;
         if (a && !strcmp(ev->detail, "sigmoid"))
-            ex_printf("  f'(z_%d) = %s%s(1 %s %s) = %s\n", j + 1, num(at(a, j)), S_DOT, S_MINUS, num(at(a, j)), num(at(fp, j)));
+            ex_printf("  f'(z_%" PRId64 ") = %s%s(1 %s %s) = %s\n", j + 1, num(at(a, j)), S_DOT, S_MINUS, num(at(a, j)), num(at(fp, j)));
         else if (a && !strcmp(ev->detail, "tanh"))
-            ex_printf("  f'(z_%d) = 1 %s %s%s = %s\n", j + 1, S_MINUS, pnum(at(a, j)), S_SQ, num(at(fp, j)));
+            ex_printf("  f'(z_%" PRId64 ") = 1 %s %s%s = %s\n", j + 1, S_MINUS, pnum(at(a, j)), S_SQ, num(at(fp, j)));
         else if (z)
-            ex_printf("  f'(z_%d) = f'(%s) = %s\n", j + 1, num(at(z, j)), num(at(fp, j)));
-        ex_printf("  %s_%d = %s %s %s = %s\n", S_DELTA, j + 1, num(at(g, j)), S_DOT, pnum(at(fp, j)), num(at(d, j)));
+            ex_printf("  f'(z_%" PRId64 ") = f'(%s) = %s\n", j + 1, num(at(z, j)), num(at(fp, j)));
+        ex_printf("  %s_%" PRId64 " = %s %s %s = %s\n", S_DELTA, j + 1, num(at(g, j)), S_DOT, pnum(at(fp, j)), num(at(d, j)));
     }
 }
 
@@ -463,9 +466,9 @@ static void dense_backward(const nmz_trace_event *ev, const print_opts *o) {
     const nmz_tensor *d = nmz_trace_find(ev, "dL/dz"), *x = nmz_trace_find(ev, "x"), *W = nmz_trace_find(ev, "W"),
                      *dW = nmz_trace_find(ev, "dL/dW"), *db = nmz_trace_find(ev, "dL/db"),
                      *dx = nmz_trace_find(ev, "dL/dx");
-    int n = width(x), u = width(d), i, j;
+    int64_t n = width(x), u = width(d), i, j;
     char what[96];
-    snprintf(what, sizeof what, "dense %d %s %d   (backward)", n, S_RARROW, u);
+    snprintf(what, sizeof what, "dense %" PRId64 " %s %" PRId64 "   (backward)", n, S_RARROW, u);
     title(ev, what);
     ex_printf("  %s = %sL/%sz (from the layer above):", S_DELTA, S_D, S_D);
     for (j = 0; j < u && j < 16; j++) ex_printf(" %s", num(at(d, j)));
@@ -484,10 +487,10 @@ static void dense_backward(const nmz_trace_event *ev, const print_opts *o) {
         for (i = 0; i < n; i++) {
             sb line = {0};
             if (over_limit(i, n, o)) break;
-            sb_add(&line, "  %sL/%sx_%d =", S_D, S_D, i + 1);
+            sb_add(&line, "  %sL/%sx_%" PRId64 " =", S_D, S_D, i + 1);
             for (j = 0; j < u; j++) {
                 if (o->max_terms > 0 && j >= o->max_terms && u > o->max_terms + 1) {
-                    sb_add(&line, " + [%d more terms]", u - j);
+                    sb_add(&line, " + [%" PRId64 " more terms]", u - j);
                     break;
                 }
                 sb_add(&line, "%s%s%s%s", j ? " + " : " ", pnum(W->data[(size_t)i * u + j]), S_DOT, pnum(at(d, j)));
@@ -576,7 +579,7 @@ void print_sgd_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, co
     const nmz__trace_rows *rs = nmz__ex_update_rows(ev, kept, o, &own);
     size_t r;
     if (!rs) return;
-    ex_printf("\n[layer %d] %s %s  (%d value%s)\n", ev->layer, ev->layer_type, ev->detail, (int)rs->n,
+    ex_printf("\n[layer %d] %s %s  (%zu value%s)\n", ev->layer, ev->layer_type, ev->detail, rs->n,
               rs->n == 1 ? "" : "s");
     update_summary(rs);
     ex_printf("  ");

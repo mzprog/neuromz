@@ -148,31 +148,33 @@ char *nmz__strdup(const char *s) {
     return d;
 }
 
-nmz_status nmz__shape_size(int rank, const int *shape, size_t *out) {
-    size_t n = 1;
+/* the product in int64_t and its bytes in size_t: the only bounds of a shape besides the memory (2^31 values
+ * before 2.3.0, NMZ_MAX_ELEMS) */
+nmz_status nmz__shape_size(int rank, const int64_t *shape, int64_t *out) {
+    int64_t n = 1;
     int i;
     if (rank < 0 || rank > NMZ_MAX_RANK)
         return nmz__fail(NMZ_ERR_SHAPE, "rank %d is outside 0..%d", rank, NMZ_MAX_RANK);
     if (rank > 0 && !shape) return nmz__fail(NMZ_ERR_ARG, "shape is NULL");
     for (i = 0; i < rank; i++)
-        if (shape[i] <= 0) return nmz__fail(NMZ_ERR_SHAPE, "dimension %d has invalid size %d", i, shape[i]);
+        if (shape[i] <= 0) return nmz__fail(NMZ_ERR_SHAPE, "dimension %d has invalid size %" PRId64, i, shape[i]);
     for (i = 0; i < rank; i++) {
-        if (n > NMZ_MAX_ELEMS / (size_t)shape[i]) { /* the shape, whole: which one is too large shows */
-            char dims[NMZ_MAX_RANK * 16 + 1];
+        n = nmz__mul64(n, shape[i]);
+        if (n < 0 || (uint64_t)n > SIZE_MAX / sizeof(float)) { /* the shape, whole: which one is too large shows */
+            char dims[NMZ_MAX_RANK * 24 + 1];
             size_t at = 0;
             int k;
             for (k = 0; k < rank; k++)
-                at += (size_t)snprintf(dims + at, sizeof dims - at, k ? " x %d" : "%d", shape[k]);
-            return nmz__fail(NMZ_ERR_SHAPE, "tensor too large: %s values, more than a tensor holds (%zu)", dims,
-                             (size_t)NMZ_MAX_ELEMS);
+                at += (size_t)snprintf(dims + at, sizeof dims - at, k ? " x %" PRId64 : "%" PRId64, shape[k]);
+            return nmz__fail(NMZ_ERR_SHAPE, "tensor too large: %s values, more than this machine can count in bytes",
+                             dims);
         }
-        n *= (size_t)shape[i];
     }
     *out = n;
     return NMZ_OK;
 }
 
-int nmz__shape_equal(int rank_a, const int *a, int rank_b, const int *b) {
+int nmz__shape_equal(int rank_a, const int64_t *a, int rank_b, const int64_t *b) {
     int i;
     if (rank_a != rank_b) return 0;
     for (i = 0; i < rank_a; i++)

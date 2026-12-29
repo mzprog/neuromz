@@ -15,15 +15,14 @@
  * older maxpool2d layer, so earlier specs and model files are unchanged. */
 #include "internal.h"
 
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct pool2d_layer {
     nmz_pool kind;
-    int kh, kw, sh, sw;
-    int C, H, W, OH, OW;
+    int64_t kh, kw, sh, sw;
+    int64_t C, H, W, OH, OW;
     nmz_tensor argmax; /* max: [B, C, OH, OW], flat index in the input plane */
 } pool2d_layer;
 
@@ -48,7 +47,7 @@ static nmz_status no_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     return NMZ_OK;
 }
 
-static nmz_status p2_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status p2_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     pool2d_layer *p = l->self;
     if (in_rank != 3)
         return nmz__fail(NMZ_ERR_SHAPE,
@@ -59,10 +58,9 @@ static nmz_status p2_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
     p->H = in_shape[1];
     p->W = in_shape[2];
     if (p->H < p->kh || p->W < p->kw)
-        return nmz__fail(NMZ_ERR_SHAPE, "%s pool window %dx%d is larger than the input %dx%d", nmz_pool_name(p->kind),
-                         p->kh, p->kw, p->H, p->W);
-    if ((long long)p->kh * p->kw > INT_MAX) /* (a window's values, an int) */
-        return nmz__fail(NMZ_ERR_ARG, "pool2d: a %dx%d window is more than an int counts", p->kh, p->kw);
+        return nmz__fail(NMZ_ERR_SHAPE,
+                         "%s pool window %" PRId64 "x%" PRId64 " is larger than the input %" PRId64 "x%" PRId64,
+                         nmz_pool_name(p->kind), p->kh, p->kw, p->H, p->W);
     p->OH = (p->H - p->kh) / p->sh + 1;
     p->OW = (p->W - p->kw) / p->sw + 1;
     *out_rank = 3;
@@ -73,18 +71,20 @@ static nmz_status p2_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
 }
 
 static void p2_emit(const nmz_ctx *ctx, const pool2d_layer *p, nmz_trace_phase ph, int n, const nmz_trace_item *it) {
-    nmz_trace_scalar sc[4] = {{"kh", p->kh}, {"kw", p->kw}, {"stride_h", p->sh}, {"stride_w", p->sw}};
+    nmz_trace_scalar sc[4] = {
+        {"kh", (double)p->kh}, {"kw", (double)p->kw}, {"stride_h", (double)p->sh}, {"stride_w", (double)p->sw}};
     nmz_trace_emit(ctx, ph, "pool2d", nmz_pool_name(p->kind), 4, sc, n, it);
 }
 
 static nmz_status p2_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     pool2d_layer *p = l->self;
-    const int planes = x->shape[0] * p->C, max = p->kind == NMZ_POOL_MAX;
-    const size_t in_plane = (size_t)p->H * p->W, out_plane = (size_t)p->OH * p->OW;
-    const double inv = 1.0 / ((double)p->kh * p->kw);
+    const int64_t planes = x->shape[0] * p->C;
+    const int max = p->kind == NMZ_POOL_MAX;
+    const size_t in_plane = (size_t)p->H * (size_t)p->W, out_plane = (size_t)p->OH * (size_t)p->OW;
+    const double inv = 1.0 / ((double)p->kh * (double)p->kw);
     const float *px;
     float *py, *pa = NULL;
-    int bc, oy, ox, ky, kx;
+    int64_t bc, oy, ox, ky, kx;
     nmz_status s;
     if (max && (s = nmz_tensor_reshape(&p->argmax, y->rank, y->shape)) != NMZ_OK) return s;
     if (!ctx->backend->host_memory && NMZ_FUSED(ctx->backend, pool2d_forward)) { /* a device kernel */
@@ -109,12 +109,12 @@ static nmz_status p2_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
         float *yp = py + (size_t)bc * out_plane, *ap = max ? pa + (size_t)bc * out_plane : NULL;
         for (oy = 0; oy < p->OH; oy++)
             for (ox = 0; ox < p->OW; ox++) {
-                const int y0 = oy * p->sh, x0 = ox * p->sw;
+                const int64_t y0 = oy * p->sh, x0 = ox * p->sw;
                 if (max) {
-                    int best = y0 * p->W + x0;
+                    int64_t best = y0 * p->W + x0;
                     for (ky = 0; ky < p->kh; ky++)
                         for (kx = 0; kx < p->kw; kx++) {
-                            int idx = (y0 + ky) * p->W + x0 + kx;
+                            int64_t idx = (y0 + ky) * p->W + x0 + kx;
                             if (xp[idx] > xp[best]) best = idx;
                         }
                     yp[oy * p->OW + ox] = xp[best];
@@ -137,12 +137,13 @@ static nmz_status p2_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
 static nmz_status p2_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *dy,
                               nmz_tensor *dx, const nmz_ctx *ctx) {
     pool2d_layer *p = l->self;
-    const int planes = x->shape[0] * p->C, max = p->kind == NMZ_POOL_MAX;
-    const size_t in_plane = (size_t)p->H * p->W, out_plane = (size_t)p->OH * p->OW;
-    const float inv = (float)(1.0 / ((double)p->kh * p->kw));
+    const int64_t planes = x->shape[0] * p->C;
+    const int max = p->kind == NMZ_POOL_MAX;
+    const size_t in_plane = (size_t)p->H * (size_t)p->W, out_plane = (size_t)p->OH * (size_t)p->OW;
+    const float inv = (float)(1.0 / ((double)p->kh * (double)p->kw));
     const float *pdy, *pa = NULL;
     float *pdx;
-    int bc, oy, ox, ky, kx;
+    int64_t bc, oy, ox, ky, kx;
     (void)y;
     if (!dx) return NMZ_OK;
     if (max && p->argmax.size != dy->size) return nmz__fail(NMZ_ERR_STATE, "pool2d: backward without a matching forward");
@@ -164,7 +165,7 @@ static nmz_status p2_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     pdy = nmz__hr(dy);
     if (max) pa = nmz__hr(&p->argmax);
     pdx = nmz__hw(dx);
-    memset(pdx, 0, dx->size * sizeof(float));
+    memset(pdx, 0, (size_t)dx->size * sizeof(float));
     for (bc = 0; bc < planes; bc++) {
         const float *gp = pdy + (size_t)bc * out_plane;
         float *dp = pdx + (size_t)bc * in_plane;
@@ -188,34 +189,36 @@ static nmz_status p2_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
     return NMZ_OK;
 }
 
-/* config: u32 kind (0 max, 1 avg), u32 kh, kw, sh, sw */
+/* config: u32 kind (0 max, 1 avg), sizes kh, kw, sh, sw (u32 in format 3) */
 static nmz_status p2_save(const nmz_layer *l, nmz_writer *w) {
     const pool2d_layer *p = l->self;
     nmz_write_u32(w, (uint32_t)p->kind);
-    nmz_write_u32(w, (uint32_t)p->kh);
-    nmz_write_u32(w, (uint32_t)p->kw);
-    nmz_write_u32(w, (uint32_t)p->sh);
-    return nmz_write_u32(w, (uint32_t)p->sw);
+    nmz_write_size(w, p->kh);
+    nmz_write_size(w, p->kw);
+    nmz_write_size(w, p->sh);
+    return nmz_write_size(w, p->sw);
 }
 
 static nmz_status p2_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t kind = 0, kh = 0, kw = 0, sh = 0, sw = 0;
+    uint32_t kind = 0;
+    int64_t kh = 0, kw = 0, sh = 0, sw = 0;
     nmz_read_u32(r, &kind);
-    nmz_read_u32(r, &kh);
-    nmz_read_u32(r, &kw);
-    nmz_read_u32(r, &sh);
-    if (nmz_read_u32(r, &sw) != NMZ_OK) return r->err;
-    if (kind >= NMZ_POOL_COUNT || kh == 0 || kh > INT_MAX || kw == 0 || kw > INT_MAX || sh == 0 || sh > INT_MAX ||
-        sw == 0 || sw > INT_MAX)
+    nmz_read_size(r, &kh);
+    nmz_read_size(r, &kw);
+    nmz_read_size(r, &sh);
+    if (nmz_read_size(r, &sw) != NMZ_OK) return r->err;
+    if (kind >= NMZ_POOL_COUNT || kh == 0 || kw == 0 || sh == 0 || sw == 0)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt pool2d config");
-    *out = nmz_layer_pool2d((nmz_pool)kind, (int)kh, (int)kw, (int)sh, (int)sw);
+    *out = nmz_layer_pool2d((nmz_pool)kind, kh, kw, sh, sw);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
 static void p2_describe(const nmz_layer *l, char *buf, size_t n) {
     const pool2d_layer *p = l->self;
-    snprintf(buf, n, "pool2d %s %dx%dx%d->%dx%dx%d (%dx%d, stride %dx%d)", nmz_pool_name(p->kind), p->C, p->H, p->W,
-             p->C, p->OH, p->OW, p->kh, p->kw, p->sh, p->sw);
+    snprintf(buf, n,
+             "pool2d %s %" PRId64 "x%" PRId64 "x%" PRId64 "->%" PRId64 "x%" PRId64 "x%" PRId64 " (%" PRId64 "x%" PRId64
+             ", stride %" PRId64 "x%" PRId64 ")",
+             nmz_pool_name(p->kind), p->C, p->H, p->W, p->C, p->OH, p->OW, p->kh, p->kw, p->sh, p->sw);
 }
 
 static void p2_destroy(nmz_layer *l) {
@@ -231,7 +234,7 @@ static int p2_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* max: the argmax; traced, the events */
-static void p2_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void p2_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     pool2d_layer *q = l->self;
     const int max = q->kind == NMZ_POOL_MAX;
     nmz__plan_item it[3];
@@ -256,7 +259,7 @@ const nmz_tensor *nmz__pool2d_argmax(const nmz_layer *l) {
     return p && p->kind == NMZ_POOL_MAX ? &p->argmax : NULL;
 }
 
-nmz_layer *nmz_layer_pool2d(nmz_pool kind, int kh, int kw, int sh, int sw) {
+nmz_layer *nmz_layer_pool2d(nmz_pool kind, int64_t kh, int64_t kw, int64_t sh, int64_t sw) {
     pool2d_layer *p;
     nmz_layer *l;
     if ((int)kind < 0 || kind >= NMZ_POOL_COUNT) {
@@ -266,8 +269,10 @@ nmz_layer *nmz_layer_pool2d(nmz_pool kind, int kh, int kw, int sh, int sw) {
     if (sh == 0) sh = kh;
     if (sw == 0) sw = kw;
     if (kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0) {
-        nmz__fail(NMZ_ERR_ARG, "pool2d needs a window and strides of 1 or more (got %dx%d, stride %dx%d)", kh, kw, sh,
-                  sw);
+        nmz__fail(NMZ_ERR_ARG,
+                  "pool2d needs a window and strides of 1 or more (got %" PRId64 "x%" PRId64 ", stride %" PRId64
+                  "x%" PRId64 ")",
+                  kh, kw, sh, sw);
         return NULL;
     }
     p = calloc(1, sizeof *p);

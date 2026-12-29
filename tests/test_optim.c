@@ -9,7 +9,7 @@
 /* 1 → 1 linear net with chosen w, b */
 static nmz_net *tiny(float w, float b) {
     nmz_net *net = NULL;
-    int in = 1;
+    int64_t in = 1;
     if (nmz_net_create(&net, 1, &in, 1) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_dense(1, NMZ_INIT_XAVIER));
     nmz_net_build(net);
@@ -20,7 +20,7 @@ static nmz_net *tiny(float w, float b) {
 
 static void one_pass(nmz_net *net, float xv, float tv) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    int s[2] = {1, 1};
+    int64_t s[2] = {1, 1};
     nmz_tensor_init(&x, 2, s);
     nmz_tensor_init(&t, 2, s);
     x.data[0] = xv;
@@ -38,7 +38,7 @@ static void test_adam_by_hand(void) {
     double w = 0.5, b = 0.0, mw = 0, vw = 0, mb = 0, vb = 0;
     const double x = 2.0, t = 3.0, lr = 0.1, b1 = 0.9, b2 = 0.999, eps = 1e-8;
     int step;
-    long tt = 0;
+    int64_t tt = 0;
     o.optimizer = NMZ_OPT_ADAM;
     if (!net) return;
     for (step = 1; step <= 3; step++) {
@@ -74,7 +74,7 @@ static void test_adam_trace_and_preview(void) {
     const nmz_trace_event *ev;
     double lr = 0, t = 0, b1 = 0, b2 = 0, eps = 0;
     float w0;
-    long tt = -1;
+    int64_t tt = -1;
     if (!net) return;
     o.optimizer = NMZ_OPT_ADAM;
     CHECK_OK(nmz_trace_recorder_create(&rec));
@@ -139,7 +139,8 @@ static void test_schedules(void) {
 static void test_adam_xor(void) {
     static const float X[8] = {0, 0, 0, 1, 1, 0, 1, 1}, Y[4] = {0, 1, 1, 0};
     nmz_dataset *ds = NULL;
-    int sizes[3] = {2, 4, 1}, seed, ok = 0, epochs[6] = {0};
+    int seed, ok = 0, epochs[6] = {0};
+    int64_t sizes[3] = {2, 4, 1};
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
     for (seed = 1; seed <= 20; seed++) {
         nmz_net *net = NULL;
@@ -169,7 +170,8 @@ static void test_normalization(void) {
     nmz_dataset *ds = NULL;
     nmz_net *net = NULL;
     const float *off, *sc;
-    int fitted = 0, groups = 0, in = 2, i;
+    int fitted = 0, i;
+    int64_t groups = 0, in = 2;
     float x[8] = {10, -1, 20, -1, 30, 1, 40, 1}, y[4] = {0, 1, 0, 1}, out1, out2, xn[2];
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, x, y));
     CHECK_OK(nmz_net_create(&net, 1, &in, 3));
@@ -203,7 +205,8 @@ static void test_normalization(void) {
 static void test_normalization_channels_and_grad(void) {
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
-    int shape[3] = {2, 3, 3}, groups = 0, i;
+    int i;
+    int64_t shape[3] = {2, 3, 3}, groups = 0;
     const float *off, *sc;
     float xs[2 * 18], ys[2 * 2] = {1, 0, 0, 1};
     nmz_rng r;
@@ -223,7 +226,7 @@ static void test_normalization_channels_and_grad(void) {
     {
         /* the input gradient is w.r.t. the RAW input: gradcheck perturbs raw x */
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-        int bx[4] = {2, 2, 3, 3}, bt[2] = {2, 2};
+        int64_t bx[4] = {2, 2, 3, 3}, bt[2] = {2, 2};
         nmz_gradcheck_result res;
         CHECK_OK(nmz_tensor_init(&x, 4, bx));
         CHECK_OK(nmz_tensor_init(&t, 2, bt));
@@ -280,8 +283,8 @@ static void test_optimizer_state_resume(void) {
     nmz_net *a = NULL, *b = NULL, *c = NULL;
     nmz_train_result r;
     nmz_train_opts o;
-    int sizes[3] = {2, 4, 1};
-    long ta = 0, tb = 0;
+    int64_t sizes[3] = {2, 4, 1};
+    int64_t ta = 0, tb = 0;
     float ya, yb;
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 1, X, Y));
     CHECK_OK(nmz_net_create_quick(&a, 3, sizes, 11, NULL));
@@ -326,7 +329,7 @@ out:
 
 static void test_unknown_section_skipped(void) {
     nmz_net *net = NULL, *back = NULL;
-    int sizes[3] = {2, 3, 1};
+    int64_t sizes[3] = {2, 3, 1};
     FILE *f;
     unsigned char *buf, extra[4 + 6 + 4 + 3] = {6, 0, 0, 0, 'f', 'u', 't', 'u', 'r', 'e', 3, 0, 0, 0, 'a', 'b', 'c'};
     long n;

@@ -104,7 +104,8 @@ static void test_target_modes(void) {
     nmz_dataset *d = NULL;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts w = nmz_window_defaults();
-    int r, c, ok = 1;
+    int c, ok = 1;
+    int64_t r;
     CHECK(v && modes);
     if (!v || !modes) {
         free(v);
@@ -153,7 +154,8 @@ static void test_target_modes(void) {
 /* 100 001 class names (at most 100 000 were read) and one of 5000 bytes (at most 4096 were saved) */
 static void test_model_classes(void) {
     const int n = 100001;
-    int in = 1, i;
+    int i;
+    int64_t in = 1;
     nmz_net *net = NULL, *back = NULL;
     char **names = calloc((size_t)n, sizeof *names), *big = repeat('q', 5000);
     CHECK(names && big);
@@ -211,7 +213,8 @@ static int load_is_format_error(void *arg) {
 static void test_model_corrupt_counts(void) {
     const char *names[2] = {"alpha", "beta"};
     const char *path = test_path("limits_io_two.nmz");
-    int in = 1, r;
+    int r;
+    int64_t in = 1;
     nmz_net *net = NULL;
     unsigned char *b;
     size_t n, i, at = 0;

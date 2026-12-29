@@ -41,7 +41,7 @@ static nmz_dataset *class_data(int n, unsigned seed) {
 /* 4 -> 32 relu -> dropout 0.25 -> 3 softmax: the dropout draws from the net's generator every mini-batch */
 static nmz_net *drop_net(void) {
     nmz_net *net = NULL;
-    const int in = 4;
+    const int64_t in = 4;
     if (nmz_net_create(&net, 1, &in, 11) != NMZ_OK) return NULL;
     if (nmz_net_add_dense(net, 32, NMZ_ACT_RELU, NMZ_INIT_HE) != NMZ_OK || nmz_net_add(net, nmz_layer_dropout(0.25f)) ||
         nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_XAVIER) != NMZ_OK ||
@@ -84,7 +84,7 @@ static int same_file(const char *a, const char *b) {
 typedef struct asker {
     nmz_net *net;
     int epoch;
-    long at;
+    int64_t at;
     int stop;
     const char *path;
     int taken;              /* on_checkpoint calls */
@@ -109,14 +109,14 @@ static int take_checkpoint(const nmz_checkpoint_info *ci, nmz_net *net, void *us
 /* the run without a stop (ref) against one stopped at a checkpoint and gone on from its file: the same final file
  * and result. parts: n_parts data sets (1: nmz_net_train_val with no validation); want: the position expected */
 static void stop_and_go_on(const char *what, nmz_train_opts o, const nmz_dataset *const *parts, int n_parts, int epoch,
-                           long at, long want) {
+                           int64_t at, int64_t want) {
     const char *pr = test_path("t_ckpt_ref.nmz"), *pc = test_path("t_ckpt_mid.nmz"), *pf = test_path("t_ckpt_end.nmz");
     nmz_parts_opts po;
     nmz_net *ref = drop_net(), *run = drop_net(), *back = NULL;
     nmz_train_result rr, rs, rb;
     asker a;
     int e = 0;
-    long b = 0;
+    int64_t b = 0;
     memset(&po, 0, sizeof po);
     po.shuffle_parts = n_parts > 1;
     po.seed = 5;
@@ -135,12 +135,13 @@ static void stop_and_go_on(const char *what, nmz_train_opts o, const nmz_dataset
     o.user = &a;
     CHECK_OK(nmz_net_train_parts(run, parts, n_parts, NULL, &o, &po, &rs));
     CHECK_MSG(a.taken == 1 && a.saved == NMZ_OK && rs.stopped && a.got.epoch == epoch && a.got.batch == want,
-              "%s: %d checkpoint(s), at epoch %d batch %ld (asked at %ld, expected %ld), stopped %d", what, a.taken,
+              "%s: %d checkpoint(s), at epoch %d batch %" PRId64 " (asked at %" PRId64 ", expected %" PRId64
+              "), stopped %d", what, a.taken,
               a.got.epoch, a.got.batch, at, want, rs.stopped);
     CHECK_OK(nmz_net_load(&back, pc));
     if (!back) goto done;
-    CHECK_MSG(nmz_net_checkpoint_position(back, &e, &b) && e == epoch && b == want, "%s: the file's position %d, %ld",
-              what, e, b);
+    CHECK_MSG(nmz_net_checkpoint_position(back, &e, &b) && e == epoch && b == want,
+              "%s: the file's position %d, %" PRId64, what, e, b);
     o.on_batch = NULL;
     o.on_checkpoint = NULL;
     o.user = NULL;
@@ -206,7 +207,7 @@ static void test_no_checkpoint(void) {
     nmz_train_result r;
     asker k;
     int e = -1;
-    long bt = -1;
+    int64_t bt = -1;
     CHECK(d && ref && a && b);
     if (!d || !ref || !a || !b) goto done;
     CHECK_OK(nmz_net_train_val(ref, d, NULL, &o, &r));

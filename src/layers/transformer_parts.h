@@ -9,6 +9,12 @@
 
 static inline nmz_status shape_like(nmz_tensor *t, const nmz_tensor *ref) { return nmz_tensor_reshape(t, ref->rank, ref->shape); }
 
+/* a product of sizes in a memory plan: INT64_MAX past int64_t (the plan then saturates, and its check refuses it) */
+static inline int64_t plan_mul(int64_t a, int64_t b) {
+    const int64_t p = nmz__mul64(a, b);
+    return p < 0 ? INT64_MAX : p;
+}
+
 static inline nmz_status need_rank2(int in_rank, const char *what) {
     if (in_rank != 2)
         return nmz__fail(NMZ_ERR_SHAPE, "%s needs [steps, features] per sample (e.g. after an embedding), got rank %d",
@@ -18,7 +24,7 @@ static inline nmz_status need_rank2(int in_rank, const char *what) {
 
 static inline void uniform(nmz_tensor *W, double limit, nmz_rng *rng) {
     float *w = nmz__hw(W);
-    size_t i;
+    int64_t i;
     for (i = 0; i < W->size; i++) w[i] = (float)((2.0 * nmz_rng_uniform(rng) - 1.0) * limit);
 }
 
@@ -28,7 +34,7 @@ static inline nmz_status copy_all(const nmz_backend *be, const nmz_tensor *src, 
     float *pd = nmz__w(be, dst);
     if (!src->size) return NMZ_OK;
     if (!ps || !pd) return nmz__op_failed();
-    return be->copy(be, 1, src->size, ps, src->size, pd, src->size);
+    return be->copy(be, 1, (size_t)src->size, ps, (size_t)src->size, pd, (size_t)src->size);
 }
 
 static inline nmz_param mkparam(const char *name, nmz_tensor *v, nmz_tensor *g) {
@@ -41,16 +47,16 @@ static inline nmz_param mkparam(const char *name, nmz_tensor *v, nmz_tensor *g) 
 
 typedef struct pos_layer {
     nmz_posenc kind;
-    int max_len, D;
+    int64_t max_len, D;
     nmz_tensor P, dP;  /* learned: the parameter; sinusoidal: the fixed table */
     nmz_tensor state;  /* [B, 1]: positions already seen per stream (carry)   */
-    int *off;          /* offsets of the last forward, one per row            */
-    int n_off;
+    int64_t *off;      /* offsets of the last forward, one per row            */
+    int64_t n_off;
     nmz_tensor tmp;
 } pos_layer;
 
 typedef struct ffn_layer {
-    int D, F, F_req;
+    int64_t D, F, F_req;
     nmz_act act;
     nmz_tensor W1, b1, W2, b2, dW1, db1, dW2, db2;
     nmz_tensor z, a, dz; /* [B, T, F] */

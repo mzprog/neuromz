@@ -25,7 +25,7 @@ typedef struct nmz_param {
 typedef struct nmz_ctx {
     nmz_trace_fn trace; /* NULL when tracing is off */
     void *trace_user;
-    long step;
+    int64_t step;
     int layer_index;
     int training; /* 1 during training passes, 0 for evaluation */
     nmz_rng *rng; /* the net's PRNG (dropout masks); never NULL in forward */
@@ -33,9 +33,9 @@ typedef struct nmz_ctx {
                      state instead of zeros (truncated BPTT, generation) */
     const struct nmz_backend *backend; /* where to compute (neuromz_backend.h);
                                           never NULL in forward/backward */
-    int prefix; /* positions 0 … prefix−1 of a sequence are its prefix: what
-                   the layer flagged NMZ_LAYER_PREFIX made (an image's squares);
-                   an attn=prefix attention lets them see one another. Since 2.2.0. */
+    int64_t prefix; /* positions 0 … prefix−1 of a sequence are its prefix: what
+                       the layer flagged NMZ_LAYER_PREFIX made (an image's squares);
+                       an attn=prefix attention lets them see one another. Since 2.2.0. */
 } nmz_ctx;
 
 /* Little-endian byte writer/reader used by save_config/load_config. */
@@ -47,20 +47,29 @@ nmz_status nmz_write_f64(nmz_writer *w, double v);
 nmz_status nmz_read_u32(nmz_reader *r, uint32_t *v);
 nmz_status nmz_read_f32(nmz_reader *r, float *v);
 nmz_status nmz_read_f64(nmz_reader *r, double *v);
+/* A size (a dimension, a count of values) in a layer's config: a u32 in a file of format 3, a u64 in one of format
+ * 4, which the library writes only when a size needs it (since 2.3.0; docs/FORMATS.md). nmz_write_size takes
+ * 0 .. INT64_MAX; nmz_read_size refuses a value past INT64_MAX. The _signed pair: an i32 in format 3, an i64 in
+ * format 4 (unpatch's position). */
+nmz_status nmz_write_size(nmz_writer *w, int64_t v);
+nmz_status nmz_read_size(nmz_reader *r, int64_t *v);
+nmz_status nmz_write_size_signed(nmz_writer *w, int64_t v);
+nmz_status nmz_read_size_signed(nmz_reader *r, int64_t *v);
 
 /* A pass's memory, worked out before it runs (the `memory` op below): the
  * engine adds up what every layer says the pass will shape and run. */
 typedef struct nmz_memory_plan nmz_memory_plan;
 /* the pass shapes t, one of the layer's own tensors, [rank, shape] */
-void nmz_plan_tensor(nmz_memory_plan *plan, const nmz_tensor *t, int rank, const int *shape);
+void nmz_plan_tensor(nmz_memory_plan *plan, const nmz_tensor *t, int rank, const int64_t *shape);
 /* the pass calls backend->gemm with these arguments (its work space) */
-void nmz_plan_gemm(nmz_memory_plan *plan, unsigned flags, int M, int N, int K, int lda, int ldb, int ldc);
+void nmz_plan_gemm(nmz_memory_plan *plan, unsigned flags, int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb,
+                   int64_t ldc);
 
 typedef struct nmz_layer_ops {
     const char *type;
-    /* Shape inference from the per-sample input shape; allocate params. */
-    nmz_status (*setup)(nmz_layer *l, int in_rank, const int *in_shape,
-                        int *out_rank, int *out_shape);
+    /* Shape inference from the per-sample input shape; allocate params. (Every size is an int64_t since 2.3.0.) */
+    nmz_status (*setup)(nmz_layer *l, int in_rank, const int64_t *in_shape,
+                        int *out_rank, int64_t *out_shape);
     /* Initialise parameters. `next` is the following layer or NULL. */
     nmz_status (*init_params)(nmz_layer *l, nmz_rng *rng, const nmz_layer *next);
     /* y = f(x). y has already been shaped [B, out_shape...] by the engine. */
@@ -99,7 +108,7 @@ typedef struct nmz_layer_ops {
      * through the backend (nmz_plan_gemm, with the arguments of the call).
      * training: a training step (its forward and backward); else a forward
      * alone. NULL: nothing of its own. Since 2.1.0. */
-    void (*memory)(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *plan);
+    void (*memory)(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *plan);
 } nmz_layer_ops;
 
 /* The layer's input is discrete (token ids): there is no input gradient,
@@ -120,9 +129,9 @@ struct nmz_layer {
     const nmz_layer_ops *ops;
     void *self;
     int in_rank;
-    int in_shape[NMZ_MAX_RANK];
+    int64_t in_shape[NMZ_MAX_RANK];
     int out_rank;
-    int out_shape[NMZ_MAX_RANK];
+    int64_t out_shape[NMZ_MAX_RANK];
 };
 
 /* Allocate an nmz_layer shell around ops/self (NULL on OOM). */
@@ -137,7 +146,7 @@ void nmz_trace_emit(const nmz_ctx *ctx, nmz_trace_phase phase, const char *layer
 
 /* Same, for one time step of a sequence layer (event.time_step = t). */
 void nmz_trace_emit_step(const nmz_ctx *ctx, nmz_trace_phase phase, const char *layer_type, const char *detail,
-                         int time_step, int n_items, const nmz_trace_item *items);
+                         int64_t time_step, int n_items, const nmz_trace_item *items);
 
 /* Registry used by the loader: type name → ops. Built-in layers are always
  * registered. Returns NULL if unknown. */

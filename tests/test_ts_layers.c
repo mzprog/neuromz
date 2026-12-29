@@ -13,13 +13,13 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 /* distinct values (spacing 0.05, shuffled): no max-pool near-ties */
 static void fill_distinct(nmz_tensor *t, nmz_rng *r) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(0.05 * (double)i - 0.025 * (double)t->size);
     for (i = t->size - 1; i > 0; i--) {
         size_t j = nmz_rng_below(r, (uint32_t)i + 1);
@@ -31,7 +31,7 @@ static void fill_distinct(nmz_tensor *t, nmz_rng *r) {
 
 static nmz_net *mknet(int rank, int a, int b, int c, uint64_t seed) {
     nmz_net *net = NULL;
-    int shape[3];
+    int64_t shape[3];
     shape[0] = a;
     shape[1] = b;
     shape[2] = c;
@@ -42,7 +42,8 @@ static nmz_net *mknet(int rank, int a, int b, int c, uint64_t seed) {
 static void input_for(const nmz_net *net0, int batch, nmz_tensor *x) {
     nmz_net *net = (nmz_net *)net0;
     nmz_layer *l0 = nmz_net_layer(net, 0);
-    int shape[NMZ_MAX_RANK], i;
+    int i;
+    int64_t shape[NMZ_MAX_RANK];
     shape[0] = batch;
     for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
     CHECK_OK(nmz_tensor_init(x, l0->in_rank + 1, shape));
@@ -54,7 +55,7 @@ static void check(const char *label, nmz_net *net, int batch, int distinct_input
     nmz_gradcheck_result res;
     const nmz_tensor *y;
     nmz_rng r;
-    size_t k;
+    int64_t k;
     int i, j;
     memset(&res, 0, sizeof res);
     nmz_rng_seed(&r, seed, 9);
@@ -101,7 +102,7 @@ static void roundtrip(nmz_net *net, int batch, const char *file) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     float *y1;
-    size_t i;
+    int64_t i;
     nmz_rng r;
     FILE *f1, *f2;
     char again[256];
@@ -145,7 +146,7 @@ static void test_pool2d_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     const float *dx;
-    int xs[4] = {1, 1, 4, 4}, ts[4] = {1, 1, 2, 2};
+    int64_t xs[4] = {1, 1, 4, 4}, ts[4] = {1, 1, 2, 2};
     char d[128];
     /* average 2x2, stride 2 */
     CHECK_OK(nmz_net_add(net, nmz_layer_pool2d(NMZ_POOL_AVG, 2, 2, 0, 0)));
@@ -240,7 +241,7 @@ static void test_batchnorm_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     const float *rm, *rv;
-    int xs[2] = {4, 2};
+    int64_t xs[2] = {4, 2};
     static const float v[8] = {1, 10, 2, 20, 3, 30, 6, 40};
     CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(0.5f, 0)));
     CHECK_OK(nmz_net_build(net));
@@ -277,7 +278,7 @@ static void test_batchnorm_by_hand(void) {
     CHECK_OK(nmz_net_add(net, nmz_layer_batchnorm(1.0f, 0)));
     CHECK_OK(nmz_net_build(net));
     {
-        int s4[4] = {2, 2, 1, 2};
+        int64_t s4[4] = {2, 2, 1, 2};
         static const float w[8] = {1, 2, 100, 100, 3, 6, 100, 300}; /* channel 0: 1 2 3 6; channel 1: 100 100 100 300 */
         CHECK_OK(nmz_tensor_init(&x, 4, s4));
         memcpy(x.data, w, sizeof w);
@@ -378,7 +379,7 @@ static void test_batchnorm_file_and_gradcheck_state(void) {
     CHECK(rm[0] != 0 && rv[0] != 1);
     /* a training-mode gradient check leaves the running statistics as they were */
     {
-        int ts[2] = {5, 2};
+        int64_t ts[2] = {5, 2};
         CHECK_OK(nmz_tensor_init(&t, 2, ts));
     }
     CHECK_OK(nmz_net_gradcheck_mode(net, &x, &t, 1e-3, 0, 0, 1, &res));
@@ -412,7 +413,8 @@ static void test_res_by_hand_and_errors(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     nmz_layer *res;
-    int xs[2] = {1, 3}, i;
+    int i;
+    int64_t xs[2] = {1, 3};
     char d[160];
     parts[0] = nmz_layer_dense(3, NMZ_INIT_XAVIER);
     CHECK_OK(nmz_net_add(net, nmz_layer_residual(1, parts)));
@@ -540,7 +542,7 @@ static void test_res_trace_and_file(void) {
         fill(&x, &r, -1, 1);
     }
     {
-        int ts[2] = {2, 2};
+        int64_t ts[2] = {2, 2};
         CHECK_OK(nmz_tensor_init(&t, 2, ts));
     }
     CHECK_OK(nmz_net_forward_mode(net, &x, 1, NULL));
@@ -579,7 +581,8 @@ static void test_last_and_tmean_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     const float *dx;
-    int xs[3] = {1, 3, 2}, ts[2] = {1, 2}, i;
+    int i;
+    int64_t xs[3] = {1, 3, 2}, ts[2] = {1, 2};
     char d[96];
     CHECK_OK(nmz_net_add(net, nmz_layer_last_step()));
     CHECK_OK(nmz_tensor_init(&x, 3, xs));
@@ -731,11 +734,12 @@ static void test_patches_by_hand(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     const float *dx;
-    int xs[4] = {2, 2, 4, 6}, i, b, c, r, q, bad = 0;
+    int b, c, r, q, bad = 0;
+    int64_t i, xs[4] = {2, 2, 4, 6};
     char d[96];
     CHECK_OK(nmz_net_add(net, nmz_layer_patches(2)));
     CHECK_OK(nmz_tensor_init(&x, 4, xs));
-    for (i = 0; i < (int)x.size; i++) x.data[i] = (float)i;
+    for (i = 0; i < x.size; i++) x.data[i] = (float)i;
     CHECK_OK(nmz_net_forward(net, &x, &y));
     CHECK(y->rank == 3 && y->shape[0] == 2 && y->shape[1] == 6 && y->shape[2] == 8);
     for (b = 0; b < 2; b++)
@@ -747,12 +751,12 @@ static void test_patches_by_hand(void) {
                 }
     CHECK(bad == 0);
     CHECK_OK(nmz_tensor_init(&t, 3, y->shape));
-    for (i = 0; i < (int)t.size; i++) t.data[i] = y->data[i] + 2.0f; /* MSE: dy = (y − t)·2/size */
+    for (i = 0; i < t.size; i++) t.data[i] = y->data[i] + 2.0f; /* MSE: dy = (y − t)·2/size */
     CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_MSE));
     CHECK_OK(nmz_net_forward(net, &x, &y));
     CHECK_OK(nmz_net_backward(net, &t, NULL));
     dx = nmz_net_input_grad(net)->data;
-    for (i = 0, bad = 0; i < (int)x.size; i++) bad += dx[i] != dx[0];
+    for (i = 0, bad = 0; i < x.size; i++) bad += dx[i] != dx[0];
     CHECK(bad == 0 && dx[0] < 0);
     nmz_layer_describe(nmz_net_layer(net, 0), d, sizeof d);
     CHECK(!strcmp(d, "patches 2x4x6->6x8 (6 squares of 2x2)"));
@@ -939,7 +943,8 @@ static void conv_shapes(nmz_net *net, char *out, size_t n) {
     for (i = 0; net && i < nmz_net_layer_count(net); i++) {
         const nmz_layer *l = nmz_net_layer(net, i);
         if (strcmp(nmz_layer_type(l), "conv2d")) continue;
-        snprintf(out + strlen(out), n - strlen(out), "%s%dx%dx%d", out[0] ? " " : "", l->out_shape[0], l->out_shape[1],
+        snprintf(out + strlen(out), n - strlen(out), "%s%" PRId64 "x%" PRId64
+                                                     "x%" PRId64, out[0] ? " " : "", l->out_shape[0], l->out_shape[1],
                  l->out_shape[2]);
     }
 }
@@ -949,7 +954,8 @@ static void conv_shapes(nmz_net *net, char *out, size_t n) {
 static void test_image_models(void) {
     nmz_net *net;
     char d[256];
-    int lines, c = 0, h = 0, w = 0;
+    int lines;
+    int64_t c = 0, h = 0, w = 0;
     net = model("3x9x7 4:conv:k=3 2:conv:k=5 4:conv:k=3:pad=0 4:conv:k=2 4:conv:k=3x1 4:conv:k=1 2:conv:k=3:stride=2 3",
                 &lines);
     conv_shapes(net, d, sizeof d);
@@ -962,7 +968,8 @@ static void test_image_models(void) {
     { /* the padding is zeros: a 3x3 sum of ones on a 3x3 image of ones counts 4 at a corner, 6 at an edge, 9 inside */
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
-        int xs[4] = {1, 1, 3, 3}, i;
+        int i;
+        int64_t xs[4] = {1, 1, 3, 3};
         net = mknet(3, 1, 3, 3, 1);
         CHECK_OK(nmz_net_add(net, nmz_layer_conv2d(1, 3, 3, 1, NMZ_PAD_SAME, NMZ_INIT_AUTO)));
         CHECK_OK(nmz_net_build(net));
@@ -1117,7 +1124,8 @@ static void attn_prefix_of(const nmz_trace_event *ev, void *user) {
 static void test_patches_attention_modes(void) {
     static char all[8192];
     char *argv[16], buf[160];
-    int argc = 0, got[8] = {0}, xs[4] = {1, 1, 4, 4}, i;
+    int argc = 0, got[8] = {0}, i;
+    int64_t xs[4] = {1, 1, 4, 4};
     nmz_model_env env;
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY;

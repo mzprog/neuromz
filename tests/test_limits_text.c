@@ -15,7 +15,7 @@ static nmz_net *char_model(const char *text, nmz_vocab **vout) {
     size_t n = 0, bad = 0;
     nmz_vocab *v = NULL;
     nmz_net *net = NULL;
-    int in = NMZ_ANY_LENGTH;
+    int64_t in = NMZ_ANY_LENGTH;
     *vout = NULL;
     if (nmz_utf8_decode(text, strlen(text), &cp, &n, &bad) != NMZ_OK) return NULL;
     nmz_vocab_build(&v, cp, n);
@@ -279,7 +279,7 @@ static void test_bpe_specials(void) {
     CHECK(b && nmz_bpe_special_count(b) == 70);
     if (b) {
         nmz_net *net = NULL, *loaded = NULL;
-        int in = NMZ_ANY_LENGTH;
+        int64_t in = NMZ_ANY_LENGTH;
         const char *path = test_path("limits_text_bpe.nmz");
         CHECK_OK(nmz_net_create(&net, 1, &in, 2));
         if (net) {
@@ -322,7 +322,7 @@ static void test_bpe_long_token(void) {
         back = NULL;
         { /* a model file holds it whole */
             nmz_net *net = NULL, *loaded = NULL;
-            int in = NMZ_ANY_LENGTH;
+            int64_t in = NMZ_ANY_LENGTH;
             const char *path = test_path("limits_text_long.nmz");
             CHECK_OK(nmz_net_create(&net, 1, &in, 2));
             if (net) {

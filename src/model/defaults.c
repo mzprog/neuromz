@@ -4,13 +4,14 @@
 
 #include <string.h>
 
-nmz_status nmz_quick_defaults(int n_sizes, const int *sizes, nmz_quick *q) {
-    int i, n_out;
+nmz_status nmz_quick_defaults(int n_sizes, const int64_t *sizes, nmz_quick *q) {
+    int i;
+    int64_t n_out;
     if (!sizes || !q || n_sizes < 2)
         return nmz__fail(NMZ_ERR_ARG, "need at least an input size and an output size");
     for (i = 0; i < n_sizes; i++)
         if (sizes[i] <= 0)
-            return nmz__fail(NMZ_ERR_ARG, "layer sizes must be positive integers (got %d)", sizes[i]);
+            return nmz__fail(NMZ_ERR_ARG, "layer sizes must be positive integers (got %" PRId64 ")", sizes[i]);
     memset(q, 0, sizeof *q);
     n_out = sizes[n_sizes - 1];
 
@@ -83,7 +84,7 @@ nmz_status nmz_quick_train_defaults(nmz_loss loss, nmz_quick *q) {
     return NMZ_OK;
 }
 
-nmz_status nmz_net_create_quick(nmz_net **out, int n_sizes, const int *sizes, uint64_t seed,
+nmz_status nmz_net_create_quick(nmz_net **out, int n_sizes, const int64_t *sizes, uint64_t seed,
                                 nmz_quick *quick) {
     nmz_quick q;
     nmz_net *net = NULL;

@@ -35,14 +35,14 @@ static nmz_dataset *make_ds(int n, unsigned seed, float shift) {
 
 static nmz_net *make_net(void) {
     nmz_net *net = NULL;
-    int sizes[3] = {2, 6, 1};
+    int64_t sizes[3] = {2, 6, 1};
     nmz_net_create_quick(&net, 3, sizes, 11, NULL);
     return net;
 }
 
 static nmz_dataset *concat(const nmz_dataset *a, const nmz_dataset *b) {
     nmz_dataset *d = NULL;
-    int n = a->n_samples + b->n_samples;
+    int64_t n = a->n_samples + b->n_samples;
     float *x = malloc((size_t)n * 2 * sizeof *x), *y = malloc((size_t)n * sizeof *y);
     if (!x || !y) {
         free(x);
@@ -259,7 +259,8 @@ static void test_norm_groups_and_parts(void) {
     nmz_dataset *a = make_ds(50, 31, 0.0f), *b = make_ds(30, 32, 3.0f), *c = a && b ? concat(a, b) : NULL;
     nmz_net *n1 = make_net(), *n2 = make_net(), *n3 = NULL;
     const nmz_dataset *parts[2];
-    int g1 = 0, g2 = 0, f = 0;
+    int f = 0;
+    int64_t g1 = 0, g2 = 0;
     const float *o1, *s1, *o2, *s2;
     if (!a || !b || !c || !n1 || !n2) {
         CHECK(0);
@@ -277,7 +278,8 @@ static void test_norm_groups_and_parts(void) {
     /* per feature on a [T, F] input: one group per value */
     {
         nmz_net *sq = NULL;
-        int shape[2] = {3, 2}, i;
+        int i;
+        int64_t shape[2] = {3, 2};
         nmz_dataset *d = NULL;
         float x[4 * 6], y[4] = {0, 1, 0, 1};
         for (i = 0; i < 24; i++) x[i] = (float)(i % 6) * 10.0f + (float)(i / 6);
@@ -340,7 +342,7 @@ out:
 /* early stopping keeps the best epoch's batchnorm running statistics with its weights */
 static nmz_net *bn_net(void) {
     nmz_net *net = NULL;
-    int in = 2;
+    int64_t in = 2;
     if (nmz_net_create(&net, 1, &in, 5) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_dense(8, NMZ_INIT_AUTO));
     nmz_net_add(net, nmz_layer_batchnorm(0.1f, 1e-5f));
@@ -428,7 +430,8 @@ static void test_best_epoch_kept(void) {
 
 /* a run stopped within an epoch (on_batch) keeps the best epoch's weights too, not the stopped batch's */
 typedef struct {
-    int epoch, batch;
+    int epoch;
+    int64_t batch;
 } stop_at;
 
 static int stop_at_batch(const nmz_batch_info *info, void *user) {
@@ -524,7 +527,7 @@ static nmz_train_opts sgd_opts(void) {
 static double param_diff(nmz_net *a, nmz_net *b) {
     double m = 0.0;
     int l, j;
-    size_t i;
+    int64_t i;
     for (l = 0; l < nmz_net_layer_count(a); l++) {
         nmz_layer *la = nmz_net_layer(a, l), *lb = nmz_net_layer(b, l);
         for (j = 0; j < nmz_layer_param_count(la); j++) {

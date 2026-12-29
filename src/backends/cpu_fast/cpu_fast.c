@@ -68,9 +68,10 @@
 
 /* portable: acc[MR][NR] = Σ_k a[k][i]·b[k][j] over the packed panels, then
  * C = acc (store) or C += acc. The compiler vectorises the j loop. */
-static void micro_c(int kc, const float *a, const float *b, float *c, size_t ldc, int store) {
+static void micro_c(int64_t kc, const float *a, const float *b, float *c, size_t ldc, int store) {
     float acc[MR][NR];
-    int i, j, k;
+    int i, j;
+    int64_t k;
     memset(acc, 0, sizeof acc);
     for (k = 0; k < kc; k++) {
         const float *ak = a + (size_t)k * MR, *bk = b + (size_t)k * NR;
@@ -83,7 +84,7 @@ static void micro_c(int kc, const float *a, const float *b, float *c, size_t ldc
         for (j = 0; j < NR; j++) c[(size_t)i * ldc + j] = store ? acc[i][j] : c[(size_t)i * ldc + j] + acc[i][j];
 }
 
-typedef void (*micro_fn)(int kc, const float *a, const float *b, float *c, size_t ldc, int store);
+typedef void (*micro_fn)(int64_t kc, const float *a, const float *b, float *c, size_t ldc, int store);
 static micro_fn g_micro;
 static const char *g_isa = "portable C";
 
@@ -147,10 +148,11 @@ const nmz_fast_ops *nmz__fast_ops(void) {
  * are already NR-wide runs of contiguous values, so the micro-kernel can
  * read them in place (row stride ldb) and take A through 6 row pointers
  * (any stride): no packing at all. */
-static void micro_direct_c(int kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c, size_t ldc,
-                           int store) {
+static void micro_direct_c(int64_t kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c,
+                           size_t ldc, int store) {
     float acc[MR][NR];
-    int i, j, k;
+    int i, j;
+    int64_t k;
     memset(acc, 0, sizeof acc);
     for (k = 0; k < kc; k++) {
         const float *bk = b + (size_t)k * ldb;
@@ -165,15 +167,16 @@ static void micro_direct_c(int kc, const float *const *ar, size_t sk, const floa
 
 /* C (+)= op(A)·B for B not transposed, by whole NR-column panels; the last
  * columns (fewer than NR) one value at a time */
-static void gemm_direct(int ta, int acc, int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C,
-                        int ldc) {
+static void gemm_direct(int ta, int acc, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda, const float *B,
+                        int64_t ldb, float *C, int64_t ldc) {
     const size_t sk = ta ? (size_t)lda : 1, si = ta ? 1 : (size_t)lda;
-    const int nfull = N / NR * NR;
-    int i, j, k, pc;
+    const int64_t nfull = N / NR * NR;
+    int64_t i, j, k, pc;
     for (pc = 0; pc < K; pc += KC) {
-        const int kc = K - pc < KC ? K - pc : KC, store = pc == 0 && !acc;
+        const int64_t kc = K - pc < KC ? K - pc : KC;
+        const int store = pc == 0 && !acc;
         for (i = 0; i < M; i += MR) {
-            const int m = M - i < MR ? M - i : MR;
+            const int m = (int)(M - i < MR ? M - i : MR);
             const float *ar[MR];
             int r;
             for (r = 0; r < MR; r++) ar[r] = A + (size_t)(i + (r < m ? r : m - 1)) * si + (size_t)pc * sk; /* edge rows repeat a row */
@@ -231,9 +234,9 @@ static void gemm_direct(int ta, int acc, int M, int N, int K, const float *A, in
  * laptop ran at 50 s per 100 characters instead of 3 (2.2.0) */
 #define FAST_SKINNY_PAR (1 << 20)
 
-static void row_nt_c(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
+static void row_nt_c(int64_t K, const float *a, const float *b, size_t ldb, int64_t n, float *c, int store) {
     float acc[SKINNY_NB];
-    int j, k;
+    int64_t j, k;
     for (j = 0; j < n; j++) acc[j] = 0.0f;
     for (k = 0; k < K; k++) {
         const float av = a[k], *bk = b + (size_t)k * ldb;
@@ -242,8 +245,9 @@ static void row_nt_c(int K, const float *a, const float *b, size_t ldb, int n, f
     for (j = 0; j < n; j++) c[j] = store ? acc[j] : c[j] + acc[j];
 }
 
-static void row_t_c(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
-    int j, k, l;
+static void row_t_c(int64_t K, const float *a, const float *b, size_t ldb, int64_t n, float *c, int store) {
+    int64_t j, k;
+    int l;
     for (j = 0; j < n; j++) {
         const float *bj = b + (size_t)j * ldb;
         float s[8], r;
@@ -260,10 +264,11 @@ static void row_t_c(int K, const float *a, const float *b, size_t ldb, int n, fl
 
 /* A(i, k) of op(A): rows [i0, i0+mc), depth [p0, p0+kc) into MR-row panels:
  * panel r holds, for each k, the MR values A(i0 + r·MR + 0..MR-1, k) (zeros past the edge) */
-static void pack_a(int mc, int kc, const float *A, int lda, int ta, int i0, int p0, float *dst) {
-    int r, k, i;
+static void pack_a(int64_t mc, int64_t kc, const float *A, int64_t lda, int ta, int64_t i0, int64_t p0, float *dst) {
+    int64_t r, k;
+    int i;
     for (r = 0; r < mc; r += MR) {
-        int m = mc - r < MR ? mc - r : MR;
+        const int m = (int)(mc - r < MR ? mc - r : MR);
         float *d = dst + (size_t)r * kc;
         for (k = 0; k < kc; k++, d += MR) {
             for (i = 0; i < m; i++) {
@@ -276,10 +281,11 @@ static void pack_a(int mc, int kc, const float *A, int lda, int ta, int i0, int 
 }
 
 /* B(k, j) of op(B): depth [p0, p0+kc), columns [j0, j0+nc) into NR-column panels */
-static void pack_b(int kc, int nc, const float *B, int ldb, int tb, int p0, int j0, float *dst) {
-    int c, k, j;
+static void pack_b(int64_t kc, int64_t nc, const float *B, int64_t ldb, int tb, int64_t p0, int64_t j0, float *dst) {
+    int64_t c, k;
+    int j;
     for (c = 0; c < nc; c += NR) {
-        int n = nc - c < NR ? nc - c : NR;
+        const int n = (int)(nc - c < NR ? nc - c : NR);
         float *d = dst + (size_t)c * kc;
         for (k = 0; k < kc; k++, d += NR) {
             size_t kk = (size_t)(p0 + k);
@@ -390,13 +396,13 @@ void nmz__fast_scratch_give(void *h) {
 typedef struct epilogue {
     const float *bias; /* [N] or NULL */
     float *out;        /* act(z) [M, ldo], or NULL */
-    int ldo;
+    int64_t ldo;
     nmz_act act;
     float alpha;
 } epilogue;
 
-static void epi_apply(const epilogue *e, float *C, int ldc, int i, int j, int m, int n) {
-    int r, q;
+static void epi_apply(const epilogue *e, float *C, int64_t ldc, int64_t i, int64_t j, int64_t m, int64_t n) {
+    int64_t r, q;
     for (r = 0; r < m; r++) {
         float *z = C + (size_t)(i + r) * ldc + j;
         if (e->bias)
@@ -407,8 +413,8 @@ static void epi_apply(const epilogue *e, float *C, int ldc, int i, int j, int m,
 
 /* one MR × NR tile of C at (i, j): straight into C when it is whole, else
  * through a scratch tile (the edges of C) */
-static void tile(micro_fn mk, int kc, const float *ap, const float *bp, float *C, int ldc, int i, int j, int m, int n,
-                 int store, const epilogue *e) {
+static void tile(micro_fn mk, int64_t kc, const float *ap, const float *bp, float *C, int64_t ldc, int64_t i, int64_t j,
+                 int m, int n, int store, const epilogue *e) {
     float *c = C + (size_t)i * ldc + j;
     if (m == MR && n == NR) {
         mk(kc, ap, bp, c, (size_t)ldc, store);
@@ -424,22 +430,24 @@ static void tile(micro_fn mk, int kc, const float *ap, const float *bp, float *C
     if (e) epi_apply(e, C, ldc, i, j, m, n);
 }
 
-static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, const float *A, int lda, const float *B,
-                              int ldb, float *C, int ldc, const epilogue *e, float *buf) {
-    typedef void (*row_fn)(int, const float *, const float *, size_t, int, float *, int);
+static nmz_status gemm_skinny(int ta, int tb, int acc, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda,
+                              const float *B, int64_t ldb, float *C, int64_t ldc, const epilogue *e, float *buf) {
+    typedef void (*row_fn)(int64_t, const float *, const float *, size_t, int64_t, float *, int);
     row_fn row = tb ? row_t_c : row_nt_c;
-    const int tasks = (N + SKINNY_NB - 1) / SKINNY_NB, store = !acc;
+    const int64_t tasks = (N + SKINNY_NB - 1) / SKINNY_NB;
+    const int store = !acc;
     const float *ar = A;
     size_t sa = (size_t)lda;
     ws *w = NULL;
-    int team = 1, t;
+    int team = 1;
+    int64_t t;
 #ifdef NMZ_FAST_AVX2
     if (micro() != micro_c) row = tb ? nmz__row_t_avx2 : nmz__row_nt_avx2;
 #endif
     if (ta) { /* op(A)'s few rows are columns of A: made contiguous first (M·K values) */
-        int r, k;
+        int64_t r, k;
         float *d;
-        if (!buf && !(w = ws_take((size_t)M * K, 0)))
+        if (!buf && !(w = ws_take((size_t)M * (size_t)K, 0)))
             return nmz__fail(NMZ_ERR_NOMEM, "out of memory for the GEMM's packing buffers");
         d = buf ? buf : w->a;
         for (r = 0; r < M; r++)
@@ -452,15 +460,15 @@ static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, cons
         const double work = (double)M * N * K;
         team = nmz_threads();
         if (work < (double)FAST_SKINNY_PAR * team) team = (int)(work / FAST_SKINNY_PAR);
-        if (team > tasks) team = tasks;
+        if (team > tasks) team = (int)tasks; /* (fewer tasks than threads: an int) */
         if (team < 1) team = 1;
     }
 #pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
 #endif
     for (t = 0; t < tasks; t++) {
-        const int j0 = t * SKINNY_NB, n = N - j0 < SKINNY_NB ? N - j0 : SKINNY_NB;
-        const float *b = tb ? B + (size_t)j0 * ldb : B + j0;
-        int r;
+        const int64_t j0 = t * SKINNY_NB, n = N - j0 < SKINNY_NB ? N - j0 : SKINNY_NB;
+        const float *b = tb ? B + (size_t)j0 * (size_t)ldb : B + j0;
+        int64_t r;
         for (r = 0; r < M; r++) row(K, ar + (size_t)r * sa, b, (size_t)ldb, n, C + (size_t)r * ldc + j0, store);
         if (e) epi_apply(e, C, ldc, 0, j0, M, n); /* these values are final, and still in cache */
     }
@@ -470,17 +478,17 @@ static nmz_status gemm_skinny(int ta, int tb, int acc, int M, int N, int K, cons
 }
 
 /* buf: the caller's buffer of nmz__fast_gemm_scratch floats, or NULL: from the pool */
-static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C,
-                          int ldc, const epilogue *epi, float *buf) {
+static nmz_status gemm_ex(unsigned flags, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda, const float *B,
+                          int64_t ldb, float *C, int64_t ldc, const epilogue *epi, float *buf) {
     const int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
     const int acc = (flags & NMZ_MM_ACCUMULATE) != 0;
     micro_fn mk = micro();
     size_t mpad, kc0, npad0;
     ws *w, own;
     if (M < 0 || N < 0 || K < 0 || (ta && tb)) return nmz__fail(NMZ_ERR_ARG, "gemm: bad sizes or flags");
-    if ((size_t)M * N == 0) return NMZ_OK;
+    if (M == 0 || N == 0) return NMZ_OK;
     if (K == 0) {
-        int i;
+        int64_t i;
         if (!acc)
             for (i = 0; i < M; i++) memset(C + (size_t)i * ldc, 0, (size_t)N * sizeof *C);
         if (epi) epi_apply(epi, C, ldc, 0, 0, M, N);
@@ -496,7 +504,7 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
     }
     /* all of op(A)'s rows for one depth block at once: the tiles of C are then independent tasks */
     mpad = ((size_t)M + MR - 1) / MR * MR;
-    kc0 = K < KC ? K : KC;
+    kc0 = (size_t)(K < KC ? K : KC);
     npad0 = ((size_t)(N < NC ? N : NC) + NR - 1) / NR * NR;
     if (buf) { /* the caller's */
         own.a = buf;
@@ -523,28 +531,27 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
 #pragma omp parallel num_threads(team) if (team > 1)
 #endif
         {
-            int jc2, pc2;
+            int64_t jc2, pc2;
             for (jc2 = 0; jc2 < N; jc2 += NC) {
-                const int nc = N - jc2 < NC ? N - jc2 : NC, npan = (nc + NR - 1) / NR;
+                const int64_t nc = N - jc2 < NC ? N - jc2 : NC, npan = (nc + NR - 1) / NR;
                 for (pc2 = 0; pc2 < K; pc2 += KC) {
-                    const int kc = K - pc2 < KC ? K - pc2 : KC, mpan = (M + MR - 1) / MR;
+                    const int64_t kc = K - pc2 < KC ? K - pc2 : KC, mpan = (M + MR - 1) / MR;
                     const int store = pc2 == 0 && !acc; /* the first block writes C, the others add to it */
-                    const long tasks = (long)mpan * npan;
-                    long t;
-                    int r;
+                    const int64_t tasks = mpan * npan;
+                    int64_t t, r;
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
                     for (r = 0; r < mpan; r++) { /* MR-row panels of A */
-                        int i0 = r * MR, m = M - i0 < MR ? M - i0 : MR;
-                        pack_a(m, kc, A, lda, ta, i0, pc2, w->a + (size_t)i0 * kc);
+                        const int64_t i0 = r * MR, m = M - i0 < MR ? M - i0 : MR;
+                        pack_a(m, kc, A, lda, ta, i0, pc2, w->a + (size_t)i0 * (size_t)kc);
                     }
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
                     for (r = 0; r < npan; r++) { /* NR-column panels of B */
-                        int j0 = r * NR, n = nc - j0 < NR ? nc - j0 : NR;
-                        pack_b(kc, n, B, ldb, tb, pc2, jc2 + j0, w->b + (size_t)j0 * kc);
+                        const int64_t j0 = r * NR, n = nc - j0 < NR ? nc - j0 : NR;
+                        pack_b(kc, n, B, ldb, tb, pc2, jc2 + j0, w->b + (size_t)j0 * (size_t)kc);
                     }
                     /* the tiles of C, MC rows of A at a time so that block of A stays in L2; within it the
                      * row panel varies fastest, so neighbouring tasks share a panel of B (in L1) */
@@ -552,13 +559,14 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
 #pragma omp for schedule(static)
 #endif
                     for (t = 0; t < tasks; t++) {
-                        const long per_mc = (long)(MC / MR) * npan, blk = t / per_mc, in = t % per_mc;
-                        const long left = mpan - blk * (MC / MR);
-                        const int rows_here = (int)(left < (MC / MR) ? left : (MC / MR));
-                        const int rp = (int)(blk * (MC / MR) + in % rows_here), cp = (int)(in / rows_here);
-                        const int i = rp * MR, j = cp * NR, m = M - i < MR ? M - i : MR, n = nc - j < NR ? nc - j : NR;
-                        tile(mk, kc, w->a + (size_t)i * kc, w->b + (size_t)j * kc, C, ldc, i, jc2 + j, m, n, store,
-                             pc2 + kc == K ? epi : NULL); /* the last depth block: the tile is final */
+                        const int64_t per_mc = (int64_t)(MC / MR) * npan, blk = t / per_mc, in = t % per_mc;
+                        const int64_t left = mpan - blk * (MC / MR);
+                        const int64_t rows_here = left < (MC / MR) ? left : (MC / MR);
+                        const int64_t rp = blk * (MC / MR) + in % rows_here, cp = in / rows_here;
+                        const int64_t i = rp * MR, j = cp * NR;
+                        const int m = (int)(M - i < MR ? M - i : MR), n = (int)(nc - j < NR ? nc - j : NR);
+                        tile(mk, kc, w->a + (size_t)i * (size_t)kc, w->b + (size_t)j * (size_t)kc, C, ldc, i, jc2 + j,
+                             m, n, store, pc2 + kc == K ? epi : NULL); /* the last depth block: the tile is final */
                     }
                 }
             }
@@ -568,30 +576,30 @@ static nmz_status gemm_ex(unsigned flags, int M, int N, int K, const float *A, i
     return NMZ_OK;
 }
 
-size_t nmz__fast_gemm_scratch(unsigned flags, int M, int N, int K) { /* as gemm_ex takes it */
+size_t nmz__fast_gemm_scratch(unsigned flags, int64_t M, int64_t N, int64_t K) { /* as gemm_ex takes it */
     const int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
     size_t kc0, npad0;
     if (M <= 0 || N <= 0 || K <= 0) return 0;
-    if (M < MR) return ta ? (size_t)M * K : 0;
+    if (M < MR) return ta ? nmz__mul_sat((size_t)M, (size_t)K) : 0;
     if (!tb && N >= NR && (double)M * N * K <= FAST_DIRECT_FLOPS) return 0;
-    kc0 = K < KC ? K : KC;
+    kc0 = (size_t)(K < KC ? K : KC);
     npad0 = ((size_t)(N < NC ? N : NC) + NR - 1) / NR * NR;
-    return ((size_t)M + MR - 1) / MR * MR * kc0 + kc0 * npad0;
+    return nmz__add_sat(nmz__mul_sat(((size_t)M + MR - 1) / MR * MR, kc0), kc0 * npad0);
 }
 
-nmz_status nmz__fast_gemm(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
-                          float *C, int ldc) {
+nmz_status nmz__fast_gemm(unsigned flags, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda, const float *B,
+                          int64_t ldb, float *C, int64_t ldc) {
     return gemm_ex(flags, M, N, K, A, lda, B, ldb, C, ldc, NULL, NULL);
 }
 
-nmz_status nmz__fast_gemm_in(unsigned flags, int M, int N, int K, const float *A, int lda, const float *B, int ldb,
-                             float *C, int ldc, float *work) {
+nmz_status nmz__fast_gemm_in(unsigned flags, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda,
+                             const float *B, int64_t ldb, float *C, int64_t ldc, float *work) {
     return gemm_ex(flags, M, N, K, A, lda, B, ldb, C, ldc, NULL, work);
 }
 
 /* z = x·W + b, and a = act(z) when out is given: a dense layer and the activation after it in one pass */
-nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const float *W, const float *b, float *z,
-                           nmz_act act, float alpha, float *out) {
+nmz_status nmz__fast_dense(int64_t rows, int64_t n_in, int64_t units, const float *x, const float *W, const float *b,
+                           float *z, nmz_act act, float alpha, float *out) {
     epilogue e;
     e.bias = b;
     e.out = out;
@@ -601,8 +609,8 @@ nmz_status nmz__fast_dense(int rows, int n_in, int units, const float *x, const 
     return gemm_ex(0, rows, units, n_in, x, n_in, W, units, z, units, &e, NULL);
 }
 
-nmz_status nmz_matmul_fast(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
+nmz_status nmz_matmul_fast(int64_t M, int64_t N, int64_t K, const float *A, const float *B, float *C, unsigned flags) {
     int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
-    if ((size_t)M * N > 0 && (!C || (K > 0 && (!A || !B)))) return nmz__fail(NMZ_ERR_ARG, "matmul: NULL matrix");
+    if (M > 0 && N > 0 && (!C || (K > 0 && (!A || !B)))) return nmz__fail(NMZ_ERR_ARG, "matmul: NULL matrix");
     return nmz__fast_gemm(flags, M, N, K, A, ta ? M : K, B, tb ? K : N, C, N);
 }

@@ -603,22 +603,22 @@ nmz_status nmz_bpe_decode(const nmz_bpe *b, const int *ids, size_t n, char **out
 
 typedef struct word {
     int *sym;
-    int n;
+    int64_t n;
     long long count;
     int stamp; /* the merge that last rewrote it */
 } word;
 
 typedef struct wmap { /* pre-token bytes -> word index */
     uint64_t *h;
-    int *idx;
+    int64_t *idx;
     size_t cap, used;
 } wmap;
 
 typedef struct pent { /* a pair's count and the words that may contain it */
     uint64_t key;
     long long count;
-    int *words;
-    int nw, cw;
+    int64_t *words;
+    int64_t nw, cw;
     int used;
 } pent;
 
@@ -716,11 +716,11 @@ static pent *pmap_get(pmap *m, uint64_t key, int create) {
     return &m->e[i];
 }
 
-static int pent_add_word(pent *p, int w) {
+static int pent_add_word(pent *p, int64_t w) {
     if (p->nw && p->words[p->nw - 1] == w) return 1;
     if (p->nw == p->cw) {
-        int cw = p->cw ? p->cw * 2 : 4;
-        int *v = realloc(p->words, (size_t)cw * sizeof *v);
+        int64_t cw = p->cw ? p->cw * 2 : 4;
+        int64_t *v = realloc(p->words, (size_t)cw * sizeof *v);
         if (!v) return 0;
         p->words = v;
         p->cw = cw;
@@ -737,7 +737,7 @@ static int count_piece(const unsigned char *p, size_t n, void *user) {
     if ((c->wm.used + 1) * 2 > c->wm.cap) {
         size_t cap = c->wm.cap ? c->wm.cap * 2 : 65536, i;
         uint64_t *hh = calloc(cap, sizeof *hh);
-        int *ii = malloc(cap * sizeof *ii);
+        int64_t *ii = malloc(cap * sizeof *ii);
         if (!hh || !ii) {
             free(hh), free(ii);
             return c->failed = 1;
@@ -781,19 +781,19 @@ static int count_piece(const unsigned char *p, size_t n, void *user) {
         w->sym = malloc(n * sizeof *w->sym);
         if (!w->sym) return c->failed = 1;
         for (k = 0; k < n; k++) w->sym[k] = p[k]; /* the byte tokens are ids 0..255 while training */
-        w->n = (int)n;
+        w->n = (int64_t)n;
         w->count = 1;
         w->stamp = -1;
     }
     c->wm.h[j] = h;
-    c->wm.idx[j] = (int)c->nw++;
+    c->wm.idx[j] = (int64_t)c->nw++;
     c->wm.used++;
     return 0;
 }
 
 /* add (sign = +1) or remove (-1) the adjacent pairs of word wi */
-static int word_pairs(pmap *pm, heap *hp, const word *w, int wi, int sign) {
-    int k;
+static int word_pairs(pmap *pm, heap *hp, const word *w, int64_t wi, int sign) {
+    int64_t k;
     for (k = 0; k + 1 < w->n; k++) {
         pent *p = pmap_get(pm, pair_key(w->sym[k], w->sym[k + 1]), 1);
         if (!p) return 0;
@@ -856,11 +856,12 @@ nmz_status nmz_bpe_train(nmz_bpe **out, const char *text, size_t n, int vocab_si
     }
     b->n = 256;
     for (k = 0; k < c.nw; k++)
-        if (!word_pairs(&pm, &hp, &c.w[k], (int)k, +1)) goto nomem;
+        if (!word_pairs(&pm, &hp, &c.w[k], (int64_t)k, +1)) goto nomem;
     while (n_merges < max_merges && hp.n > 0) {
         hnode top = heap_pop(&hp);
         pent *p = pmap_get(&pm, pair_key(top.l, top.r), 0), *q;
-        int id, w_i, l = top.l, r = top.r;
+        int id, l = top.l, r = top.r;
+        int64_t w_i;
         unsigned char *cat;
         if (!p || p->count != top.count) continue; /* stale */
         if (p->count < 2) break;                   /* nothing left worth merging */
@@ -876,7 +877,8 @@ nmz_status nmz_bpe_train(nmz_bpe **out, const char *text, size_t n, int vocab_si
         b->mres[n_merges] = id;
         /* every word that may hold the pair: its pairs out, the merge, its pairs in */
         for (w_i = 0; w_i < p->nw; w_i++) {
-            int wi = p->words[w_i], a, z, has = 0;
+            int64_t wi = p->words[w_i], a, z;
+            int has = 0;
             word *w = &c.w[wi];
             if (w->stamp == n_merges) continue;
             for (a = 0; a + 1 < w->n; a++)
@@ -1059,7 +1061,7 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
     size_t vn = 0, mn = 0, i;
     uint32_t fwd[256];
     int inv[324], count = 0, nm = 0, bad = 0, *made = NULL;
-    long max_id = -1;
+    int64_t max_id = -1;
     size_t entries = 0, cap_tok = 0;
     unsigned char *tok = NULL; /* a token's bytes: no longer than its JSON text, so vn bytes hold any */
     nmz_bpe *b = NULL;
@@ -1077,9 +1079,9 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
     for (p = vj; p < end; p++) {
         if (*p == ':') {
             const char *q = p + 1;
-            long v;
+            int64_t v;
             while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-            v = strtol(q, NULL, 10);
+            v = strtoll(q, NULL, 10);
             if (v > max_id) max_id = v;
             entries++;
         } else if (*p == '"') { /* skip strings (they may hold ':') */
@@ -1089,7 +1091,7 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
     }
     /* ids are floats in a model (exact below 2^24): the only bound besides memory */
     if (entries < 256 || max_id < 0 || (size_t)max_id + 1 != entries || entries > (size_t)NMZ_MAX_VOCAB) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s: not a GPT-2 vocab.json (%zu entries, largest id %ld; at most %d)", vocab_json,
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: not a GPT-2 vocab.json (%zu entries, largest id %" PRId64 "; at most %d)", vocab_json,
                       entries, max_id, NMZ_MAX_VOCAB);
         goto done;
     }
@@ -1109,15 +1111,15 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
     /* pass 2: the tokens */
     for (p = vj; p < end;) {
         size_t n = 0;
-        long v;
+        int64_t v;
         while (p < end && *p != '"') p++;
         if (p >= end) break;
         p = json_token(p + 1, end, inv, tok, cap_tok, &n, &bad);
         while (p < end && *p != ':') p++;
         if (p >= end) break;
-        v = strtol(p + 1, (char **)&p, 10);
+        v = strtoll(p + 1, (char **)&p, 10);
         if (v < 0 || v >= count || b->tok[v]) {
-            s = nmz__fail(NMZ_ERR_FORMAT, "%s: id %ld is out of range or appears twice", vocab_json, v);
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: id %" PRId64 " is out of range or appears twice", vocab_json, v);
             goto done;
         }
         if ((s = set_token(b, (int)v, tok, n)) != NMZ_OK) goto done;

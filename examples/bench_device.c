@@ -48,7 +48,8 @@ static double now(void) {
 
 typedef struct timing {
     double t0, t_epoch, t_first, t_last;
-    int batches, max_batches, n_batches, epochs;
+    int64_t batches, max_batches, n_batches;
+    int epochs;
     double loss, val_loss;
 } timing;
 
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
     }
 #endif
     if (!strcmp(model, "mnist-cnn")) {
-        int shape[3] = {1, 28, 28};
+        int64_t shape[3] = {1, 28, 28};
         snprintf(p1, sizeof p1, "%s/train-images-idx3-ubyte", dir);
         snprintf(p2, sizeof p2, "%s/train-labels-idx1-ubyte", dir);
         if (!exists(p1) || !exists(p2)) return printf("MNIST not found in %s/: skipped\n", dir), 77;
@@ -146,7 +147,8 @@ int main(int argc, char **argv) {
         o.schedule = NMZ_SCHED_COSINE;
     } else if (!strncmp(model, "alice-", 6)) {
         nmz_text_opts to = nmz_text_defaults();
-        int shape[1] = {NMZ_ANY_LENGTH}, V, D = 32, blocks = 2, heads = 4, ctx = 128, ff = 0;
+        int64_t shape[1] = {NMZ_ANY_LENGTH};
+        int V, D = 32, blocks = 2, heads = 4, ctx = 128, ff = 0;
         float drop = 0.0f;
         snprintf(p1, sizeof p1, "%s/alice.txt", dir);
         if (!exists(p1)) return printf("%s not found: skipped (--target data-text)\n", p1), 77;
@@ -205,7 +207,7 @@ int main(int argc, char **argv) {
     o.on_epoch = on_epoch;
     o.on_batch = on_batch;
     o.user = &tm;
-    printf("%s: %zu weights, %d samples%s, batch %d, %d thread(s), %s CPU kernels\n", model, nmz_net_param_count(net),
+    printf("%s: %" PRId64 " weights, %" PRId64 " samples%s, batch %" PRId64 ", %d thread(s), %s CPU kernels\n", model, nmz_net_param_count(net),
            ds->n_samples, seq ? " (sequences)" : "", o.batch_size, threads, nmz_cpu_kernels_name(nmz_cpu_kernels_get()));
     t_total = now();
     tm.t0 = t_total;
@@ -213,9 +215,9 @@ int main(int argc, char **argv) {
     t_total = now() - t_total;
     {
         double per_epoch = tm.epochs ? tm.t_epoch : -1, peak = 0, total = 0, updates = -1;
-        int measured = tm.batches;
+        int64_t measured = tm.batches;
         if (measured > 1) updates = (tm.t_last - tm.t_first) / (measured - 1) * tm.n_batches;
-        printf("updates: %.2f s per epoch (%d of %d batches timed%s), %.1f s in all\n", updates, measured, tm.n_batches,
+        printf("updates: %.2f s per epoch (%" PRId64 " of %" PRId64 " batches timed%s), %.1f s in all\n", updates, measured, tm.n_batches,
                measured < tm.n_batches ? ", scaled to the whole epoch" : "", t_total);
 #ifdef NMZ_HAVE_BACKENDS
         {
@@ -228,7 +230,7 @@ int main(int argc, char **argv) {
                        di.mem_used / 1048576.0, peak, total, di.mem_free / 1048576.0);
         }
 #endif
-        printf("RESULT %s %s %d %zu %.3f %.3f %d %d %.4f %.4f %.1f %.0f\n", model, device, threads,
+        printf("RESULT %s %s %d %" PRId64 " %.3f %.3f %" PRId64 " %" PRId64 " %.4f %.4f %.1f %.0f\n", model, device, threads,
                nmz_net_param_count(net), per_epoch, updates, measured, tm.n_batches, res.loss, res.val_loss, peak, total);
     }
     nmz_net_free(net);

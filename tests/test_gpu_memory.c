@@ -168,7 +168,7 @@ static nmz_dataset *class_data(int n, unsigned seed) {
 
 static nmz_net *class_net(int hidden) {
     nmz_net *net = NULL;
-    const int in = 4;
+    const int64_t in = 4;
     if (nmz_net_create(&net, 1, &in, 7) != NMZ_OK) return NULL;
     if (nmz_net_add_dense(net, hidden, NMZ_ACT_RELU, NMZ_INIT_HE) != NMZ_OK ||
         nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_XAVIER) != NMZ_OK ||
@@ -389,7 +389,7 @@ static void test_checkpoint_on_device(void) {
     const char *pr = test_path("t_gck_ref.nmz"), *pc = test_path("t_gck_mid.nmz"), *pf = test_path("t_gck_end.nmz");
     ckpt_ask a;
     int e = 0;
-    long b = 0;
+    int64_t b = 0;
     CHECK(train && ref && run);
     if (!train || !ref || !run || !use_gpu()) goto done;
     g_free = (size_t)4 << 30;

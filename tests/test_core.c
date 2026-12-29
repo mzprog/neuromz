@@ -13,8 +13,8 @@ static void write_file(const char *path, const char *text) {
 
 static void test_tensor(void) {
     nmz_tensor t = NMZ_TENSOR_EMPTY, c = NMZ_TENSOR_EMPTY;
-    int shape[2] = {3, 4}, big[2] = {5, 5}, bad[2] = {0, 3};
-    size_t i;
+    int64_t shape[2] = {3, 4}, big[2] = {5, 5}, bad[2] = {0, 3};
+    int64_t i;
     CHECK_OK(nmz_tensor_init(&t, 2, shape));
     CHECK(t.size == 12 && t.rank == 2 && t.shape[1] == 4);
     for (i = 0; i < t.size; i++) CHECK(t.data[i] == 0.0f);
@@ -79,10 +79,10 @@ static void test_names(void) {
 
 static void test_errors(void) {
     nmz_net *net = NULL;
-    int in = 2, bad = -1; /* 0 is NMZ_ANY_LENGTH (sequences) */
+    int64_t in = 2, bad = -1; /* 0 is NMZ_ANY_LENGTH (sequences) */
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[2] = {1, 3}, ts[2] = {1, 2};
+    int64_t xs[2] = {1, 3}, ts[2] = {1, 2};
     float out[4];
     /* NULL handles never crash */
     CHECK_STATUS(nmz_net_add(NULL, nmz_layer_dense(3, NMZ_INIT_AUTO)), NMZ_ERR_ARG);
@@ -135,7 +135,7 @@ static void test_errors(void) {
 static void test_errors_no_leak(void) {
     /* add() takes ownership even when it fails */
     nmz_net *net;
-    int in = 3;
+    int64_t in = 3;
     CHECK_OK(nmz_net_create(&net, 1, &in, 7));
     CHECK_OK(nmz_net_add_dense(net, 4, NMZ_ACT_RELU, NMZ_INIT_AUTO));
     CHECK_OK(nmz_net_build(net));

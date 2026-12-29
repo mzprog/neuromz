@@ -27,7 +27,7 @@ static int percent(const char *v, float *frac) {
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask) {
     const char *a = argv[*i], *v;
     double d = 0.0;
-    long n = 0;
+    int64_t n = 0;
     static const char *const valued[] = {"--lr",    "--momentum",  "--batch", "--epochs", "--target-loss",
                                          "--optimizer", "--beta1", "--beta2", "--eps",    "--schedule",
                                          "--step-size", "--gamma", "--min-lr", NULL};
@@ -52,12 +52,12 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         } else { /* batches, or a share of the run's updates */
             float f = 0.0f;
             int pc = percent(v, &f);
-            if (pc < 0 || (!pc && !parse_int(v, 0, INT_MAX, &n)))
+            if (pc < 0 || (!pc && !parse_int(v, 0, INT64_MAX, &n)))
                 return -fail1("--warmup needs a number of batches >= 0 or a share of the run's updates (5%%), got "
                               "'%s'", v);
             if (pc) o->warmup_fraction = f;
             else {
-                o->warmup_steps = (int)n;
+                o->warmup_steps = n;
                 o->warmup_fraction = 0.0f;
             }
             *mask |= NMZ_SET_WARMUP;
@@ -98,8 +98,8 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
             o->patience = (int)n;
             *mask |= NMZ_SET_PATIENCE;
         } else {
-            if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--seq-len needs a positive integer, got '%s'", v);
-            o->seq_len = (int)n;
+            if (!parse_int(v, 1, INT64_MAX, &n)) return -fail1("--seq-len needs a positive integer, got '%s'", v);
+            o->seq_len = n;
             *mask |= NMZ_SET_SEQLEN;
         }
         return 1;
@@ -120,8 +120,8 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         *mask |= NMZ_SET_MOMENTUM;
         break;
     case 2:
-        if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--batch needs a positive integer, got '%s'", v);
-        o->batch_size = (int)n;
+        if (!parse_int(v, 1, INT64_MAX, &n)) return -fail1("--batch needs a positive integer, got '%s'", v);
+        o->batch_size = n;
         *mask |= NMZ_SET_BATCH;
         break;
     case 3:
@@ -225,18 +225,18 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
     }
     else if (o->schedule == NMZ_SCHED_WARMUP_COSINE) {
         if (o->warmup_fraction > 0.0f) put(buf, n, &w, ", warm-up %g%% of the updates", 100.0 * o->warmup_fraction);
-        else put(buf, n, &w, ", warm-up %d batches", o->warmup_steps);
+        else put(buf, n, &w, ", warm-up %" PRId64 " batches", o->warmup_steps);
         if (o->min_lr_fraction > 0.0f)
             put(buf, n, &w, " then cosine to %g%% of the rate (per batch)", 100.0 * o->min_lr_fraction);
         else put(buf, n, &w, " then cosine to %g (per batch)", (double)o->min_lr);
     }
     if (o->accumulate > 1)
-        put(buf, n, &w, ", batch %d x %d accumulated = %ld an update", o->batch_size, o->accumulate,
-            (long)o->batch_size * o->accumulate);
-    else put(buf, n, &w, ", batch %d", o->batch_size);
+        put(buf, n, &w, ", batch %" PRId64 " x %d accumulated = %" PRId64 " an update", o->batch_size, o->accumulate,
+            nmz__mul64(o->batch_size, o->accumulate));
+    else put(buf, n, &w, ", batch %" PRId64, o->batch_size);
     put(buf, n, &w, ", max epochs %d, target loss %g, shuffle %s", o->max_epochs, o->target_loss, o->shuffle ? "on" : "off");
     if (o->val_fraction > 0) put(buf, n, &w, ", validation %g%%", 100.0 * o->val_fraction);
     if (o->patience > 0) put(buf, n, &w, ", patience %d", o->patience);
     if (o->clip_norm > 0) put(buf, n, &w, ", clip %g", (double)o->clip_norm);
-    if (o->seq_len > 0) put(buf, n, &w, ", seq len %d%s", o->seq_len, o->carry_state ? " (state carried)" : "");
+    if (o->seq_len > 0) put(buf, n, &w, ", seq len %" PRId64 "%s", o->seq_len, o->carry_state ? " (state carried)" : "");
 }

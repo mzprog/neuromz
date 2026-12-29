@@ -28,7 +28,8 @@
  * and every max-pool winner. If a perturbation
  * changes it, the loss is not differentiable between the two points. */
 static size_t signature(const nmz_net *net, float *out) {
-    size_t n = 0, e;
+    size_t n = 0;
+    int64_t e;
     int i;
     for (i = 0; i < net->n_layers; i++) {
         const nmz_layer *l = net->layers[i];
@@ -63,19 +64,20 @@ static int same_signature(const nmz_net *net, const float *base, float *tmp, siz
  * to out when out is given */
 static size_t loss_signature(const nmz_net *net, const nmz_tensor *t, float *out) {
     const float *y = out ? nmz__hr(&net->acts[net->n_layers]) : NULL, *tv = out ? nmz__hr(t) : NULL;
-    size_t n = 0, rows, r;
-    int cols, tcols, h, k;
+    size_t n = 0;
+    int64_t rows, r, cols, tcols, k;
+    int h;
     if (!NMZ__HOST_LOSS(net->loss)) return 0;
     cols = nmz__net_out_cols(net);
     tcols = nmz__net_target_cols(net);
-    rows = cols > 0 ? net->acts[net->n_layers].size / (size_t)cols : 0;
+    rows = cols > 0 ? net->acts[net->n_layers].size / cols : 0;
     for (h = 0; h < net->n_heads; h++) {
         const nmz_loss_head *hd = &net->heads[h];
         if (hd->kind != NMZ_HEAD_L1) continue;
         for (r = 0; r < rows; r++)
             for (k = 0; k < hd->count; k++, n++)
                 if (out) {
-                    double e = (double)y[r * (size_t)cols + hd->first + k] - tv[r * (size_t)tcols + hd->target_first + k];
+                    double e = (double)y[r * cols + hd->first + k] - tv[r * tcols + hd->target_first + k];
                     out[n] = e > 0 ? 1.0f : e < 0 ? -1.0f : 0.0f;
                 }
     }
@@ -128,7 +130,7 @@ static int agrees(double a, double n, double atol, double rtol) {
 /* (L(v + h) - L(v - h)) / 2h for the scalar e of `v` (a parameter, set in every copy, or the input itself);
  * *kink: the switch pattern changed within ±h (no derivative there) */
 static nmz_status quotient(nmz_net *net, const nmz_tensor *x, const nmz_tensor *t, int training, const nmz_rng *rng0,
-                           sigbuf *sb, nmz_tensor *v, int is_input, size_t e, double h, double *dq, int *kink) {
+                           sigbuf *sb, nmz_tensor *v, int is_input, int64_t e, double h, double *dq, int *kink) {
     float orig = is_input ? v->data[e] : nmz__hr(v)[e];
     double lp = 0, lm = 0;
     nmz_status s;
@@ -180,8 +182,8 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     nmz_trace_fn saved_fn;
     nmz_tensor xp = NMZ_TENSOR_EMPTY, grads = NMZ_TENSOR_EMPTY;
     nmz_status s;
-    size_t total = 0, off, e;
-    long saved_step;
+    int64_t total = 0, off, e;
+    int64_t saved_step;
     double worst = 0.0;
     nmz_rng rng0;
     sigbuf sb = {NULL, NULL, 0, NULL, NULL, 0, 0, NULL};
@@ -204,7 +206,8 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
         ps.steps = nmz__net_steps(net, x);
         ps.backward = 1;
         ps.optimizer = -1;
-        ps.host = nmz__mul_sat(nmz__add_sat(nmz_net_param_count(net), nmz__mul_sat(x->size, 2)), sizeof(float));
+        ps.host = nmz__mul_sat(nmz__add_sat((size_t)nmz_net_param_count(net), nmz__mul_sat((size_t)x->size, 2)),
+                               sizeof(float));
         if ((s = nmz__view_check(net, &ps, 1, "a gradient check (a training pass, and the copies of its gradients and "
                                               "input it compares against)")) != NMZ_OK) {
             nmz__reference_end();
@@ -284,16 +287,13 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     for (k = 0; k < net->n_params; k++)
         total += nmz__param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad->size;
     total += net->dacts[0].size;
-    {
-        int shape = (int)total;
-        if ((s = nmz_tensor_init(&grads, 1, &shape)) != NMZ_OK) goto out;
-    }
+    if ((s = nmz_tensor_init(&grads, 1, &total)) != NMZ_OK) goto out;
     for (k = 0, off = 0; k < net->n_params; k++) {
         const nmz_tensor *g = nmz__param(net->layers[net->param_refs[k].layer], net->param_refs[k].index).grad;
-        memcpy(grads.data + off, nmz__hr(g), g->size * sizeof(float));
+        memcpy(grads.data + off, nmz__hr(g), (size_t)g->size * sizeof(float));
         off += g->size;
     }
-    memcpy(grads.data + off, nmz__hr(&net->dacts[0]), net->dacts[0].size * sizeof(float));
+    memcpy(grads.data + off, nmz__hr(&net->dacts[0]), (size_t)net->dacts[0].size * sizeof(float));
 
     /* parameters */
     for (k = 0, off = 0; k < net->n_params; k++) {
@@ -312,8 +312,8 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
                 if ((s = quotient(net, x, t, training, &rng0, &sb, w, 0, e, 10 * eps, &dq10, &kink10)) != NMZ_OK) goto out;
                 if (!kink10 && agrees(grads.data[off + e], dq10, atol, rtol)) dq = dq10;
             }
-            compare(&r, &worst, grads.data[off + e], dq, net->param_refs[k].layer, nmz_layer_param_name(l, pi), e, atol,
-                    rtol);
+            compare(&r, &worst, grads.data[off + e], dq, net->param_refs[k].layer, nmz_layer_param_name(l, pi),
+                    (size_t)e, atol, rtol);
         }
         off += w->size;
     }
@@ -331,7 +331,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
             if ((s = quotient(net, &xp, t, training, &rng0, &sb, &xp, 1, e, 10 * eps, &dq10, &kink10)) != NMZ_OK) goto out;
             if (!kink10 && agrees(grads.data[off + e], dq10, atol, rtol)) dq = dq10;
         }
-        compare(&r, &worst, grads.data[off + e], dq, -1, "x", e, atol, rtol);
+        compare(&r, &worst, grads.data[off + e], dq, -1, "x", (size_t)e, atol, rtol);
     }
     s = NMZ_OK;
 out:
@@ -341,7 +341,7 @@ out:
     net->have_forward = net->have_grads = 0;
     for (k = 0; k < n_stats; k++) { /* the check changes no running statistics */
         if (saved_stats[k].size == stats[k]->size && saved_stats[k].data)
-            memcpy(nmz__hw(stats[k]), saved_stats[k].data, saved_stats[k].size * sizeof(float));
+            memcpy(nmz__hw(stats[k]), saved_stats[k].data, (size_t)saved_stats[k].size * sizeof(float));
         nmz_tensor_free(&saved_stats[k]);
     }
     free(stats);

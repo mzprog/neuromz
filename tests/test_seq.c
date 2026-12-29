@@ -7,18 +7,18 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 static void fill_ids(nmz_tensor *t, nmz_rng *r, int V) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)nmz_rng_below(r, (uint32_t)V);
 }
 
 /* one-hot targets [B, T, V]; rows with t < from are left all-zero (no loss there) */
 static void onehot_targets(nmz_tensor *t, nmz_rng *r, int from) {
-    int B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
+    int64_t B = t->shape[0], T = t->shape[1], V = t->shape[2], b, s;
     nmz_tensor_zero(t);
     for (b = 0; b < B; b++)
         for (s = from; s < T; s++) t->data[((size_t)b * T + s) * V + nmz_rng_below(r, (uint32_t)V)] = 1.0f;
@@ -38,7 +38,7 @@ static void test_gradcheck_rnn(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int in[2] = {NMZ_ANY_LENGTH, 3}, xs[3] = {2, 5, 3}, ts[3] = {2, 5, 2};
+    int64_t in[2] = {NMZ_ANY_LENGTH, 3}, xs[3] = {2, 5, 3}, ts[3] = {2, 5, 2};
     nmz_rng r;
     nmz_rng_seed(&r, 5, 5);
     CHECK_OK(nmz_net_create(&net, 2, in, 3));
@@ -62,7 +62,7 @@ static void test_gradcheck_rnn(void) {
  * generated with, so they remain an exact regression test. */
 static nmz_net *char_net(int V, int D, int H, uint64_t seed) {
     nmz_net *net = NULL;
-    int in = NMZ_ANY_LENGTH;
+    int64_t in = NMZ_ANY_LENGTH;
     if (nmz_net_create(&net, 1, &in, seed) != NMZ_OK) return NULL;
     nmz_net_add(net, nmz_layer_embedding(V, D, NMZ_INIT_AUTO));
     nmz_net_add(net, nmz_layer_rnn(H, NMZ_INIT_XAVIER));
@@ -80,7 +80,7 @@ static void test_gradcheck_char_rnn(void) {
     nmz_net *net = char_net(V, 3, 5, 7);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int xs[2], ts[3];
+    int64_t xs[2], ts[3];
     nmz_rng r;
     CHECK(net != NULL);
     if (!net) return;
@@ -123,7 +123,7 @@ static void test_gradcheck_carry(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
     nmz_layer *rnn;
-    int xs[2], ts[3];
+    int64_t xs[2], ts[3];
     nmz_rng r;
     if (!net) return;
     nmz_rng_seed(&r, 10, 10);
@@ -137,7 +137,7 @@ static void test_gradcheck_carry(void) {
     rnn = nmz_net_layer(net, 1);
     nmz_net_set_carry(net, 1);
     CHECK_OK(nmz_net_forward(net, &x, NULL)); /* first batch: leaves h_{T-1} as carried state */
-    CHECK(rnn->ops->state(rnn)->size == (size_t)B * 4);
+    CHECK(rnn->ops->state(rnn)->size == (int64_t)B * 4);
     {
         /* the next forward starts from it: outputs differ from a fresh start */
         const nmz_tensor *y;
@@ -154,7 +154,7 @@ static void test_gradcheck_carry(void) {
     fill_ids(&x, &r, V); /* the next batch of the streams */
     CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &res));
     report("char rnn with carried state (h0 != 0)", &res);
-    CHECK(rnn->ops->state(rnn)->size == (size_t)B * 4); /* gradcheck left the state alone */
+    CHECK(rnn->ops->state(rnn)->size == (int64_t)B * 4); /* gradcheck left the state alone */
     nmz_net_set_carry(net, 0);
     nmz_tensor_free(&x);
     nmz_tensor_free(&t);
@@ -166,7 +166,7 @@ static void test_rnn_by_hand(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1};
+    int64_t in[2] = {NMZ_ANY_LENGTH, 1}, xs[3] = {1, 3, 1};
     const double wx = 0.5, wh = 0.8, b = 0.1, xv[3] = {1.0, -2.0, 0.5}, tv[3] = {0.2, -0.4, 0.6};
     double h[4] = {0}, dh_next = 0, gwx = 0, gwh = 0, gb = 0;
     int s;
@@ -209,7 +209,8 @@ static void test_embedding_sparse_adam(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_train_opts o = nmz_train_defaults();
-    int in = NMZ_ANY_LENGTH, xs[2] = {1, 1}, ts[3] = {1, 1, 2}, k;
+    int k;
+    int64_t in = NMZ_ANY_LENGTH, xs[2] = {1, 1}, ts[3] = {1, 1, 2};
     nmz_layer *e;
     float w3_after1, w3_after2, g1;
     const nmz_tensor *g;
@@ -259,7 +260,8 @@ static void test_clipping(void) {
     nmz_net *net = char_net(4, 2, 3, 2);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_trace_recorder *rec = NULL;
-    int xs[2] = {2, 4}, ts[3] = {2, 4, 4}, i, j;
+    int i, j;
+    int64_t xs[2] = {2, 4}, ts[3] = {2, 4, 4};
     double n0, n1, sc, sq = 0;
     nmz_rng r;
     float before[64];
@@ -275,7 +277,7 @@ static void test_clipping(void) {
     for (i = 0; i < nmz_net_layer_count(net); i++)
         for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
             const nmz_tensor *g = nmz_layer_param_grad(nmz_net_layer(net, i), j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < g->size; e++) {
                 sq += (double)g->data[e] * g->data[e];
                 if (k < 64) before[k++] = g->data[e];
@@ -297,7 +299,7 @@ static void test_clipping(void) {
     for (i = 0; i < nmz_net_layer_count(net) && k < 64; i++)
         for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
             const nmz_tensor *g = nmz_layer_param_grad(nmz_net_layer(net, i), j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < g->size && k < 64; e++, k++) CHECK_NEAR(g->data[e], before[k] * 0.25, 1e-7);
         }
     {
@@ -372,7 +374,7 @@ static void test_char_training(void) {
             /* the same net runs on 1 step and on 13 steps */
             nmz_tensor x = NMZ_TENSOR_EMPTY;
             const nmz_tensor *y;
-            int xs[2] = {1, 1};
+            int64_t xs[2] = {1, 1};
             CHECK_OK(nmz_tensor_init(&x, 2, xs));
             CHECK_OK(nmz_net_forward(net, &x, &y));
             CHECK(y->rank == 3 && y->shape[1] == 1 && y->shape[2] == 6);
@@ -391,7 +393,7 @@ static void test_char_training(void) {
         static const float Y[8] = {0, 1, 1, 0, 0, 1, 1, 0};
         nmz_dataset *xd = NULL;
         nmz_net *xn = NULL;
-        int sizes[3] = {2, 4, 1};
+        int64_t sizes[3] = {2, 4, 1};
         nmz_train_opts o;
         nmz_train_result res;
         CHECK_OK(nmz_dataset_create(&xd, 8, 2, 1, X, Y));
@@ -631,10 +633,12 @@ static void test_masked_rows(void) {
     nmz_net *net;
     double L = 0, A = 0, sum = 0;
     long counted = 0, right = 0;
-    int i, t, k, T, V;
+    int k, V;
+    int64_t i, t, T;
     snprintf(csv, sizeof csv, "input,output\n");
     for (i = 0; i < 20; i++)
-        snprintf(csv + strlen(csv), sizeof csv - strlen(csv), "%s%d,%s\n", i % 2 ? "say a" : "say b", i, i % 2 ? "aaa." : "bb.");
+        snprintf(csv + strlen(csv), sizeof csv - strlen(csv), "%s%" PRId64 ",%s\n", i % 2 ? "say a" : "say b", i,
+                 i % 2 ? "aaa." : "bb.");
     write_text(p, csv);
     CHECK_OK(nmz_dataset_load_text_csv(&ds, p, &to));
     if (!ds) return;
@@ -649,7 +653,7 @@ static void test_masked_rows(void) {
     for (i = 0; i < ds->n_samples; i++) { /* by hand: one sequence at a time, the counted targets only */
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
-        int xs[2] = {1, 0};
+        int64_t xs[2] = {1, 0};
         xs[1] = T;
         CHECK_OK(nmz_tensor_reshape(&x, 2, xs));
         for (t = 0; t < T; t++) x.data[t] = ds->x[(size_t)i * T + t];
@@ -705,7 +709,8 @@ static void test_masked_rows(void) {
 static void test_backward_view(void) {
     nmz_net *net = char_net(5, 3, 4, 1);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    int xs[2] = {1, 3}, ts[3] = {1, 3, 5}, k;
+    int k;
+    int64_t xs[2] = {1, 3}, ts[3] = {1, 3, 5};
     if (!net) return;
     CHECK_OK(nmz_tensor_reshape(&x, 2, xs));
     CHECK_OK(nmz_tensor_reshape(&t, 3, ts));

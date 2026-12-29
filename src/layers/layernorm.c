@@ -17,14 +17,14 @@
 /* ============================================================= layernorm */
 
 typedef struct ln_layer {
-    int D;
+    int64_t D;
     float eps;
     nmz_tensor g, b, dg, db;
     nmz_tensor xhat, mean, rstd; /* of the last forward: [B,T,D], [B,T], [B,T] */
     nmz_tensor dxhat;
 } ln_layer;
 
-static nmz_status ln_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status ln_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     ln_layer *n = l->self;
     int i;
     nmz_status s;
@@ -40,7 +40,7 @@ static nmz_status ln_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
 
 static nmz_status ln_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     ln_layer *n = l->self;
-    size_t i;
+    int64_t i;
     (void)rng;
     (void)next;
     {
@@ -52,20 +52,20 @@ static nmz_status ln_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 }
 
 /* The CPU kernels: the reference loops (statistics in double). */
-nmz_status nmz__cpu_layernorm_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x,
+nmz_status nmz__cpu_layernorm_forward(const nmz_backend *be, size_t rows, int64_t D, float eps, const float *x,
                                       const float *g, const float *b, float *y, float *xhat, float *mean,
                                       float *rstd) {
     size_t r;
-    int k;
+    int64_t k;
     (void)be;
     for (r = 0; r < rows; r++) {
-        const float *xr = x + r * D;
-        float *xh = xhat + r * D, *yr = y + r * D;
+        const float *xr = x + r * (size_t)D;
+        float *xh = xhat + r * (size_t)D, *yr = y + r * (size_t)D;
         double mu = 0.0, var = 0.0, rs;
         for (k = 0; k < D; k++) mu += xr[k];
-        mu /= D;
+        mu /= (double)D;
         for (k = 0; k < D; k++) var += ((double)xr[k] - mu) * ((double)xr[k] - mu);
-        var /= D;
+        var /= (double)D;
         rs = 1.0 / sqrt(var + eps);
         mean[r] = (float)mu;
         rstd[r] = (float)rs;
@@ -77,19 +77,19 @@ nmz_status nmz__cpu_layernorm_forward(const nmz_backend *be, size_t rows, int D,
     return NMZ_OK;
 }
 
-nmz_status nmz__cpu_layernorm_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
-                                       const float *rstd, const float *gain, float *dx, float *dg, float *db,
-                                       float *dxhat) {
-    double stack[1024], *acc = 2 * D <= 1024 ? stack : malloc((size_t)2 * D * sizeof *acc), *ag, *ab;
+nmz_status nmz__cpu_layernorm_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy,
+                                       const float *xhat, const float *rstd, const float *gain, float *dx, float *dg,
+                                       float *db, float *dxhat) {
+    double stack[1024], *acc = D <= 512 ? stack : malloc(nmz__mul_sat(2 * sizeof *acc, (size_t)D)), *ag, *ab;
     size_t r;
-    int k;
+    int64_t k;
     (void)be;
     if (!acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     ag = acc;
     ab = acc + D;
     for (k = 0; k < 2 * D; k++) acc[k] = 0.0;
     for (r = 0; r < rows; r++) {
-        const float *g = dy + r * D, *xh = xhat + r * D;
+        const float *g = dy + r * (size_t)D, *xh = xhat + r * (size_t)D;
         double m1 = 0.0, m2 = 0.0, rs = rstd[r];
         for (k = 0; k < D; k++) {
             double dxh = (double)g[k] * gain[k];
@@ -97,12 +97,12 @@ nmz_status nmz__cpu_layernorm_backward(const nmz_backend *be, size_t rows, int D
             ab[k] += g[k];
             m1 += dxh;
             m2 += dxh * xh[k];
-            if (dxhat) dxhat[r * D + k] = (float)dxh;
+            if (dxhat) dxhat[r * (size_t)D + (size_t)k] = (float)dxh;
         }
-        m1 /= D;
-        m2 /= D;
+        m1 /= (double)D;
+        m2 /= (double)D;
         if (dx) {
-            float *o = dx + r * D;
+            float *o = dx + r * (size_t)D;
             for (k = 0; k < D; k++) o[k] = (float)(rs * ((double)g[k] * gain[k] - m1 - xh[k] * m2));
         }
     }
@@ -117,9 +117,9 @@ nmz_status nmz__cpu_layernorm_backward(const nmz_backend *be, size_t rows, int D
 static nmz_status ln_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     ln_layer *n = l->self;
     const nmz_backend *be = ctx->backend;
-    const int D = n->D;
-    size_t rows = x->size / (size_t)D;
-    int shape[NMZ_MAX_RANK];
+    const int64_t D = n->D;
+    size_t rows = (size_t)(x->size / D);
+    int64_t shape[NMZ_MAX_RANK];
     const float *px, *pg, *pb;
     float *py, *pxh, *pm, *pr;
     nmz_status s;
@@ -150,8 +150,8 @@ static nmz_status ln_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
                               nmz_tensor *dx, const nmz_ctx *ctx) {
     ln_layer *n = l->self;
     const nmz_backend *be = ctx->backend;
-    const int D = n->D;
-    size_t rows = x->size / (size_t)D;
+    const int64_t D = n->D;
+    size_t rows = (size_t)(x->size / D);
     int tracing = NMZ_TRACING(ctx);
     const float *pdy, *pxh, *pr, *pg;
     float *pdx = NULL, *pdg, *pdb, *pdxh = NULL;
@@ -203,7 +203,7 @@ static nmz_status ln_load(nmz_layer **out, nmz_reader *r) {
 }
 
 static void ln_describe(const nmz_layer *l, char *buf, size_t n) {
-    snprintf(buf, n, "layernorm %d (gain + bias)", ((const ln_layer *)l->self)->D);
+    snprintf(buf, n, "layernorm %" PRId64 " (gain + bias)", ((const ln_layer *)l->self)->D);
 }
 
 static void ln_destroy(nmz_layer *l) {
@@ -227,7 +227,7 @@ static int ln_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* x̂, each row's mean, 1/σ; traced, ∂L/∂x̂ and the events */
-static void ln_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void ln_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     ln_layer *n = l->self;
     const size_t nx = nmz__plan_floats(rows, l->in_rank, l->in_shape, T), nr = nx / (size_t)n->D;
     nmz__plan_item it[7];
@@ -247,8 +247,8 @@ static void ln_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_pl
     nmz__plan_floats_of(p, &n->dxhat, nx);
     it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
     it[1] = nmz__plan_it("dL/dx_hat", &n->dxhat, nx);
-    it[2] = nmz__plan_it("dL/dg", &n->dg, n->g.size);
-    it[3] = nmz__plan_it("dL/db", &n->db, n->b.size);
+    it[2] = nmz__plan_it("dL/dg", &n->dg, (size_t)n->g.size);
+    it[3] = nmz__plan_it("dL/db", &n->db, (size_t)n->b.size);
     it[4] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
     nmz__plan_event(p, NMZ_TRACE_BACKWARD, "layernorm", "", 0, nmz__plan_has_dx(p) ? 5 : 4, it);
 }

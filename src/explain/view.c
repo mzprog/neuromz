@@ -181,7 +181,7 @@ nmz_status nmz_explain_trace(const nmz_trace_recorder *rec, const nmz_net *net, 
     return nmz__ex_end(&v);
 }
 
-nmz_status nmz_explain_matrix(const char *title, const nmz_tensor *t, int max_rows, int max_cols, const nmz_explain_opts *o,
+nmz_status nmz_explain_matrix(const char *title, const nmz_tensor *t, int64_t max_rows, int64_t max_cols, const nmz_explain_opts *o,
                               nmz_line_fn print, void *user) {
     nmz__ex_view v;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "nmz_explain_matrix: no tensor");

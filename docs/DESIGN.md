@@ -113,8 +113,8 @@ legacy/         the v1 sources, unchanged (tags v1-legacy, v1.0)
 
 ```c
 typedef struct nmz_tensor {
-    int rank; int shape[NMZ_MAX_RANK];   /* NMZ_MAX_RANK 4; shape[0] = batch */
-    size_t size, capacity;               /* floats used, allocated           */
+    int rank; int64_t shape[NMZ_MAX_RANK]; /* NMZ_MAX_RANK 4; shape[0] = batch */
+    int64_t size, capacity;              /* floats used, allocated           */
     float *data;                         /* row-major, host memory           */
     struct nmz_tensor_dev *dev;          /* device copy (§18) or NULL        */
 } nmz_tensor;
@@ -123,6 +123,14 @@ typedef struct nmz_tensor {
 - **One dtype, float32**, ids included (exact to 2²⁴ = 16.7 M), keeping engine and trace
   simple; **row-major, batch-first** (`[B, F]`, `[B, T, F]`, `[B, C, H, W]`).
   `nmz_tensor_reshape` reuses a large-enough allocation, so activations are allocated once.
+- **Every size is 64-bit** (since 2.3.0): dimensions, element counts, indexes, rows, steps
+  and parameter counts are `int64_t`, byte sizes `size_t`, never `long` (32 bits on Windows);
+  ranks, kinds, flags and counts of layers or heads stay `int`. Nothing caps a tensor's
+  elements: `nmz__shape_size` refuses only a product past `int64_t` or bytes past `size_t`,
+  and the memory check is the only other bound. Products of sizes are made in 64 bits
+  (`nmz__mul64`, or `nmz__mul_sat` for bytes that feed a check). Where a value travels as a
+  float (token ids, a device's row indexes) it is exact to 2²⁴, and the code keeps to that
+  (a vocabulary of at most 2²⁴; a dataset of more rows gathers on the host).
 - **A net owns** its input shape, layers, one activation per boundary (`acts[0]` the input
   copy, `acts[i+1]` layer i's output) and its gradient (`dacts[i]`), loss and heads, PRNG,
   optimizer state, training settings, class names, normalization, vocabulary or tokenizer,
@@ -898,6 +906,10 @@ struct, so padding, `sizeof(long)` and endianness do not matter.
 - **New data goes in tagged sections older readers skip**; the version changes only with the
   fixed part, and a section or value is written only when used, so files not using a feature
   stay byte-identical.
+- **Sizes past format 3 make format 4** (since 2.3.0): save measures the file first, and only
+  a size that format 3's readers would not take (past an int, or a length past a u32) makes it
+  write format 4, the same layout with 64-bit sizes; everything else is the same bytes as
+  before. Older readers refuse format 4 by its version.
 - **A feature an older reader cannot ignore makes it fail, never load wrongly**: new loss
   kinds are in the header ("corrupt loss id 2", not a gauss model loaded as MSE), structure
   files set a flag ("unsupported format flags 0x1"), new types or init values stop at
@@ -937,7 +949,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   exactly, that labels are class ids, and the CRC (the test flips every byte with the CRC
   fixed and truncates at every length).
 - Without float64 columns a file stays version 1 for older readers, which refuse version 2
-  by name (".nmzd version 2 (this library reads 1)"). `nmz_table_save_nmzd_f64(t, header,
+  by name (".nmzd version 2 (this library reads 1)"); version 3 (64-bit sizes, since 2.3.0)
+  is written only when a size needs it, the same way. `nmz_table_save_nmzd_f64(t, header,
   spec, path)` picks float64 columns by a spec, `"auto"` (those held as double) or none.
 
 ## 18. Device backends
@@ -971,7 +984,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   `scratch_kept` (10: the work space an op takes for itself, for the memory plan; 11: buffers
   by index, `NMZ_SCRATCH_HELD` for what the thread holds, -1 for an op the backend declines,
   the GRU's, RNN's and loss's);
-  `conv_forward/backward` (cuDNN). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
+  `conv_forward/backward` (cuDNN); 16 changes no op but every signature: each dimension,
+  count, index and stride is an `int64_t` (the scratch arguments and step marks too). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
 - **Tensors keep host data plus a device copy and a note of which is newer** (Caffe's synced

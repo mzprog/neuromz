@@ -192,7 +192,7 @@ Integers fixed-width little-endian; floats IEEE-754 `f32`/`f64` little-endian; s
 ```
 offset field
 0      magic        89 4E 4D 5A 0D 0A 1A 0A  ("\x89NMZ\r\n\x1a\n")
-8      u32          format version = 3 (2 is read)
+8      u32          format version = 3, or 4 when a size needs it (since 2.3.0; 2 to 4 are read)
 12     u32          flags: bit 0 = structure only (NMZ_SAVE_STRUCTURE); other bits refused
        u32 R, R×u32 input rank and per-sample dims
        u32          loss kind: 0 mse, 1 cross_entropy, 2 huber, 3 gaussian_nll, 4 heads, 5 l1,
@@ -251,6 +251,29 @@ tied_output, pool2d, batchnorm, residual, last_step, time_mean, rmsnorm, rope_at
 glu_ffn, patches (u32 k), join, unpatch (u32 k, C, H, W, i32 its first position: from the start, or from the
 end when negative).
 
+### Format 4: 64-bit sizes (since 2.3.0)
+
+Format 4 is format 3 with every size 64-bit: each field below that is a u32 in format 3 is a u64 in format 4
+(an i32 becomes an i64), and nothing else changes. The sizes are: the input's dims, `batch_size`, every
+string's length, a layer's config length (and a nested part's), the parameters' dims, a section's length, and
+in the sections the normalization's G, the optimizer's count of values a parameter, `seq_len` and
+`warmup_steps`, `data_source`'s n, the output length of `generate`, the loss heads' first output and count,
+`resume`'s clipped updates, and in the layer configs every size a layer keeps: units, widths, kernels, strides,
+padding, vocabulary and embedding sizes, head sizes, ffn sizes, F, the positions of `posenc` and
+`rope_attention`, `patches`' and `unpatch`'s k, C, H, W and its first position (i64), `join`'s shapes. Counts
+of classes, layers, parameters, heads, parts and sections, kinds, flags, ranks, epochs and token ids stay u32.
+A layer writes them with `nmz_write_size` / `nmz_write_size_signed` and reads them with `nmz_read_size` /
+`nmz_read_size_signed` (neuromz_layer.h).
+
+`nmz_net_save_ex` measures the file first and writes format 3 whenever every size fits what format 3's readers
+take: INT32_MAX for a size they read into an int (most), UINT32_MAX for a string's, a config's or a section's
+length; a tensor of at most 2^31 values; a step count, Adam's t and a checkpoint's mini-batch within an int. So
+every model that a build before 2.3.0 could hold is written byte for byte as before, and those builds keep
+reading it. Otherwise it writes format 4, which they refuse by its number ("unsupported format version 4 (this
+build reads versions 2 to 3)"), never misreading it. `nmz_file_copy` keeps the source's format. A model read
+from format 4 and saved in format 3 (or the other way) reads its optimizer's state back from its file first,
+since the state's sizes are in the file's format.
+
 ## The .nmzd table file
 
 Written by `nmz_table_save_nmzd[_f64]`, read by `nmz_table_load` (by magic, whatever the
@@ -259,12 +282,12 @@ name). Little-endian; strings `u32 length` + bytes (≤ 4096, no NUL).
 ```
 offset field
 0      magic        89 4E 4D 5A 44 0D 0A 1A  ("\x89NMZD\r\n\x1a")
-8      u32          version 1, or 2 when any column is float64
+8      u32          version 1, or 2 when any column is float64, or 3 when a size needs it (since 2.3.0)
 12     u32          flags: bit 0 = row 0 is a CSV's undecided first row
-16     u64          rows (1 .. 2^31−1)
-24     u32          columns C (1 .. 1 000 000)
-28     u32          dtype: 1 = float32 (version 1), 3 = per column (version 2)
-32     per column   string name, [v2: u32 dtype 1 float32 | 2 float64], u32 class count K
+16     u64          rows (1 .. 2^31−1; since 2.3.0, 1 .. 2^63−1)
+24     u32          columns C (1 .. 1 000 000; since 2.3.0 any; v3: u64)
+       u32          dtype: 1 = float32 (version 1), 3 = per column (versions 2 and 3)
+       per column   string name, [v2, v3: u32 dtype 1 float32 | 2 float64], u32 class count K
                     (0 = numbers, ≤ 10 000; none for float64), K × string class name
        u32          sections (≤ 64), each: string tag, u32 length, bytes (unknown skipped).
                     With flag bit 0: "row0" (C strings: the first row's texts),
@@ -274,3 +297,10 @@ offset field
                     within ±3·10^38); row 0 of an undecided table: NaN where not a number
 end    u32          CRC-32 of every byte above
 ```
+
+Version 3 (since 2.3.0) is version 2 with its sizes 64-bit: the column count, every string's and section's
+length and the line numbers of "csv_lines" and "csv_bad" are u64; the class counts, the section count and the
+dtypes stay u32. `nmz_table_save_nmzd[_f64]` writes it only when a size needs it: more than INT32_MAX rows or
+columns, a line number past INT32_MAX (older readers hold them in an int), or a string or a section of 4 GiB
+or more. Every other table is written as before (version 1 or 2, byte for byte); older readers refuse version 3
+by its number (".nmzd version 3 (this library reads 1 and 2)").

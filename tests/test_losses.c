@@ -13,23 +13,23 @@
 
 /* input n -> dense n with W = I, b = 0: the outputs are the inputs, so a
  * loss can be fed exact numbers */
-static nmz_net *identity_net(int n, const char *spec) {
+static nmz_net *identity_net(int64_t n, const char *spec) {
     nmz_net *net = NULL;
     nmz_tensor *W, *b;
-    size_t i;
+    int64_t i;
     CHECK_OK(nmz_net_create(&net, 1, &n, 1));
     CHECK_OK(nmz_net_add(net, nmz_layer_dense(n, NMZ_INIT_XAVIER)));
     CHECK_OK(nmz_net_set_loss_spec(net, spec));
     CHECK_OK(nmz_net_build(net));
     W = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
     b = nmz_layer_param_value(nmz_net_layer(net, 0), 1);
-    for (i = 0; i < W->size; i++) W->data[i] = i % (size_t)(n + 1) == 0 ? 1.0f : 0.0f;
+    for (i = 0; i < W->size; i++) W->data[i] = i % (n + 1) == 0 ? 1.0f : 0.0f;
     nmz_tensor_zero(b);
     return net;
 }
 
 static void tensor2(nmz_tensor *t, int rows, int cols, const float *v) {
-    int shape[2];
+    int64_t shape[2];
     shape[0] = rows;
     shape[1] = cols;
     CHECK_OK(nmz_tensor_init(t, 2, shape));
@@ -142,10 +142,10 @@ static void test_values_by_hand(void) {
 
 /* random inputs and targets of the right kind for each head */
 static void fill_targets(nmz_net *net, nmz_tensor *t, nmz_rng *r) {
-    int h, k, n = nmz_net_loss_head_count(net), tc = t->shape[t->rank - 1];
-    size_t rows = nmz_tensor_rows(t), i;
+    int h, n = nmz_net_loss_head_count(net);
+    int64_t k, tc = t->shape[t->rank - 1], rows = nmz_tensor_rows(t), i;
     for (i = 0; i < rows; i++) {
-        float *tr = t->data + i * (size_t)tc;
+        float *tr = t->data + i * tc;
         for (h = 0; h < n; h++) {
             nmz_loss_head hd;
             nmz_net_loss_head(net, h, &hd);
@@ -158,7 +158,8 @@ static void fill_targets(nmz_net *net, nmz_tensor *t, nmz_rng *r) {
                 else
                     *v = (float)(2.0 * nmz_rng_uniform(r) - 1.0);
             }
-            if (hd.kind == NMZ_HEAD_CE) tr[hd.target_first + (int)nmz_rng_below(r, (uint32_t)hd.target_count)] = 1.0f;
+            if (hd.kind == NMZ_HEAD_CE)
+                tr[hd.target_first + (int64_t)nmz_rng_below(r, (uint32_t)hd.target_count)] = 1.0f;
         }
     }
 }
@@ -168,8 +169,8 @@ static size_t gradcheck_spec(const char *spec, int n_out) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
     nmz_rng r;
-    int in = 3, xs[2] = {5, 3}, ts[2];
-    size_t i;
+    int64_t in = 3, xs[2] = {5, 3}, ts[2];
+    int64_t i;
     memset(&res, 0, sizeof res);
     nmz_rng_seed(&r, 17, 5);
     CHECK_OK(nmz_net_create(&net, 1, &in, 23));
@@ -217,7 +218,8 @@ static void test_huber_large_delta_is_mse(void) {
     nmz_dataset *ds = NULL;
     nmz_net *nets[3];
     nmz_train_opts o = nmz_train_defaults();
-    int k, in = 2;
+    int k;
+    int64_t in = 2;
     size_t i;
     CHECK_OK(nmz_dataset_create(&ds, 4, 2, 2, xs, ys));
     o.max_epochs = 30;
@@ -294,7 +296,7 @@ static nmz_dataset *forecast_data(int n, int kind) {
 
 static nmz_net *forecast_net(const char *spec, int n_out) {
     nmz_net *net = NULL;
-    int in = 2;
+    int64_t in = 2;
     CHECK_OK(nmz_net_create(&net, 1, &in, 3));
     CHECK_OK(nmz_net_add_dense(net, 16, NMZ_ACT_TANH, NMZ_INIT_AUTO));
     CHECK_OK(nmz_net_add_dense(net, n_out, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
@@ -398,7 +400,7 @@ static void test_predict_links(void) {
     nmz_net_free(net);
     { /* mse and cross_entropy: predict is what it always was */
         nmz_net *q = NULL;
-        int in = 2;
+        int64_t in = 2;
         float a[3], b[3], xi[2] = {0.3f, -0.2f};
         CHECK_OK(nmz_net_create(&q, 1, &in, 4));
         CHECK_OK(nmz_net_add_dense(q, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO));
@@ -525,7 +527,7 @@ out:
 /* one dead relu unit of two, a constant output, the largest pre-activation */
 static void test_net_health(void) {
     static const float x[6] = {1, 2, 2, 3, 3, 1}, t[3] = {0, 1, 0};
-    int n_in = 2;
+    int64_t n_in = 2;
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
     nmz_health h;
@@ -546,9 +548,11 @@ static void test_net_health(void) {
     nmz_tensor_zero(nmz_layer_param_value(nmz_net_layer(net, 2), 1));
     CHECK_OK(nmz_dataset_create(&ds, 3, 2, 1, x, t));
     CHECK_OK(nmz_net_health(net, ds, 256, &h));
-    CHECK_MSG(h.relu_units == 2 && h.dead_units == 1 && h.dead_layer == 1, "dead %d of %d (layer %d)", h.dead_units,
+    CHECK_MSG(h.relu_units == 2 && h.dead_units == 1 && h.dead_layer == 1, "dead %" PRId64 " of %" PRId64
+                                                                           " (layer %d)", h.dead_units,
               h.relu_units, h.dead_layer);
-    CHECK_MSG(h.outputs == 1 && h.const_outputs == 1, "constant outputs %d of %d", h.const_outputs, h.outputs);
+    CHECK_MSG(h.outputs == 1 && h.const_outputs == 1, "constant outputs %" PRId64
+                                                      " of %" PRId64, h.const_outputs, h.outputs);
     CHECK_MSG(fabs(h.max_preact - 3.0) < 1e-6 && h.preact_layer == 0, "max pre-activation %g (layer %d)", h.max_preact,
               h.preact_layer);
     nmz_net_free(net);
@@ -569,7 +573,8 @@ static void test_net_health(void) {
         for (k = 0; k < 6; k++) nmz_layer_param_value(nmz_net_layer(net, 2), 0)->data[k] = 0;
         for (k = 0; k < 3; k++) nmz_layer_param_value(nmz_net_layer(net, 2), 1)->data[k] = -1; /* z = -1 */
         CHECK_OK(nmz_net_health(net, ds, 256, &h));
-        CHECK_MSG(h.relu_units == 2 && h.dead_units == 2 && h.dead_layer == 1, "dead %d of %d (layer %d)", h.dead_units,
+        CHECK_MSG(h.relu_units == 2 && h.dead_units == 2 && h.dead_layer == 1, "dead %" PRId64 " of %" PRId64
+                                                                               " (layer %d)", h.dead_units,
                   h.relu_units, h.dead_layer);
         nmz_net_free(net);
         net = NULL;
@@ -585,7 +590,8 @@ static void test_net_health(void) {
         nmz_layer_param_value(nmz_net_layer(net, 0), 1)->data[0] = -1;
         nmz_layer_param_value(nmz_net_layer(net, 0), 1)->data[1] = -1;
         CHECK_OK(nmz_net_health(net, ds, 256, &h));
-        CHECK_MSG(h.relu_units == 0 && h.dead_units == 0 && h.dead_layer == -1, "dead %d of %d (layer %d)", h.dead_units,
+        CHECK_MSG(h.relu_units == 0 && h.dead_units == 0 && h.dead_layer == -1, "dead %" PRId64 " of %" PRId64
+                                                                                " (layer %d)", h.dead_units,
                   h.relu_units, h.dead_layer);
     }
     nmz_dataset_free(ds);
@@ -731,7 +737,8 @@ static void test_errors(void) {
     nmz_net *net = NULL;
     nmz_loss kind;
     nmz_loss_head h[64];
-    int n = -1, in = 2, k;
+    int n = -1, k;
+    int64_t in = 2;
     static const char *const bad[] = {"", "foo", "mse:", "mse:3-1", "mse:0-", "mse:x", "bce:0:w=0", "bce:0:w=-1",
                                       "mse:0:delta=1", "huber:0:delta=0", "huber:w=2", "mse:0,bce", "mse:0,,bce:1",
                                       "ce:0-1:foo=2", "gauss:w=2"};
@@ -768,7 +775,7 @@ static void test_errors(void) {
     { /* wrong target width: compute_loss and training */
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
-        int xs[2] = {3, 2}, ts[2] = {3, 4};
+        int64_t xs[2] = {3, 2}, ts[2] = {3, 4};
         double L;
         nmz_dataset *ds = NULL;
         float zeros[3 * 6] = {0};
@@ -864,7 +871,7 @@ static void test_model_new(void) {
 static void test_gradcheck_l1_kink(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result r;
-    int xs[2] = {1, 2};
+    int64_t xs[2] = {1, 2};
     const char *specs[2] = {"l1", "mse"};
     int k;
     CHECK_OK(nmz_tensor_init(&x, 2, xs));

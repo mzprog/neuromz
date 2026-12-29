@@ -34,7 +34,7 @@ void nmz_trace_emit(const nmz_ctx *ctx, nmz_trace_phase phase, const char *layer
 }
 
 void nmz_trace_emit_step(const nmz_ctx *ctx, nmz_trace_phase phase, const char *layer_type, const char *detail,
-                         int time_step, int n_items, const nmz_trace_item *items) {
+                         int64_t time_step, int n_items, const nmz_trace_item *items) {
     nmz_trace_event ev;
     int i;
     if (!NMZ_TRACING(ctx)) return;
@@ -110,9 +110,9 @@ nmz_status nmz_trace_event_write_json(const nmz_trace_event *ev, FILE *f) {
     int i, d;
     size_t e;
     if (!ev || !f) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    fprintf(f, "{\"step\":%ld,\"phase\":", ev->step);
+    fprintf(f, "{\"step\":%" PRId64 ",\"phase\":", ev->step);
     json_string(f, nmz_trace_phase_name(ev->phase));
-    fprintf(f, ",\"layer\":%d,\"time_step\":%d,\"type\":", ev->layer, ev->time_step);
+    fprintf(f, ",\"layer\":%d,\"time_step\":%" PRId64 ",\"type\":", ev->layer, ev->time_step);
     json_string(f, ev->layer_type);
     fputs(",\"detail\":", f);
     json_string(f, ev->detail);
@@ -129,9 +129,9 @@ nmz_status nmz_trace_event_write_json(const nmz_trace_event *ev, FILE *f) {
         if (i) fputc(',', f);
         json_string(f, ev->items[i].name);
         fputs(":{\"shape\":[", f);
-        for (d = 0; t && d < t->rank; d++) fprintf(f, d ? ",%d" : "%d", t->shape[d]);
+        for (d = 0; t && d < t->rank; d++) fprintf(f, d ? ",%" PRId64 : "%" PRId64, t->shape[d]);
         fputs("],\"data\":[", f);
-        for (e = 0; t && e < t->size; e++) {
+        for (e = 0; t && e < (size_t)t->size; e++) {
             if (e) fputc(',', f);
             json_number(f, t->data[e]);
         }
@@ -151,7 +151,7 @@ nmz_status nmz_trace_event_write_json_obj(const nmz_trace_event *ev, FILE *f) {
     fputs("{\"type\":", f);
     json_string(f, ev->layer_type);
     if (ev->layer >= 0) fprintf(f, ",\"layer\":%d", ev->layer);
-    if (ev->time_step >= 0) fprintf(f, ",\"time_step\":%d", ev->time_step);
+    if (ev->time_step >= 0) fprintf(f, ",\"time_step\":%" PRId64, ev->time_step);
     if (ev->detail && ev->detail[0]) {
         fputs(",\"detail\":", f);
         json_string(f, ev->detail);
@@ -172,9 +172,9 @@ nmz_status nmz_trace_event_write_json_obj(const nmz_trace_event *ev, FILE *f) {
         first = 0;
         json_string(f, ev->items[i].name);
         fputs(":{\"shape\":[", f);
-        for (d = 0; t && d < t->rank; d++) fprintf(f, d ? ",%d" : "%d", t->shape[d]);
+        for (d = 0; t && d < t->rank; d++) fprintf(f, d ? ",%" PRId64 : "%" PRId64, t->shape[d]);
         fputs("],\"data\":[", f);
-        for (e = 0; t && e < t->size; e++) {
+        for (e = 0; t && e < (size_t)t->size; e++) {
             if (e) fputc(',', f);
             json_number(f, t->data[e]);
         }
@@ -269,10 +269,10 @@ static int copy_str(rec_event *r, int slot, const char *s, const char **dst) {
 
 /* an item at the rows kept (the update's tensors all have the weight's shape) */
 static int gather(nmz_tensor *dst, const nmz_tensor *src, const nmz__trace_rows *rows) {
-    int shape[1];
+    int64_t shape[1];
     size_t r;
-    shape[0] = (int)rows->k;
-    if (src->size != rows->n || nmz_tensor_init(dst, 1, shape) != NMZ_OK) return 0;
+    shape[0] = (int64_t)rows->k;
+    if ((size_t)src->size != rows->n || nmz_tensor_init(dst, 1, shape) != NMZ_OK) return 0;
     for (r = 0; r < rows->k; r++) dst->data[r] = src->data[rows->idx[r]];
     return 1;
 }

@@ -352,20 +352,20 @@ static void FAST(act_backward)(nmz_act act, float alpha, size_t n, const float *
 #define FAT(r, b, j) (r).p[(size_t)(b) * (size_t)(r).ld + (size_t)(j)]
 
 /* in place over n values: σ or tanh */
-FINLINE void sigm_n(float *p, int n) {
-    int j = 0;
+FINLINE void sigm_n(float *p, int64_t n) {
+    int64_t j = 0;
     for (; j + 8 <= n; j += 8) vst(p + j, fsigm8(vld(p + j)));
     for (; j < n; j++) p[j] = fsigm(p[j]);
 }
-FINLINE void tanh_n(float *p, int n) {
-    int j = 0;
+FINLINE void tanh_n(float *p, int64_t n) {
+    int64_t j = 0;
     for (; j + 8 <= n; j += 8) vst(p + j, ftanh8(vld(p + j)));
     for (; j < n; j++) p[j] = ftanh(p[j]);
 }
 
 /* the gates in separate passes over each H-wide block of a row */
-static void FAST(lstm_forward)(int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c, nmz_rows h) {
-    int b, j;
+static void FAST(lstm_forward)(int64_t B, int64_t H, nmz_rows a, nmz_rows c_prev, nmz_rows c, nmz_rows h) {
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         float *ai = &FAT(a, b, 0), *af = ai + H, *ag = af + H, *ao = ag + H;
         const float *cp = &FAT(c_prev, b, 0);
@@ -386,10 +386,10 @@ static void FAST(lstm_forward)(int B, int H, nmz_rows a, nmz_rows c_prev, nmz_ro
     }
 }
 
-static void FAST(lstm_backward)(int B, int H, nmz_rows gates, nmz_rows c, nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next,
-                                nmz_rows dc_next, nmz_rows da) {
+static void FAST(lstm_backward)(int64_t B, int64_t H, nmz_rows gates, nmz_rows c, nmz_rows c_prev, nmz_rows dy,
+                                nmz_rows dh_next, nmz_rows dc_next, nmz_rows da) {
     const v8 one = vset(1.0f);
-    int b, j;
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         const float *gi = &FAT(gates, b, 0), *gf = gi + H, *gg = gf + H, *go = gg + H;
         const float *cv = &FAT(c, b, 0), *cp = &FAT(c_prev, b, 0), *y = &FAT(dy, b, 0), *dhn = &FAT(dh_next, b, 0);
@@ -416,8 +416,8 @@ static void FAST(lstm_backward)(int B, int H, nmz_rows gates, nmz_rows c, nmz_ro
 }
 
 /* GRU: z, r = σ; r ⊙ h_prev for the candidate's product; n = tanh; h = z·h_prev + (1 − z)·n */
-static void FAST(gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
-    int b, j;
+static void FAST(gru_forward1)(int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         float *az = &FAT(a, b, 0), *ar = az + H, *o = &FAT(rh, b, 0);
         const float *hp = &FAT(h_prev, b, 0);
@@ -428,9 +428,9 @@ static void FAST(gru_forward1)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_ro
     }
 }
 
-static void FAST(gru_forward2)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows h) {
+static void FAST(gru_forward2)(int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev, nmz_rows h) {
     const v8 one = vset(1.0f);
-    int b, j;
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         float *az = &FAT(a, b, 0), *an = az + 2 * H, *o = &FAT(h, b, 0);
         const float *hp = &FAT(h_prev, b, 0);
@@ -443,10 +443,10 @@ static void FAST(gru_forward2)(int B, int H, nmz_rows a, nmz_rows h_prev, nmz_ro
     }
 }
 
-static void FAST(gru_backward1)(int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows da,
-                                nmz_rows direct, nmz_rows rh) {
+static void FAST(gru_backward1)(int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy, nmz_rows dh_next,
+                                nmz_rows da, nmz_rows direct, nmz_rows rh) {
     const v8 one = vset(1.0f);
-    int b, j;
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         const float *gz = &FAT(gates, b, 0), *gr = gz + H, *gn = gz + 2 * H, *hp = &FAT(h_prev, b, 0);
         const float *y = &FAT(dy, b, 0), *dhn = &FAT(dh_next, b, 0);
@@ -468,10 +468,10 @@ static void FAST(gru_backward1)(int B, int H, nmz_rows gates, nmz_rows h_prev, n
     }
 }
 
-static void FAST(gru_backward2)(int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows drh, nmz_rows direct, nmz_rows da,
-                                nmz_rows dh_next) {
+static void FAST(gru_backward2)(int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev, nmz_rows drh, nmz_rows direct,
+                                nmz_rows da, nmz_rows dh_next) {
     const v8 one = vset(1.0f);
-    int b, j;
+    int64_t b, j;
     for (b = 0; b < B; b++) {
         const float *gr = &FAT(gates, b, 0) + H, *hp = &FAT(h_prev, b, 0), *d = &FAT(drh, b, 0), *dir = &FAT(direct, b, 0);
         float *dr = &FAT(da, b, 0) + H, *dhn = &FAT(dh_next, b, 0);
@@ -490,20 +490,20 @@ static void FAST(gru_backward2)(int B, int H, nmz_rows gates, nmz_rows h_prev, n
 /* ---------------------------------------------------------------- LayerNorm */
 
 /* Σ x over n values, in eight lanes (the leftovers into lane 0), added in order */
-FINLINE float sum8(const float *x, int n) {
+FINLINE float sum8(const float *x, int64_t n) {
     float s[8];
     v8 acc = vset(0.0f);
-    int k = 0;
+    int64_t k = 0;
     for (; k + 8 <= n; k += 8) acc = vadd(acc, vld(x + k));
     vst(s, acc);
     for (; k < n; k++) s[0] += x[k];
     return lane_sum(s);
 }
 
-static void FAST(layernorm_forward)(size_t rows, int D, float eps, const float *x, const float *g, const float *b, float *y,
-                                    float *xhat, float *mean, float *rstd) {
+static void FAST(layernorm_forward)(size_t rows, int64_t D, float eps, const float *x, const float *g, const float *b,
+                                    float *y, float *xhat, float *mean, float *rstd) {
     size_t r;
-    int k;
+    int64_t k;
     for (r = 0; r < rows; r++) {
         const float *xr = x + r * D;
         float *xh = xhat + r * D, *yr = y + r * D, s[8], mu, var, rs;
@@ -534,10 +534,10 @@ static void FAST(layernorm_forward)(size_t rows, int D, float eps, const float *
 }
 
 /* the gain's and bias's gradients summed over rows into float accumulators (the caller adds them in) */
-static void FAST(layernorm_backward)(size_t rows, int D, const float *dy, const float *xhat, const float *rstd,
+static void FAST(layernorm_backward)(size_t rows, int64_t D, const float *dy, const float *xhat, const float *rstd,
                                      const float *gain, float *dx, float *ag, float *ab) {
     size_t r;
-    int k;
+    int64_t k;
     for (r = 0; r < rows; r++) {
         const float *g = dy + r * D, *xh = xhat + r * D;
         float s1[8], s2[8], m1, m2, rs = rstd[r];
@@ -578,10 +578,10 @@ static void FAST(layernorm_backward)(size_t rows, int D, const float *dy, const 
 
 /* ---------------------------------------------------------------- attention */
 
-FINLINE float dotf(const float *a, const float *b, int d) {
+FINLINE float dotf(const float *a, const float *b, int64_t d) {
     float s[8];
     v8 acc = vset(0.0f);
-    int k = 0;
+    int64_t k = 0;
     for (; k + 8 <= d; k += 8) acc = vadd(acc, vmul(vld(a + k), vld(b + k)));
     vst(s, acc);
     for (; k < d; k++) s[0] += a[k] * b[k];
@@ -589,22 +589,23 @@ FINLINE float dotf(const float *a, const float *b, int d) {
 }
 
 /* y[0..d) += a · x[0..d) */
-FINLINE void axpy(float a, const float *x, float *y, int d) {
+FINLINE void axpy(float a, const float *x, float *y, int64_t d) {
     const v8 va = vset(a);
-    int k = 0;
+    int64_t k = 0;
     for (; k + 8 <= d; k += 8) vst(y + k, vadd(vld(y + k), vmul(va, vld(x + k))));
     for (; k < d; k++) y[k] += a * x[k];
 }
 
 /* the core for row b's key | value head kh and its G query heads (nmz_attn_dims), as the reference's but in float,
  * with fexp; each key and value is read once for the G heads */
-static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV, float *P, float *C, int b, int kh) {
-    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d, h0 = kh * G;
+static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV, float *P, float *C, int64_t b,
+                         int64_t kh) {
+    const int64_t H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d, h0 = kh * G;
     const float scale = 1.0f / sqrtf((float)d);
     const float *keys = KV + (size_t)b * Tk * g->kvs + (size_t)kh * d, *vals = keys + g->vo;
-    int t, i, j, k;
+    int64_t t, i, j, k;
     for (t = 0; t < T; t++) {
-        const int last = nmz_attn_last(g, t);
+        const int64_t last = nmz_attn_last(g, t);
         const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h0 * d;
         float *p0 = P + (((size_t)b * H + h0) * T + t) * Tk, *c = C + ((size_t)b * T + t) * g->cs + (size_t)h0 * d;
         const size_t ps = (size_t)T * Tk; /* from one head's weights to the next's */
@@ -640,16 +641,16 @@ static void FAST(attend)(const nmz_attn_dims *g, const float *Q, const float *KV
 /* backward of the core for row b's key | value head kh and its G query heads, one head after another (the key |
  * value gradients sum theirs in head order); DP NULL: a score row's gradient in row (Tk) */
 static void FAST(attend_back)(const nmz_attn_dims *g, const float *Q, const float *KV, const float *P, const float *DC,
-                              float *DP, float *DQ, float *DKV, int b, int kh, float *row) {
-    const int H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
+                              float *DP, float *DQ, float *DKV, int64_t b, int64_t kh, float *row) {
+    const int64_t H = g->H, G = g->G, T = g->T, Tk = g->Tk, d = g->d;
     const float scale = 1.0f / sqrtf((float)d);
     const size_t at_kv = (size_t)b * Tk * g->kvs + (size_t)kh * d;
     const float *keys = KV + at_kv, *vals = keys + g->vo;
     float *dkeys = DKV + at_kv, *dvals = dkeys + g->vo;
-    int h, t, j;
+    int64_t h, t, j;
     for (h = kh * G; h < (kh + 1) * G; h++)
         for (t = 0; t < T; t++) {
-            const int last = nmz_attn_last(g, t);
+            const int64_t last = nmz_attn_last(g, t);
             const size_t at = (((size_t)b * H + h) * T + t) * Tk;
             const float *q = Q + ((size_t)b * T + t) * g->qs + (size_t)h * d, *p = P + at;
             const float *dc = DC + ((size_t)b * T + t) * g->cs + (size_t)h * d;
@@ -708,12 +709,12 @@ static void FAST(sgd_velocity)(size_t n, float lr, float mu, int fresh, const fl
 }
 
 /* the input normalization over n values of samples of `per` values: groups of `div` values share a statistic */
-static void FAST(norm_apply)(size_t n, size_t per, size_t div, int groups, const float *offset, const float *scale, float *x,
-                             int grad) {
+static void FAST(norm_apply)(size_t n, size_t per, size_t div, int64_t groups, const float *offset, const float *scale,
+                             float *x, int grad) {
     size_t s, q, e;
     for (s = 0; s < n; s += per)
         for (q = 0; q < per; q += div) {
-            const int gi = (int)(q / div % (size_t)groups);
+            const size_t gi = q / div % (size_t)groups;
             const float o = offset[gi], sc = scale[gi];
             const v8 vo = vset(o), vs = vset(sc);
             float *xp = x + s + q;
@@ -729,9 +730,9 @@ static void FAST(norm_apply)(size_t n, size_t per, size_t div, int groups, const
         }
 }
 
-static void FAST(softmax)(size_t rows, int cols, const float *z, float *p) {
+static void FAST(softmax)(size_t rows, int64_t cols, const float *z, float *p) {
     size_t r;
-    int k;
+    int64_t k;
     for (r = 0; r < rows; r++) {
         const float *zr = z + r * cols;
         float *pr = p + r * cols, mx = zr[0], sum = 0.0f, inv;
@@ -750,10 +751,10 @@ static void FAST(softmax)(size_t rows, int cols, const float *z, float *p) {
 
 /* the losses: MSE ½ Σ (y − t)² and cross-entropy −Σ t·log p, averaged over rows; sums in float
  * lanes. kind: 0 MSE, 1 cross-entropy; z (cross-entropy): the logits, else log p from y */
-static double FAST(loss_value)(int kind, size_t rows, int cols, const float *y, const float *t, const float *z) {
+static double FAST(loss_value)(int kind, size_t rows, int64_t cols, const float *y, const float *t, const float *z) {
     double total = 0.0;
     size_t r;
-    int k;
+    int64_t k;
     if (kind == 0) {
         const size_t n = rows * (size_t)cols;
         size_t i = 0;
@@ -792,11 +793,11 @@ static double FAST(loss_value)(int kind, size_t rows, int cols, const float *y, 
     return total / (double)rows;
 }
 
-static void FAST(loss_grad)(int kind, size_t rows, int cols, const float *y, const float *t, float *g) {
+static void FAST(loss_grad)(int kind, size_t rows, int64_t cols, const float *y, const float *t, float *g) {
     const float inv = (float)(1.0 / (double)rows);
     const v8 vinv = vset(inv);
     size_t r, i;
-    int k;
+    int64_t k;
     if (kind == 0) {
         const size_t n = rows * (size_t)cols;
         for (i = 0; i + 8 <= n; i += 8) vst(g + i, vmul(vsub(vld(y + i), vld(t + i)), vinv));

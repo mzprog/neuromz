@@ -85,9 +85,10 @@ static nmz_status cpu_mul(const nmz_backend *be, size_t n, const float *a, const
 /* contiguous operands go to nmz_matmul (blocked, the reference products);
  * strided ones to the same sums as three loops — nmz_matmul is
  * bit-identical to those, so both give the same bits */
-static nmz_status cpu_gemm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
-                           const float *B, int ldb, float *C, int ldc) {
-    int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0, i, j, k;
+static nmz_status cpu_gemm(const nmz_backend *be, unsigned flags, int64_t M, int64_t N, int64_t K, const float *A,
+                           int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc) {
+    int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
+    int64_t i, j, k;
     (void)be;
     if (lda == (ta ? M : K) && ldb == (tb ? K : N) && ldc == N) return nmz_matmul(M, N, K, A, B, C, flags);
     if (ta && tb) return nmz__fail(NMZ_ERR_UNSUPPORTED, "gemm: A and B cannot both be transposed");
@@ -105,9 +106,9 @@ static nmz_status cpu_gemm(const nmz_backend *be, unsigned flags, int M, int N, 
 }
 
 /* the reference add_rows (attention.c) */
-static nmz_status cpu_add_bias(const nmz_backend *be, size_t rows, int cols, float *Y, const float *bias) {
+static nmz_status cpu_add_bias(const nmz_backend *be, size_t rows, int64_t cols, float *Y, const float *bias) {
     size_t r;
-    int j;
+    int64_t j;
     (void)be;
     for (r = 0; r < rows; r++) {
         float *y = Y + r * (size_t)cols;
@@ -116,8 +117,8 @@ static nmz_status cpu_add_bias(const nmz_backend *be, size_t rows, int cols, flo
     return NMZ_OK;
 }
 
-static nmz_status cpu_add_bias3(const nmz_backend *be, int A, int B, int C, float *y, const float *bias) {
-    int a, b, c;
+static nmz_status cpu_add_bias3(const nmz_backend *be, int64_t A, int64_t B, int64_t C, float *y, const float *bias) {
+    int64_t a, b, c;
     (void)be;
     for (a = 0; a < A; a++)
         for (b = 0; b < B; b++) {
@@ -128,10 +129,10 @@ static nmz_status cpu_add_bias3(const nmz_backend *be, int A, int B, int C, floa
 }
 
 /* the reference colsum_add (attention.c): sums in double */
-static nmz_status cpu_colsum_add(const nmz_backend *be, size_t rows, int cols, const float *A, float *out) {
+static nmz_status cpu_colsum_add(const nmz_backend *be, size_t rows, int64_t cols, const float *A, float *out) {
     double stack[256], *acc = cols <= 256 ? stack : calloc((size_t)cols, sizeof *acc);
     size_t r;
-    int j;
+    int64_t j;
     (void)be;
     if (!acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (acc == stack)
@@ -145,8 +146,8 @@ static nmz_status cpu_colsum_add(const nmz_backend *be, size_t rows, int cols, c
     return NMZ_OK;
 }
 
-static nmz_status cpu_rowsum_add(const nmz_backend *be, int rows, size_t cols, const float *A, float *out) {
-    int r;
+static nmz_status cpu_rowsum_add(const nmz_backend *be, int64_t rows, size_t cols, const float *A, float *out) {
+    int64_t r;
     size_t c;
     (void)be;
     for (r = 0; r < rows; r++) {
@@ -158,8 +159,8 @@ static nmz_status cpu_rowsum_add(const nmz_backend *be, int rows, size_t cols, c
     return NMZ_OK;
 }
 
-static nmz_status cpu_transpose3(const nmz_backend *be, int A, int B, int C, const float *in, float *out) {
-    int a, b;
+static nmz_status cpu_transpose3(const nmz_backend *be, int64_t A, int64_t B, int64_t C, const float *in, float *out) {
+    int64_t a, b;
     (void)be;
     for (a = 0; a < A; a++)
         for (b = 0; b < B; b++)
@@ -171,7 +172,7 @@ static nmz_status cpu_transpose3(const nmz_backend *be, int A, int B, int C, con
 
 static nmz_status cpu_im2col(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col) {
     const size_t P = (size_t)s->OH * s->OW, N = (size_t)s->B * P;
-    int ch, ky, kx, b, oy, ox;
+    int64_t ch, ky, kx, b, oy, ox;
     size_t k = 0;
     (void)be;
     for (ch = 0; ch < s->C; ch++)
@@ -182,9 +183,9 @@ static nmz_status cpu_im2col(const nmz_backend *be, const nmz_conv_shape *s, con
                     const float *xc = x + ((size_t)b * s->C + ch) * s->H * s->W;
                     float *rb = row + (size_t)b * P;
                     for (oy = 0; oy < s->OH; oy++) {
-                        int iy = oy * s->stride + ky - s->pad;
+                        const int64_t iy = oy * s->stride + ky - s->pad;
                         for (ox = 0; ox < s->OW; ox++) {
-                            int ix = ox * s->stride + kx - s->pad;
+                            const int64_t ix = ox * s->stride + kx - s->pad;
                             rb[oy * s->OW + ox] = (iy < 0 || iy >= s->H || ix < 0 || ix >= s->W) ? 0.0f : xc[iy * s->W + ix];
                         }
                     }
@@ -195,7 +196,7 @@ static nmz_status cpu_im2col(const nmz_backend *be, const nmz_conv_shape *s, con
 
 static nmz_status cpu_col2im(const nmz_backend *be, const nmz_conv_shape *s, const float *col, float *dx) {
     const size_t P = (size_t)s->OH * s->OW, N = (size_t)s->B * P;
-    int ch, ky, kx, b, oy, ox;
+    int64_t ch, ky, kx, b, oy, ox;
     size_t k = 0;
     (void)be;
     memset(dx, 0, (size_t)s->B * s->C * s->H * s->W * sizeof(float));
@@ -207,10 +208,10 @@ static nmz_status cpu_col2im(const nmz_backend *be, const nmz_conv_shape *s, con
                     float *dxc = dx + ((size_t)b * s->C + ch) * s->H * s->W;
                     const float *rb = row + (size_t)b * P;
                     for (oy = 0; oy < s->OH; oy++) {
-                        int iy = oy * s->stride + ky - s->pad;
+                        const int64_t iy = oy * s->stride + ky - s->pad;
                         if (iy < 0 || iy >= s->H) continue;
                         for (ox = 0; ox < s->OW; ox++) {
-                            int ix = ox * s->stride + kx - s->pad;
+                            const int64_t ix = ox * s->stride + kx - s->pad;
                             if (ix >= 0 && ix < s->W) dxc[iy * s->W + ix] += rb[oy * s->OW + ox];
                         }
                     }
@@ -237,17 +238,17 @@ static float sigm(double a) { return (float)(1.0 / (1.0 + exp(-a))); }
 #define REC(field, b, j, H)                                                                                          \
     if (rec && rec->field) rec->field[((size_t)(b) * rec->T + t) * (H) + (j)]
 
-static nmz_status cpu_rnn_cell_forward(const nmz_backend *be, int B, int H, nmz_rows z, nmz_rows h) {
-    int b, j;
+static nmz_status cpu_rnn_cell_forward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows z, nmz_rows h) {
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) AT(h, b, j) = (float)tanh(AT(z, b, j));
     return NMZ_OK;
 }
 
-static nmz_status cpu_rnn_cell_backward(const nmz_backend *be, int B, int H, nmz_rows h, nmz_rows dy,
-                                        nmz_rows dh_next, nmz_rows dz, const nmz_seq_record *rec, int t) {
-    int b, j;
+static nmz_status cpu_rnn_cell_backward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows h, nmz_rows dy,
+                                        nmz_rows dh_next, nmz_rows dz, const nmz_seq_record *rec, int64_t t) {
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -259,9 +260,9 @@ static nmz_status cpu_rnn_cell_backward(const nmz_backend *be, int B, int H, nmz
     return NMZ_OK;
 }
 
-static nmz_status cpu_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,
-                                        nmz_rows h) {
-    int b, j;
+static nmz_status cpu_lstm_cell_forward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows c_prev,
+                                        nmz_rows c, nmz_rows h) {
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -278,10 +279,10 @@ static nmz_status cpu_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz
     return NMZ_OK;
 }
 
-static nmz_status cpu_lstm_cell_backward(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows c,
+static nmz_status cpu_lstm_cell_backward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows c,
                                          nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows dc_next,
-                                         nmz_rows da, const nmz_seq_record *rec, int t) {
-    int b, j;
+                                         nmz_rows da, const nmz_seq_record *rec, int64_t t) {
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -304,9 +305,9 @@ static nmz_status cpu_lstm_cell_backward(const nmz_backend *be, int B, int H, nm
     return NMZ_OK;
 }
 
-static nmz_status cpu_gru_cell_forward1(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev,
+static nmz_status cpu_gru_cell_forward1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev,
                                         nmz_rows rh) {
-    int b, j;
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -318,9 +319,9 @@ static nmz_status cpu_gru_cell_forward1(const nmz_backend *be, int B, int H, nmz
     return NMZ_OK;
 }
 
-static nmz_status cpu_gru_cell_forward2(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev,
+static nmz_status cpu_gru_cell_forward2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev,
                                         nmz_rows h) {
-    int b, j;
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -331,10 +332,10 @@ static nmz_status cpu_gru_cell_forward2(const nmz_backend *be, int B, int H, nmz
     return NMZ_OK;
 }
 
-static nmz_status cpu_gru_cell_backward1(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev,
+static nmz_status cpu_gru_cell_backward1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev,
                                          nmz_rows dy, nmz_rows dh_next, nmz_rows da, nmz_rows direct, nmz_rows rh,
-                                         const nmz_seq_record *rec, int t) {
-    int b, j;
+                                         const nmz_seq_record *rec, int64_t t) {
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -351,9 +352,9 @@ static nmz_status cpu_gru_cell_backward1(const nmz_backend *be, int B, int H, nm
     return NMZ_OK;
 }
 
-static nmz_status cpu_gru_cell_backward2(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev,
+static nmz_status cpu_gru_cell_backward2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev,
                                          nmz_rows drh, nmz_rows direct, nmz_rows da, nmz_rows dh_next) {
-    int b, j;
+    int64_t b, j;
     (void)be;
     for (b = 0; b < B; b++)
         for (j = 0; j < H; j++) {
@@ -432,13 +433,13 @@ static nmz_status cpu_scale(const nmz_backend *be, int k, float *const *x, const
 /* ------------------------------------------------------- the training loop */
 
 /* the reference nmz__norm_apply / nmz__norm_scale_grad (normalize.c) */
-static nmz_status cpu_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int groups,
+static nmz_status cpu_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int64_t groups,
                                  const float *offset, const float *scale, float *x, int grad) {
     size_t e;
     (void)be;
     if (per == 0) return NMZ_OK;
     for (e = 0; e < n; e++) {
-        int g = (int)((e % per) / div % (size_t)groups);
+        const size_t g = (e % per) / div % (size_t)groups;
         if (grad)
             x[e] *= scale[g];
         else
@@ -447,39 +448,38 @@ static nmz_status cpu_norm_apply(const nmz_backend *be, size_t n, size_t per, si
     return NMZ_OK;
 }
 
-static nmz_status cpu_gather_rows(const nmz_backend *be, int rows, size_t width, const float *idx, const float *src,
-                                  float *dst) {
-    int r;
+static nmz_status cpu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const float *idx,
+                                  const float *src, float *dst) {
+    int64_t r;
     (void)be;
     for (r = 0; r < rows; r++) memcpy(dst + (size_t)r * width, src + (size_t)idx[r] * width, width * sizeof(float));
     return NMZ_OK;
 }
 
-static nmz_status cpu_onehot(const nmz_backend *be, size_t n, int V, const float *ids, float *out) {
+static nmz_status cpu_onehot(const nmz_backend *be, size_t n, int64_t V, const float *ids, float *out) {
     size_t i;
     (void)be;
     memset(out, 0, n * (size_t)V * sizeof(float));
     for (i = 0; i < n; i++) {
         float id = ids[i];
         if (!(id >= 0.0f && id < (float)V))
-            return nmz__fail(NMZ_ERR_FORMAT, "target id %g out of range 0..%d", (double)id, V - 1);
+            return nmz__fail(NMZ_ERR_FORMAT, "target id %g out of range 0..%" PRId64, (double)id, V - 1);
         out[i * (size_t)V + (size_t)id] = 1.0f;
     }
     return NMZ_OK;
 }
 
-static int argmax_row(const float *v, int n) {
-    int i, best = 0;
+static int64_t argmax_row(const float *v, int64_t n) {
+    int64_t i, best = 0;
     for (i = 1; i < n; i++)
         if (v[i] > v[best]) best = i;
     return best;
 }
 
-static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows, int cols, const float *y,
+static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows, int64_t cols, const float *y,
                                     const float *t, double *out) {
     size_t r;
-    long correct = 0;
-    int k;
+    int64_t correct = 0, k;
     (void)be;
     for (r = 0; r < rows; r++) {
         const float *yr = y + r * (size_t)cols, *tr = t + r * (size_t)cols;
@@ -496,7 +496,7 @@ static nmz_status cpu_count_correct(const nmz_backend *be, int mode, size_t rows
 }
 
 /* the reference's work space: nmz_matmul's copies, for a product on whole matrices (cpu_gemm), freed after it */
-static int cpu_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+static int cpu_scratch(const nmz_backend *be, int op, const int64_t *a, size_t *blocks, int max) {
     size_t b[2];
     int n, i;
     (void)be;
@@ -504,7 +504,7 @@ static int cpu_scratch(const nmz_backend *be, int op, const long *a, size_t *blo
     if (a[4] != (a[0] & NMZ_MM_TRANS_A ? a[1] : a[3]) || a[5] != (a[0] & NMZ_MM_TRANS_B ? a[3] : a[2]) ||
         a[6] != a[2])
         return 0; /* strided: the loops of cpu_gemm */
-    n = nmz__matmul_scratch((unsigned)a[0], (int)a[1], (int)a[2], (int)a[3], b);
+    n = nmz__matmul_scratch((unsigned)a[0], a[1], a[2], a[3], b);
     for (i = 0; i < n && i < max; i++) blocks[i] = b[i];
     return n;
 }
@@ -537,15 +537,15 @@ static int cpu_scratch(const nmz_backend *be, int op, const long *a, size_t *blo
 /* ---- the decoder layers' ops (backend ABI 6). The CPU itself keeps the layers' host code (host_memory); these
  * serve a device that borrows this table, such as the test suite's fake device, so that the device path's
  * plumbing is tested where there is no GPU. The same math as the layers' host code. */
-static nmz_status cpu_rms_forward(const nmz_backend *be, size_t rows, int D, double eps, const float *x, const float *g,
-                                  float *y, float *xn, float *r) {
+static nmz_status cpu_rms_forward(const nmz_backend *be, size_t rows, int64_t D, double eps, const float *x,
+                                  const float *g, float *y, float *xn, float *r) {
     size_t i;
     (void)be;
     for (i = 0; i < rows; i++) {
         const float *xr = x + i * D;
         double ss = 0.0;
         float rf;
-        int j;
+        int64_t j;
         for (j = 0; j < D; j++) ss += (double)xr[j] * xr[j];
         rf = (float)(1.0 / sqrt(ss / D + eps));
         r[i] = rf;
@@ -557,11 +557,11 @@ static nmz_status cpu_rms_forward(const nmz_backend *be, size_t rows, int D, dou
     return NMZ_OK;
 }
 
-static nmz_status cpu_rms_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xn,
+static nmz_status cpu_rms_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy, const float *xn,
                                    const float *r, const float *g, float *dx, float *dg) {
     double *acc = calloc((size_t)D + 1, sizeof *acc);
     size_t i;
-    int j;
+    int64_t j;
     (void)be;
     if (!acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (i = 0; i < rows; i++) {
@@ -581,10 +581,10 @@ static nmz_status cpu_rms_backward(const nmz_backend *be, size_t rows, int D, co
     return NMZ_OK;
 }
 
-static nmz_status cpu_rope_rotate(const nmz_backend *be, int B, int T, int n, int d, int p0, const float *cs, float *x,
-                                  size_t ld, int sign) {
-    const int h = d / 2;
-    int b, t, e, i;
+static nmz_status cpu_rope_rotate(const nmz_backend *be, int64_t B, int64_t T, int64_t n, int64_t d, int64_t p0,
+                                  const float *cs, float *x, size_t ld, int sign) {
+    const int64_t h = d / 2;
+    int64_t b, t, e, i;
     (void)be;
     for (b = 0; b < B; b++)
         for (t = 0; t < T; t++) {
@@ -682,8 +682,8 @@ const nmz_backend nmz__cpu_backend = {
  * vectorised kernels of cpu_fast_ops.h. An op asked for what only a trace
  * needs (the recorded steps, f'(z), the raw scores) gives it with the
  * reference loop: a traced pass runs on the reference anyway. */
-static nmz_status fast_gemm(const nmz_backend *be, unsigned flags, int M, int N, int K, const float *A, int lda,
-                            const float *B, int ldb, float *C, int ldc) {
+static nmz_status fast_gemm(const nmz_backend *be, unsigned flags, int64_t M, int64_t N, int64_t K, const float *A,
+                            int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc) {
     (void)be;
     return nmz__fast_gemm(flags, M, N, K, A, lda, B, ldb, C, ldc);
 }
@@ -701,7 +701,7 @@ static nmz_status fast_act_backward(const nmz_backend *be, nmz_act act, float al
     return NMZ_OK;
 }
 
-static nmz_status fast_softmax_forward(const nmz_backend *be, size_t rows, int cols, const float *z, float *p) {
+static nmz_status fast_softmax_forward(const nmz_backend *be, size_t rows, int64_t cols, const float *z, float *p) {
     (void)be;
     nmz__fast_ops()->softmax(rows, cols, z, p);
     return NMZ_OK;
@@ -711,19 +711,20 @@ static nmz_status fast_softmax_forward(const nmz_backend *be, size_t rows, int c
  * where it falls into the padding — a copy instead of a test per value */
 static nmz_status fast_im2col(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col) {
     const size_t P = (size_t)s->OH * s->OW, N = (size_t)s->B * P;
-    int ch, ky, kx, b, oy;
+    int64_t ch, ky, kx, b, oy;
     size_t k = 0;
     if (s->stride != 1) return cpu_im2col(be, s, x, col);
     for (ch = 0; ch < s->C; ch++)
         for (ky = 0; ky < s->kh; ky++)
             for (kx = 0; kx < s->kw; kx++, k++) {
-                const int off = kx - s->pad, lo = off < 0 ? -off : 0, hi0 = s->W - off, hi = hi0 < s->OW ? hi0 : s->OW;
+                const int64_t off = kx - s->pad, lo = off < 0 ? -off : 0, hi0 = s->W - off;
+                const int64_t hi = hi0 < s->OW ? hi0 : s->OW;
                 float *row = col + k * N;
                 for (b = 0; b < s->B; b++) {
                     const float *xc = x + ((size_t)b * s->C + ch) * s->H * s->W;
                     float *rb = row + (size_t)b * P;
                     for (oy = 0; oy < s->OH; oy++) {
-                        const int iy = oy + ky - s->pad;
+                        const int64_t iy = oy + ky - s->pad;
                         float *o = rb + (size_t)oy * s->OW;
                         if (iy < 0 || iy >= s->H || hi <= lo) {
                             memset(o, 0, (size_t)s->OW * sizeof *o);
@@ -740,9 +741,10 @@ static nmz_status fast_im2col(const nmz_backend *be, const nmz_conv_shape *s, co
 
 /* 2 × 2 windows, stride 2 (the usual pooling): the four values compared in the reference's order (the first
  * maximum wins), without the generic window loops */
-static nmz_status fast_maxpool_forward(const nmz_backend *be, int planes, int H, int W, int size, int stride, int OH,
-                                       int OW, const float *x, float *y, float *argmax) {
-    int bc, oy, ox;
+static nmz_status fast_maxpool_forward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size,
+                                       int64_t stride, int64_t OH, int64_t OW, const float *x, float *y,
+                                       float *argmax) {
+    int64_t bc, oy, ox;
     if (size != 2 || stride != 2) return nmz__cpu_maxpool_forward(be, planes, H, W, size, stride, OH, OW, x, y, argmax);
     for (bc = 0; bc < planes; bc++) {
         const float *xp = x + (size_t)bc * H * W;
@@ -750,7 +752,7 @@ static nmz_status fast_maxpool_forward(const nmz_backend *be, int planes, int H,
         for (oy = 0; oy < OH; oy++) {
             const float *r0 = xp + (size_t)(2 * oy) * W, *r1 = r0 + W;
             for (ox = 0; ox < OW; ox++) {
-                int i0 = 2 * ox, best = i0;
+                int64_t i0 = 2 * ox, best = i0;
                 float m = r0[i0];
                 if (r0[i0 + 1] > m) m = r0[i0 + 1], best = i0 + 1;
                 if (r1[i0] > m) m = r1[i0], best = W + i0;
@@ -763,7 +765,7 @@ static nmz_status fast_maxpool_forward(const nmz_backend *be, int planes, int H,
     return NMZ_OK;
 }
 
-static nmz_status fast_layernorm_forward(const nmz_backend *be, size_t rows, int D, float eps, const float *x,
+static nmz_status fast_layernorm_forward(const nmz_backend *be, size_t rows, int64_t D, float eps, const float *x,
                                          const float *g, const float *b, float *y, float *xhat, float *mean,
                                          float *rstd) {
     (void)be;
@@ -771,11 +773,11 @@ static nmz_status fast_layernorm_forward(const nmz_backend *be, size_t rows, int
     return NMZ_OK;
 }
 
-static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, int D, const float *dy, const float *xhat,
-                                          const float *rstd, const float *gain, float *dx, float *dg, float *db,
-                                          float *dxhat) {
+static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy,
+                                          const float *xhat, const float *rstd, const float *gain, float *dx, float *dg,
+                                          float *db, float *dxhat) {
     float stack[2048], *acc;
-    int k;
+    int64_t k;
     if (dxhat || 2 * D > 2048) return nmz__cpu_layernorm_backward(be, rows, D, dy, xhat, rstd, gain, dx, dg, db, dxhat);
     acc = stack;
     for (k = 0; k < 2 * D; k++) acc[k] = 0.0f;
@@ -789,8 +791,8 @@ static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, in
 
 void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, float *P, float *ctx) {
     const nmz_fast_ops *op = nmz__fast_ops();
-    const int K = g->H / g->G;
-    int task;
+    const int64_t K = g->H / g->G;
+    int64_t task;
 #ifdef _OPENMP
     const int team = nmz__attn_team(g);
 #pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
@@ -801,9 +803,9 @@ void nmz__fast_attend(const nmz_attn_dims *g, const float *q, const float *kv, f
 nmz_status nmz__fast_attend_back(const nmz_attn_dims *g, const float *q, const float *kv, const float *P,
                                  const float *dctx, float *dP, float *dq, float *dkv) {
     const nmz_fast_ops *op = nmz__fast_ops();
-    const int K = g->H / g->G;
-    float *rows = dP ? NULL : malloc((size_t)g->B * K * (g->Tk > 0 ? g->Tk : 1) * sizeof *rows); /* a task's row */
-    int task;
+    const int64_t K = g->H / g->G;
+    float *rows = dP ? NULL : malloc((size_t)g->B * (size_t)K * (size_t)(g->Tk > 0 ? g->Tk : 1) * sizeof *rows);
+    int64_t task;
     if (!dP && !rows) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads())     if (g->B * K > 1 && (double)g->B * g->H * g->T * g->Tk * g->d > 1e6)
@@ -828,16 +830,16 @@ static nmz_status fast_attention_backward(const nmz_backend *be, const nmz_attn_
     return nmz__fast_attend_back(g, q, kv, P, dctx, dP, dq, dkv);
 }
 
-static nmz_status fast_lstm_cell_forward(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows c_prev, nmz_rows c,
-                                         nmz_rows h) {
+static nmz_status fast_lstm_cell_forward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows c_prev,
+                                         nmz_rows c, nmz_rows h) {
     (void)be;
     nmz__fast_ops()->lstm_forward(B, H, a, c_prev, c, h);
     return NMZ_OK;
 }
 
-static nmz_status fast_lstm_cell_backward(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows c,
+static nmz_status fast_lstm_cell_backward(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows c,
                                           nmz_rows c_prev, nmz_rows dy, nmz_rows dh_next, nmz_rows dc_next,
-                                          nmz_rows da, const nmz_seq_record *rec, int t) {
+                                          nmz_rows da, const nmz_seq_record *rec, int64_t t) {
     if (rec) return cpu_lstm_cell_backward(be, B, H, gates, c, c_prev, dy, dh_next, dc_next, da, rec, t);
     nmz__fast_ops()->lstm_backward(B, H, gates, c, c_prev, dy, dh_next, dc_next, da);
     return NMZ_OK;
@@ -851,7 +853,7 @@ static nmz_status fast_adam_update(const nmz_backend *be, size_t n, double lr, d
     return NMZ_OK;
 }
 
-static nmz_status fast_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int groups,
+static nmz_status fast_norm_apply(const nmz_backend *be, size_t n, size_t per, size_t div, int64_t groups,
                                   const float *offset, const float *scale, float *x, int grad) {
     (void)be;
     if (per == 0) return NMZ_OK;
@@ -862,28 +864,28 @@ static nmz_status fast_norm_apply(const nmz_backend *be, size_t n, size_t per, s
 
 /* the GRU's gates, SGD's velocity and the losses on the fast kernels (a traced step, and the losses
  * without a fast form, on the reference) */
-static nmz_status fast_gru_f1(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
+static nmz_status fast_gru_f1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev, nmz_rows rh) {
     (void)be;
     nmz__fast_ops()->gru_forward1(B, H, a, h_prev, rh);
     return NMZ_OK;
 }
 
-static nmz_status fast_gru_f2(const nmz_backend *be, int B, int H, nmz_rows a, nmz_rows h_prev, nmz_rows h) {
+static nmz_status fast_gru_f2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows a, nmz_rows h_prev, nmz_rows h) {
     (void)be;
     nmz__fast_ops()->gru_forward2(B, H, a, h_prev, h);
     return NMZ_OK;
 }
 
-static nmz_status fast_gru_b1(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy,
+static nmz_status fast_gru_b1(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev, nmz_rows dy,
                               nmz_rows dh_next, nmz_rows da, nmz_rows direct, nmz_rows rh, const nmz_seq_record *rec,
-                              int t) {
+                              int64_t t) {
     if (rec) return cpu_gru_cell_backward1(be, B, H, gates, h_prev, dy, dh_next, da, direct, rh, rec, t);
     nmz__fast_ops()->gru_backward1(B, H, gates, h_prev, dy, dh_next, da, direct, rh);
     return NMZ_OK;
 }
 
-static nmz_status fast_gru_b2(const nmz_backend *be, int B, int H, nmz_rows gates, nmz_rows h_prev, nmz_rows drh,
-                              nmz_rows direct, nmz_rows da, nmz_rows dh_next) {
+static nmz_status fast_gru_b2(const nmz_backend *be, int64_t B, int64_t H, nmz_rows gates, nmz_rows h_prev,
+                              nmz_rows drh, nmz_rows direct, nmz_rows da, nmz_rows dh_next) {
     (void)be;
     nmz__fast_ops()->gru_backward2(B, H, gates, h_prev, drh, direct, da, dh_next);
     return NMZ_OK;
@@ -896,14 +898,14 @@ static nmz_status fast_sgd_velocity(const nmz_backend *be, size_t n, float lr, f
     return NMZ_OK;
 }
 
-static nmz_status fast_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+static nmz_status fast_loss_value(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                                   const float *t, const float *z, double *out) {
     if (kind != NMZ_LOSS_MSE && kind != NMZ_LOSS_CROSS_ENTROPY) return nmz__cpu_loss_value(be, kind, rows, cols, y, t, z, out);
     *out = nmz__fast_ops()->loss_value(kind == NMZ_LOSS_CROSS_ENTROPY, rows, cols, y, t, z);
     return NMZ_OK;
 }
 
-static nmz_status fast_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int cols, const float *y,
+static nmz_status fast_loss_grad(const nmz_backend *be, nmz_loss kind, size_t rows, int64_t cols, const float *y,
                                  const float *t, float *g) {
     if (kind != NMZ_LOSS_MSE && kind != NMZ_LOSS_CROSS_ENTROPY) return nmz__cpu_loss_grad(be, kind, rows, cols, y, t, g);
     nmz__fast_ops()->loss_grad(kind == NMZ_LOSS_CROSS_ENTROPY, rows, cols, y, t, g);
@@ -932,11 +934,11 @@ static int thread_index(void) {
 }
 
 /* the threads for `parts` parts of `work` multiply-adds each (small parts: one thread) */
-static int batch_team(int parts, double work) {
+static int batch_team(int64_t parts, double work) {
     int team = 1;
 #ifdef _OPENMP
     team = nmz_threads();
-    if (team > parts) team = parts;
+    if (team > parts) team = (int)parts; /* (fewer parts than threads: an int) */
     if (work * parts < 2e5) team = 1;
 #endif
     (void)work;
@@ -947,7 +949,7 @@ static int batch_team(int parts, double work) {
 /* y_s = W · im2col(x_s) + b for every sample s, the samples on the threads (each with its own columns) */
 static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape *c, int naive, const float *x,
                                     const float *Wt, const float *bias, float *y, float *col) {
-    const int K = c->C * c->kh * c->kw, P = c->OH * c->OW, F = c->F, B = c->B;
+    const int64_t K = c->C * c->kh * c->kw, P = c->OH * c->OW, F = c->F, B = c->B;
     const size_t in_sample = (size_t)c->C * c->H * c->W, out_sample = (size_t)F * P;
     const int team = batch_team(B, (double)F * K * P);
     const size_t each = (size_t)K * P + nmz__fast_gemm_scratch(0, F, P, K); /* a thread's columns, its product's */
@@ -962,7 +964,7 @@ static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape 
 #endif
     {
         float *cb = all + (size_t)thread_index() * each;
-        int s;
+        int64_t s;
         nmz_conv_shape one = *c;
         one.B = 1;
 #ifdef _OPENMP
@@ -970,7 +972,7 @@ static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape 
 #endif
         for (s = 0; s < B; s++) {
             float *ys = y + (size_t)s * out_sample;
-            int f, p;
+            int64_t f, p;
             fast_im2col(be, &one, x + (size_t)s * in_sample, cb);
             if (nmz__fast_gemm_in(0, F, P, K, Wt, K, cb, P, ys, P, cb + (size_t)K * P) != NMZ_OK) fail = 1;
             for (f = 0; f < F; f++)
@@ -986,8 +988,8 @@ static nmz_status fast_conv_forward(const nmz_backend *be, const nmz_conv_shape 
 static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape *c, int naive, const float *x,
                                      const float *Wt, const float *dy, float *dW, float *db, float *dx, double *acc,
                                      float *col, float *dcol) {
-    const int K = c->C * c->kh * c->kw, P = c->OH * c->OW, F = c->F, B = c->B;
-    const int groups = (B + CONV_GROUP - 1) / CONV_GROUP;
+    const int64_t K = c->C * c->kh * c->kw, P = c->OH * c->OW, F = c->F, B = c->B;
+    const int64_t groups = (B + CONV_GROUP - 1) / CONV_GROUP;
     const size_t in_sample = (size_t)c->C * c->H * c->W, out_sample = (size_t)F * P, wsz = (size_t)F * K;
     const int team = batch_team(groups, (double)F * K * P * CONV_GROUP);
     const size_t g1 = nmz__fast_gemm_scratch(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P),
@@ -996,7 +998,8 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
     const size_t parts = (size_t)groups * (wsz + (size_t)F), each = (size_t)K * P * (dx ? 2 : 1) + (g1 > g2 ? g1 : g2);
     float *part = NULL;
     void *hp;
-    int fail = 0, g;
+    int fail = 0;
+    int64_t g;
     size_t i;
     if (naive) return nmz__cpu_conv_backward(be, c, naive, x, Wt, dy, dW, db, dx, acc, col, dcol);
     if (!(hp = nmz__fast_scratch_take(parts + (size_t)team * each, &part)))
@@ -1007,7 +1010,7 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
     {
         float *cb = part + parts + (size_t)thread_index() * each, *dc = dx ? cb + (size_t)K * P : NULL;
         float *gw = cb + (size_t)K * P * (dx ? 2 : 1);
-        int gi;
+        int64_t gi;
         nmz_conv_shape one = *c;
         one.B = 1;
 #ifdef _OPENMP
@@ -1015,14 +1018,14 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
 #endif
         for (gi = 0; gi < groups; gi++) {
             float *dWg = part + (size_t)gi * (wsz + (size_t)F), *dbg = dWg + wsz;
-            int s, s1 = (gi + 1) * CONV_GROUP < B ? (gi + 1) * CONV_GROUP : B, f;
+            int64_t s, s1 = (gi + 1) * CONV_GROUP < B ? (gi + 1) * CONV_GROUP : B, f;
             memset(dWg, 0, (wsz + (size_t)F) * sizeof *dWg);
             for (s = gi * CONV_GROUP; s < s1; s++) {
                 const float *dz = dy + (size_t)s * out_sample;
                 fast_im2col(be, &one, x + (size_t)s * in_sample, cb);
                 for (f = 0; f < F; f++) {
                     float sum = 0.0f;
-                    int p;
+                    int64_t p;
                     for (p = 0; p < P; p++) sum += dz[(size_t)f * P + p];
                     dbg[f] += sum;
                 }
@@ -1047,30 +1050,32 @@ static nmz_status fast_conv_backward(const nmz_backend *be, const nmz_conv_shape
 
 /* the LSTM's rows in parts of LSTM_CHUNK (the last part takes a remainder of fewer than 6 rows with it, so a
  * part never falls below the GEMM's tile height and takes another path): part k is rows [lo(k), lo(k + 1)) */
-static int lstm_parts(int B) {
-    int n = B / LSTM_CHUNK;
+static int64_t lstm_parts(int64_t B) {
+    int64_t n = B / LSTM_CHUNK;
     if (n == 0) return 1;
     if (B - n * LSTM_CHUNK >= 6) n++;
     return n;
 }
-static int lstm_lo(int B, int n, int k) { return k == n ? B : k * LSTM_CHUNK; }
+static int64_t lstm_lo(int64_t B, int64_t n, int64_t k) { return k == n ? B : k * LSTM_CHUNK; }
 
 /* the packing a part's product M = its rows takes, at most over the parts (the last may have more rows) */
-static size_t lstm_step_scratch(int B, int parts, unsigned flags, int N, int K) {
+static size_t lstm_step_scratch(int64_t B, int64_t parts, unsigned flags, int64_t N, int64_t K) {
     size_t a = nmz__fast_gemm_scratch(flags, parts > 1 ? LSTM_CHUNK : B, N, K),
            b = nmz__fast_gemm_scratch(flags, B - (parts - 1) * LSTM_CHUNK, N, K);
     return a > b ? a : b;
 }
 
 /* every part of the batch through all the steps on its own thread: rows never meet in an LSTM's forward pass */
-static nmz_status fast_lstm_forward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *h0,
-                                    const float *c0, const float *Wx, const float *Wh, const float *b, float *y,
-                                    float *gates, float *c) {
-    const int G = 4 * H, parts = lstm_parts(B), team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
+static nmz_status fast_lstm_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                    const float *h0, const float *c0, const float *Wx, const float *Wh, const float *b,
+                                    float *y, float *gates, float *c) {
+    const int64_t G = 4 * H, parts = lstm_parts(B);
+    const int team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
     const size_t step = lstm_step_scratch(B, parts, NMZ_MM_ACCUMULATE, G, H); /* a thread's product at a time */
     float *all = NULL;
     void *h = NULL;
-    int fail = 0, k;
+    int fail = 0;
+    int64_t k;
     nmz_status s = nmz__fast_gemm(0, B * T, G, D, x, D, Wx, G, gates, G); /* a = x·W_x for all steps */
     if (s != NMZ_OK) return s;
     if ((s = cpu_add_bias(be, (size_t)B * T, G, gates, b)) != NMZ_OK) return s;
@@ -1080,8 +1085,8 @@ static nmz_status fast_lstm_forward(const nmz_backend *be, int B, int T, int D, 
 #pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
 #endif
     for (k = 0; k < parts; k++) {
-        const int r0 = lstm_lo(B, parts, k), r1 = lstm_lo(B, parts, k + 1), m = r1 - r0;
-        int t;
+        const int64_t r0 = lstm_lo(B, parts, k), r1 = lstm_lo(B, parts, k + 1), m = r1 - r0;
+        int64_t t;
         for (t = 0; t < T; t++) {
             nmz_rows a, cp, ct, ht;
             const float *prev = t ? y + ((size_t)r0 * T + (size_t)(t - 1)) * H : h0 + (size_t)r0 * H;
@@ -1104,8 +1109,8 @@ static nmz_status fast_lstm_forward(const nmz_backend *be, int B, int T, int D, 
 }
 
 /* the packing of the backward's last products (the weights' gradients, ∂L/∂x), one at a time */
-static size_t lstm_backward_tail(int B, int T, int D, int H, int dx) {
-    const int G = 4 * H;
+static size_t lstm_backward_tail(int64_t B, int64_t T, int64_t D, int64_t H, int dx) {
+    const int64_t G = 4 * H;
     size_t a = nmz__fast_gemm_scratch(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, D, G, B * T),
            b = nmz__fast_gemm_scratch(NMZ_MM_TRANS_A | NMZ_MM_ACCUMULATE, H, G, B * T),
            c = dx ? nmz__fast_gemm_scratch(NMZ_MM_TRANS_B, B * T, D, G) : 0;
@@ -1115,16 +1120,19 @@ static size_t lstm_backward_tail(int B, int T, int D, int H, int dx) {
 
 /* the same parts backwards through the steps (∂L/∂a and ∂L/∂h_{t−1} per row), then the weight gradients over all
  * rows and steps at once */
-static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D, int H, const float *x, const float *y,
-                                     const float *h0, const float *c0, const float *gates, const float *c,
-                                     const float *Wx, const float *Wh, const float *dy, float *dWx, float *dWh,
-                                     float *db, float *dx, float *dh_next, float *dc_next, const nmz_seq_record *rec) {
-    const int G = 4 * H, parts = lstm_parts(B), team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
+static nmz_status fast_lstm_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, int64_t H, const float *x,
+                                     const float *y, const float *h0, const float *c0, const float *gates,
+                                     const float *c, const float *Wx, const float *Wh, const float *dy, float *dWx,
+                                     float *dWh, float *db, float *dx, float *dh_next, float *dc_next,
+                                     const nmz_seq_record *rec) {
+    const int64_t G = 4 * H, parts = lstm_parts(B);
+    const int team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
     const size_t fixed = (size_t)B * T * G + (size_t)B * T * H + (size_t)G * H, step = lstm_step_scratch(B, parts, 0, H, G);
     size_t last = lstm_backward_tail(B, T, D, H, dx != NULL);
     float *da = NULL, *prev, *WhT, *work;
     void *h;
-    int fail = 0, k, i, j;
+    int fail = 0;
+    int64_t k, i, j;
     nmz_status s;
     if (rec) return NMZ_ERR_UNSUPPORTED; /* a traced step: the generic ops record it */
     if ((size_t)team * step > last) last = (size_t)team * step; /* the steps' products, then the weights' */
@@ -1143,8 +1151,8 @@ static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D,
 #pragma omp parallel for schedule(static) num_threads(team) if (team > 1)
 #endif
     for (k = 0; k < parts; k++) {
-        const int r0 = lstm_lo(B, parts, k), r1 = lstm_lo(B, parts, k + 1), m = r1 - r0;
-        int t;
+        const int64_t r0 = lstm_lo(B, parts, k), r1 = lstm_lo(B, parts, k + 1), m = r1 - r0;
+        int64_t t;
         for (t = T - 1; t >= 0; t--) {
             nmz_rows g, cc, cp, d, hn, cn, a;
             g.p = (float *)gates + ((size_t)r0 * T + (size_t)t) * G;
@@ -1220,27 +1228,29 @@ static nmz_status fast_lstm_backward(const nmz_backend *be, int B, int T, int D,
 #define OP_SGD_VELOCITY fast_sgd_velocity
 #define OP_LOSS_VALUE fast_loss_value
 #define OP_LOSS_GRAD fast_loss_grad
-static nmz_status fast_dense_forward(const nmz_backend *be, size_t rows, int n_in, int units, const float *x,
+static nmz_status fast_dense_forward(const nmz_backend *be, size_t rows, int64_t n_in, int64_t units, const float *x,
                                      const float *W, const float *b, float *y) {
     (void)be;
-    return nmz__fast_dense((int)rows, n_in, units, x, W, b, y, NMZ_ACT_LINEAR, 0.0f, NULL); /* the bias in the epilogue */
+    /* the bias in the epilogue */
+    return nmz__fast_dense((int64_t)rows, n_in, units, x, W, b, y, NMZ_ACT_LINEAR, 0.0f, NULL);
 }
 
 /* the fast kernels' work space, as they take it from the pool (cpu_fast.c): every op all of it at once, one block */
-static int fast_scratch(const nmz_backend *be, int op, const long *a, size_t *blocks, int max) {
+static int fast_scratch(const nmz_backend *be, int op, const int64_t *a, size_t *blocks, int max) {
     size_t n = 0;
     (void)be;
     if (max < 1) return 0;
     if (op == NMZ_SCRATCH_GEMM) {
-        n = nmz__fast_gemm_scratch((unsigned)a[0], (int)a[1], (int)a[2], (int)a[3]);
+        n = nmz__fast_gemm_scratch((unsigned)a[0], a[1], a[2], a[3]);
     } else if (op == NMZ_SCRATCH_DENSE_FORWARD) {
-        n = nmz__fast_gemm_scratch(0, (int)a[0], (int)a[2], (int)a[1]);
+        n = nmz__fast_gemm_scratch(0, a[0], a[2], a[1]);
     } else if ((op == NMZ_SCRATCH_CONV_FORWARD || op == NMZ_SCRATCH_CONV_BACKWARD) && !a[11]) { /* (naive: none) */
-        const int B = (int)a[0], F = (int)a[4], K = (int)a[1] * (int)a[5] * (int)a[6], P = (int)a[9] * (int)a[10];
+        const int64_t B = a[0], F = a[4], K = a[1] * a[5] * a[6], P = a[9] * a[10];
         if (op == NMZ_SCRATCH_CONV_FORWARD) { /* per thread: the columns, a product's packing */
             n = (size_t)batch_team(B, (double)F * K * P) * ((size_t)K * P + nmz__fast_gemm_scratch(0, F, P, K));
         } else { /* the groups' parts; per thread the columns, their gradient, a product's packing at a time */
-            const int groups = (B + CONV_GROUP - 1) / CONV_GROUP, dx = a[12] != 0;
+            const int64_t groups = (B + CONV_GROUP - 1) / CONV_GROUP;
+            const int dx = a[12] != 0;
             size_t g1 = nmz__fast_gemm_scratch(NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE, F, K, P),
                    g2 = dx ? nmz__fast_gemm_scratch(NMZ_MM_TRANS_A, K, P, F) : 0;
             n = (size_t)groups * ((size_t)F * K + (size_t)F) +
@@ -1248,7 +1258,7 @@ static int fast_scratch(const nmz_backend *be, int op, const long *a, size_t *bl
                     ((size_t)K * P * (dx ? 2 : 1) + (g1 > g2 ? g1 : g2));
         }
     } else if (op == NMZ_SCRATCH_LSTM_FORWARD || op == NMZ_SCRATCH_LSTM_BACKWARD) {
-        const int B = (int)a[0], T = (int)a[1], D = (int)a[2], H = (int)a[3], G = 4 * H, parts = lstm_parts(B);
+        const int64_t B = a[0], T = a[1], D = a[2], H = a[3], G = 4 * H, parts = lstm_parts(B);
         const int team = batch_team(parts, (double)LSTM_CHUNK * T * G * H);
         if (op == NMZ_SCRATCH_LSTM_FORWARD) { /* a = x·W_x (the pool's own), then per thread a step's product */
             size_t first = nmz__fast_gemm_scratch(0, B * T, G, D);

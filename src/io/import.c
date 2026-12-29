@@ -152,6 +152,12 @@ int nmz__json_int(double v, int lo, int *out) {
     return 1;
 }
 
+int nmz__json_size(double v, int64_t lo, int64_t *out) {
+    if (!(v >= (double)lo && v < 9223372036854775808.0) || v != (double)(int64_t)v) return 0; /* (2^63: past int64_t) */
+    *out = (int64_t)v;
+    return 1;
+}
+
 /* config.json's text from dir, or from its parent (an ONNX export's onnx/ folder), and the folder it is in
  * (*used, malloc'd: the checkpoint's folder, its tokenizer files are there too). NMZ_ERR_IO when there is none */
 static nmz_status read_config(const char *dir, char **cfg, char **used) {

@@ -87,17 +87,18 @@ int nmz_threads(void) {
 #endif
 }
 
-static nmz_status check(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
+static nmz_status check(int64_t M, int64_t N, int64_t K, const float *A, const float *B, float *C, unsigned flags) {
     if (M < 0 || N < 0 || K < 0 || (flags & ~(NMZ_MM_TRANS_A | NMZ_MM_TRANS_B | NMZ_MM_ACCUMULATE)))
         return nmz__fail(NMZ_ERR_ARG, "matmul: bad sizes or flags");
     if ((flags & NMZ_MM_TRANS_A) && (flags & NMZ_MM_TRANS_B))
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "matmul: A and B cannot both be transposed");
-    if ((size_t)M * N > 0 && (!C || (K > 0 && (!A || !B)))) return nmz__fail(NMZ_ERR_ARG, "matmul: NULL matrix");
+    if (M > 0 && N > 0 && (!C || (K > 0 && (!A || !B)))) return nmz__fail(NMZ_ERR_ARG, "matmul: NULL matrix");
     return NMZ_OK;
 }
 
-nmz_status nmz_matmul_naive(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
-    int i, j, k, ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
+nmz_status nmz_matmul_naive(int64_t M, int64_t N, int64_t K, const float *A, const float *B, float *C, unsigned flags) {
+    int64_t i, j, k;
+    int ta = (flags & NMZ_MM_TRANS_A) != 0, tb = (flags & NMZ_MM_TRANS_B) != 0;
     nmz_status s = check(M, N, K, A, B, C, flags);
     if (s != NMZ_OK) return s;
     for (i = 0; i < M; i++)
@@ -122,9 +123,10 @@ nmz_status nmz_matmul_naive(int M, int N, int K, const float *A, const float *B,
  * a 1×32 tile ≈ 17–21 GFLOP/s, 1×16 ≈ 15, the plain row loop ≈ 12, and a
  * 4×8 tile only 4–6 (GCC spilled it to the stack). A(i, k) = A[i·sa + k·sk]. */
 #define TILE(TW)                                                                                                     \
-    static void tile##TW(const float *a, size_t sk, const float *B, int N, float *c, int k0, int k1) {               \
+    static void tile##TW(const float *a, size_t sk, const float *B, int64_t N, float *c, int64_t k0, int64_t k1) {   \
         float acc[TW];                                                                                               \
-        int k, j;                                                                                                    \
+        int64_t k;                                                                                                   \
+        int j;                                                                                                       \
         for (j = 0; j < TW; j++) acc[j] = c[j];                                                                      \
         for (k = k0; k < k1; k++) {                                                                                  \
             const float av = a[(size_t)k * sk], *b = B + (size_t)k * N;                                              \
@@ -136,14 +138,14 @@ TILE(32)
 TILE(8)
 
 /* rows [i0, i1) and columns [jlo, jhi) of C; A is [M,K] (or [K,M] when ta) */
-static void block_rows(int i0, int i1, int jlo, int jhi, int M, int N, int K, const float *A, int ta, const float *B,
-                       float *C) {
+static void block_rows(int64_t i0, int64_t i1, int64_t jlo, int64_t jhi, int64_t M, int64_t N, int64_t K,
+                       const float *A, int ta, const float *B, float *C) {
     const size_t sa = ta ? 1 : (size_t)K, sk = ta ? (size_t)M : 1;
-    int k0, j0, i, k, j;
+    int64_t k0, j0, i, k, j;
     for (k0 = 0; k0 < K; k0 += KB) {
-        int k1 = k0 + KB < K ? k0 + KB : K;
+        int64_t k1 = k0 + KB < K ? k0 + KB : K;
         for (j0 = jlo; j0 < jhi; j0 += NB) {
-            int j1 = j0 + NB < jhi ? j0 + NB : jhi;
+            int64_t j1 = j0 + NB < jhi ? j0 + NB : jhi;
             for (i = i0; i < i1; i++) {
                 const float *a = A + (size_t)i * sa;
                 float *c = C + (size_t)i * N;
@@ -162,8 +164,9 @@ static void block_rows(int i0, int i1, int jlo, int jhi, int M, int N, int K, co
 /* columns [jlo, jhi) of C = A·Bᵀ for the M (few) rows of A [M,K], B [N,K]
  * read in place: 8 columns at a time, each its own running float sum over
  * increasing k — the same operations as the blocked path, in the same order */
-static void rows_bt(int M, int jlo, int jhi, int N, int K, const float *A, const float *B, float *C) {
-    int i, j, k;
+static void rows_bt(int64_t M, int64_t jlo, int64_t jhi, int64_t N, int64_t K, const float *A, const float *B,
+                    float *C) {
+    int64_t i, j, k;
     for (i = 0; i < M; i++) {
         const float *a = A + (size_t)i * K;
         float *c = C + (size_t)i * N;
@@ -195,32 +198,35 @@ static void rows_bt(int M, int jlo, int jhi, int N, int K, const float *A, const
     }
 }
 
-int nmz__matmul_scratch(unsigned flags, int M, int N, int K, size_t *blocks) { /* as nmz_matmul takes them */
+/* as nmz_matmul takes them */
+int nmz__matmul_scratch(unsigned flags, int64_t M, int64_t N, int64_t K, size_t *blocks) {
     int n = 0;
-    if ((size_t)M * N == 0 || K <= 0 || M <= SMALL_M) return 0;
-    if (flags & NMZ_MM_TRANS_B) blocks[n++] = (size_t)K * N;
-    if ((flags & NMZ_MM_TRANS_A) && M > 1) blocks[n++] = (size_t)K * M;
+    if (M <= 0 || N <= 0 || K <= 0 || M <= SMALL_M) return 0;
+    if (flags & NMZ_MM_TRANS_B) blocks[n++] = nmz__mul_sat((size_t)K, (size_t)N);
+    if ((flags & NMZ_MM_TRANS_A) && M > 1) blocks[n++] = nmz__mul_sat((size_t)K, (size_t)M);
     return n;
 }
 
-nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float *C, unsigned flags) {
-    int ta = (flags & NMZ_MM_TRANS_A) != 0, nblocks, ib;
+nmz_status nmz_matmul(int64_t M, int64_t N, int64_t K, const float *A, const float *B, float *C, unsigned flags) {
+    int ta = (flags & NMZ_MM_TRANS_A) != 0;
+    int64_t nblocks, ib;
     float *Bt = NULL, *At = NULL;
     const float *Bn = B;
     nmz_status s = check(M, N, K, A, B, C, flags);
     if (s != NMZ_OK) return s;
-    if ((size_t)M * N == 0) return NMZ_OK;
+    if (M == 0 || N == 0) return NMZ_OK;
     if (!(flags & NMZ_MM_ACCUMULATE))
         memset(C, 0, (size_t)M * N * sizeof *C);
     if (K == 0) return NMZ_OK;
     if (M <= SMALL_M) { /* a few rows: share the columns, read Bᵀ in place */
-        const int tb = (flags & NMZ_MM_TRANS_B) != 0, nch = (N + NB - 1) / NB;
-        int jc;
+        const int tb = (flags & NMZ_MM_TRANS_B) != 0;
+        const int64_t nch = (N + NB - 1) / NB;
+        int64_t jc;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)M * N * K > 2e5 && nch > 1)
 #endif
         for (jc = 0; jc < nch; jc++) {
-            const int jlo = jc * NB, jhi = jlo + NB < N ? jlo + NB : N;
+            const int64_t jlo = jc * NB, jhi = jlo + NB < N ? jlo + NB : N;
             if (tb)
                 rows_bt(M, jlo, jhi, N, K, A, B, C);
             else
@@ -231,7 +237,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
     if (flags & NMZ_MM_TRANS_B) {
         /* C = A·Bᵀ: copy Bᵀ once ([N,K] → [K,N]) so the inner loop runs over
          * contiguous rows; the sums are the same as with B read strided */
-        int j, k;
+        int64_t j, k;
         if (nmz__mem_take((size_t)K * N * sizeof *Bt)) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         if (!(Bt = malloc((size_t)K * N * sizeof *Bt))) {
             nmz__mem_give((size_t)K * N * sizeof *Bt);
@@ -244,7 +250,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
     if (ta && M > 1) {
         /* C = Aᵀ·B (weight gradients: A = the layer input [rows, M]): copy A
          * once into [M, K] so each row of C reads A contiguously */
-        int i, k;
+        int64_t i, k;
         if (nmz__mem_take((size_t)K * M * sizeof *At)) At = NULL;
         else if (!(At = malloc((size_t)K * M * sizeof *At))) nmz__mem_give((size_t)K * M * sizeof *At);
         if (!At) {
@@ -262,7 +268,7 @@ nmz_status nmz_matmul(int M, int N, int K, const float *A, const float *B, float
 #pragma omp parallel for schedule(static) num_threads(nmz_threads()) if ((double)M * N * K > 2e5 && nblocks > 1)
 #endif
     for (ib = 0; ib < nblocks; ib++) {
-        int i0 = ib * MB, i1 = i0 + MB < M ? i0 + MB : M;
+        int64_t i0 = ib * MB, i1 = i0 + MB < M ? i0 + MB : M;
         block_rows(i0, i1, 0, N, M, N, K, A, ta, Bn, C);
     }
     if (Bt) nmz__mem_give((size_t)K * N * sizeof *Bt);

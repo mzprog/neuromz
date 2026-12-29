@@ -40,6 +40,21 @@ uint32_t nmz_rng_below(nmz_rng *r, uint32_t bound) {
     return (uint32_t)(m >> 32);
 }
 
+/* uniform in [0, bound): below 2^32 nmz_rng_below's draw, the same numbers; above, 64 random bits (two draws)
+ * taken when they are past 2^64 mod bound, so that their remainder is uniform. */
+int64_t nmz__rng_index(nmz_rng *r, int64_t bound) {
+    uint64_t b, x, t;
+    if (bound <= 1) return 0;
+    if (bound <= (int64_t)UINT32_MAX) return (int64_t)nmz_rng_below(r, (uint32_t)bound); /* (bounded just above) */
+    b = (uint64_t)bound;
+    t = (0u - b) % b;
+    do {
+        x = (uint64_t)nmz_rng_u32(r) << 32;
+        x |= nmz_rng_u32(r); /* two statements: the order of two calls in one expression is the compiler's */
+    } while (x < t);
+    return (int64_t)(x % b);
+}
+
 /* 53 random bits → double in [0, 1). */
 double nmz_rng_uniform(nmz_rng *r) {
     uint32_t a = nmz_rng_u32(r) >> 5, b = nmz_rng_u32(r) >> 6;

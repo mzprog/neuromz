@@ -27,7 +27,7 @@ static void report(const char *label, const nmz_gradcheck_result *res) {
 }
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
@@ -37,7 +37,7 @@ static void randomize_params(nmz_net *net, nmz_rng *r, double scale) {
         nmz_layer *l = nmz_net_layer(net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_tensor *v = nmz_layer_param_value(l, j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < v->size; e++) v->data[e] += (float)(scale * (2.0 * nmz_rng_uniform(r) - 1.0));
         }
     }
@@ -45,7 +45,7 @@ static void randomize_params(nmz_net *net, nmz_rng *r, double scale) {
 
 static nmz_net *net_over(int T, int D) {
     nmz_net *net = NULL;
-    int in[2];
+    int64_t in[2];
     in[0] = T;
     in[1] = D;
     return nmz_net_create(&net, 2, in, 7) == NMZ_OK ? net : NULL;
@@ -57,7 +57,7 @@ static void grad_case(const char *label, nmz_layer *l, nmz_layer *l2) {
     nmz_net *net = net_over(5, 4);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
-    int xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
+    int64_t xs[3] = {2, 5, 4}, ts[3] = {2, 5, 3};
     nmz_rng r;
     CHECK(net && l);
     if (!net || !l) return;
@@ -94,7 +94,8 @@ static void test_rmsnorm_by_hand(void) {
     nmz_net *net = net_over(1, 4);
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[3] = {1, 1, 4}, k;
+    int k;
+    int64_t xs[3] = {1, 1, 4};
     double r = 1.0 / sqrt(7.5 + 1e-5); /* mean of 1, 4, 9, 16 */
     if (!net) return;
     CHECK_OK(nmz_net_add(net, nmz_layer_rmsnorm(1e-5)));
@@ -113,7 +114,7 @@ static void test_rmsnorm_by_hand(void) {
 static nmz_net *tiny_decoder(int V, uint64_t seed) {
     nmz_net *net = NULL;
     nmz_layer *a[2], *f[2];
-    int shape[1] = {NMZ_ANY_LENGTH};
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     if (nmz_net_create(&net, 1, shape, seed) != NMZ_OK) return NULL;
     a[0] = nmz_layer_rmsnorm(1e-5);
     a[1] = nmz_layer_rope_attention(4, 2, 4, 10000.0, 64, 0);
@@ -135,7 +136,8 @@ static void test_cache_and_file(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, one = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     float whole[7 * 20], *step = malloc(7 * 20 * sizeof *step);
-    int xs[2] = {1, 7}, os[2] = {1, 1}, t, k, same = 1;
+    int t, k, same = 1;
+    int64_t xs[2] = {1, 7}, os[2] = {1, 1};
     const char *path = test_path("decoder.nmz");
     nmz_rng r;
     CHECK(net != NULL && step != NULL);
@@ -416,7 +418,7 @@ static int same_net(nmz_net *a, nmz_net *b) {
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     float *ya;
-    int xs[2] = {1, 6};
+    int64_t xs[2] = {1, 6};
     for (i = 0; ok && i < nmz_net_layer_count(a); i++)
         for (j = 0; ok && j < nmz_layer_param_count(nmz_net_layer(a, i)); j++) {
             const nmz_tensor *pa = nmz_layer_param_value(nmz_net_layer(a, i), j), *pb = nmz_layer_param_value(nmz_net_layer(b, i), j);
@@ -797,7 +799,7 @@ static void test_long_generation(void) {
         w.no_cache = 1;
         CHECK_OK(nmz_net_generate(net, &w, &whole, NULL));
         CHECK_MSG(cached && whole && strlen(cached) == (size_t)w.length && !strcmp(cached, whole),
-                  "%d positions: the cache's text is the whole pass's", w.length + 8);
+                  "%" PRId64 " positions: the cache's text is the whole pass's", w.length + 8);
         /* the fast kernels, timed: one row, then a batch of two (rows that move apart) gives it again */
         nmz_cpu_kernels_set_thread(NMZ_CPU_FAST);
         ratio = test_long_timing(net, TEST_LONG_LEN, limit, &fast, &start, &end, &runs);
@@ -826,14 +828,15 @@ static void test_long_generation(void) {
  * row's ∂L/∂weights in double, ∂L/∂s/√d rounded once, heads in order */
 static void former_decoder_loop(const nmz_attn_dims *g, const float *pq, const float *pkv, const float *pP,
                                 const float *pdcv, float *pdq, float *pdkv) {
-    const int B = g->B, NH = g->H, G = g->G, T = g->T, Tk = g->Tk, Tp = g->Tp, d = g->d, QD = NH * d, KD = NH / G * d;
+    const int64_t B = g->B, NH = g->H, G = g->G, T = g->T, Tk = g->Tk, Tp = g->Tp, d = g->d, QD = NH * d,
+                  KD = NH / G * d;
     const double scale = 1.0 / sqrt((double)d);
-    int bb, h, t, j, e;
+    int64_t bb, h, t, j, e;
     for (bb = 0; bb < B; bb++)
         for (h = 0; h < NH; h++) {
-            const int kh = h / G;
+            const int64_t kh = h / G;
             for (t = 0; t < T; t++) {
-                const int last = Tp + t;
+                const int64_t last = Tp + t;
                 const float *q = pq + ((size_t)bb * T + t) * QD + (size_t)h * d;
                 const float *p = pP + (((size_t)bb * NH + h) * T + t) * Tk;
                 const float *dc = pdcv + ((size_t)bb * T + t) * QD + (size_t)h * d;
@@ -933,7 +936,8 @@ static void test_rope_trace(void) {
     const nmz_trace_event *ev = NULL;
     const nmz_tensor *q, *k, *v, *s, *w;
     double heads = 0, kv_heads = 0, d = 0, err_s = 0, err_w = 0;
-    int xs[2] = {1, 7}, x8s[2] = {1, 8}, i, h, t, j, future = 0;
+    int i, h, t, j, future = 0;
+    int64_t xs[2] = {1, 7}, x8s[2] = {1, 8};
     size_t e;
     nmz_rng r;
     CHECK(net != NULL);

@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
     nmz_train_result res;
     char spec[64];
     double t0, t_made, t_epoch, *walk;
-    int shape[2];
+    int64_t shape[2];
     if (argc < 5) {
         fprintf(stderr, "usage: bench_windows ROWS FEATURES WINDOW lazy|materialized [EPOCHS]\n");
         return 2;
@@ -141,8 +141,8 @@ int main(int argc, char **argv) {
     }
     t_made = now() - t0;
     nmz_table_free(t);
-    shape[0] = (int)window;
-    shape[1] = (int)feats;
+    shape[0] = window;
+    shape[1] = feats;
     nmz_net_create(&net, 2, shape, 3);
     nmz_net_add(net, nmz_layer_flatten());
     nmz_net_add_dense(net, 16, NMZ_ACT_TANH, NMZ_INIT_AUTO);
@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
     o->max_epochs = (int)epochs;
     o->target_loss = 0.0;
     o->shuffle = 1;
-    printf("%s: %d windows of %ld x %ld from %ld bars; dataset %.1f MiB, made in %.2f s; resident %.0f MiB after\n",
+    printf("%s: %" PRId64 " windows of %ld x %ld from %ld bars; dataset %.1f MiB, made in %.2f s; resident %.0f MiB after\n",
            lazy ? "lazy" : "materialized", ds->n_samples, window, feats, rows, nmz_dataset_bytes(ds) / 1048576.0, t_made,
            proc_mib("VmRSS:"));
     fflush(stdout);

@@ -10,15 +10,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
-    size_t n;
+nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int64_t *shape) {
+    int64_t n;
     nmz_status s;
     int i;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");
     s = nmz__shape_size(rank, shape, &n);
     if (s != NMZ_OK) return s;
     if (nmz__measuring()) { /* only the bytes it would take: nothing is allocated */
-        if (n > t->capacity) nmz__measure_add(nmz__mul_sat(n - t->capacity, sizeof(float)));
+        if (n > t->capacity) nmz__measure_add(nmz__mul_sat((size_t)(n - t->capacity), sizeof(float)));
         t->rank = rank;
         for (i = 0; i < NMZ_MAX_RANK; i++) t->shape[i] = i < rank ? shape[i] : 0;
         t->size = n;
@@ -26,19 +26,19 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     }
     if (n > t->capacity) {
         float *p;
-        size_t more = (n - t->capacity) * sizeof *p;
+        size_t more = (size_t)(n - t->capacity) * sizeof *p; /* (nmz__shape_size: n floats' bytes fit a size_t) */
         if (nmz__mem_take(more))
-            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats (the library's memory limit)", n);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %" PRId64 " floats (the library's memory limit)", n);
         if (t->dev && t->dev->where == NMZ__DEVICE) t->dev->where = NMZ__HOST; /* growing: contents unspecified */
-        p = realloc(t->data, n * sizeof *p);
+        p = realloc(t->data, (size_t)n * sizeof *p);
         if (!p) {
             nmz__mem_give(more);
-            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", n);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %" PRId64 " floats", n);
         }
         t->data = p;
         t->capacity = n;
     }
-    if (t->dev && n > t->dev->cap && t->dev->ptr) { /* the device buffer is reallocated when next needed */
+    if (t->dev && (size_t)n > t->dev->cap && t->dev->ptr) { /* the device buffer is reallocated when next needed */
         if (t->dev->where == NMZ__DEVICE) t->dev->where = NMZ__HOST;
         if (!t->dev->borrowed) nmz__dev_release(t->dev->be, t->dev->ptr, t->dev->cap * sizeof(float));
         t->dev->ptr = NULL;
@@ -50,46 +50,48 @@ nmz_status nmz_tensor_reshape(nmz_tensor *t, int rank, const int *shape) {
     return NMZ_OK;
 }
 
-nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int *shape, int growing, const nmz_backend *be) {
+nmz_status nmz__tensor_reshape_growing(nmz_tensor *t, int rank, const int64_t *shape, int growing, const nmz_backend *be) {
     struct nmz_tensor_dev *d;
-    size_t n, room;
+    int64_t n, room;
     nmz_status s;
     if (!growing || !t || (t->dev && t->dev->borrowed)) return nmz_tensor_reshape(t, rank, shape);
     if ((s = nmz__shape_size(rank, shape, &n)) != NMZ_OK) return s;
     d = be && !be->host_memory && t->dev && t->dev->be == be && t->dev->ptr ? t->dev : NULL; /* its copy on be */
     room = n + n / 2;
+    if (room < n || (uint64_t)room > SIZE_MAX / sizeof(float)) room = n; /* (half as much again would not fit) */
     if (n > t->capacity && t->capacity) { /* outgrown: room to grow, and no copy (the contents are unspecified) */
         float *p;
-        if (nmz__mem_take((room - t->capacity) * sizeof *p))
-            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats (the library's memory limit)", room);
-        if (!(p = malloc(room * sizeof *p))) {
-            nmz__mem_give((room - t->capacity) * sizeof *p);
-            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %zu floats", room);
+        if (nmz__mem_take((size_t)(room - t->capacity) * sizeof *p))
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %" PRId64 " floats (the library's memory limit)",
+                             room);
+        if (!(p = malloc((size_t)room * sizeof *p))) {
+            nmz__mem_give((size_t)(room - t->capacity) * sizeof *p);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory allocating %" PRId64 " floats", room);
         }
         free(t->data);
         t->data = p;
         t->capacity = room;
         if (d) d->where = NMZ__DEVICE; /* be's copy is the one in use: nothing to upload */
     }
-    if (d && n > d->cap) { /* the same room on the device */
+    if (d && (size_t)n > d->cap) { /* the same room on the device */
         float *p;
         nmz__dev_release(d->be, d->ptr, d->cap * sizeof(float));
         d->ptr = NULL;
         d->cap = 0;
         d->where = NMZ__HOST;
-        if (!(p = nmz__dev_alloc(d->be, room * sizeof(float)))) return nmz__op_failed();
+        if (!(p = nmz__dev_alloc(d->be, (size_t)room * sizeof(float)))) return nmz__op_failed();
         d->ptr = p;
-        d->cap = room;
+        d->cap = (size_t)room;
         d->where = NMZ__DEVICE;
     }
     return nmz_tensor_reshape(t, rank, shape); /* within both capacities now: only the shape changes */
 }
 
-nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, int C, const nmz_backend *be) {
-    const int R = t->rank == 3 && t->shape[0] == B && t->shape[2] == C ? t->shape[1] : 0;
+nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int64_t B, int64_t n, int64_t C, const nmz_backend *be) {
+    const int64_t R = t->rank == 3 && t->shape[0] == B && t->shape[2] == C ? t->shape[1] : 0;
     const struct nmz_tensor_dev *d = t->dev;
-    int shape[3];
-    size_t need;
+    int64_t shape[3];
+    int64_t need;
     nmz_tensor tmp;
     nmz_status s;
     shape[0] = B;
@@ -97,7 +99,7 @@ nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, in
     shape[2] = C;
     if ((s = nmz__shape_size(3, shape, &need)) != NMZ_OK) return s;
     if (B == 1 && R > 0 && need <= t->capacity &&
-        (be->host_memory ? !d || d->where != NMZ__DEVICE : d && d->be == be && d->ptr && need <= d->cap))
+        (be->host_memory ? !d || d->where != NMZ__DEVICE : d && d->be == be && d->ptr && (size_t)need <= d->cap))
         return nmz_tensor_reshape(t, 3, shape); /* in place: the row ends where the storage has room */
     /* the rows move apart, or the storage is outgrown: a copy into spare, shaped with room, which becomes t */
     if ((s = nmz__tensor_reshape_growing(spare, 3, shape, 1, be)) != NMZ_OK) return s;
@@ -105,7 +107,7 @@ nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, in
         const float *src = nmz__r(be, t);
         float *dst = nmz__w(be, spare);
         if (!src || !dst) return nmz__op_failed();
-        if ((s = be->copy(be, (size_t)B, (size_t)R * C, src, (size_t)R * C, dst, (size_t)(R + n) * C)) != NMZ_OK)
+        if ((s = be->copy(be, (size_t)B, (size_t)(R * C), src, (size_t)(R * C), dst, (size_t)((R + n) * C))) != NMZ_OK)
             return s;
     }
     tmp = *t;
@@ -114,7 +116,7 @@ nmz_status nmz__tensor_extend(nmz_tensor *t, nmz_tensor *spare, int B, int n, in
     return NMZ_OK;
 }
 
-nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int *shape) {
+nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int64_t *shape) {
     nmz_status s;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");
     memset(t, 0, sizeof *t);
@@ -123,8 +125,8 @@ nmz_status nmz_tensor_init(nmz_tensor *t, int rank, const int *shape) {
     return s;
 }
 
-nmz_status nmz__tensor_shape_only(nmz_tensor *t, int rank, const int *shape) {
-    size_t n;
+nmz_status nmz__tensor_shape_only(nmz_tensor *t, int rank, const int64_t *shape) {
+    int64_t n;
     nmz_status s;
     int i;
     if (!t) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");
@@ -140,12 +142,13 @@ nmz_status nmz__tensor_storage(nmz_tensor *t) {
     nmz_status s;
     if (nmz__tensor_stored(t)) return NMZ_OK;
     if ((s = nmz_tensor_reshape(t, t->rank, t->shape)) != NMZ_OK) return s; /* (more than its capacity: allocated) */
-    memset(t->data, 0, t->size * sizeof(float));
+    memset(t->data, 0, (size_t)t->size * sizeof(float));
     return NMZ_OK;
 }
 
 void nmz__tensor_unstore(nmz_tensor *t) {
-    int rank = t->rank, shape[NMZ_MAX_RANK], i;
+    int rank = t->rank, i;
+    int64_t shape[NMZ_MAX_RANK];
     for (i = 0; i < NMZ_MAX_RANK; i++) shape[i] = t->shape[i];
     nmz_tensor_free(t);
     nmz__tensor_shape_only(t, rank, shape);
@@ -164,22 +167,22 @@ nmz_status nmz_tensor_copy(nmz_tensor *dst, const nmz_tensor *src) {
         const float *sp = nmz__r(be, src);
         float *dp = nmz__w(be, dst);
         if (!sp || !dp) return nmz__op_failed();
-        return be->copy(be, 1, src->size, sp, src->size, dp, src->size);
+        return be->copy(be, 1, (size_t)src->size, sp, (size_t)src->size, dp, (size_t)src->size);
     }
-    memcpy(nmz__hw(dst), nmz__hr(src), src->size * sizeof(float));
+    memcpy(nmz__hw(dst), nmz__hr(src), (size_t)src->size * sizeof(float));
     return NMZ_OK;
 }
 
 void nmz_tensor_zero(nmz_tensor *t) {
     if (!t || !t->size) return;
-    if (t->dev && t->dev->ptr && t->dev->cap >= t->size && t->dev->where != NMZ__HOST) {
+    if (t->dev && t->dev->ptr && t->dev->cap >= (size_t)t->size && t->dev->where != NMZ__HOST) {
         const nmz_backend *be = t->dev->be;
-        if (be->fill(be, t->size, 0.0f, t->dev->ptr) == NMZ_OK) {
+        if (be->fill(be, (size_t)t->size, 0.0f, t->dev->ptr) == NMZ_OK) {
             t->dev->where = NMZ__DEVICE;
             return;
         }
     }
-    if (t->data) memset(nmz__hw(t), 0, t->size * sizeof(float));
+    if (t->data) memset(nmz__hw(t), 0, (size_t)t->size * sizeof(float));
 }
 
 void nmz_tensor_free(nmz_tensor *t) {
@@ -189,17 +192,17 @@ void nmz_tensor_free(nmz_tensor *t) {
         free(t->dev);
     }
     free(t->data);
-    nmz__mem_give(t->capacity * sizeof(float));
+    nmz__mem_give((size_t)t->capacity * sizeof(float));
     memset(t, 0, sizeof *t);
 }
 
-int nmz_tensor_cols(const nmz_tensor *t) {
+int64_t nmz_tensor_cols(const nmz_tensor *t) {
     if (!t || t->rank == 0) return 1;
     return t->shape[t->rank - 1];
 }
 
-size_t nmz_tensor_rows(const nmz_tensor *t) {
-    int c = nmz_tensor_cols(t);
+int64_t nmz_tensor_rows(const nmz_tensor *t) {
+    int64_t c = nmz_tensor_cols(t);
     if (!t || c <= 0) return 0;
-    return t->size / (size_t)c;
+    return t->size / c;
 }

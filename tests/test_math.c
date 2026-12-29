@@ -6,20 +6,19 @@
 #include <string.h>
 
 static void fill(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 /* one-hot rows (or soft targets if soft != 0) */
 static void fill_targets(nmz_tensor *t, nmz_rng *r, int onehot, int soft) {
-    size_t rows = nmz_tensor_rows(t), i;
-    int k, cols = nmz_tensor_cols(t);
+    int64_t rows = nmz_tensor_rows(t), i, k, cols = nmz_tensor_cols(t);
     if (!onehot && !soft) {
         fill(t, r, 0.0, 1.0);
         return;
     }
     for (i = 0; i < rows; i++) {
-        float *tr = t->data + i * (size_t)cols;
+        float *tr = t->data + i * cols;
         for (k = 0; k < cols; k++) tr[k] = soft ? (float)(0.1 + 0.4 * nmz_rng_uniform(r)) : 0.0f;
         if (onehot) tr[nmz_rng_below(r, (uint32_t)cols)] = 1.0f;
     }
@@ -32,13 +31,14 @@ typedef struct spec {
 } spec;
 
 /* Build net, random batch, run gradcheck; returns failures. */
-static size_t run_gradcheck(const char *label, int in_rank, const int *in_shape, const spec *layers,
+static size_t run_gradcheck(const char *label, int in_rank, const int64_t *in_shape, const spec *layers,
                             int n_layers, nmz_loss loss, int batch, int onehot, int soft, uint64_t seed) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_gradcheck_result res;
     nmz_rng r;
-    int i, shape[NMZ_MAX_RANK];
+    int i;
+    int64_t shape[NMZ_MAX_RANK];
     const nmz_tensor *y;
     memset(&res, 0, sizeof res);
     nmz_rng_seed(&r, seed, 3);
@@ -75,7 +75,7 @@ static size_t run_gradcheck(const char *label, int in_rank, const int *in_shape,
 }
 
 static void test_gradcheck_activations(void) {
-    int in = 3;
+    int64_t in = 3;
     spec s[2];
     int a;
     for (a = 0; a < NMZ_ACT_COUNT; a++) {
@@ -93,7 +93,7 @@ static void test_gradcheck_activations(void) {
 }
 
 static void test_gradcheck_outputs(void) {
-    int in = 3;
+    int64_t in = 3;
     spec sig[2] = {{4, NMZ_ACT_TANH, 0}, {3, NMZ_ACT_SIGMOID, 0}};
     spec smx[2] = {{4, NMZ_ACT_TANH, 0}, {3, NMZ_ACT_SOFTMAX, 0}};
     run_gradcheck("sigmoid output / mse", 1, &in, sig, 2, NMZ_LOSS_MSE, 4, 0, 0, 21);
@@ -103,7 +103,7 @@ static void test_gradcheck_outputs(void) {
 }
 
 static void test_gradcheck_deep(void) {
-    int in = 3, in2[2] = {3, 4};
+    int64_t in = 3, in2[2] = {3, 4};
     spec deep[4] = {{5, NMZ_ACT_TANH, 0}, {4, NMZ_ACT_RELU, 0}, {4, NMZ_ACT_SIGMOID, 0}, {2, NMZ_ACT_LINEAR, 0}};
     spec seq[2] = {{5, NMZ_ACT_TANH, 0}, {2, NMZ_ACT_LINEAR, 0}};
     spec one[1] = {{3, NMZ_ACT_LINEAR, 0}};
@@ -145,7 +145,7 @@ static void test_hand_computed(void) {
     const nmz_tensor *y;
     nmz_layer *d;
     float *W, *b, *dW, *db;
-    int in = 2, xs[2] = {1, 2};
+    int64_t in = 2, xs[2] = {1, 2};
     double L;
     CHECK_OK(nmz_net_create(&net, 1, &in, 1));
     CHECK_OK(nmz_net_add(net, nmz_layer_dense(2, NMZ_INIT_XAVIER)));
@@ -199,9 +199,9 @@ static void test_softmax_ce_values(void) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     nmz_layer *d;
-    int in = 2, xs[2] = {2, 2}, ts[2] = {2, 3};
+    int64_t in = 2, xs[2] = {2, 2}, ts[2] = {2, 3};
     double L;
-    size_t i;
+    int64_t i;
     CHECK_OK(nmz_net_create(&net, 1, &in, 1));
     CHECK_OK(nmz_net_add_dense(net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_XAVIER));
     CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY));
@@ -232,10 +232,10 @@ static void test_softmax_ce_values(void) {
 
 static void test_init_distribution(void) {
     nmz_net *net = NULL;
-    int in = 200;
+    int64_t in = 200;
     nmz_tensor *W;
     double sum = 0, sq = 0, lim_x = sqrt(6.0 / (200 + 100)), lim_h = sqrt(6.0 / 200), mx = 0;
-    size_t i;
+    int64_t i;
     CHECK_OK(nmz_net_create(&net, 1, &in, 5));
     CHECK_OK(nmz_net_add_dense(net, 100, NMZ_ACT_TANH, NMZ_INIT_AUTO)); /* → xavier */
     CHECK_OK(nmz_net_add_dense(net, 50, NMZ_ACT_RELU, NMZ_INIT_AUTO));  /* → he */

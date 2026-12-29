@@ -19,9 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y) {
+nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int64_t n, float *y) {
     nmz_tensor in = NMZ_TENSOR_EMPTY;
-    int shape[NMZ_MAX_RANK + 1], i, start, chunk = 256, n_in, n_out;
+    int64_t shape[NMZ_MAX_RANK + 1], start, chunk = 256, n_in, n_out;
+    int i;
     nmz_status s = NMZ_OK;
     if (!net || !x || !y || n < 0) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
@@ -30,17 +31,17 @@ nmz_status nmz_net_predict_batch(nmz_net *net, const float *x, int n, float *y) 
     n_in = nmz_net_input_size(net);
     n_out = nmz_net_output_size(net);
     for (start = 0; start < n && s == NMZ_OK; start += chunk) {
-        int b = n - start < chunk ? n - start : chunk;
+        int64_t b = n - start < chunk ? n - start : chunk;
         const nmz_tensor *out;
         shape[0] = b;
         for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
-        memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
+        memcpy(nmz__hw(&in), x + (size_t)(start * n_in), (size_t)(b * n_in) * sizeof(float));
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
         /* the predictions: the loss's links (probabilities, standard deviations) on every row of the output, as
          * nmz_net_predict (a sample's output may have several: a dense layer on [H, W] gives [H, units]) */
-        if ((s = nmz_net_output_links(net, out->size / (size_t)nmz__net_out_cols(net), nmz__hr(out),
-                                      y + (size_t)start * n_out)) != NMZ_OK)
+        if ((s = nmz_net_output_links(net, (size_t)(out->size / nmz__net_out_cols(net)), nmz__hr(out),
+                                      y + (size_t)(start * n_out))) != NMZ_OK)
             break;
     }
     nmz_tensor_free(&in);
@@ -79,7 +80,7 @@ void nmz_importance_free(nmz_importance *imp) {
 }
 
 /* [T, F] samples: T and F; flat: T = 1, F = inputs */
-static void sample_tf(const nmz_dataset *ds, int *T, int *F) {
+static void sample_tf(const nmz_dataset *ds, int64_t *T, int64_t *F) {
     if (ds->sample_rank == 2 && ds->sample_shape[0] * ds->sample_shape[1] == ds->n_inputs) {
         *T = ds->sample_shape[0];
         *F = ds->sample_shape[1];
@@ -89,9 +90,9 @@ static void sample_tf(const nmz_dataset *ds, int *T, int *F) {
     }
 }
 
-static const char *feature_name(const nmz_dataset *ds, int f, char *buf, size_t n) {
+static const char *feature_name(const nmz_dataset *ds, int64_t f, char *buf, size_t n) {
     if (ds->input_names && f < ds->n_input_names) return ds->input_names[f];
-    snprintf(buf, n, "x%d", f);
+    snprintf(buf, n, "x%" PRId64, f);
     return buf;
 }
 
@@ -115,8 +116,8 @@ static nmz_status add_own(char ***names, int *n, int *cap, char *own) {
 
 static nmz_status add_name(char ***names, int *n, int *cap, const char *s) { return add_own(names, n, cap, nmz__strdup(s)); }
 
-static int find_feature(const nmz_dataset *ds, int F, const char *s, size_t len) {
-    int f;
+static int64_t find_feature(const nmz_dataset *ds, int64_t F, const char *s, size_t len) {
+    int64_t f;
     char buf[24];
     for (f = 0; f < F; f++) {
         const char *nm = feature_name(ds, f, buf, sizeof buf);
@@ -128,11 +129,12 @@ static int find_feature(const nmz_dataset *ds, int F, const char *s, size_t len)
 /* "NAME=COLS;NAME=COLS" (also one group per line): every group's inputs,
  * sorted and without repeats, as start[g] .. start[g + 1] in members; an
  * input may be in several groups; a group without inputs is an error */
-static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, int F, char ***names_out, int *n_out,
-                              int **start_out, int **members_out) {
+static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int64_t T, int64_t F, char ***names_out,
+                              int *n_out, int64_t **start_out, int64_t **members_out) {
     const char *p = spec;
     char **nm = NULL, *buf = NULL; /* (the group's name, in nm) */
-    int n = 0, cap = 0, *start = NULL, *mem = NULL, n_mem = 0, cap_mem = 0, *mark = NULL, e;
+    int n = 0, cap = 0, *mark = NULL;
+    int64_t *start = NULL, *mem = NULL, n_mem = 0, cap_mem = 0, e;
     nmz_status s = NMZ_OK;
     if (!(mark = calloc((size_t)ds->n_inputs + 1, sizeof *mark)) || !(start = malloc(sizeof *start))) {
         free(mark);
@@ -142,7 +144,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
     while (*p && s == NMZ_OK) {
         const char *semi = p, *eq, *q, *end;
         size_t len;
-        int first = n_mem, cnt, *ns;
+        int64_t first = n_mem, cnt, *ns;
         while (*semi && *semi != ';' && *semi != '\n') semi++;
         len = (size_t)(semi - p);
         end = p + len;
@@ -156,7 +158,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
         eq = memchr(p, '=', len);
         if (!eq || eq == p) {
             s = nmz__fail(NMZ_ERR_ARG, "--groups: '%.*s' is not NAME=COLUMNS (groups are separated by ';' or lines)",
-                          (int)len, p);
+                          len > INT_MAX ? INT_MAX : (int)len, p);
             break;
         }
         {
@@ -174,8 +176,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
             const char *c = memchr(q, ',', (size_t)(end - q));
             size_t il = c ? (size_t)(c - q) : (size_t)(end - q);
             char *item, *x;
-            long a, b;
-            int f, t;
+            int64_t a, b, f, t;
             while (il && (*q == ' ' || *q == '\t')) q++, il--;
             while (il && (q[il - 1] == ' ' || q[il - 1] == '\t')) il--;
             if (!il) {
@@ -188,10 +189,10 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
             }
             memcpy(item, q, il);
             item[il] = '\0';
-            a = strtol(item, &x, 10);
+            a = strtoll(item, &x, 10);
             if (x != item && *x == '\0') {
                 b = a;
-            } else if (x != item && *x == '-' && (b = strtol(x + 1, &x, 10), *x == '\0')) {
+            } else if (x != item && *x == '-' && (b = strtoll(x + 1, &x, 10), *x == '\0')) {
                 /* A-B */
             } else if ((f = find_feature(ds, F, item, il)) >= 0) { /* a feature: every time step */
                 a = 1;
@@ -203,7 +204,8 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
                 break;
             }
             if (b >= a && (a < 0 || b >= ds->n_inputs)) {
-                s = nmz__fail(NMZ_ERR_ARG, "--groups: inputs %s are out of range (0..%d)", item, ds->n_inputs - 1);
+                s = nmz__fail(NMZ_ERR_ARG, "--groups: inputs %s are out of range (0..%" PRId64 ")", item,
+                              ds->n_inputs - 1);
                 free(item);
                 break;
             }
@@ -218,7 +220,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
             break;
         }
         if (n_mem + cnt > cap_mem) {
-            int nc = cap_mem ? cap_mem : 1024, *nmm;
+            int64_t nc = cap_mem ? cap_mem : 1024, *nmm;
             while (nc < n_mem + cnt) nc *= 2;
             if (!(nmm = realloc(mem, (size_t)nc * sizeof *nmm))) {
                 s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -241,7 +243,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
     if (s == NMZ_OK && n == 0) s = nmz__fail(NMZ_ERR_ARG, "--groups: no groups");
     free(mark);
     if (s != NMZ_OK) {
-        for (e = 0; e < n; e++) free(nm[e]);
+        for (e = 0; e < (int64_t)n; e++) free(nm[e]);
         free(nm);
         free(start);
         free(mem);
@@ -256,7 +258,8 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
 
 nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
                                  int *n_groups) {
-    int T, F, e, n = 0, cap = 0, *go;
+    int64_t T, F, e;
+    int n = 0, cap = 0, *go; /* (a group's number is an int: past INT_MAX groups add_own fails, before any is used) */
     char **nm = NULL, fb[24];
     nmz_status s = NMZ_OK;
     if (!ds || !group_of || !names || !n_groups) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
@@ -265,37 +268,39 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
     if (!go) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (!spec || !*spec || !strcmp(spec, "inputs")) {
         for (e = 0; e < ds->n_inputs && s == NMZ_OK; e++) {
-            int t = e / F, f = e % F;
-            go[e] = e;
-            if (T > 1) s = add_own(&nm, &n, &cap, nmz__aprintf("%s@%d", feature_name(ds, f, fb, sizeof fb), T - 1 - t));
+            int64_t t = e / F, f = e % F;
+            go[e] = (int)e; /* (e < INT_MAX here: add_own fails at that many groups) */
+            if (T > 1)
+                s = add_own(&nm, &n, &cap, nmz__aprintf("%s@%" PRId64, feature_name(ds, f, fb, sizeof fb), T - 1 - t));
             else s = add_name(&nm, &n, &cap, feature_name(ds, f, fb, sizeof fb));
         }
     } else if (!strcmp(spec, "features")) {
-        for (e = 0; e < ds->n_inputs; e++) go[e] = e % F;
+        for (e = 0; e < ds->n_inputs; e++) go[e] = (int)(e % F); /* (F groups: more than an int fail below) */
         for (e = 0; e < F && s == NMZ_OK; e++) s = add_name(&nm, &n, &cap, feature_name(ds, e, fb, sizeof fb));
     } else if (!strncmp(spec, "ages", 4) && (spec[4] == '\0' || spec[4] == ':')) {
-        int per = 1;
+        int64_t per = 1;
         if (spec[4] == ':') {
             char *end;
-            long v = strtol(spec + 5, &end, 10);
+            long long v = strtoll(spec + 5, &end, 10);
             if (end == spec + 5 || *end || v < 1 || v > T) {
                 free(go);
-                return nmz__fail(NMZ_ERR_ARG, "ages:N needs 1 <= N <= %d (the window)", T);
+                return nmz__fail(NMZ_ERR_ARG, "ages:N needs 1 <= N <= %" PRId64 " (the window)", T);
             }
-            per = (int)v;
+            per = (int64_t)v;
         }
         if (T < 2) {
             free(go);
             return nmz__fail(NMZ_ERR_ARG, "ages groups need [time, features] samples (windows)");
         }
-        for (e = 0; e < ds->n_inputs; e++) go[e] = (T - 1 - e / F) / per;
+        for (e = 0; e < ds->n_inputs; e++) go[e] = (int)((T - 1 - e / F) / per); /* (T / per groups: as above) */
         for (e = 0; e * per < T && s == NMZ_OK; e++) {
-            int hi = (e + 1) * per - 1 < T - 1 ? (e + 1) * per - 1 : T - 1;
-            if (per == 1) s = add_own(&nm, &n, &cap, nmz__aprintf("age %d", e));
-            else s = add_own(&nm, &n, &cap, nmz__aprintf("ages %d-%d", e * per, hi));
+            int64_t hi = (e + 1) * per - 1 < T - 1 ? (e + 1) * per - 1 : T - 1;
+            if (per == 1) s = add_own(&nm, &n, &cap, nmz__aprintf("age %" PRId64, e));
+            else s = add_own(&nm, &n, &cap, nmz__aprintf("ages %" PRId64 "-%" PRId64, e * per, hi));
         }
     } else { /* NAME=COLS;NAME=COLS: an input in one group only here (nmz_importance_set_parse allows overlaps) */
-        int *gs = NULL, *gm = NULL, g, k;
+        int64_t *gs = NULL, *gm = NULL, k;
+        int g;
         free(go);
         go = NULL;
         if ((s = parse_named(ds, spec, T, F, &nm, &n, &gs, &gm)) != NMZ_OK) return s;
@@ -304,8 +309,9 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
         for (g = 0; go && g < n && s == NMZ_OK; g++)
             for (k = gs[g]; k < gs[g + 1]; k++) {
                 if (go[gm[k]] >= 0) {
-                    s = nmz__fail(NMZ_ERR_ARG, "--groups: input %d is in groups '%s' and '%s' (here an input is in one group; "
-                                  "nmz_importance_set_parse permutes overlapping groups each on its own)", gm[k],
+                    s = nmz__fail(NMZ_ERR_ARG,
+                                  "--groups: input %" PRId64 " is in groups '%s' and '%s' (here an input is in one "
+                                  "group; nmz_importance_set_parse permutes overlapping groups each on its own)", gm[k],
                                   nm[go[gm[k]]], nm[g]);
                     break;
                 }
@@ -314,7 +320,7 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
         free(gs);
         free(gm);
         if (s != NMZ_OK) {
-            for (e = 0; e < n; e++) free(nm[e]);
+            for (e = 0; e < (int64_t)n; e++) free(nm[e]);
             free(nm);
             free(go);
             return s;
@@ -322,7 +328,7 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
     }
     if (s == NMZ_OK && n == 0) s = nmz__fail(NMZ_ERR_ARG, "--groups: no groups");
     if (s != NMZ_OK) {
-        for (e = 0; e < n; e++) free(nm[e]);
+        for (e = 0; e < (int64_t)n; e++) free(nm[e]);
         free(nm);
         free(go);
         return s;
@@ -345,7 +351,8 @@ static double t975(int df) {
 /* the first layer's weights for input value e: their squared norm, or -1 */
 static int first_weights(nmz_net *net, const nmz_dataset *ds, double *w2) {
     nmz_layer *l = NULL;
-    int i, T, F;
+    int64_t T, F;
+    int i;
     sample_tf(ds, &T, &F);
     for (i = 0; i < nmz_net_layer_count(net); i++) { /* past shape-only layers */
         l = nmz_net_layer(net, i);
@@ -360,25 +367,27 @@ static int first_weights(nmz_net *net, const nmz_dataset *ds, double *w2) {
         if (!d) continue;
         if ((!strcmp(nm, "W") && W->rank == 2 && W->shape[0] == ds->n_inputs) || /* dense on every input */
             (!strcmp(nm, "W_x") && W->rank == 2 && W->shape[0] == F)) {          /* recurrent: per feature */
-            int rows = W->shape[0], cols = W->shape[1];
+            const int64_t rows = W->shape[0];
+            const size_t cols = (size_t)W->shape[1];
             for (e = 0; e < (size_t)ds->n_inputs; e++) {
                 size_t r = rows == ds->n_inputs ? e : e % (size_t)F;
                 double sum = 0.0;
-                for (k = 0; k < (size_t)cols; k++) sum += (double)d[r * cols + k] * d[r * cols + k];
+                for (k = 0; k < cols; k++) sum += (double)d[r * cols + k] * d[r * cols + k];
                 w2[e] = sum;
             }
             return 1;
         }
         if (!strcmp(nm, "W") && W->rank == 4 && ds->sample_rank == 3 && W->shape[1] == ds->sample_shape[0]) {
             /* conv2d [F, C, kh, kw]: an input value's channel */
-            int C = W->shape[1], per = W->shape[2] * W->shape[3], f, c;
-            size_t plane = (size_t)ds->sample_shape[1] * ds->sample_shape[2];
+            const int64_t C = W->shape[1], per = W->shape[2] * W->shape[3];
+            int64_t f, c;
+            size_t plane = (size_t)ds->sample_shape[1] * (size_t)ds->sample_shape[2];
             double *cw = calloc((size_t)C, sizeof *cw);
             if (!cw) return 0;
             for (f = 0; f < W->shape[0]; f++)
                 for (c = 0; c < C; c++)
                     for (k = 0; k < (size_t)per; k++) {
-                        double v = d[((size_t)f * C + c) * per + k];
+                        double v = d[(size_t)(f * C + c) * (size_t)per + k];
                         cw[c] += v * v;
                     }
             for (e = 0; e < (size_t)ds->n_inputs; e++) w2[e] = cw[e / plane];
@@ -391,11 +400,12 @@ static int first_weights(nmz_net *net, const nmz_dataset *ds, double *w2) {
 
 /* the smallest and largest standard deviation of the inputs as the first layer sees them: every input's sums
  * over the rows in order, a chunk of rows at a time (a lazy dataset's windows cut now) */
-static nmz_status input_spread(const nmz_net *net, const nmz_dataset *ds, int n_in, nmz_norm kind, int fitted,
+static nmz_status input_spread(const nmz_net *net, const nmz_dataset *ds, int64_t n_in, nmz_norm kind, int fitted,
                                const float *sc, double *lo, double *hi) {
     double *mm = calloc((size_t)n_in, sizeof *mm), *vv = calloc((size_t)n_in, sizeof *vv);
-    float *rows = malloc((size_t)256 * n_in * sizeof *rows + 1);
-    int pass, at, rr, i;
+    float *rows = malloc((size_t)256 * (size_t)n_in * sizeof *rows + 1);
+    int64_t at, rr, i;
+    int pass;
     nmz_status s = NMZ_OK;
     if (!mm || !vv || !rows) {
         free(mm);
@@ -405,21 +415,21 @@ static nmz_status input_spread(const nmz_net *net, const nmz_dataset *ds, int n_
     }
     for (pass = 0; pass < 2 && s == NMZ_OK; pass++)
         for (at = 0; at < ds->n_samples && s == NMZ_OK; at += 256) {
-            int b = ds->n_samples - at < 256 ? ds->n_samples - at : 256;
+            int64_t b = ds->n_samples - at < 256 ? ds->n_samples - at : 256;
             if ((s = nmz__dataset_rows(ds, NULL, at, b, rows)) != NMZ_OK) break;
             for (rr = 0; rr < b; rr++)
                 for (i = 0; i < n_in; i++) {
-                    double xv = rows[(size_t)rr * n_in + i];
+                    double xv = rows[(size_t)(rr * n_in + i)];
                     if (pass == 0) mm[i] += xv;
                     else vv[i] += (xv - mm[i]) * (xv - mm[i]);
                 }
             if (pass == 0 && at + b >= ds->n_samples)
-                for (i = 0; i < n_in; i++) mm[i] /= ds->n_samples;
+                for (i = 0; i < n_in; i++) mm[i] /= (double)ds->n_samples;
         }
     for (i = 0; i < n_in && s == NMZ_OK; i++) {
         double f = 1.0, v;
-        if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, (size_t)i)];
-        v = sqrt(vv[i] / ds->n_samples) * fabs(f);
+        if (kind != NMZ_NORM_NONE && fitted && sc) f = sc[nmz__norm_group_of(net, i)];
+        v = sqrt(vv[i] / (double)ds->n_samples) * fabs(f);
         if (v > 0.0 && v < *lo) *lo = v;
         if (v > *hi) *hi = v;
     }
@@ -438,7 +448,8 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     double *w2 = NULL, *sum = NULL, *sq = NULL;
     nmz__wsrc view;
     int lazy;
-    int *perm = NULL, *cols = NULL, g, r, i, k, n_in;
+    int64_t *perm = NULL, *cols = NULL, i, k, n_in;
+    int g, r;
     nmz_rng rng;
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !group_of || !out || n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
@@ -451,8 +462,8 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     n_in = ds.n_inputs;
     imp = calloc(1, sizeof *imp);
     lazy = ds.lazy != NULL; /* lazy windows: no copy of the inputs; the permutation is the view's */
-    x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
-    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
+    x = malloc(lazy ? 1 : (size_t)ds.n_samples * (size_t)n_in * sizeof *x + 1);
+    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * (size_t)n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     cols = malloc((size_t)n_in * sizeof *cols + 1);
@@ -484,7 +495,7 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     }
     for (i = 0; i < n_in; i++)
         if (group_of[i] >= n_groups) {
-            s = nmz__fail(NMZ_ERR_ARG, "input %d is in group %d of %d", i, group_of[i], n_groups);
+            s = nmz__fail(NMZ_ERR_ARG, "input %" PRId64 " is in group %d of %d", i, group_of[i], n_groups);
             goto done;
         } else if (group_of[i] >= 0) {
             imp->size[group_of[i]]++;
@@ -497,13 +508,13 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
         memset(saved, 0, (size_t)n_in);
         ds.lazy = &view;
     } else {
-        memcpy(x, dsp->x, (size_t)ds.n_samples * n_in * sizeof *x);
+        memcpy(x, dsp->x, (size_t)ds.n_samples * (size_t)n_in * sizeof *x);
         ds.x = x;
     }
     if ((s = nmz_net_evaluate(net, &ds, &imp->base_loss, NULL)) != NMZ_OK) goto done;
     nmz_rng_seed(&rng, o.seed, 0x1a2bu);
     for (g = 0; g < n_groups; g++) {
-        int nc = 0;
+        int64_t nc = 0;
         for (i = 0; i < n_in; i++)
             if (group_of[i] == g) cols[nc++] = i;
         if (!nc) {
@@ -514,7 +525,7 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
             double L = 0.0;
             for (i = 0; i < ds.n_samples; i++) perm[i] = i;
             for (i = ds.n_samples - 1; i > 0; i--) {
-                int j = (int)nmz_rng_below(&rng, (uint32_t)i + 1u), t = perm[i];
+                int64_t j = nmz__rng_index(&rng, i + 1), t = perm[i];
                 perm[i] = perm[j];
                 perm[j] = t;
             }
@@ -526,16 +537,16 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
                 for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 0;
             } else {
                 for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
-                    for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
+                    for (k = 0; k < nc; k++) saved[i * nc + k] = x[perm[i] * n_in + cols[k]];
                 for (i = 0; i < ds.n_samples; i++)
                     for (k = 0; k < nc; k++) {
-                        float t = x[(size_t)i * n_in + cols[k]];
-                        x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
-                        saved[(size_t)i * nc + k] = t; /* the original, to put back */
+                        float t = x[i * n_in + cols[k]];
+                        x[i * n_in + cols[k]] = saved[i * nc + k];
+                        saved[i * nc + k] = t; /* the original, to put back */
                     }
                 s = nmz_net_evaluate(net, &ds, &L, NULL);
                 for (i = 0; i < ds.n_samples; i++)
-                    for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+                    for (k = 0; k < nc; k++) x[i * n_in + cols[k]] = saved[i * nc + k];
             }
             if (s != NMZ_OK) goto done;
             sum[g] += L - imp->base_loss;
@@ -551,19 +562,20 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     }
     /* the first layer's weights, and how comparable the inputs' scales are */
     {
-        int known = first_weights(net, &ds, w2), fitted = 0, ng = 0;
+        int known = first_weights(net, &ds, w2), fitted = 0;
+        int64_t ng = 0;
         const float *off = NULL, *sc = NULL;
         double lo = HUGE_VAL, hi = 0.0;
         nmz_norm kind = nmz_net_normalization(net, &fitted, &ng, &off, &sc);
         for (g = 0; g < n_groups; g++) {
             double t = 0.0;
-            int c = 0;
+            int64_t c = 0;
             for (i = 0; known && i < n_in; i++)
                 if (group_of[i] == g) {
                     t += w2[i];
                     c++;
                 }
-            imp->weight[g] = known && c ? sqrt(t / c) : NAN;
+            imp->weight[g] = known && c ? sqrt(t / (double)c) : NAN;
         }
         if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
         imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
@@ -595,7 +607,8 @@ void nmz_importance_set_free(nmz_importance_set *set) {
 
 nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz_importance_set **out) {
     nmz_importance_set *set;
-    int T, F, *go = NULL, n = 0, g, e, k;
+    int64_t T, F, e;
+    int *go = NULL, n = 0, g;
     char **nm = NULL;
     const char *p = spec;
     nmz_status s;
@@ -630,7 +643,7 @@ nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz
         if (go[e] >= 0) set->start[go[e] + 1]++;
     for (g = 0; g < n; g++) set->start[g + 1] += set->start[g];
     {
-        int *at = malloc((size_t)n * sizeof *at + 1);
+        int64_t *at = malloc((size_t)n * sizeof *at + 1);
         if (!at) {
             free(go);
             nmz_importance_set_free(set);
@@ -648,7 +661,6 @@ nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz
             nmz_importance_set_free(set);
             return s;
         }
-    (void)k;
     *out = set;
     return NMZ_OK;
 }
@@ -657,7 +669,8 @@ nmz_status nmz_importance_set_parse(const nmz_dataset *ds, const char *spec, nmz
  * and targets t [rows × target cols], added to acc (its head's weight
  * included, so the terms add up to the loss) */
 static void target_terms(const nmz_net *net, size_t rows, const float *y, const float *t, double *acc) {
-    int cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), k, h;
+    int64_t cols = nmz__net_out_cols(net), tcols = nmz__net_target_cols(net), k;
+    int h;
     size_t r;
     if (!NMZ__HOST_LOSS(net->loss)) {
         for (r = 0; r < rows; r++) {
@@ -677,7 +690,7 @@ static void target_terms(const nmz_net *net, size_t rows, const float *y, const 
     for (h = 0; h < net->n_heads; h++) {
         const nmz_loss_head *hd = &net->heads[h];
         double w = hd->weight;
-        int c = hd->count;
+        int64_t c = hd->count;
         for (r = 0; r < rows; r++) {
             const float *yr = y + r * (size_t)cols + hd->first, *tr = t + r * (size_t)tcols + hd->target_first;
             double *a = acc + hd->target_first;
@@ -711,7 +724,7 @@ static void target_terms(const nmz_net *net, size_t rows, const float *y, const 
                 break;
             }
             case NMZ_HEAD_GAUSS: {
-                int K = c / 2;
+                int64_t K = c / 2;
                 for (k = 0; k < K; k++) {
                     double sv = yr[K + k], iv, e = (double)tr[k] - yr[k];
                     sv = sv < NMZ_GAUSS_LOGVAR_MIN ? NMZ_GAUSS_LOGVAR_MIN : sv > NMZ_GAUSS_LOGVAR_MAX ? NMZ_GAUSS_LOGVAR_MAX : sv;
@@ -728,28 +741,29 @@ static void target_terms(const nmz_net *net, size_t rows, const float *y, const 
 }
 
 /* the loss over ds (rows of x), each target's term in terms[tcols]; *total their sum */
-static nmz_status loss_terms(nmz_net *net, const nmz_dataset *ds, const float *x, double *terms, int tcols,
+static nmz_status loss_terms(nmz_net *net, const nmz_dataset *ds, const float *x, double *terms, int64_t tcols,
                              double *total) {
     nmz_tensor in = NMZ_TENSOR_EMPTY;
-    int shape[NMZ_MAX_RANK + 1], i, start, chunk = 256, n_in = ds->n_inputs, n = ds->n_samples;
+    int64_t shape[NMZ_MAX_RANK + 1], k, start, chunk = 256, n_in = ds->n_inputs, n = ds->n_samples;
+    int i;
     nmz_status s = NMZ_OK;
-    for (i = 0; i < tcols; i++) terms[i] = 0.0;
+    for (k = 0; k < tcols; k++) terms[k] = 0.0;
     for (start = 0; start < n && s == NMZ_OK; start += chunk) {
-        int b = n - start < chunk ? n - start : chunk;
+        int64_t b = n - start < chunk ? n - start : chunk;
         const nmz_tensor *out;
         shape[0] = b;
         for (i = 0; i < net->in_rank; i++) shape[i + 1] = net->in_shape[i];
         if ((s = nmz_tensor_reshape(&in, net->in_rank + 1, shape)) != NMZ_OK) break;
-        if (x) memcpy(nmz__hw(&in), x + (size_t)start * n_in, (size_t)b * n_in * sizeof(float));
+        if (x) memcpy(nmz__hw(&in), x + (size_t)(start * n_in), (size_t)(b * n_in) * sizeof(float));
         else if ((s = nmz__dataset_rows(ds, NULL, start, b, nmz__hw(&in))) != NMZ_OK) break; /* lazy */
         if ((s = nmz_net_forward(net, &in, &out)) != NMZ_OK) break;
-        target_terms(net, (size_t)b, nmz__hr(out), ds->y + (size_t)start * tcols, terms);
+        target_terms(net, (size_t)b, nmz__hr(out), ds->y + (size_t)(start * tcols), terms);
     }
     nmz_tensor_free(&in);
     *total = 0.0;
-    for (i = 0; i < tcols; i++) {
-        terms[i] /= (double)n;
-        *total += terms[i];
+    for (k = 0; k < tcols; k++) {
+        terms[k] /= (double)n;
+        *total += terms[k];
     }
     return s;
 }
@@ -763,7 +777,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     double *w2 = NULL, *terms = NULL, *rt = NULL, *tsq = NULL;
     nmz__wsrc view;
     int lazy;
-    int *perm = NULL, g, r, i, k, n_in, tcols, n_groups, done = 0, total_passes, finished = 0;
+    int64_t *perm = NULL, i, k, n_in, tcols;
+    int g, r, n_groups, done = 0, total_passes, finished = 0;
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !set || !out || set->n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
@@ -776,23 +791,26 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "permutation importance is for numeric inputs, not text");
     tcols = nmz__net_target_cols(net);
     if (!ds.y || ds.n_outputs != tcols || ds.n_inputs != nmz_net_input_size(net))
-        return nmz__fail(NMZ_ERR_ARG, "the data has %d inputs and %d targets; the model takes %d and reads %d",
+        return nmz__fail(NMZ_ERR_ARG,
+                         "the data has %" PRId64 " inputs and %" PRId64 " targets; the model takes %" PRId64
+                         " and reads %" PRId64,
                          ds.n_inputs, ds.n_outputs, nmz_net_input_size(net), tcols);
     n_in = ds.n_inputs;
     n_groups = set->n_groups;
     for (g = 0; g < n_groups; g++)
         for (k = set->start[g]; k < set->start[g + 1]; k++)
             if (set->members[k] < 0 || set->members[k] >= n_in)
-                return nmz__fail(NMZ_ERR_ARG, "group %d names input %d of %d", g + 1, set->members[k], n_in);
+                return nmz__fail(NMZ_ERR_ARG, "group %d names input %" PRId64 " of %" PRId64, g + 1, set->members[k],
+                                 n_in);
     if (n_groups > 0 && o.repeats > (INT_MAX - 1) / n_groups) /* (the passes are counted in an int: on_pass) */
         return nmz__fail(NMZ_ERR_ARG, "%d groups x %d repeats: too many passes to count", n_groups, o.repeats);
     total_passes = 1 + n_groups * o.repeats;
     imp = calloc(1, sizeof *imp);
     if (o.sample > 0 && o.sample < ds.n_samples) { /* rows drawn at random, read into a copy */
-        int *idx = malloc((size_t)ds.n_samples * sizeof *idx), j;
+        int64_t *idx = malloc((size_t)ds.n_samples * sizeof *idx), j;
         nmz_rng rs;
-        if (!idx || !(xsub = malloc((size_t)o.sample * n_in * sizeof *xsub + 1)) ||
-            !(ysub = malloc((size_t)o.sample * tcols * sizeof *ysub + 1))) {
+        if (!idx || !(xsub = malloc((size_t)o.sample * (size_t)n_in * sizeof *xsub + 1)) ||
+            !(ysub = malloc((size_t)o.sample * (size_t)tcols * sizeof *ysub + 1))) {
             free(idx);
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto done;
@@ -800,7 +818,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         nmz_rng_seed(&rs, o.seed, 0x5a3bu);
         for (i = 0; i < ds.n_samples; i++) idx[i] = i;
         for (i = 0; i < o.sample; i++) { /* a partial Fisher-Yates: the first `sample` are the draw */
-            j = i + (int)nmz_rng_below(&rs, (uint32_t)(ds.n_samples - i));
+            j = i + nmz__rng_index(&rs, ds.n_samples - i);
             k = idx[i];
             idx[i] = idx[j];
             idx[j] = k;
@@ -813,7 +831,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             }
         s = nmz__dataset_rows(&ds, idx, 0, o.sample, xsub);
         for (i = 0; s == NMZ_OK && i < o.sample; i++)
-            memcpy(ysub + (size_t)i * tcols, ds.y + (size_t)idx[i] * tcols, (size_t)tcols * sizeof *ysub);
+            memcpy(ysub + (size_t)(i * tcols), ds.y + (size_t)(idx[i] * tcols), (size_t)tcols * sizeof *ysub);
         free(idx);
         if (s != NMZ_OK) goto done;
         ds.x = xsub;
@@ -822,8 +840,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         ds.n_samples = o.sample;
     }
     lazy = ds.lazy != NULL; /* lazy windows: no copy of the inputs; the permutation is the view's */
-    x = malloc(lazy ? 1 : (size_t)ds.n_samples * n_in * sizeof *x + 1);
-    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * n_in * sizeof *saved + 1);
+    x = malloc(lazy ? 1 : (size_t)ds.n_samples * (size_t)n_in * sizeof *x + 1);
+    saved = malloc(lazy ? (size_t)n_in + 1 : (size_t)ds.n_samples * (size_t)n_in * sizeof *saved + 1);
     w2 = malloc((size_t)n_in * sizeof *w2 + 1);
     perm = malloc((size_t)ds.n_samples * sizeof *perm);
     terms = malloc((size_t)tcols * sizeof *terms + 1);
@@ -843,10 +861,10 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     imp->ci = malloc((size_t)n_groups * sizeof *imp->ci);
     imp->weight = malloc((size_t)n_groups * sizeof *imp->weight);
     imp->seeds = malloc((size_t)o.repeats * sizeof *imp->seeds);
-    imp->repeat_delta = calloc((size_t)n_groups * o.repeats, sizeof *imp->repeat_delta);
+    imp->repeat_delta = calloc((size_t)n_groups * (size_t)o.repeats, sizeof *imp->repeat_delta);
     imp->target_base = calloc((size_t)tcols + 1, sizeof *imp->target_base);
-    imp->target_delta = calloc((size_t)n_groups * tcols + 1, sizeof *imp->target_delta);
-    imp->target_ci = malloc((size_t)n_groups * tcols * sizeof *imp->target_ci + 1);
+    imp->target_delta = calloc((size_t)n_groups * (size_t)tcols + 1, sizeof *imp->target_delta);
+    imp->target_ci = malloc((size_t)n_groups * (size_t)tcols * sizeof *imp->target_ci + 1);
     if (!imp->names || !imp->size || !imp->delta || !imp->ci || !imp->weight || !imp->seeds || !imp->repeat_delta ||
         !imp->target_base || !imp->target_delta || !imp->target_ci) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -869,7 +887,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         memset(saved, 0, (size_t)n_in);
         ds.lazy = &view;
     } else {
-        memcpy(x, ds.x, (size_t)ds.n_samples * n_in * sizeof *x); /* the rows (a sample's copy, or the data's) */
+        /* the rows (a sample's copy, or the data's) */
+        memcpy(x, ds.x, (size_t)ds.n_samples * (size_t)n_in * sizeof *x);
         ds.x = x;
     }
     if ((s = loss_terms(net, &ds, lazy ? NULL : x, imp->target_base, tcols, &imp->base_loss)) != NMZ_OK) goto done;
@@ -879,22 +898,23 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     }
     for (r = 0; r < o.repeats; r++) imp->seeds[r] = o.seed + (uint64_t)r; /* one row order per repeat, every group's */
     { /* the first layer's weights, and how comparable the inputs' scales are (as nmz_net_importance) */
-        int known = first_weights(net, &ds, w2), fitted = 0, ng = 0;
+        int known = first_weights(net, &ds, w2), fitted = 0;
+        int64_t ng = 0;
         const float *off = NULL, *sc = NULL;
         double lo = HUGE_VAL, hi = 0.0;
         nmz_norm kind = nmz_net_normalization(net, &fitted, &ng, &off, &sc);
         for (g = 0; g < n_groups; g++) {
             double t = 0.0;
-            int c = set->start[g + 1] - set->start[g];
+            int64_t c = set->start[g + 1] - set->start[g];
             for (k = set->start[g]; known && k < set->start[g + 1]; k++) t += w2[set->members[k]];
-            imp->weight[g] = known && c ? sqrt(t / c) : NAN;
+            imp->weight[g] = known && c ? sqrt(t / (double)c) : NAN;
         }
         if ((s = input_spread(net, &ds, n_in, kind, fitted, sc, &lo, &hi)) != NMZ_OK) goto done;
         imp->scale_ratio = lo < HUGE_VAL && lo > 0.0 ? hi / lo : NAN;
     }
     for (g = 0; g < n_groups && !imp->stopped; g++) { /* a group at a time, all its repeats: then it is final */
-        const int *cols = set->members + set->start[g];
-        int nc = set->start[g + 1] - set->start[g];
+        const int64_t *cols = set->members + set->start[g];
+        int64_t nc = set->start[g + 1] - set->start[g];
         double sum = 0.0, sq = 0.0;
         memset(rt, 0, (size_t)tcols * sizeof *rt);
         memset(tsq, 0, (size_t)tcols * sizeof *tsq);
@@ -904,7 +924,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
             nmz_rng_seed(&rng, imp->seeds[r], 0x1a2bu); /* repeat r's row order, the same for every group */
             for (i = 0; i < ds.n_samples; i++) perm[i] = i;
             for (i = ds.n_samples - 1; i > 0; i--) {
-                int j = (int)nmz_rng_below(&rng, (uint32_t)i + 1u), t = perm[i];
+                int64_t j = nmz__rng_index(&rng, i + 1), t = perm[i];
                 perm[i] = perm[j];
                 perm[j] = t;
             }
@@ -916,20 +936,20 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
                 for (k = 0; k < nc; k++) ((unsigned char *)saved)[cols[k]] = 0;
             } else {
                 for (i = 0; i < ds.n_samples; i++) /* the group's columns, in the new row order */
-                    for (k = 0; k < nc; k++) saved[(size_t)i * nc + k] = x[(size_t)perm[i] * n_in + cols[k]];
+                    for (k = 0; k < nc; k++) saved[i * nc + k] = x[perm[i] * n_in + cols[k]];
                 for (i = 0; i < ds.n_samples; i++)
                     for (k = 0; k < nc; k++) {
-                        float t = x[(size_t)i * n_in + cols[k]];
-                        x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
-                        saved[(size_t)i * nc + k] = t; /* the original, to put back */
+                        float t = x[i * n_in + cols[k]];
+                        x[i * n_in + cols[k]] = saved[i * nc + k];
+                        saved[i * nc + k] = t; /* the original, to put back */
                     }
                 s = loss_terms(net, &ds, x, terms, tcols, &L);
                 for (i = 0; i < ds.n_samples; i++)
-                    for (k = 0; k < nc; k++) x[(size_t)i * n_in + cols[k]] = saved[(size_t)i * nc + k];
+                    for (k = 0; k < nc; k++) x[i * n_in + cols[k]] = saved[i * nc + k];
             }
             if (s != NMZ_OK) goto done;
             d = L - imp->base_loss;
-            imp->repeat_delta[(size_t)g * o.repeats + r] = d;
+            imp->repeat_delta[(size_t)g * (size_t)o.repeats + (size_t)r] = d;
             sum += d;
             sq += d * d;
             for (k = 0; k < tcols; k++) {
@@ -948,8 +968,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
                                          sqrt((double)o.repeats)
                                    : NAN;
         for (k = 0; k < tcols; k++) {
-            imp->target_delta[(size_t)g * tcols + k] = rt[k] / o.repeats;
-            imp->target_ci[(size_t)g * tcols + k] =
+            imp->target_delta[(size_t)g * (size_t)tcols + (size_t)k] = rt[k] / o.repeats;
+            imp->target_ci[(size_t)g * (size_t)tcols + (size_t)k] =
                 o.repeats > 1 ? t975(o.repeats - 1) * sqrt(fmax((tsq[k] - rt[k] * rt[k] / o.repeats) / (o.repeats - 1), 0.0)) /
                                     sqrt((double)o.repeats)
                               : NAN;

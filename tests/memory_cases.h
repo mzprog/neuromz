@@ -13,7 +13,7 @@ typedef struct mem_case {
     nmz_net *net;
     nmz_dataset *ds;
     nmz_train_opts o; /* one epoch, no validation */
-    int steps;        /* a sequence's steps in one pass of the views */
+    int64_t steps;    /* a sequence's steps in one pass of the views */
 } mem_case;
 
 int mem_case_count(void);

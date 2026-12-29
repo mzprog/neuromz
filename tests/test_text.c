@@ -80,8 +80,8 @@ static void test_text_dataset_arabic(void) {
      * positions; the shorter items are padded, their padding not counted */
     CHECK(ds->items == 1 && ds->masked == 1);
     CHECK_MSG(ds->time_steps == 5 && ds->y_index == 1 && ds->n_inputs == 5 && ds->n_outputs == ds->vocab->size,
-              "T %d", ds->time_steps);
-    CHECK_MSG(ds->n_samples == 3, "%d samples", ds->n_samples);
+              "T %" PRId64, ds->time_steps);
+    CHECK_MSG(ds->n_samples == 3, "%" PRId64 " samples", ds->n_samples);
     for (i = 0; i < 3; i++) CHECK(ds->x[i * 5] == (float)nl); /* every item starts with the end-of-item token */
     for (i = 0; i < 4; i++) CHECK(ds->y[i] == ds->x[i + 1]); /* target = next character */
     CHECK(ds->y[4] == (float)nl);                            /* ... and the item ends */
@@ -192,7 +192,7 @@ static void test_text_last_piece(void) {
     o.seq_len = 4;
     CHECK_OK(nmz_dataset_load_text(&ds, p, &o));
     if (!ds) return;
-    CHECK_MSG(ds->n_samples == 3, "%d sequences", ds->n_samples); /* 2.0.0: 2, "ijkl" lost */
+    CHECK_MSG(ds->n_samples == 3, "%" PRId64 " sequences", ds->n_samples); /* 2.0.0: 2, "ijkl" lost */
     CHECK(ds->masked == 1 && ds->items == 0);
     CHECK(ds->x[8] == (float)nmz_vocab_index(ds->vocab, 'i') && ds->y[10] == (float)nmz_vocab_index(ds->vocab, 'l'));
     CHECK(ds->y[11] == -1.0f); /* nothing follows 'l' */
@@ -233,14 +233,15 @@ static void test_text_csv_rows(void) {
                       "2,\"User said:\nhi \"\"x\"\"\nAgent said:\n\",ok_done_\n";
     nmz_text_opts o = nmz_text_defaults();
     nmz_dataset *ds = NULL;
-    int t, T, counted = 0, first;
+    int64_t t, T, first;
+    int counted = 0;
     write_bytes(p, csv, strlen(csv));
     CHECK_OK(nmz_dataset_load_text_csv(&ds, p, &o));
     if (!ds) return;
     CHECK(ds->n_samples == 2 && ds->items == 1 && ds->masked == 1 && ds->y_index == 1);
     /* row 2: "User said:\nhi \"x\"\nAgent said:\n" (30) + "ok_done_" (8) = 38 characters, 37 positions */
     T = ds->time_steps;
-    CHECK_MSG(T == 37, "T %d", T);
+    CHECK_MSG(T == 37, "T %" PRId64, T);
     /* row 1: "hello" + " my name": the targets of 'h' 'e' 'l' 'l' are not counted, that of 'o' (' ') is */
     CHECK(ds->x[0] == (float)nmz_vocab_index(ds->vocab, 'h'));
     for (t = 0; t < 4; t++) CHECK(ds->y[t] == -1.0f);

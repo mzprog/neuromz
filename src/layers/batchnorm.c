@@ -26,7 +26,6 @@
  * layer's configuration bytes (they are not trained by gradients). */
 #include "internal.h"
 
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +33,7 @@
 
 typedef struct bn_layer {
     float momentum, eps;
-    int F;            /* features                                              */
+    int64_t F;        /* features                                              */
     int rank;         /* per-sample input rank: 1 [F], 2 [T, F], 3 [C, H, W]   */
     int loaded;       /* running statistics came from a file (F is fixed)      */
     int batch_stats;  /* the last forward used the batch's statistics          */
@@ -47,17 +46,17 @@ typedef struct bn_layer {
 /* x[(o·F + f)·inner + s]: o over the batch (and steps), s over H·W */
 static void bn_dims(const bn_layer *n, const nmz_tensor *x, size_t *outer, size_t *inner) {
     if (n->rank == 3) {
-        *inner = (size_t)x->shape[2] * x->shape[3];
+        *inner = (size_t)x->shape[2] * (size_t)x->shape[3];
         *outer = (size_t)x->shape[0];
     } else {
         *inner = 1;
-        *outer = x->size / (size_t)n->F;
+        *outer = (size_t)(x->size / n->F);
     }
 }
 
-static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status bn_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     bn_layer *n = l->self;
-    int i, F;
+    int64_t i, F;
     nmz_status s;
     if (in_rank < 1 || in_rank > 3)
         return nmz__fail(NMZ_ERR_SHAPE, "batchnorm needs [features], [steps, features] or [channels, height, width] "
@@ -66,7 +65,9 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
     F = in_rank == 3 ? in_shape[0] : in_shape[in_rank - 1];
     if (F < 1) return nmz__fail(NMZ_ERR_SHAPE, "batchnorm: the feature dimension must be fixed and positive");
     if (n->loaded && n->F != F)
-        return nmz__fail(NMZ_ERR_FORMAT, "batchnorm: the stored running statistics are for %d features, the input has %d",
+        return nmz__fail(NMZ_ERR_FORMAT,
+                         "batchnorm: the stored running statistics are for %" PRId64
+                         " features, the input has %" PRId64,
                          n->F, F);
     n->rank = in_rank;
     if ((s = nmz_tensor_init(&n->gamma, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->beta, 1, &F)) != NMZ_OK ||
@@ -87,14 +88,14 @@ static nmz_status bn_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
         for (i = 0; g && i < F; i++) g[i] = 1.0f; /* a file's values replace these */
     }
     *out_rank = in_rank;
-    for (i = 0; i < in_rank; i++) out_shape[i] = in_shape[i];
+    memcpy(out_shape, in_shape, sizeof(int64_t) * (size_t)in_rank);
     return NMZ_OK;
 }
 
 static nmz_status bn_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     bn_layer *n = l->self;
     float *g = nmz__hw(&n->gamma), *rv = nmz__hw(&n->rvar);
-    int i;
+    int64_t i;
     (void)rng;
     (void)next;
     nmz_tensor_zero(&n->beta);
@@ -105,11 +106,12 @@ static nmz_status bn_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 
 static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     bn_layer *n = l->self;
-    const int F = n->F;
+    const int64_t F = n->F;
     size_t outer, inner, N, o, k;
     const float *px, *g, *b;
     float *py, *pxh, *pm, *pv, *pr, *rm, *rv;
-    int f, done = 0;
+    int64_t f;
+    int done = 0;
     nmz_status s;
     bn_dims(n, x, &outer, &inner);
     N = outer * inner;
@@ -141,11 +143,11 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
         if (n->batch_stats) {
             double sum = 0.0, sq = 0.0;
             for (o = 0; o < outer; o++)
-                for (k = 0; k < inner; k++) sum += px[(o * F + f) * inner + k];
+                for (k = 0; k < inner; k++) sum += px[(o * (size_t)F + (size_t)f) * inner + k];
             mu = sum / (double)N;
             for (o = 0; o < outer; o++)
                 for (k = 0; k < inner; k++) {
-                    double d = (double)px[(o * F + f) * inner + k] - mu;
+                    double d = (double)px[(o * (size_t)F + (size_t)f) * inner + k] - mu;
                     sq += d * d;
                 }
             var = sq / (double)N;
@@ -161,7 +163,7 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
         pr[f] = (float)rs;
         for (o = 0; o < outer; o++)
             for (k = 0; k < inner; k++) {
-                size_t e = (o * F + f) * inner + k;
+                size_t e = (o * (size_t)F + (size_t)f) * inner + k;
                 pxh[e] = (float)(((double)px[e] - mu) * rs);
                 py[e] = g[f] * pxh[e] + b[f];
             }
@@ -180,11 +182,13 @@ static nmz_status bn_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, c
 static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tensor *y, const nmz_tensor *dy,
                               nmz_tensor *dx, const nmz_ctx *ctx) {
     bn_layer *n = l->self;
-    const int F = n->F, tracing = NMZ_TRACING(ctx);
+    const int64_t F = n->F;
+    const int tracing = NMZ_TRACING(ctx);
     size_t outer, inner, N, o, k;
     const float *pdy, *pxh, *pr, *g;
     float *pdx = NULL, *pdg, *pdb, *pdxh = NULL;
-    int f, done = 0;
+    int64_t f;
+    int done = 0;
     nmz_status s;
     (void)y;
     if (n->xhat.size != x->size) return nmz__fail(NMZ_ERR_STATE, "batchnorm: backward without a matching forward");
@@ -214,7 +218,7 @@ static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
         double sdy = 0.0, sdyx = 0.0, m1, m2, rs = pr[f];
         for (o = 0; o < outer; o++)
             for (k = 0; k < inner; k++) {
-                size_t e = (o * F + f) * inner + k;
+                size_t e = (o * (size_t)F + (size_t)f) * inner + k;
                 sdy += pdy[e];
                 sdyx += (double)pdy[e] * pxh[e];
                 if (pdxh) pdxh[e] = pdy[e] * g[f];
@@ -227,7 +231,7 @@ static nmz_status bn_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tenso
         m2 = n->batch_stats ? (double)g[f] * sdyx / (double)N : 0.0;
         for (o = 0; o < outer; o++)
             for (k = 0; k < inner; k++) {
-                size_t e = (o * F + f) * inner + k;
+                size_t e = (o * (size_t)F + (size_t)f) * inner + k;
                 pdx[e] = (float)(rs * ((double)pdy[e] * g[f] - m1 - pxh[e] * m2));
             }
     }
@@ -261,15 +265,15 @@ static nmz_param bn_param(nmz_layer *l, int i) {
     return p;
 }
 
-/* config: f32 momentum, f32 eps, u32 F, F × f32 running mean, F × f32 running var */
+/* config: f32 momentum, f32 eps, size F (u32 in format 3), F × f32 running mean, F × f32 running var */
 static nmz_status bn_save(const nmz_layer *l, nmz_writer *w) {
     const bn_layer *n = l->self;
-    const float *rm = n->rmean.size == (size_t)n->F ? nmz__hr(&n->rmean) : NULL,
-                *rv = n->rvar.size == (size_t)n->F ? nmz__hr(&n->rvar) : NULL;
-    int f;
+    const float *rm = n->rmean.size == n->F ? nmz__hr(&n->rmean) : NULL,
+                *rv = n->rvar.size == n->F ? nmz__hr(&n->rvar) : NULL;
+    int64_t f;
     nmz_write_f32(w, n->momentum);
     nmz_write_f32(w, n->eps);
-    nmz_write_u32(w, (uint32_t)(rm && rv ? n->F : 0));
+    nmz_write_size(w, rm && rv ? n->F : 0);
     for (f = 0; rm && rv && f < n->F; f++) nmz_write_f32(w, rm[f]);
     for (f = 0; rm && rv && f < n->F; f++) nmz_write_f32(w, rv[f]);
     return w->err;
@@ -277,31 +281,35 @@ static nmz_status bn_save(const nmz_layer *l, nmz_writer *w) {
 
 static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
     float m = 0, eps = 0;
-    uint32_t F = 0, f;
+    int64_t F = 0, f;
     bn_layer *n;
     nmz_read_f32(r, &m);
     nmz_read_f32(r, &eps);
-    if (nmz_read_u32(r, &F) != NMZ_OK) return r->err;
-    if (!(m > 0.0f && m <= 1.0f) || !(eps > 0.0f && eps < 1.0f) || F > (uint32_t)INT_MAX)
+    if (nmz_read_size(r, &F) != NMZ_OK) return r->err;
+    if (!(m > 0.0f && m <= 1.0f) || !(eps > 0.0f && eps < 1.0f))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt batchnorm config");
     *out = nmz_layer_batchnorm(m, eps);
     if (!*out) return NMZ_ERR_NOMEM;
     n = (*out)->self;
     if (F > 0) {
-        int Fi = (int)F;
         float *rm, *rv;
         nmz_status s;
-        if ((s = nmz_tensor_init(&n->rmean, 1, &Fi)) != NMZ_OK || (s = nmz_tensor_init(&n->rvar, 1, &Fi)) != NMZ_OK) {
+        if ((s = nmz_tensor_init(&n->rmean, 1, &F)) != NMZ_OK || (s = nmz_tensor_init(&n->rvar, 1, &F)) != NMZ_OK) {
             nmz_layer_free(*out);
             *out = NULL;
             return s;
         }
         rm = nmz__hw(&n->rmean);
         rv = nmz__hw(&n->rvar);
-        for (f = 0; f < 2 * F; f++) { /* (measuring: no arrays, the values are passed over) */
+        for (f = 0; f < F; f++) { /* (measuring: no arrays, the values are passed over) */
             float v = 0;
             nmz_read_f32(r, &v);
-            if (rm) (f < F ? rm : rv)[f % F] = v;
+            if (rm) rm[f] = v;
+        }
+        for (f = 0; f < F; f++) {
+            float v = 0;
+            nmz_read_f32(r, &v);
+            if (rm) rv[f] = v;
         }
         for (f = 0; rm && f < F && r->err == NMZ_OK; f++)
             if (!isfinite(rm[f]) || !(rv[f] >= 0.0f) || !isfinite(rv[f])) {
@@ -309,7 +317,7 @@ static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
                 *out = NULL;
                 return nmz__fail(NMZ_ERR_FORMAT, "corrupt batchnorm running statistics");
             }
-        n->F = Fi;
+        n->F = F;
         n->loaded = 1;
     }
     if (r->err != NMZ_OK) {
@@ -323,7 +331,7 @@ static nmz_status bn_load(nmz_layer **out, nmz_reader *r) {
 static void bn_describe(const nmz_layer *l, char *buf, size_t n) {
     const bn_layer *b = l->self;
     const char *over = b->rank == 3 ? "per channel" : b->rank == 2 ? "per feature over steps" : "per feature";
-    snprintf(buf, n, "batchnorm %d %s (momentum %g, eps %g)", b->F, over, (double)b->momentum, (double)b->eps);
+    snprintf(buf, n, "batchnorm %" PRId64 " %s (momentum %g, eps %g)", b->F, over, (double)b->momentum, (double)b->eps);
 }
 
 static void bn_destroy(nmz_layer *l) {
@@ -343,7 +351,7 @@ static int bn_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* x̂; traced, ∂L/∂x̂ and the events */
-static void bn_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void bn_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     bn_layer *n = l->self;
     const size_t nx = nmz__plan_floats(rows, l->in_rank, l->in_shape, T), F = (size_t)n->F;
     nmz__plan_item it[9];
@@ -398,7 +406,7 @@ nmz_layer *nmz_layer_batchnorm(float momentum, float eps) {
     return l;
 }
 
-int nmz_layer_batchnorm_stats(const nmz_layer *l, const float **mean, const float **var) {
+int64_t nmz_layer_batchnorm_stats(const nmz_layer *l, const float **mean, const float **var) {
     const bn_layer *n;
     if (!l || l->ops != &nmz__batchnorm_ops) return -1;
     n = l->self;

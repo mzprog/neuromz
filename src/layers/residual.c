@@ -42,14 +42,14 @@ typedef struct res_layer {
     int depth;        /* 1, or 1 + its deepest res part's */
 } res_layer;
 
-static void shape_text(char *b, size_t n, int rank, const int *s) {
+static void shape_text(char *b, size_t n, int rank, const int64_t *s) {
     int i, w = 0;
     b[0] = '\0';
     for (i = 0; i < rank && w >= 0 && (size_t)w < n; i++) {
         if (s[i] == NMZ_ANY_LENGTH)
             w += snprintf(b + w, n - (size_t)w, i ? "xT" : "T");
         else
-            w += snprintf(b + w, n - (size_t)w, i ? "x%d" : "%d", s[i]);
+            w += snprintf(b + w, n - (size_t)w, i ? "x%" PRId64 : "%" PRId64, s[i]);
     }
 }
 
@@ -122,17 +122,18 @@ static nmz_status part_fail(int i, const nmz_layer *sub) {
     return nmz__fail(s != NMZ_OK ? s : NMZ_ERR_SHAPE, "res part %d (%s): %s", i, sub->ops->type, nmz_last_error());
 }
 
-static nmz_status res_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status res_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     res_layer *r = l->self;
-    int i, rank = in_rank, shape[NMZ_MAX_RANK];
-    memcpy(shape, in_shape, sizeof(int) * (size_t)in_rank);
+    int i, rank = in_rank;
+    int64_t shape[NMZ_MAX_RANK];
+    memcpy(shape, in_shape, sizeof(int64_t) * (size_t)in_rank);
     for (i = 0; i < r->n; i++) {
         nmz_layer *s = r->sub[i];
         s->in_rank = rank;
-        memcpy(s->in_shape, shape, sizeof(int) * (size_t)rank);
+        memcpy(s->in_shape, shape, sizeof(int64_t) * (size_t)rank);
         if (s->ops->setup(s, rank, shape, &s->out_rank, s->out_shape) != NMZ_OK) return part_fail(i, s);
         rank = s->out_rank;
-        memcpy(shape, s->out_shape, sizeof(int) * (size_t)rank);
+        memcpy(shape, s->out_shape, sizeof(int64_t) * (size_t)rank);
     }
     if (!nmz__shape_equal(in_rank, in_shape, rank, shape)) {
         char a[64], b[64];
@@ -144,7 +145,7 @@ static nmz_status res_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
                          a, b, a);
     }
     *out_rank = in_rank;
-    memcpy(out_shape, in_shape, sizeof(int) * (size_t)in_rank);
+    memcpy(out_shape, in_shape, sizeof(int64_t) * (size_t)in_rank);
     return build_names(l);
 }
 
@@ -159,7 +160,8 @@ static nmz_status res_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 
 /* [B, part's shape], the time dimension of x where the part has NMZ_ANY_LENGTH */
 static nmz_status shape_out(nmz_tensor *t, const nmz_tensor *x, const nmz_layer *s) {
-    int shape[NMZ_MAX_RANK], i;
+    int64_t shape[NMZ_MAX_RANK];
+    int i;
     if (s->out_rank + 1 > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_SHAPE, "rank too large");
     shape[0] = x->shape[0];
     for (i = 0; i < s->out_rank; i++)
@@ -187,7 +189,7 @@ static nmz_status res_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
     pf = nmz__r(ctx->backend, &r->buf[r->n - 1]);
     py = nmz__w(ctx->backend, y);
     if (!px || !pf || !py) return nmz__op_failed();
-    if ((s = ctx->backend->add(ctx->backend, x->size, px, pf, py)) != NMZ_OK) return s;
+    if ((s = ctx->backend->add(ctx->backend, (size_t)x->size, px, pf, py)) != NMZ_OK) return s;
     r->last_x = x;
     if (NMZ_TRACING(ctx)) {
         nmz_trace_scalar sc[1] = {{"parts", r->n}};
@@ -216,7 +218,7 @@ static nmz_status res_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
         const float *pdy = nmz__r(ctx->backend, dy), *pdf = nmz__r(ctx->backend, &r->dbuf[0]);
         float *pdx = nmz__w(ctx->backend, dx);
         if (!pdy || !pdf || !pdx) return nmz__op_failed();
-        if ((s = ctx->backend->add(ctx->backend, dx->size, pdy, pdf, pdx)) != NMZ_OK) return s;
+        if ((s = ctx->backend->add(ctx->backend, (size_t)dx->size, pdy, pdf, pdx)) != NMZ_OK) return s;
     }
     if (NMZ_TRACING(ctx)) {
         nmz_trace_item it[3] = {{"dL/dy", dy}, {"dL/dx_f", &r->dbuf[0]}, {"dL/dx", dx}};
@@ -345,7 +347,7 @@ static int res_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 
 /* the parts' outputs (and their gradients), then what the parts need themselves, each part's input, output and their
  * gradients its buffers (as res_forward and res_backward pass them); traced, its own events */
-static void res_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void res_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     res_layer *r = l->self;
     const nmz_tensor *io[4];
     size_t n[4], prev = 0;
@@ -466,7 +468,8 @@ nmz_layer *nmz_layer_residual_part(const nmz_layer *l, int i) {
 /* gradcheck's switch pattern of one layer whose input is
  * `in`: relu sides, max-pool winners, and the same inside res and block */
 size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
-    size_t e, n = 0;
+    size_t n = 0;
+    int64_t e;
     int k = nmz_layer_activation_kind(l), i;
     const nmz_tensor *am = NULL;
     if (k == NMZ_ACT_RELU || k == NMZ_ACT_LEAKY_RELU) {
@@ -474,7 +477,7 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
         if (!in) return 0;
         for (e = 0; e < in->size; e++)
             if (out) out[e] = z[e] > 0.0f ? 1.0f : 0.0f;
-        return in->size;
+        return (size_t)in->size;
     }
     if (l->ops == &nmz__maxpool2d_ops) am = nmz__maxpool_argmax(l);
     if (l->ops == &nmz__pool2d_ops) am = nmz__pool2d_argmax(l);
@@ -482,7 +485,7 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
         const float *a = out ? nmz__hr(am) : NULL;
         for (e = 0; e < am->size; e++)
             if (out) out[e] = a[e];
-        return am->size;
+        return (size_t)am->size;
     }
     if (l->ops == &nmz__join_ops) return nmz__join_kinks(l, out);
     if (l->ops == &nmz__residual_ops) {

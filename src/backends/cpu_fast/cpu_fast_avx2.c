@@ -19,10 +19,10 @@
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 
-void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ldc, int store) {
+void nmz__micro_avx2(int64_t kc, const float *a, const float *b, float *c, size_t ldc, int store) {
     __m256 c00 = _mm256_setzero_ps(), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00;
     __m256 c30 = c00, c31 = c00, c40 = c00, c41 = c00, c50 = c00, c51 = c00;
-    int k;
+    int64_t k;
     for (k = 0; k < kc; k++, a += NMZ_FAST_MR, b += NMZ_FAST_NR) {
         const __m256 b0 = _mm256_loadu_ps(b), b1 = _mm256_loadu_ps(b + 8);
         __m256 av = _mm256_broadcast_ss(a);
@@ -66,8 +66,8 @@ void nmz__micro_avx2(int kc, const float *a, const float *b, float *c, size_t ld
 }
 /* the same tile from A through 6 row pointers (stride sk along k) and B in
  * place (row stride ldb): the unpacked path of small products */
-void nmz__micro_avx2_direct(int kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c, size_t ldc,
-                            int store) {
+void nmz__micro_avx2_direct(int64_t kc, const float *const *ar, size_t sk, const float *b, size_t ldb, float *c,
+                            size_t ldc, int store) {
     __m256 c00 = _mm256_setzero_ps(), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00;
     __m256 c30 = c00, c31 = c00, c40 = c00, c41 = c00, c50 = c00, c51 = c00;
     const float *a0 = ar[0], *a1 = ar[1], *a2 = ar[2], *a3 = ar[3], *a4 = ar[4], *a5 = ar[5];
@@ -120,8 +120,8 @@ void nmz__micro_avx2_direct(int kc, const float *const *ar, size_t sk, const flo
  * computes it. */
 
 /* c[0..n) (+)= Σ_k a[k]·B[k][0..n) (B not transposed, row stride ldb): n ≤ 64 values of c in 8 registers over all of K */
-void nmz__row_nt_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
-    int k, j = 0;
+void nmz__row_nt_avx2(int64_t K, const float *a, const float *b, size_t ldb, int64_t n, float *c, int store) {
+    int64_t k, j = 0;
     if (n == 64) {
         __m256 x0 = _mm256_setzero_ps(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, x6 = x0, x7 = x0;
         const float *bk = b;
@@ -173,8 +173,8 @@ static float hsum8(__m256 v) {
 
 /* c[j] (+)= Σ_k a[k]·B[j][k] for j < n (B transposed: its rows are contiguous, row stride ldb): one dot product per
  * value, 4 at a time so each load of a serves 4 rows of B */
-void nmz__row_t_avx2(int K, const float *a, const float *b, size_t ldb, int n, float *c, int store) {
-    int j = 0, k;
+void nmz__row_t_avx2(int64_t K, const float *a, const float *b, size_t ldb, int64_t n, float *c, int store) {
+    int64_t j = 0, k;
     for (; j + 4 <= n; j += 4) {
         const float *b0 = b + (size_t)j * ldb, *b1 = b0 + ldb, *b2 = b1 + ldb, *b3 = b2 + ldb;
         __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;

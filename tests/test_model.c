@@ -221,7 +221,7 @@ static void test_text_syntax(void) {
         const nmz_train_opts *o = nmz_net_train_config(net);
         CHECK(o->schedule == NMZ_SCHED_WARMUP_COSINE && o->min_lr_fraction == 0.1f && o->warmup_fraction == 0.05f);
         CHECK_NEAR(o->min_lr, 0.0001, 1e-9);
-        CHECK_MSG(o->warmup_steps > 0, "warm-up %d", o->warmup_steps);
+        CHECK_MSG(o->warmup_steps > 0, "warm-up %" PRId64, o->warmup_steps);
     }
     nmz_net_free(net);
     net = NULL;
@@ -426,7 +426,8 @@ static void test_inspect(void) {
     const char *text = "\xEF\xBB\xBF" "Emma\r\nOlivia\rAva\nSophia\nIsabella\nMia\n";
     lines l;
     nmz_net *net = NULL;
-    int *ids = NULL, n = 0, *again = NULL, m = 0, i, k;
+    int *ids = NULL, *again = NULL, i, k;
+    int64_t n = 0, m = 0;
     uint32_t bad = 0;
     nmz_gate_stats gs;
     nmz_attn_stats as;
@@ -446,9 +447,9 @@ static void test_inspect(void) {
         const nmz_gate_layer *a = &gs.layers[i];
         CHECK(a->steps == n);
         for (k = 0; k < 4; k++) { /* every value of a gate in one bin; the candidate block none */
-            long total = a->hist[k][0] + a->hist[k][1] + a->hist[k][2] + a->hist[k][3];
+            int64_t total = a->hist[k][0] + a->hist[k][1] + a->hist[k][2] + a->hist[k][3];
             int gate = k != 2 && (a->lstm || k < 3);
-            CHECK(total == (gate ? (long)n * a->units : 0));
+            CHECK(total == (gate ? n * a->units : 0));
         }
     }
     { /* the same numbers twice: the state starts afresh */
@@ -471,14 +472,13 @@ static void test_inspect(void) {
     }
     CHECK_OK(nmz_net_attention_stats(net, ids, n, i, 1, &as));
     { /* windows of the context length (32): 32 positions, then 4; queries from position 2 of each */
-        int W = nmz_net_context_length(net) > 0 ? nmz_net_context_length(net) : 256, s0;
-        long q = 0;
+        int64_t W = nmz_net_context_length(net) > 0 ? nmz_net_context_length(net) : 256, s0, q = 0;
         for (s0 = 0; s0 < n; s0 += W) q += n - s0 < W ? (n - s0 >= 3 ? n - s0 - 2 : 0) : W - 2;
         CHECK(W == 32 && as.window == W && as.T == W && as.n == 1 && as.layers[0].layer == i && as.heads == 2 &&
               as.layers[0].heads == 2 && as.layers[0].queries == q && q == 32 && as.weights);
     }
     if (as.weights) { /* each query's weights: a distribution over itself and the positions before it */
-        int t, j;
+        int64_t t, j;
         for (t = 0; t < as.T; t++) {
             double sum = 0;
             for (j = 0; j < as.T; j++) {
@@ -496,7 +496,8 @@ static void test_inspect(void) {
         nmz_trace_recorder *rec = NULL;
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         nmz_attn_stats ts;
-        int shape[2] = {1, 20}, q;
+        int q;
+        int64_t shape[2] = {1, 20};
         size_t e;
         memset(&ts, 0, sizeof ts);
         CHECK_OK(nmz_net_attention_stats(net, ids, 20, i, 0, &as));
@@ -537,7 +538,8 @@ static void test_memory_checks(void) {
     CHECK(build(6, big, &l, &net) == NMZ_ERR_NOMEM && !net &&
           strstr(nmz_last_error(), "the model (its weights) needs 1.4 MiB of memory; 1.0 MiB is available"));
     nmz_memory_limit(0);
-    CHECK(build(4, absurd, &l, &net) != NMZ_OK && !net); /* too large to count: refused before any allocation */
+    CHECK(build(4, absurd, &l, &net) == NMZ_ERR_NOMEM && !net && /* 10^16 weights: measured, refused unallocated */
+          strstr(nmz_last_error(), "of memory"));
     CHECK_OK(build(6, big, &l, &net));
     if (!net) return;
     CHECK_OK(nmz_net_save(net, path));
@@ -611,7 +613,7 @@ static void test_explain(void) {
     lines l;
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    int xs[2] = {1, 2}, ts[2] = {1, 1};
+    int64_t xs[2] = {1, 2}, ts[2] = {1, 1};
     nmz_trace_pass p;
     nmz_explain_opts o = nmz_explain_defaults();
     view_lines v;
@@ -762,7 +764,7 @@ static void test_file_copy(void) {
 static void test_training_state(void) {
     char *dense[] = {"2", "64:relu", "64:relu", "1", "--seed", "1", "--optimizer", "adam"};
     float x[8] = {0, 0, 0, 1, 1, 0, 1, 1}, y[4] = {0, 1, 1, 0};
-    int xs[2] = {4, 2}, ts[2] = {4, 1};
+    int64_t xs[2] = {4, 2}, ts[2] = {4, 1};
     char path[512], again[512], mem[512], file[512];
     lines l;
     nmz_net *net = NULL, *back = NULL, *other = NULL;
@@ -878,7 +880,8 @@ static void test_units(void) {
     const char *text = "Emma Olivia\nAva <|endoftext|> Mia Sophia Isabella";
     lines l;
     nmz_net *net = NULL;
-    int *ids = NULL, n = 0, *b = NULL, k, *u = NULL, nu = 0;
+    int *ids = NULL, *b = NULL, k, *u = NULL;
+    int64_t n = 0, nu = 0, e;
     size_t m = 0;
     uint32_t bad = 0;
     char buf[64];
@@ -891,7 +894,7 @@ static void test_units(void) {
     CHECK_OK(nmz_net_encode(net, text, strlen(text), &ids, &n, &bad));
     CHECK_OK(nmz_bpe_encode(nmz_net_tokenizer(net), text, strlen(text), 0, &b, &m));
     CHECK(ids && b && (size_t)n == m && !memcmp(ids, b, m * sizeof *b) && bad == 0);
-    for (k = 0; k < n; k++) CHECK(ids[k] != nmz_bpe_find(nmz_net_tokenizer(net), "<|endoftext|>"));
+    for (e = 0; e < n; e++) CHECK(ids[e] != nmz_bpe_find(nmz_net_tokenizer(net), "<|endoftext|>"));
     free(b);
     /* labels: a leading space as ␣ (ASCII: _), a byte that is no whole character as \xNN, an id out of range */
     CHECK_OK(nmz_net_encode(net, " Ava", 4, &u, &nu, NULL));
@@ -910,16 +913,16 @@ static void test_units(void) {
     CHECK_OK(nmz_net_encode(net, "Emma Ava Mia", 12, &u, &nu, NULL));
     if (u && nu >= 3 && nu <= 32) { /* the trace view of a pass over tokens names them */
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-        int xs[2] = {1, 0}, ts[3] = {1, 0, 300};
+        int64_t xs[2] = {1, 0}, ts[3] = {1, 0, 300};
         nmz_trace_pass p;
         nmz_explain_opts o = nmz_explain_defaults();
         find_text f = {"the next token", 0};
         xs[1] = ts[1] = nu - 1;
         CHECK_OK(nmz_tensor_init(&x, 2, xs));
         CHECK_OK(nmz_tensor_init(&t, 3, ts));
-        for (k = 0; k + 1 < nu; k++) {
-            x.data[k] = (float)u[k];
-            t.data[(size_t)k * 300 + u[k + 1]] = 1.0f;
+        for (e = 0; e + 1 < nu; e++) {
+            x.data[e] = (float)u[e];
+            t.data[(size_t)e * 300 + u[e + 1]] = 1.0f;
         }
         CHECK_OK(nmz_net_trace_pass(net, &x, &t, nmz_net_train_config(net), 0, NMZ_PASS_RECORD, -1, &p));
         CHECK_OK(nmz_explain_trace(p.rec, net, &o, 0, NULL, find_line, &f));
@@ -943,7 +946,8 @@ static void test_units(void) {
     /* a character model: its vocabulary's ids and characters */
     CHECK_OK(build(9, chars, &l, &net));
     if (net) {
-        int *v = NULL, nv = 0, nl = nmz_vocab_index(nmz_net_vocab(net), '\n');
+        int *v = NULL, nl = nmz_vocab_index(nmz_net_vocab(net), '\n');
+        int64_t nv = 0;
         CHECK(nmz_net_unit_count(net) == 53 && !strcmp(nmz_net_unit_name(net, 1), "characters"));
         CHECK_OK(nmz_net_encode(net, "Emma\nAva\n", 9, &ids, &n, NULL));
         CHECK_OK(nmz_vocab_encode(nmz_net_vocab(net), "Emma\nAva\n", 9, &v, &nv, NULL));
@@ -1119,7 +1123,8 @@ static nmz_net *make_bpe(void) {
 static nmz_net *make_rope(void) {
     nmz_net *chars = make_gpt(), *net = NULL;
     nmz_layer *a[2], *f[2];
-    int shape[1] = {NMZ_ANY_LENGTH}, ok;
+    int ok;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     if (!chars) return NULL;
     ok = nmz_net_create(&net, 1, shape, 5) == NMZ_OK;
     if (ok) {
@@ -1147,7 +1152,9 @@ static nmz_net *make_rope(void) {
 /* a text's ids as a sample: x the units, t the next one of each (one-hot over V) */
 static void text_sample(make_fn make, const char *text, nmz_tensor *x, nmz_tensor *t) {
     nmz_net *net = make();
-    int *ids = NULL, n = 0, k, xs[2] = {1, 0}, ts[3] = {1, 0, 0};
+    int *ids = NULL;
+    int64_t k;
+    int64_t n = 0, xs[2] = {1, 0}, ts[3] = {1, 0, 0};
     CHECK(net != NULL);
     if (!net) return;
     CHECK_OK(nmz_net_encode(net, text, strlen(text), &ids, &n, NULL));
@@ -1172,7 +1179,8 @@ static void test_trace_view(void) {
                      at = nmz_explain_defaults();
     nmz_explain_seq c;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    int xs[2] = {1, 2}, ts[2] = {1, 3}, is[4] = {1, 1, 8, 8}, cs[2] = {1, 10}, k, apply;
+    int k, apply;
+    int64_t xs[2] = {1, 2}, ts[2] = {1, 3}, is[4] = {1, 1, 8, 8}, cs[2] = {1, 10};
     full.full = 1;
     ascii.ascii = ascii.legend = 1;
     at.at_set = 1;

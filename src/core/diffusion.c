@@ -68,10 +68,10 @@ double nmz_diffusion_alpha_bar(const nmz_diffusion *d, int t) {
     return v;
 }
 
-void nmz_timestep_embedding(double t, int n, float *out) {
-    int i, h = n / 2;
+void nmz_timestep_embedding(double t, int64_t n, float *out) {
+    int64_t i, h = n / 2;
     for (i = 0; i < h; i++) {
-        double a = t * exp(-log(10000.0) * i / h);
+        double a = t * exp(-log(10000.0) * (double)i / (double)h);
         out[i] = (float)cos(a);
         out[h + i] = (float)sin(a);
     }
@@ -84,7 +84,8 @@ typedef nmz__diff_layout layout;
 
 nmz_status nmz__diffusion_layout(const nmz_net *net, nmz__diff_layout *ly) {
     const nmz_layer *j = net && net->n_layers ? net->layers[0] : NULL, *pos;
-    int i, at = 0, text = 0, img = 0, ts = 0, c = 0, h = 0, w = 0;
+    int i, text = 0, img = 0, ts = 0;
+    int64_t at = 0, c = 0, h = 0, w = 0;
     memset(ly, 0, sizeof *ly);
     if (!j || nmz_layer_join_count(j) != 3)
         return nmz__fail(NMZ_ERR_ARG, "a diffusion model reads a join of a text, an image and the timestep");
@@ -114,8 +115,10 @@ nmz_status nmz__diffusion_layout(const nmz_net *net, nmz__diff_layout *ly) {
         return nmz__fail(NMZ_ERR_ARG, "a diffusion model reads a join of a text (with positions), an image and the "
                                       "timestep [1, %d]", NMZ_TIMESTEP_FEATURES);
     if (!nmz_net_image_output(net, &c, &h, &w) || c != ly->C || h != ly->H || w != ly->W)
-        return nmz__fail(NMZ_ERR_ARG, "a diffusion model's output is an image of its image's shape, %dx%dx%d", ly->C, ly->H,
-                         ly->W);
+        return nmz__fail(NMZ_ERR_ARG,
+                         "a diffusion model's output is an image of its image's shape, %" PRId64 "x%" PRId64
+                         "x%" PRId64,
+                         ly->C, ly->H, ly->W);
     ly->end = net->bpe ? (nmz_bpe_special_count(net->bpe) > 0 ? nmz_bpe_special_id(net->bpe, 0) : -1)
               : net->vocab ? nmz_vocab_index(net->vocab, '\n')
                            : -1;
@@ -211,9 +214,9 @@ static void normals(nmz_rng *r, double *a, double *b) {
 }
 
 /* x_t = √ᾱ·(2·x0 − 1) + √(1 − ᾱ)·ε into x's image, ε into eps (both n values) */
-static void noisy(nmz_rng *r, double ab, const float *x0, float *xt, float *eps, int n) {
+static void noisy(nmz_rng *r, double ab, const float *x0, float *xt, float *eps, int64_t n) {
     const double a = sqrt(ab), b = sqrt(1.0 - ab);
-    int e;
+    int64_t e;
     for (e = 0; e < n; e += 2) { /* (x0 and eps may be one buffer: each value read before it is written) */
         double g0, g1, v;
         normals(r, &g0, &g1);
@@ -232,12 +235,13 @@ static void noisy(nmz_rng *r, double ab, const float *x0, float *xt, float *eps,
  * (or first + i). Training: the (drawn + i)-th draw of the data's generator in its stream (the part of the run the data
  * is), whichever thread makes it, the text
  * dropped for a text_drop share; evaluation: the sample's own draw, the same every time */
-nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first, int n, float *x, float *y, int train) {
+nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int64_t *idx, int64_t first, int64_t n, float *x, float *y,
+                               int train) {
     diff_rows *dr = ds->diffusion;
     const size_t ni = (size_t)ds->n_inputs, no = (size_t)ds->n_outputs;
     const layout *ly = &dr->ly;
     const uint64_t base = dr->drawn;
-    int i;
+    int64_t i;
     if (no != (size_t)ly->npx) return nmz__fail(NMZ_ERR_SHAPE, "a diffusion model's data has the image as its targets");
     if (train) dr->drawn += (uint64_t)n;
 #ifdef _OPENMP
@@ -246,7 +250,8 @@ nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first,
     for (i = 0; i < n; i++) {
         float *xr = x + (size_t)i * ni, *yr = y + (size_t)i * no;
         nmz_rng r;
-        int t, k;
+        int64_t k;
+        int t;
         nmz_rng_seed(&r, dr->seed,
                      train ? dr->stream + base + (uint64_t)i : EVAL_STREAM + (uint64_t)(idx ? idx[first + i] : first + i));
         t = (int)(nmz_rng_u32(&r) % (uint32_t)dr->d.timesteps);
@@ -262,15 +267,17 @@ nmz_status nmz__diffusion_rows(const nmz_dataset *ds, const int *idx, int first,
 
 /* the text's row part: its end, its ids, its end, the ends to the model's text length (empty: ends alone) */
 static nmz_status text_ids(const nmz_net *net, const layout *ly, const char *text, float *out) {
-    int *ids = NULL, n = 0, k;
+    int *ids = NULL;
+    int64_t n = 0, k;
     uint32_t bad = 0;
     nmz_status s = NMZ_OK;
     for (k = 0; k < ly->text_len; k++) out[k] = (float)ly->end;
     if (!text || !*text) return NMZ_OK;
     if ((s = nmz_net_encode(net, text, strlen(text), &ids, &n, &bad)) != NMZ_OK) return s;
     if (n + 2 > ly->text_len)
-        s = nmz__fail(NMZ_ERR_ARG, "the text is %d %s with its start and end, longer than the model's text length of %d",
-                      n + 2, net->bpe ? "tokens" : "characters", ly->text_len);
+        s = nmz__fail(NMZ_ERR_ARG,
+                      "the text is %" PRId64 " %s with its start and end, longer than the model's text length of "
+                      "%" PRId64, n + 2, net->bpe ? "tokens" : "characters", ly->text_len);
     for (k = 0; s == NMZ_OK && k < n; k++) out[1 + k] = (float)ids[k];
     free(ids);
     return s;
@@ -278,14 +285,15 @@ static nmz_status text_ids(const nmz_net *net, const layout *ly, const char *tex
 
 enum { DIFFUSE_CHUNK = 16 }; /* the images of one pass (twice the rows with guidance) */
 
-nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_diffuse_opts *opts, float *out) {
+nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int64_t count, const nmz_diffuse_opts *opts, float *out) {
     nmz_diffuse_opts o = opts ? *opts : nmz_diffuse_defaults();
     nmz_tensor xb = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
     layout ly;
     double *ab = NULL;
     float *x = NULL, *cond = NULL;
-    int guided, n, c0, W, i, k, step, shape[2], carry = net ? net->carry : 0;
+    int guided, step, carry = net ? net->carry : 0;
+    int64_t n, c0, W, i, k, shape[2];
     size_t e;
     nmz_status s;
     if (!net || !out || count < 1) return nmz__fail(NMZ_ERR_ARG, "nmz_net_diffuse: a net, at least one image and room for them");
@@ -297,7 +305,7 @@ nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_
     guided = o.guidance != 1.0;
     W = ly.text_len + ly.npx + NMZ_TIMESTEP_FEATURES;
     n = count < DIFFUSE_CHUNK ? count : DIFFUSE_CHUNK;
-    if (!(ab = malloc((size_t)net->diff.timesteps * sizeof *ab)) || !(x = malloc((size_t)n * ly.npx * sizeof *x)) ||
+    if (!(ab = malloc((size_t)net->diff.timesteps * sizeof *ab)) || !(x = malloc((size_t)(n * ly.npx) * sizeof *x)) ||
         !(cond = malloc((size_t)ly.text_len * sizeof *cond))) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
@@ -318,8 +326,8 @@ nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_
             for (e = 0; e < (size_t)ly.npx; e += 2) {
                 double g0, g1;
                 normals(&r, &g0, &g1);
-                x[(size_t)i * ly.npx + e] = (float)g0;
-                if (e + 1 < (size_t)ly.npx) x[(size_t)i * ly.npx + e + 1] = (float)g1;
+                x[(size_t)(i * ly.npx) + e] = (float)g0;
+                if (e + 1 < (size_t)ly.npx) x[(size_t)(i * ly.npx) + e + 1] = (float)g1;
             }
         }
         for (step = o.steps - 1; step >= 0; step--) {
@@ -328,18 +336,18 @@ nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_
             float *px = nmz__hw(&xb);
             const float *pe;
             for (k = 0; k < shape[0]; k++) { /* the text (or the empty one: the second half), the image so far, t */
-                float *row = px + (size_t)k * W;
+                float *row = px + k * W;
                 if (k < n) memcpy(row + ly.text_at, cond, (size_t)ly.text_len * sizeof *row);
                 else
                     for (i = 0; i < ly.text_len; i++) row[ly.text_at + i] = (float)ly.end;
-                memcpy(row + ly.img_at, x + (size_t)(k % n) * ly.npx, (size_t)ly.npx * sizeof *row);
+                memcpy(row + ly.img_at, x + (k % n) * ly.npx, (size_t)ly.npx * sizeof *row);
                 nmz_timestep_embedding(t, NMZ_TIMESTEP_FEATURES, row + ly.t_at);
             }
             if ((s = nmz__net_forward(net, &xb, 0, &y)) != NMZ_OK) goto done;
             pe = nmz__hr(y);
             for (k = 0; k < n; k++) {
-                float *xi = x + (size_t)k * ly.npx, *oi = out + (size_t)(c0 + k) * ly.npx;
-                const float *ec = pe + (size_t)k * ly.npx, *eu = guided ? pe + (size_t)(n + k) * ly.npx : ec;
+                float *xi = x + k * ly.npx, *oi = out + (c0 + k) * ly.npx;
+                const float *ec = pe + k * ly.npx, *eu = guided ? pe + (n + k) * ly.npx : ec;
                 for (e = 0; e < (size_t)ly.npx; e++) {
                     double eps = eu[e] + o.guidance * ((double)ec[e] - eu[e]);
                     double x0 = (xi[e] - sqrt(1.0 - a) * eps) / sqrt(a);

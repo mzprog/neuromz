@@ -30,7 +30,8 @@ static nmz_dataset *make_ds(int n, unsigned seed) {
 
 static void test_predict_batch(void) {
     nmz_net *net = NULL;
-    int sizes[3] = {3, 8, 1}, i;
+    int i;
+    int64_t sizes[3] = {3, 8, 1};
     nmz_dataset *d = make_ds(600, 5);
     float *yb, y1;
     CHECK_OK(nmz_net_create_quick(&net, 3, sizes, 3, NULL));
@@ -86,10 +87,12 @@ out:
 
 /* on_rows: the rows done, each call's; stops at the first call when *user's stop is set */
 typedef struct rows_seen {
-    int calls, last, total, stop;
+    int calls;
+    int64_t last, total;
+    int stop;
 } rows_seen;
 
-static int on_rows_seen(int done, int total, void *user) {
+static int on_rows_seen(int64_t done, int64_t total, void *user) {
     rows_seen *r = user;
     r->calls++;
     r->last = done;
@@ -102,7 +105,8 @@ static int on_rows_seen(int done, int total, void *user) {
 static void test_predict_dataset(void) {
     enum { N = 40000 };
     nmz_net *net = NULL;
-    int sizes[3] = {3, 8, 1}, done = -1, i;
+    int i;
+    int64_t sizes[3] = {3, 8, 1}, done = -1;
     nmz_dataset *d = make_ds(N, 7);
     float *ya = malloc(N * sizeof *ya), *yb = malloc(N * sizeof *yb);
     rows_seen seen = {0, 0, 0, 0};
@@ -111,14 +115,15 @@ static void test_predict_dataset(void) {
     CHECK_OK(nmz_net_predict_batch(net, d->x, N, ya));
     CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
     CHECK(!memcmp(ya, yb, N * sizeof *ya));
-    CHECK_MSG(seen.calls == 3 && seen.last == N && seen.total == N && done == N, "%d calls, last %d of %d, done %d",
+    CHECK_MSG(seen.calls == 3 && seen.last == N && seen.total == N && done == N, "%d calls, last %" PRId64
+                                                                                 " of %" PRId64 ", done %" PRId64,
               seen.calls, seen.last, seen.total, done);
     seen.calls = 0;
     seen.stop = 1;
     for (i = 0; i < N; i++) yb[i] = -1.0f;
     CHECK_OK(nmz_net_predict_dataset(net, d, yb, on_rows_seen, &seen, &done));
     CHECK_MSG(seen.calls == 1 && done == 16384 && !memcmp(ya, yb, 16384 * sizeof *ya) && yb[16384] == -1.0f,
-              "stopped: %d calls, done %d", seen.calls, done);
+              "stopped: %d calls, done %" PRId64, seen.calls, done);
     CHECK_OK(nmz_net_predict_dataset(net, d, yb, NULL, NULL, NULL)); /* no callback, no count */
     CHECK(!memcmp(ya, yb, N * sizeof *ya));
     { /* a lazy dataset: windows of 4 rows of x0 and x2 from a series, z-scored per window */
@@ -127,7 +132,7 @@ static void test_predict_dataset(void) {
         nmz_table *t = NULL;
         nmz_select sel = nmz_select_defaults();
         nmz_window_opts w = nmz_window_defaults();
-        int shape[2] = {4, 2}, n;
+        int64_t n, shape[2] = {4, 2};
         float *x = NULL, *wa = NULL, *wb = NULL;
         FILE *f = fopen(test_path("t_pred_lazy.csv"), "w");
         if (f) {
@@ -158,7 +163,8 @@ static void test_predict_dataset(void) {
                 CHECK_OK(nmz_dataset_inputs(lz, NULL, 0, n, x));
                 CHECK_OK(nmz_net_predict_batch(wn, x, n, wa));
                 CHECK_OK(nmz_net_predict_dataset(wn, lz, wb, NULL, NULL, &done));
-                CHECK_MSG(done == n && !memcmp(wa, wb, (size_t)n * sizeof *wa), "lazy: done %d of %d", done, n);
+                CHECK_MSG(done == n && !memcmp(wa, wb, (size_t)n * sizeof *wa), "lazy: done %" PRId64
+                                                                                " of %" PRId64, done, n);
                 CHECK(wb[0] > 0.0f && wb[0] < 1.0f); /* the sigmoid's outputs */
             }
         } else {
@@ -180,7 +186,8 @@ out:
 
 static void test_importance(void) {
     nmz_net *net = NULL;
-    int sizes[3] = {3, 8, 1}, *go = NULL, ng = 0, g;
+    int *go = NULL, ng = 0, g;
+    int64_t sizes[3] = {3, 8, 1};
     char **names = NULL;
     nmz_dataset *d = make_ds(400, 6);
     nmz_train_opts o = nmz_train_defaults();

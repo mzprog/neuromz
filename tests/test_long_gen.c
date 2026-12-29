@@ -15,7 +15,8 @@ nmz_net *test_long_decoder(void) {
     nmz_vocab *v = NULL;
     uint32_t *cp = NULL;
     size_t n = 0, bad = 0;
-    int shape[1] = {NMZ_ANY_LENGTH}, blk, i, j, ok;
+    int blk, i, j, ok;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     nmz_rng r;
     if (nmz_utf8_decode(long_text, sizeof long_text - 1, &cp, &n, &bad) != NMZ_OK) return NULL;
     ok = nmz_vocab_build(&v, cp, n) == NMZ_OK && nmz_net_create(&net, 1, shape, 41) == NMZ_OK;
@@ -43,14 +44,14 @@ nmz_net *test_long_decoder(void) {
         nmz_layer *l = nmz_net_layer(net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_tensor *w = nmz_layer_param_value(l, j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < w->size; e++) w->data[e] += (float)(0.3 * (2.0 * nmz_rng_uniform(&r) - 1.0));
         }
     }
     return net;
 }
 
-nmz_gen_opts test_long_opts(int length) {
+nmz_gen_opts test_long_opts(int64_t length) {
     nmz_gen_opts g = nmz_gen_defaults();
     g.prime = "the cat ";
     g.length = length;
@@ -75,7 +76,7 @@ nmz_gen_opts test_prompt_opts(void) {
 /* the time of each streamed token (a character of this vocabulary: one piece each) */
 typedef struct tok_clock {
     double *t;
-    int n, cap;
+    int64_t n, cap;
 } tok_clock;
 
 static double now_s(void) {
@@ -93,9 +94,9 @@ static int tick(void *user, const char *text, size_t n) {
 
 /* the shortest time of a token over tokens [from, from + n): what the code costs there, since whatever else the
  * machine does only adds time */
-static double least_step(const tok_clock *c, int from, int n) {
+static double least_step(const tok_clock *c, int64_t from, int64_t n) {
     double least = HUGE_VAL;
-    int i;
+    int64_t i;
     for (i = 0; i < n; i++) {
         const double d = c->t[from + i + 1] - c->t[from + i];
         if (d < least) least = d;
@@ -103,7 +104,8 @@ static double least_step(const tok_clock *c, int from, int n) {
     return least;
 }
 
-double test_long_timing(nmz_net *net, int length, double limit, char **text, double *start, double *end, int *runs) {
+double test_long_timing(nmz_net *net, int64_t length, double limit, char **text, double *start, double *end,
+                        int *runs) {
     nmz_gen_opts g = test_long_opts(length);
     tok_clock clk;
     double ratio = HUGE_VAL;
@@ -120,7 +122,7 @@ double test_long_timing(nmz_net *net, int length, double limit, char **text, dou
         char *again = NULL;
         clk.n = 0;
         CHECK_OK(nmz_net_generate(net, &g, *text ? &again : text, NULL));
-        CHECK_MSG(clk.n == length, "run %d: %d tokens streamed", run + 1, clk.n);
+        CHECK_MSG(clk.n == length, "run %d: %" PRId64 " tokens streamed", run + 1, clk.n);
         if (again) CHECK_MSG(!strcmp(again, *text), "run %d: the text differs", run + 1);
         free(again);
         if (clk.n != length) break;

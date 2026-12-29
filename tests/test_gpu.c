@@ -441,7 +441,8 @@ static void test_ops_lookups(void) {
         }
     }
     {
-        int offs[2][3] = {{3, 3, 3}, {0, 2, 5}}, k;
+        int k;
+        int64_t offs[2][3] = {{3, 3, 3}, {0, 2, 5}};
         for (k = 0; k < 2; k++) {
             const int B = 3, T = 4, D = 6, L = 12;
             size_t n = (size_t)B * T * D;
@@ -495,14 +496,14 @@ static void test_ops_layernorm_attention(void) {
               *dXH = dup_to_gpu(NULL, n), *dMU = dup_to_gpu(NULL, rows), *dRS = dup_to_gpu(NULL, rows),
               *dDY = dup_to_gpu(dy, n), *dDX = dup_to_gpu(NULL, n), *dDG = dup_to_gpu(dg, D), *dDB = dup_to_gpu(db, D),
               *dDXH = dup_to_gpu(NULL, n);
-        CHECK_OK(cpu->layernorm_forward(cpu, rows, (int)D, 1e-5f, x, gn, b, y, xh, mu, rs));
-        CHECK_OK(gpu->layernorm_forward(gpu, rows, (int)D, 1e-5f, dX, dG, dB, dY, dXH, dMU, dRS));
+        CHECK_OK(cpu->layernorm_forward(cpu, rows, (int64_t)D, 1e-5f, x, gn, b, y, xh, mu, rs));
+        CHECK_OK(gpu->layernorm_forward(gpu, rows, (int64_t)D, 1e-5f, dX, dG, dB, dY, dXH, dMU, dRS));
         SAME("layernorm", y, dY, n, 2e-6, 3);
         SAME("layernorm x_hat", xh, dXH, n, 2e-6, 3);
         SAME("layernorm mean", mu, dMU, rows, 2e-6, 3);
         SAME("layernorm rstd", rs, dRS, rows, 2e-6, 3);
-        CHECK_OK(cpu->layernorm_backward(cpu, rows, (int)D, dy, xh, rs, gn, dx, dg, db, dxh));
-        CHECK_OK(gpu->layernorm_backward(gpu, rows, (int)D, dDY, dXH, dRS, dG, dDX, dDG, dDB, dDXH));
+        CHECK_OK(cpu->layernorm_backward(cpu, rows, (int64_t)D, dy, xh, rs, gn, dx, dg, db, dxh));
+        CHECK_OK(gpu->layernorm_backward(gpu, rows, (int64_t)D, dDY, dXH, dRS, dG, dDX, dDG, dDB, dDXH));
         SAME("layernorm backward dx", dx, dDX, n, 2e-6, 3);
         SAME("layernorm backward dg", dg, dDG, D, 2e-6, 3);
         SAME("layernorm backward db", db, dDB, D, 2e-6, 3);
@@ -761,13 +762,14 @@ typedef struct model {
 } model;
 
 static void fill_r(nmz_tensor *t, nmz_rng *r, double lo, double hi) {
-    size_t i;
+    int64_t i;
     for (i = 0; i < t->size; i++) t->data[i] = (float)(lo + (hi - lo) * nmz_rng_uniform(r));
 }
 
 static int make(int k, model *m) {
     nmz_rng r;
-    int i, j, V = 11, shape[4];
+    int i, j, V = 11;
+    int64_t shape[4];
     memset(m, 0, sizeof *m);
     nmz_rng_seed(&r, 77 + (uint64_t)k, 3);
     switch (k) {
@@ -860,13 +862,13 @@ static int make(int k, model *m) {
         nmz_layer *l = nmz_net_layer(m->net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_tensor *v = nmz_layer_param_value(l, j);
-            size_t e;
+            int64_t e;
             for (e = 0; e < v->size; e++) v->data[e] += (float)(0.3 * (2.0 * nmz_rng_uniform(&r) - 1.0));
         }
     }
     if (k >= Z_RNN && k != Z_CNN_BIG) {
-        int s3[3] = {3, 6, V};
-        size_t e;
+        int64_t s3[3] = {3, 6, V};
+        int64_t e;
         shape[0] = 3, shape[1] = 6;
         nmz_tensor_init(&m->x, 2, shape);
         nmz_tensor_init(&m->t, 3, s3);
@@ -874,9 +876,9 @@ static int make(int k, model *m) {
         for (e = 0; e < 18; e++) m->t.data[e * V + nmz_rng_below(&r, (uint32_t)V)] = 1.0f;
     } else {
         const nmz_layer *l0 = nmz_net_layer(m->net, 0);
-        const int out = nmz_net_output_size(m->net);
-        int s2[2];
-        size_t rr;
+        const int64_t out = nmz_net_output_size(m->net);
+        int64_t s2[2];
+        int64_t rr;
         shape[0] = 4;
         for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
         nmz_tensor_init(&m->x, l0->in_rank + 1, shape);
@@ -981,7 +983,8 @@ static void test_decoder_cache_gpu(void) {
             const int from[3] = {0, 4, 5}, len[3] = {4, 1, 1};
             model m;
             const nmz_tensor *y = NULL;
-            int b, t, step, shape[2];
+            int b, t, step;
+            int64_t shape[2];
             nmz_backend_select(dev ? "cuda" : "cpu");
             if (!make(k, &m)) {
                 CHECK_MSG(0, "%s: %s", k_zoo[k], nmz_last_error());
@@ -1090,7 +1093,8 @@ static void test_trace_gpu(void) {
                     if (a->phase == NMZ_TRACE_UPDATE && !strcmp(a->items[j].name, "delta")) continue;
                     d = rel(x->data, y->data, x->size);
                     if (d > 1e-4)
-                        test_note("event %zu (%s %s/%s, t %d): item %s differs by %.3g", i, nmz_trace_phase_name(a->phase),
+                        test_note("event %zu (%s %s/%s, t %" PRId64
+                                  "): item %s differs by %.3g", i, nmz_trace_phase_name(a->phase),
                                   a->layer_type, a->detail, a->time_step, a->items[j].name, d);
                     if (d > worst) worst = d;
                 }
@@ -1139,7 +1143,8 @@ static nmz_dataset *names_running(int n) {
 
 static nmz_net *text_net(const nmz_dataset *ds, int kind) {
     nmz_net *net = NULL;
-    int shape[1] = {NMZ_ANY_LENGTH}, V = ds->vocab->size;
+    int V = ds->vocab->size;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     nmz_net_create(&net, 1, shape, 21);
     nmz_net_set_vocab(net, ds->vocab);
     nmz_net_add(net, nmz_layer_embedding(V, 16, NMZ_INIT_AUTO));
@@ -1203,7 +1208,8 @@ static void test_determinism_and_files(void) {
             const nmz_tensor *y;
             float *a;
             size_t n;
-            int shape[2] = {2, 10}, i;
+            int i;
+            int64_t shape[2] = {2, 10};
             nmz_tensor x = NMZ_TENSOR_EMPTY;
             nmz_tensor_init(&x, 2, shape);
             for (i = 0; i < 20; i++) x.data[i] = ds->x[i];
@@ -1238,7 +1244,8 @@ static void test_kv_cache_gpu(void) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, x1 = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int shape[1] = {NMZ_ANY_LENGTH}, V = 12, s2[2], i;
+    int V = 12, i;
+    int64_t shape[1] = {NMZ_ANY_LENGTH}, s2[2];
     float *full, *step;
     nmz_rng r;
     nmz_backend_select("cuda");
@@ -1287,7 +1294,8 @@ static void test_info_and_oom(void) {
     nmz_dataset *ds = NULL;
     nmz_train_opts o = nmz_train_defaults();
     nmz_train_result r;
-    int shape[1] = {1024}, i;
+    int i;
+    int64_t shape[1] = {1024};
     float *x, *y, y1[10];
     double sum = 0;
     void *big;
@@ -1437,8 +1445,9 @@ static size_t g_ts_ny; /* the outputs' count of the last ts_pass: the first numb
 static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
     nmz_net *net = NULL;
     nmz_rng r;
-    int shape[3], B = 4, i, j;
-    size_t e;
+    int B = 4, i, j;
+    int64_t shape[3];
+    int64_t e;
     *out = NULL;
     nmz_rng_seed(&r, 500 + (uint64_t)k, 9);
     switch (k) {
@@ -1507,14 +1516,15 @@ static int ts_make(int k, nmz_net **out, nmz_tensor *x, nmz_tensor *t) {
     }
     {
         const nmz_layer *l0 = nmz_net_layer(net, 0);
-        int s2[2], tc = nmz_net_target_size(net);
+        int64_t tc = nmz_net_target_size(net);
+        int64_t s2[2];
         shape[0] = B;
         for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
         nmz_tensor_init(x, l0->in_rank + 1, shape);
         fill_r(x, &r, -1.5, 1.5);
         if (k >= TS_POOL_ONLY) {
             const nmz_layer *ll = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
-            int ts3[4];
+            int64_t ts3[4];
             ts3[0] = B;
             for (i = 0; i < ll->out_rank; i++) ts3[i + 1] = ll->out_shape[i];
             nmz_tensor_init(t, ll->out_rank + 1, ts3);
@@ -1555,7 +1565,7 @@ static int ts_pass(int k, const char *backend, int training, result *out) {
         if (nmz_net_backward(net, &t, &out->loss) == NMZ_OK) {
             for (i = 0; i < nmz_net_layer_count(net); i++) {
                 const float *rm = NULL, *rv = NULL;
-                int F = nmz_layer_batchnorm_stats(nmz_net_layer(net, i), &rm, &rv);
+                int64_t F = nmz_layer_batchnorm_stats(nmz_net_layer(net, i), &rm, &rv);
                 for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++)
                     push(out, nmz_layer_param_grad(nmz_net_layer(net, i), j));
                 if (F > 0) {
@@ -1639,7 +1649,8 @@ static int unpatch_pass(const char *backend, result *out) {
     nmz_net *net = NULL;
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int shape[2] = {6, 8}, xs[3] = {3, 6, 8}, ts[4] = {3, 2, 4, 4}, i, j, ok = 0;
+    int i, j, ok = 0;
+    int64_t shape[2] = {6, 8}, xs[3] = {3, 6, 8}, ts[4] = {3, 2, 4, 4};
     nmz_rng r;
     memset(out, 0, sizeof *out);
     nmz_rng_seed(&r, 77, 1);
@@ -1763,7 +1774,8 @@ typedef struct short_thread {
 static void short_thread_run(void *arg) {
     short_thread *t = (short_thread *)arg;
     nmz_net *net = NULL;
-    int shape[1] = {16}, i;
+    int i;
+    int64_t shape[1] = {16};
     float x[16], y[4];
     for (i = 0; i < 16; i++) x[i] = 0.1f * (float)(i - t->seed % 7);
     t->status = nmz_backend_select_thread("cuda");
@@ -1893,7 +1905,8 @@ static const cshape k_cshapes[] = {{4, 1, 28, 28, 8, 3, 3, 1, 0}, {3, 2, 7, 6, 3
  * makes the first's input gradient count) */
 static int cmake(const cshape *s, model *m) {
     nmz_rng r;
-    int shape[3], i;
+    int i;
+    int64_t shape[3];
     memset(m, 0, sizeof *m);
     nmz_rng_seed(&r, 91 + (uint64_t)s->C * 7 + (uint64_t)s->H, 5);
     shape[0] = s->C, shape[1] = s->H, shape[2] = s->W;
@@ -1905,7 +1918,7 @@ static int cmake(const cshape *s, model *m) {
     nmz_net_add_dense(m->net, 3, NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
     nmz_net_set_loss(m->net, NMZ_LOSS_CROSS_ENTROPY);
     {
-        int xs[4] = {s->B, s->C, s->H, s->W}, ts[2] = {s->B, 3};
+        int64_t xs[4] = {s->B, s->C, s->H, s->W}, ts[2] = {s->B, 3};
         if (nmz_tensor_init(&m->x, 4, xs) != NMZ_OK || nmz_tensor_init(&m->t, 2, ts) != NMZ_OK) return 0;
     }
     fill_r(&m->x, &r, -1.0, 1.0);
@@ -2065,7 +2078,8 @@ static int g_rows = 56;
 /* a net of kind k and its data (g_rows samples) */
 static int gmake(int k, nmz_net **net, nmz_dataset **ds, nmz_train_opts *o) {
     nmz_rng r;
-    int shape[3], n = g_rows, nin, nout, i;
+    int n = g_rows, nin, nout, i;
+    int64_t shape[3];
     float *x, *y;
     nmz_rng_seed(&r, 300 + (uint64_t)k, 9);
     *o = nmz_train_defaults();
@@ -2161,7 +2175,7 @@ static void test_graphs_bit_identical(void) {
     for (k = 0; k < G_COUNT; k++) {
         float *w[2] = {NULL, NULL};
         size_t n[2] = {0, 0};
-        long step[2] = {0, 0};
+        int64_t step[2] = {0, 0};
         double loss[2] = {0, 0};
         unsigned long long runs[2] = {0, 0};
         int g;
@@ -2201,7 +2215,8 @@ static void test_graphs_bit_identical(void) {
         }
         CHECK_MSG(n[0] == n[1] && n[0] > 0 && !memcmp(w[0], w[1], n[0] * sizeof(float)) && step[0] == step[1] &&
                       loss[0] == loss[1],
-                  "%s: graphs on and off give the same %zu weights bit for bit (loss %.9g vs %.9g, step %ld vs %ld)",
+                  "%s: graphs on and off give the same %zu weights bit for bit (loss %.9g vs %.9g, step %" PRId64
+                  " vs %" PRId64 ")",
                   k_gname[k], n[0], loss[0], loss[1], step[0], step[1]);
         if (k == G_DROPOUT)
             CHECK_MSG(runs[1] == 0, "%s: no graph ran (%llu)", k_gname[k], runs[1]);
@@ -2316,7 +2331,7 @@ static void test_step_queue_nonfinite(void) {
         int k = kinds[i], m;
         unsigned long long h[3] = {0, 0, 0};
         char msg[3][200];
-        long step[3] = {0, 0, 0};
+        int64_t step[3] = {0, 0, 0};
         nmz_status st[3] = {NMZ_OK, NMZ_OK, NMZ_OK};
         for (m = 0; m < 3; m++) { /* 0: graphs off; 1: graphs on, every step waits; 2: queued */
             nmz_net *net = NULL;
@@ -2349,7 +2364,8 @@ static void test_step_queue_nonfinite(void) {
                   k_gname[k], (int)st[0], (int)st[1], (int)st[2]);
         CHECK_MSG(!strcmp(msg[0], msg[1]) && !strcmp(msg[0], msg[2]), "%s: the same message: \"%s\" | \"%s\" | \"%s\"",
                   k_gname[k], msg[0], msg[1], msg[2]);
-        CHECK_MSG(step[0] == 4 && step[1] == 4 && step[2] == 4, "%s: the net's step 4 each time (%ld %ld %ld)",
+        CHECK_MSG(step[0] == 4 && step[1] == 4 && step[2] == 4, "%s: the net's step 4 each time (%" PRId64
+                                                                " %" PRId64 " %" PRId64 ")",
                   k_gname[k], step[0], step[1], step[2]);
         CHECK_MSG(h[0] && h[1] == h[0] && h[2] == h[0], "%s: the same saved net, byte for byte (%llx %llx %llx)",
                   k_gname[k], h[0], h[1], h[2]);
@@ -2361,8 +2377,10 @@ static void test_step_queue_nonfinite(void) {
 }
 
 typedef struct batch_log {
-    int n, stop_epoch, stop_batch;
-    int epoch[32], batch[32];
+    int n, stop_epoch;
+    int64_t stop_batch;
+    int epoch[32];
+    int64_t batch[32];
     double loss[32];
     float lr[32];
 } batch_log;
@@ -2378,7 +2396,7 @@ static int log_batch(const nmz_batch_info *bi, void *user) {
 }
 
 static int same_batches(const batch_log *a, const batch_log *b, int n) {
-    return !memcmp(a->epoch, b->epoch, n * sizeof(int)) && !memcmp(a->batch, b->batch, n * sizeof(int)) &&
+    return !memcmp(a->epoch, b->epoch, n * sizeof *a->epoch) && !memcmp(a->batch, b->batch, n * sizeof *a->batch) &&
            !memcmp(a->loss, b->loss, n * sizeof(double)) && !memcmp(a->lr, b->lr, n * sizeof(float));
 }
 
@@ -2388,7 +2406,7 @@ static int same_batches(const batch_log *a, const batch_log *b, int n) {
 static void test_step_queue_callbacks(void) {
     batch_log L[4];
     unsigned long long h[4] = {0, 0, 0, 0};
-    long step[4] = {0, 0, 0, 0};
+    int64_t step[4] = {0, 0, 0, 0};
     int m;
     memset(L, 0, sizeof L);
     for (m = 0; m < 4; m++) { /* 0, 1: graphs off, queued; 2: queued, stop at epoch 2's 4th batch; 3: off, at its 5th */
@@ -2423,9 +2441,10 @@ static void test_step_queue_callbacks(void) {
     CHECK_MSG(L[0].n == 21 && L[1].n == 21 && same_batches(&L[0], &L[1], 21) && h[0] && h[1] == h[0],
               "21 callbacks each, the same in the same order (%d, %d), the same net", L[0].n, L[1].n);
     CHECK_MSG(L[2].n == 11 && same_batches(&L[0], &L[2], 11) && step[2] == 12,
-              "queued, a stop at epoch 2's 4th batch: 11 callbacks (%d), 12 steps (%ld)", L[2].n, step[2]);
+              "queued, a stop at epoch 2's 4th batch: 11 callbacks (%d), 12 steps (%" PRId64 ")", L[2].n, step[2]);
     CHECK_MSG(L[3].n == 12 && step[3] == 12 && h[2] && h[3] == h[2],
-              "the net as when the steps wait and the stop comes at the 5th batch (%d callbacks, %ld steps)", L[3].n,
+              "the net as when the steps wait and the stop comes at the 5th batch (%d callbacks, %" PRId64
+              " steps)", L[3].n,
               step[3]);
     nmz_cuda_graphs_set(1);
     nmz_backend_select("cpu");
@@ -2598,7 +2617,8 @@ static void test_masked_sets_gpu(void) {
         if (kind == 2)
             CHECK_MSG(seen[1].used < seen[3].used, "%s: class ids hold less device memory (%zu vs %zu bytes)",
                       what[kind], seen[1].used, seen[3].used);
-        test_note("%-12s %4d sequences: loss %.4f -> %.4f (CPU), %.4f (GPU), %.4f (one-hot); weights %.2g apart; "
+        test_note("%-12s %4" PRId64
+                  " sequences: loss %.4f -> %.4f (CPU), %.4f (GPU), %.4f (one-hot); weights %.2g apart; "
                   "%zu bytes held (one-hot %zu)",
                   what[kind], ds->n_samples, L[0], r[0].loss, r[1].loss, r[3].loss,
                   n[0] == n[1] ? rel(w[0], w[1], n[0]) : NAN, seen[1].used, seen[3].used);
@@ -2618,7 +2638,7 @@ static void test_masked_sets_gpu(void) {
  * training on the CPU gives the same weights within the models' tolerance, 1e-4 */
 static nmz_net *lazy_gpu_net(int window, int ni) {
     nmz_net *n = NULL;
-    int shape[2];
+    int64_t shape[2];
     nmz_train_opts *o;
     shape[0] = window;
     shape[1] = ni;
@@ -2701,7 +2721,8 @@ static void test_lazy_windows_gpu(void) {
                 CHECK_OK(nmz_dataset_window_scales(b)); /* kept already: nothing */
                 CHECK_OK(nmz_dataset_window_scales(a)); /* not lazy: nothing */
                 CHECK_MSG(nmz_dataset_bytes(b) == bytes + 16 * (size_t)b->n_samples && nmz_dataset_bytes(a) == bytes_a,
-                          "the kept scales are counted: %zu -> %zu bytes for %d windows", bytes, nmz_dataset_bytes(b),
+                          "the kept scales are counted: %zu -> %zu bytes for %" PRId64
+                          " windows", bytes, nmz_dataset_bytes(b),
                           b->n_samples);
             }
             set_env("NMZ_LAZY_DEVICE", run == 2 ? "0" : "1");
@@ -2761,7 +2782,8 @@ static void test_predict_dataset_gpu(void) {
     float *x = NULL, *y[5] = {NULL, NULL, NULL, NULL, NULL};
     double t_batch = 0, t_dev = 0, cpu_rel = 1.0;
     unsigned long long runs = 0;
-    int r, n = 0, k, done = 0, same = 1;
+    int r, k, same = 1;
+    int64_t n = 0, done = 0;
     if (!backends()) return;
     if (!(f = fopen(test_path("t_pred_gpu.csv"), "w"))) return;
     fprintf(f, "sym,price,f1,f2,atr,y\n");
@@ -2815,7 +2837,7 @@ static void test_predict_dataset_gpu(void) {
     CHECK_OK(nmz_net_predict_dataset(net, b, y[3], NULL, NULL, NULL));
     set_env("NMZ_LAZY_DEVICE", "1");
     for (k = 1; k < 4; k++) same &= !memcmp(y[0], y[k], (size_t)n * sizeof(float));
-    CHECK_MSG(same, "the outputs differ from nmz_net_predict_batch's (%d windows)", n);
+    CHECK_MSG(same, "the outputs differ from nmz_net_predict_batch's (%" PRId64 " windows)", n);
     nmz_backend_select("cpu");
     nmz_net_free(net);
     net = lazy_gpu_net(12, 4); /* the same weights (seed 9), on the CPU */
@@ -2824,7 +2846,8 @@ static void test_predict_dataset_gpu(void) {
         cpu_rel = rel(y[4], y[0], (size_t)n);
     }
     CHECK_MSG(cpu_rel <= 1e-5, "the CPU's outputs differ by %.3g of the largest", cpu_rel);
-    test_note("%d windows: the host's cut and nmz_net_predict_batch %.3f s, nmz_net_predict_dataset (cut on the GPU) "
+    test_note("%" PRId64
+              " windows: the host's cut and nmz_net_predict_batch %.3f s, nmz_net_predict_dataset (cut on the GPU) "
               "%.3f s, the same outputs; the CPU's within %.2g", n, t_batch, t_dev, cpu_rel);
 out:
     set_env("NMZ_LAZY_DEVICE", "1");
@@ -2878,7 +2901,8 @@ out:
 static void test_gen_session_gpu(void) {
     nmz_dataset *ds;
     char *text[2][2];
-    int cached[2][2], reused[2][2], dev, k, i;
+    int64_t cached[2][2], reused[2][2];
+    int dev, k, i;
     if (!backends() || !(ds = names_running(600))) return;
     memset(text, 0, sizeof text);
     memset(cached, 0, sizeof cached);
@@ -2916,14 +2940,17 @@ static void test_gen_session_gpu(void) {
     for (k = 0; k < 2; k++) {
         CHECK_MSG(text[0][k] && text[1][k] && !strcmp(text[0][k], text[1][k]), "call %d: the GPU's text differs", k + 1);
         CHECK_MSG(reused[0][k] == reused[1][k] && cached[0][k] == cached[1][k],
-                  "call %d: reused %d / %d, cached %d / %d (CPU / GPU)", k + 1, reused[0][k], reused[1][k], cached[0][k],
+                  "call %d: reused %" PRId64 " / %" PRId64 ", cached %" PRId64 " / %" PRId64
+                  " (CPU / GPU)", k + 1, reused[0][k], reused[1][k], cached[0][k],
                   cached[1][k]);
         free(text[0][k]);
         free(text[1][k]);
     }
-    CHECK_MSG(reused[1][1] == cached[1][0] && cached[1][0] > 0, "the second call took %d of the %d cached positions",
+    CHECK_MSG(reused[1][1] == cached[1][0] && cached[1][0] > 0, "the second call took %" PRId64 " of the %" PRId64
+                                                                " cached positions",
               reused[1][1], cached[1][0]);
-    test_note("two calls: cached %d, then %d reused and %d cached, on both devices", cached[1][0], reused[1][1],
+    test_note("two calls: cached %" PRId64 ", then %" PRId64 " reused and %" PRId64
+              " cached, on both devices", cached[1][0], reused[1][1],
               cached[1][1]);
     nmz_dataset_free(ds);
 }
@@ -2940,8 +2967,9 @@ static void test_long_cache_gpu(void) {
         float *out[2] = {NULL, NULL}, *full = NULL;
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         nmz_rng r;
-        int dev, t, b, shape[2];
-        size_t i;
+        int dev, t, b;
+        int64_t shape[2];
+        int64_t i;
         nmz_rng_seed(&r, 9, 9);
         shape[0] = ROWS;
         shape[1] = STEPS;
@@ -2950,7 +2978,7 @@ static void test_long_cache_gpu(void) {
         for (dev = 0; dev < 2; dev++) {
             nmz_net *net = NULL;
             const nmz_tensor *y = NULL;
-            int in_shape[1] = {NMZ_ANY_LENGTH};
+            int64_t in_shape[1] = {NMZ_ANY_LENGTH};
             nmz_backend_select(dev ? "cuda" : "cpu");
             out[dev] = calloc((size_t)ROWS * STEPS * V, sizeof(float));
             nmz_net_create(&net, 1, in_shape, 31);
@@ -3229,7 +3257,7 @@ static int both(const char *what, build_fn build, const nmz_dataset *ds, const n
 }
 
 static nmz_status b_xor(nmz_net **net, const nmz_dataset *ds) {
-    int sizes[3] = {2, 4, 1};
+    int64_t sizes[3] = {2, 4, 1};
     (void)ds;
     return nmz_net_create_quick(net, 3, sizes, 42, NULL);
 }
@@ -3238,7 +3266,7 @@ static void test_parity_xor(void) {
     nmz_dataset *ds = NULL;
     nmz_csv_opts co = nmz_csv_defaults();
     nmz_quick q;
-    int sizes[3] = {2, 4, 1};
+    int64_t sizes[3] = {2, 4, 1};
     double v[2][2];
     CHECK_OK(nmz_dataset_load_csv(&ds, "examples/xor.csv", &co));
     CHECK_OK(nmz_quick_defaults(3, sizes, &q));
@@ -3249,7 +3277,7 @@ static void test_parity_xor(void) {
 }
 
 static nmz_status b_iris(nmz_net **net, const nmz_dataset *ds) {
-    int shape[1] = {4};
+    int64_t shape[1] = {4};
     nmz_status s;
     (void)ds;
     if ((s = nmz_net_create(net, 1, shape, 7)) != NMZ_OK) return s;
@@ -3279,7 +3307,7 @@ static void test_parity_iris(void) {
 }
 
 static nmz_status b_cnn(nmz_net **net, const nmz_dataset *ds) {
-    int shape[3] = {1, 28, 28};
+    int64_t shape[3] = {1, 28, 28};
     nmz_status s;
     (void)ds;
     if ((s = nmz_net_create(net, 3, shape, 1)) != NMZ_OK) return s;
@@ -3330,7 +3358,8 @@ static void test_parity_mnist_cudnn(void) {
 
 static int g_text_kind;
 static nmz_status b_text(nmz_net **net, const nmz_dataset *ds) {
-    int shape[1] = {NMZ_ANY_LENGTH}, V = ds->vocab->size, b;
+    int V = ds->vocab->size, b;
+    int64_t shape[1] = {NMZ_ANY_LENGTH};
     nmz_status s;
     if ((s = nmz_net_create(net, 1, shape, 42)) != NMZ_OK) return s;
     nmz_net_set_vocab(*net, ds->vocab);

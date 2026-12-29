@@ -132,7 +132,7 @@ static nmz_net *join_model(const char *args, char *all) {
 static void test_join_grammar(void) {
     static char all[16384];
     char line[256];
-    int c = 0, h = 0, w = 0, p = 0;
+    int64_t c = 0, h = 0, w = 0, p = 0;
     nmz_net *net = join_model(SMALL, all);
     CHECK_MSG(net != NULL, "%s", nmz_last_error());
     if (!net) return;
@@ -182,7 +182,8 @@ static void test_join_errors(void) {
 
 /* x: B rows of the image's 16 values, then T ids; t: one-hot next ids on the text's positions */
 static void join_batch(nmz_tensor *x, nmz_tensor *t, int B, int T, nmz_rng *r) {
-    int xs[2], ts[3], b, k;
+    int b, k;
+    int64_t xs[2], ts[3];
     xs[0] = B;
     xs[1] = 16 + T;
     ts[0] = B;
@@ -210,7 +211,7 @@ static void test_join_gradcheck(void) {
     for (i = 0; i < nmz_net_layer_count(net); i++) /* every value away from 0 */
         for (j = 0; j < nmz_layer_param_count(nmz_net_layer(net, i)); j++) {
             nmz_tensor *v = nmz_layer_param_value(nmz_net_layer(net, i), j);
-            size_t k;
+            int64_t k;
             for (k = 0; k < v->size; k++) v->data[k] += (float)(nmz_rng_uniform(&r) - 0.5) * 0.2f;
         }
     join_batch(&x, &t, 2, 5, &r);
@@ -232,8 +233,9 @@ static void test_join_file(void) {
     const nmz_tensor *y;
     float *y1;
     nmz_rng r;
-    size_t i;
-    int same = 1, c = 0, h = 0, w = 0, p = 0;
+    int64_t i;
+    int same = 1;
+    int64_t c = 0, h = 0, w = 0, p = 0;
     CHECK(net != NULL);
     if (!net) return;
     nmz_rng_seed(&r, 2, 2);

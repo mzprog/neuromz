@@ -12,7 +12,6 @@
 #include "internal.h"
 #include "transformer_parts.h"
 
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +25,9 @@ const char *nmz_posenc_name(nmz_posenc k) {
     return k == NMZ_POS_LEARNED ? "learned" : k == NMZ_POS_SINUSOIDAL ? "sinusoidal" : "?";
 }
 
-static nmz_status pos_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
+static nmz_status pos_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
     pos_layer *p = l->self;
-    int s2[2], t, i;
+    int64_t s2[2], t, i;
     nmz_status s;
     if ((s = need_rank2(in_rank, "posenc")) != NMZ_OK) return s;
     p->D = in_shape[1];
@@ -40,8 +39,8 @@ static nmz_status pos_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
         float *P = nmz__hw(&p->P);
         for (t = 0; P && t < p->max_len; t++) /* (measuring: nothing to write) */
             for (i = 0; i < p->D; i++) {
-                double freq = pow(10000.0, -(double)(i - i % 2) / p->D); /* 1/10000^(2k/D) for columns 2k, 2k+1 */
-                P[(size_t)t * p->D + i] = (float)(i % 2 ? cos(t * freq) : sin(t * freq));
+                double freq = pow(10000.0, -(double)(i - i % 2) / (double)p->D); /* 1/10000^(2k/D), columns 2k, 2k+1 */
+                P[t * p->D + i] = (float)(i % 2 ? cos((double)t * freq) : sin((double)t * freq));
             }
     }
     *out_rank = 2;
@@ -52,7 +51,7 @@ static nmz_status pos_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
 
 static nmz_status pos_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
     pos_layer *p = l->self;
-    size_t i;
+    int64_t i;
     (void)next;
     if (p->kind == NMZ_POS_LEARNED) { /* small: positions start as a hint, tokens dominate (GPT-2 uses 0.01–0.02) */
         float *P = nmz__hw(&p->P);
@@ -62,27 +61,27 @@ static nmz_status pos_init(nmz_layer *l, nmz_rng *rng, const nmz_layer *next) {
 }
 
 /* The CPU kernels (the reference loops). */
-nmz_status nmz__cpu_posenc_forward(const nmz_backend *be, int B, int T, int D, const int *off, const float *x,
-                                   const float *P, float *y) {
-    int b, t, k;
+nmz_status nmz__cpu_posenc_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off,
+                                   const float *x, const float *P, float *y) {
+    int64_t b, t, k;
     (void)be;
     for (b = 0; b < B; b++)
         for (t = 0; t < T; t++) {
-            const float *xt = x + ((size_t)b * T + t) * D, *pt = P + (size_t)(off[b] + t) * D;
-            float *yt = y + ((size_t)b * T + t) * D;
+            const float *xt = x + (b * T + t) * D, *pt = P + (off[b] + t) * D;
+            float *yt = y + (b * T + t) * D;
             for (k = 0; k < D; k++) yt[k] = xt[k] + pt[k];
         }
     return NMZ_OK;
 }
 
-nmz_status nmz__cpu_posenc_backward(const nmz_backend *be, int B, int T, int D, const int *off, const float *dy,
-                                    float *dP) {
-    int b, t, k;
+nmz_status nmz__cpu_posenc_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off,
+                                    const float *dy, float *dP) {
+    int64_t b, t, k;
     (void)be;
     for (b = 0; b < B; b++)
         for (t = 0; t < T; t++) {
-            const float *g = dy + ((size_t)b * T + t) * D;
-            float *dp = dP + (size_t)(off[b] + t) * D;
+            const float *g = dy + (b * T + t) * D;
+            float *dp = dP + (off[b] + t) * D;
             for (k = 0; k < D; k++) dp[k] += g[k];
         }
     return NMZ_OK;
@@ -91,24 +90,24 @@ nmz_status nmz__cpu_posenc_backward(const nmz_backend *be, int B, int T, int D, 
 static nmz_status pos_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, const nmz_ctx *ctx) {
     pos_layer *p = l->self;
     const nmz_backend *be = ctx->backend;
-    const int B = x->shape[0], T = x->shape[1], D = p->D;
-    int b, shape[2];
+    const int64_t B = x->shape[0], T = x->shape[1], D = p->D;
+    int64_t b, shape[2];
     const float *px, *pP;
     float *py;
     nmz_status s;
     if (B > p->n_off) {
-        int *o = realloc(p->off, (size_t)B * sizeof *o);
+        int64_t *o = realloc(p->off, nmz__mul_sat((size_t)B, sizeof *o));
         if (!o) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         p->off = o;
         p->n_off = B;
     }
     {
-        const float *st = ctx->carry && p->state.size == (size_t)B ? nmz__hr(&p->state) : NULL;
+        const float *st = ctx->carry && p->state.size == B ? nmz__hr(&p->state) : NULL;
         for (b = 0; b < B; b++) {
-            p->off[b] = st ? (int)st[b] : 0;
+            p->off[b] = st ? (int64_t)st[b] : 0;
             if (p->off[b] + T > p->max_len)
-                return nmz__fail(NMZ_ERR_SHAPE, "%d positions do not fit the context window of %d (posenc max_len)",
-                                 p->off[b] + T, p->max_len);
+                return nmz__fail(NMZ_ERR_SHAPE, "%" PRId64 " positions do not fit the context window of %" PRId64
+                                                " (posenc max_len)", p->off[b] + T, p->max_len);
         }
     }
     px = nmz__r(be, x);
@@ -128,9 +127,9 @@ static nmz_status pos_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
         shape[0] = T;
         shape[1] = D;
         if ((s = nmz_tensor_reshape(&p->tmp, 2, shape)) != NMZ_OK) return s;
-        memcpy(nmz__hw(&p->tmp), nmz__hr(&p->P) + (size_t)p->off[0] * D, (size_t)T * D * sizeof(float));
+        memcpy(nmz__hw(&p->tmp), nmz__hr(&p->P) + p->off[0] * D, (size_t)(T * D) * sizeof(float));
         {
-            nmz_trace_scalar sc[2] = {{"offset", p->off[0]}, {"max_len", p->max_len}};
+            nmz_trace_scalar sc[2] = {{"offset", (double)p->off[0]}, {"max_len", (double)p->max_len}};
             nmz_trace_item it[3] = {{"x", x}, {"P", &p->tmp}, {"y", y}};
             nmz_trace_emit(ctx, NMZ_TRACE_FORWARD, "posenc", nmz_posenc_name(p->kind), 2, sc, 3, it);
         }
@@ -142,7 +141,7 @@ static nmz_status pos_backward(nmz_layer *l, const nmz_tensor *x, const nmz_tens
                                nmz_tensor *dx, const nmz_ctx *ctx) {
     pos_layer *p = l->self;
     const nmz_backend *be = ctx->backend;
-    const int B = x->shape[0], T = x->shape[1], D = p->D;
+    const int64_t B = x->shape[0], T = x->shape[1], D = p->D;
     nmz_status s;
     (void)y;
     if (dx && (s = copy_all(be, dy, dx)) != NMZ_OK) return s;
@@ -175,21 +174,23 @@ static nmz_param pos_param(nmz_layer *l, int i) {
 static nmz_status pos_save(const nmz_layer *l, nmz_writer *w) {
     const pos_layer *p = l->self;
     nmz_write_u32(w, (uint32_t)p->kind);
-    return nmz_write_u32(w, (uint32_t)p->max_len);
+    return nmz_write_size(w, p->max_len);
 }
 
 static nmz_status pos_load(nmz_layer **out, nmz_reader *r) {
-    uint32_t kind = 0, len = 0;
+    uint32_t kind = 0;
+    int64_t len = 0;
     nmz_read_u32(r, &kind);
-    if (nmz_read_u32(r, &len) != NMZ_OK) return r->err;
-    if (kind >= NMZ_POS_COUNT || len == 0 || len > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt posenc config");
-    *out = nmz_layer_posenc((nmz_posenc)kind, (int)len);
+    if (nmz_read_size(r, &len) != NMZ_OK) return r->err;
+    if (kind >= NMZ_POS_COUNT || len == 0) return nmz__fail(NMZ_ERR_FORMAT, "corrupt posenc config");
+    *out = nmz_layer_posenc((nmz_posenc)kind, len);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
 
 static void pos_describe(const nmz_layer *l, char *buf, size_t n) {
     const pos_layer *p = l->self;
-    snprintf(buf, n, "posenc %s (context %d, %d features)", nmz_posenc_name(p->kind), p->max_len, p->D);
+    snprintf(buf, n, "posenc %s (context %" PRId64 ", %" PRId64 " features)", nmz_posenc_name(p->kind), p->max_len,
+             p->D);
 }
 
 static nmz_tensor *pos_state(nmz_layer *l) { return &((pos_layer *)l->self)->state; }
@@ -212,24 +213,26 @@ static int pos_buffers(nmz_layer *l, nmz_tensor **out, int max) {
 }
 
 /* carried: the offsets; traced, the positions' rows of the table (on the host, read there) and the events */
-static void pos_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_plan *p) {
+static void pos_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     pos_layer *q = l->self;
     const char *name = nmz_posenc_name(q->kind);
+    const size_t td = nmz__mul_sat((size_t)T, (size_t)q->D); /* (T: up to the context, or the caller's rows) */
     nmz__plan_item it[3];
-    int shape[2], n = 0;
+    int64_t shape[2];
+    int n = 0;
     shape[0] = rows;
     shape[1] = 1;
     if (nmz__plan_carry(p)) nmz_plan_tensor(p, &q->state, 2, shape);
     if (!nmz__plan_traced(p)) return;
-    nmz__plan_host(p, &q->P, q->P.size);
-    nmz__plan_host(p, &q->tmp, (size_t)T * q->D);
+    nmz__plan_host(p, &q->P, (size_t)q->P.size);
+    nmz__plan_host(p, &q->tmp, td);
     it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
-    it[1] = nmz__plan_it("P", &q->tmp, (size_t)T * q->D);
+    it[1] = nmz__plan_it("P", &q->tmp, td);
     it[2] = nmz__plan_io(p, "y", NMZ__IO_Y);
     nmz__plan_event(p, NMZ_TRACE_FORWARD, "posenc", name, 0, 3, it);
     if (!training) return;
     it[n++] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
-    if (q->kind == NMZ_POS_LEARNED) it[n++] = nmz__plan_it("dL/dP", &q->dP, q->P.size);
+    if (q->kind == NMZ_POS_LEARNED) it[n++] = nmz__plan_it("dL/dP", &q->dP, (size_t)q->P.size);
     if (nmz__plan_has_dx(p)) it[n++] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
     nmz__plan_event(p, NMZ_TRACE_BACKWARD, "posenc", name, 0, n, it);
 }
@@ -240,9 +243,11 @@ const nmz_layer_ops nmz__posenc_ops = {"posenc",        pos_setup, pos_init,    
                                        pos_buffers,     pos_memory};
 
 /* the positions it numbers (a text branch's length) */
-int nmz__posenc_length(const nmz_layer *l) { return l && l->ops == &nmz__posenc_ops ? ((const pos_layer *)l->self)->max_len : 0; }
+int64_t nmz__posenc_length(const nmz_layer *l) {
+    return l && l->ops == &nmz__posenc_ops ? ((const pos_layer *)l->self)->max_len : 0;
+}
 
-nmz_layer *nmz_layer_posenc(nmz_posenc kind, int max_len) {
+nmz_layer *nmz_layer_posenc(nmz_posenc kind, int64_t max_len) {
     pos_layer *p;
     nmz_layer *l;
     if ((int)kind < 0 || kind >= NMZ_POS_COUNT || max_len < 1) {

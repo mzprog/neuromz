@@ -9,8 +9,9 @@
 static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
     static const char *const lnames[4] = {"i  input gate ", "f  forget gate", "", "o  output gate"};
     static const char *const gnames[3] = {"z  update gate", "r  reset gate ", ""};
-    int H = a->units, k, j, keep = a->lstm ? 1 : 0, open = 0, closed = 0, top[5], nt = 0;
-    long total = a->steps * H;
+    int64_t H = a->units, j, open = 0, closed = 0, top[5];
+    int k, keep = a->lstm ? 1 : 0, nt = 0;
+    int64_t total = a->steps * H;
     char *desc = NULL;
     size_t dn = 160;
     for (;;) { /* the description whole: a buffer it fills may have cut it, so twice the room */
@@ -27,7 +28,7 @@ static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
     }
     ex_printf("\nlayer %d: %s\n", a->layer, desc ? desc : "?");
     free(desc);
-    ex_printf("  %-16s %7s   %8s %8s %8s %8s    (share of all %ld values)\n", "gate", "mean", "< 0.1", "0.1-0.5",
+    ex_printf("  %-16s %7s   %8s %8s %8s %8s    (share of all %" PRId64 " values)\n", "gate", "mean", "< 0.1", "0.1-0.5",
            "0.5-0.9", "> 0.9", total);
     for (k = 0; k < (a->lstm ? 4 : 3); k++) {
         double sum = 0;
@@ -39,7 +40,7 @@ static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
     }
     /* per-unit mean of the keep gate (f, or z) */
     {
-        long bins[10] = {0}, mx = 1;
+        int64_t bins[10] = {0}, mx = 1;
         double *m = malloc((size_t)H * sizeof *m);
         if (!m) return;
         for (j = 0; j < H; j++) {
@@ -52,20 +53,21 @@ static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
             open += m[j] > 0.9;
             closed += m[j] < 0.1;
         }
-        ex_printf("\n  mean %s per %s (%d %ss): how much of its state each one keeps per step\n",
+        ex_printf("\n  mean %s per %s (%" PRId64 " %ss): how much of its state each one keeps per step\n",
                a->lstm ? "forget gate f" : "update gate z", a->lstm ? "cell" : "unit", H, a->lstm ? "cell" : "unit");
         for (k = 0; k < 10; k++) {
             int n = (int)(40.0 * bins[k] / mx + 0.5), q;
-            ex_printf("    %.1f-%.1f %4ld ", k / 10.0, (k + 1) / 10.0, bins[k]);
+            ex_printf("    %.1f-%.1f %4" PRId64 " ", k / 10.0, (k + 1) / 10.0, bins[k]);
             for (q = 0; q < n; q++) ex_fputs(sym("█", "#"));
             if (k == 0 && bins[k]) ex_printf("  <- reset at almost every step");
             if (k == 9 && bins[k]) ex_printf("  <- long memory");
             ex_printf("\n");
         }
-        ex_printf("  mostly open (mean > 0.9): %d of %d; mostly closed (mean < 0.1): %d of %d\n", open, H, closed, H);
+        ex_printf("  mostly open (mean > 0.9): %" PRId64 " of %" PRId64 "; mostly closed (mean < 0.1): %" PRId64 " of %" PRId64 "\n", open, H,
+                  closed, H);
         /* the five most open */
         for (k = 0; k < 5 && k < H; k++) {
-            int best = -1;
+            int64_t best = -1;
             for (j = 0; j < H; j++) {
                 int used = 0, q;
                 for (q = 0; q < nt; q++) used |= top[q] == j;
@@ -77,7 +79,7 @@ static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
                a->lstm ? "f" : "z", a->lstm ? "f" : "z");
         for (k = 0; k < nt; k++) {
             double f = m[top[k]], half = f > 0 && f < 1 ? log(0.5) / log(f) : INFINITY;
-            ex_printf("    %s %4d   mean %s = %.3f   half-life ~ %s%.1f steps\n", a->lstm ? "cell" : "unit", top[k] + 1,
+            ex_printf("    %s %4" PRId64 "   mean %s = %.3f   half-life ~ %s%.1f steps\n", a->lstm ? "cell" : "unit", top[k] + 1,
                    a->lstm ? "f" : "z", f, isinf(half) ? ">" : "", isinf(half) ? 1e6 : half);
         }
         free(m);
@@ -99,7 +101,7 @@ nmz_status nmz_explain_attention(const nmz_attn_stats *as, const int *ids, int l
     nmz__ex_view v;
     nmz_tensor w = NMZ_TENSOR_EMPTY;
     nmz__units u = nmz__net_units(net);
-    int shape[4], T;
+    int64_t shape[4], T;
     if (!as || !ids || !net || !as->weights || as->T < 1)
         return nmz__fail(NMZ_ERR_ARG, "nmz_explain_attention: bad arguments (no weights for the heatmap?)");
     T = as->T;
@@ -110,7 +112,7 @@ nmz_status nmz_explain_attention(const nmz_attn_stats *as, const int *ids, int l
     nmz__ex_begin(&v, o, print, user);
     ex_printf("\nHEATMAP   layer %d, head %d, the first window\n", layer_n, head_n);
     attn_heatmap(&w, 0, 0, ids, &u, 0, !v.o.full && T > 64 ? 64 : T);
-    if (!v.o.full && T > 64) ex_printf("  (the first 64 of %d positions; --full shows all)\n", T);
+    if (!v.o.full && T > 64) ex_printf("  (the first 64 of %" PRId64 " positions; --full shows all)\n", T);
     ex_printf("\nWHAT EACH HEAD ATTENDS TO   measured over the whole text\n");
     attn_stats_print(as, net);
     nmz_tensor_free(&w);

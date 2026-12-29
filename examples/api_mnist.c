@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     nmz_train_opts o;
     nmz_train_result res;
     double loss, acc;
-    int shape[3] = {1, 28, 28};
+    int64_t shape[3] = {1, 28, 28};
     snprintf(ti, sizeof ti, "%s/train-images-idx3-ubyte", dir);
     snprintf(tl, sizeof tl, "%s/train-labels-idx1-ubyte", dir);
     snprintf(vi, sizeof vi, "%s/t10k-images-idx3-ubyte", dir);

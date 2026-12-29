@@ -64,7 +64,7 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     if (!strcmp(name, "optimizer")) snprintf(buf, n, "%s", nmz_optimizer_name(o->optimizer));
     else if (!strcmp(name, "lr")) snprintf(buf, n, "%g", (double)o->learning_rate);
     else if (!strcmp(name, "schedule")) snprintf(buf, n, "%s", nmz_schedule_name(o->schedule));
-    else if (!strcmp(name, "batch")) snprintf(buf, n, "%d", o->batch_size);
+    else if (!strcmp(name, "batch")) snprintf(buf, n, "%" PRId64, o->batch_size);
     else if (!strcmp(name, "epochs")) snprintf(buf, n, "%d", o->max_epochs);
     else if (!strcmp(name, "loss")) nmz_net_loss_spec(net, buf, n);
     else if (!strcmp(name, "momentum")) snprintf(buf, n, "%g", (double)o->momentum);
@@ -75,7 +75,7 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     else if (!strcmp(name, "decay-all")) snprintf(buf, n, "%s", o->decay_all ? "on" : "off");
     else if (!strcmp(name, "warmup") && o->warmup_fraction > 0.0f) /* a share of the run's updates */
         snprintf(buf, n, "%g%%", 100.0 * o->warmup_fraction);
-    else if (!strcmp(name, "warmup")) snprintf(buf, n, "%d", o->warmup_steps);
+    else if (!strcmp(name, "warmup")) snprintf(buf, n, "%" PRId64, o->warmup_steps);
     else if (!strcmp(name, "step-size")) snprintf(buf, n, "%d", o->step_size);
     else if (!strcmp(name, "gamma")) snprintf(buf, n, "%g", (double)o->gamma);
     else if (!strcmp(name, "min-lr") && o->min_lr_fraction > 0.0f) /* a share of the run's rate */
@@ -87,7 +87,7 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     else if (!strcmp(name, "val")) snprintf(buf, n, "%g", (double)o->val_fraction);
     else if (!strcmp(name, "patience")) snprintf(buf, n, "%d", o->patience);
     else if (!strcmp(name, "clip")) snprintf(buf, n, "%g", (double)o->clip_norm);
-    else if (!strcmp(name, "seq-len")) snprintf(buf, n, "%d", o->seq_len);
+    else if (!strcmp(name, "seq-len")) snprintf(buf, n, "%" PRId64, o->seq_len);
     else snprintf(buf, n, "%s", o->carry_state ? "on" : "off"); /* carry */
     return NMZ_OK;
 }

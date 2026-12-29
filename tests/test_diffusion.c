@@ -42,7 +42,7 @@ static nmz_net *model(const char *args, char *all) {
 
 /* [6, 8] → dense 8 on every position → unpatch k=2 of a 2x4x4 image from position `at` */
 static nmz_net *unpatch_net(int at) {
-    int shape[2] = {6, 8};
+    int64_t shape[2] = {6, 8};
     nmz_net *net = NULL;
     CHECK_OK(nmz_net_create(&net, 2, shape, 7));
     if (!net) return NULL;
@@ -57,7 +57,7 @@ static void test_unpatch_shapes(void) {
     nmz_net *net = unpatch_net(1);
     const nmz_layer *u;
     char d[128];
-    int c = 0, h = 0, w = 0;
+    int64_t c = 0, h = 0, w = 0;
     if (!net) return;
     u = nmz_net_layer(net, 1);
     CHECK(u->out_rank == 3 && u->out_shape[0] == 2 && u->out_shape[1] == 4 && u->out_shape[2] == 4);
@@ -69,9 +69,15 @@ static void test_unpatch_shapes(void) {
     /* refused: no square side, an image that k does not cut, a sequence that does not hold the squares */
     CHECK(nmz_layer_unpatch(0, 2, 4, 4, 0) == NULL);
     CHECK(nmz_layer_unpatch(3, 2, 4, 4, 0) == NULL && strstr(nmz_last_error(), "not a multiple of 3"));
-    CHECK(nmz_layer_unpatch(4096, 4096, 65536, 65536, 0) == NULL && strstr(nmz_last_error(), "more values than an int"));
     {
-        int shape[2] = {3, 8};
+        nmz_layer *big = nmz_layer_unpatch(4096, 4096, 65536, 65536, 0); /* 2^44 values: past an int (2.2 refused it) */
+        CHECK(big != NULL);
+        nmz_layer_free(big);
+    }
+    CHECK(nmz_layer_unpatch(1, INT64_C(1) << 22, INT64_C(1) << 21, INT64_C(1) << 21, 0) == NULL &&
+          strstr(nmz_last_error(), "more values than a 64-bit count holds")); /* 2^64 values */
+    {
+        int64_t shape[2] = {3, 8};
         net = NULL;
         CHECK_OK(nmz_net_create(&net, 2, shape, 7));
         if (net) {
@@ -91,8 +97,8 @@ static void test_unpatch_gradcheck(void) {
         nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
         nmz_gradcheck_result res;
         nmz_rng r;
-        int xs[3] = {2, 6, 8}, ts[4] = {2, 2, 4, 4};
-        size_t k;
+        int64_t xs[3] = {2, 6, 8}, ts[4] = {2, 2, 4, 4};
+        int64_t k;
         if (!net) return;
         nmz_rng_seed(&r, 3, (uint64_t)a);
         CHECK_OK(nmz_tensor_init(&x, 3, xs));
@@ -130,7 +136,8 @@ static void test_unpatch_gradcheck(void) {
 
 /* patches, then unpatch of the same k: the image itself */
 static void test_patch_unpatch(void) {
-    int shape[3] = {3, 6, 4}, i, bad = 0;
+    int i, bad = 0;
+    int64_t shape[3] = {3, 6, 4};
     nmz_net *net = NULL;
     float x[72], y[72];
     CHECK_OK(nmz_net_create(&net, 3, shape, 1));
@@ -151,10 +158,10 @@ static void test_image_mse(void) {
     nmz_net *net = unpatch_net(0);
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     const nmz_tensor *y;
-    int xs[3] = {1, 6, 8}, ts[4] = {1, 2, 4, 4};
+    int64_t xs[3] = {1, 6, 8}, ts[4] = {1, 2, 4, 4};
     double L, want = 0.0;
     char spec[32];
-    size_t k;
+    int64_t k;
     if (!net) return;
     CHECK_OK(nmz_tensor_init(&x, 3, xs));
     CHECK_OK(nmz_tensor_init(&t, 4, ts));

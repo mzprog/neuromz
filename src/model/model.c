@@ -125,12 +125,12 @@ static const char *tag_of(int set) { return set ? "[yours]" : "[default]"; }
 
 static void shape_str(char *b, size_t n, const nmz_layer *l, int out) {
     int r = out ? l->out_rank : l->in_rank, i, w = 0;
-    const int *s = out ? l->out_shape : l->in_shape;
+    const int64_t *s = out ? l->out_shape : l->in_shape;
     for (i = 0; i < r && w >= 0 && (size_t)w < n; i++) {
         if (s[i] == NMZ_ANY_LENGTH) /* the time dimension of a sequence net */
             w += snprintf(b + w, n - (size_t)w, i ? "xT" : "T");
         else
-            w += snprintf(b + w, n - (size_t)w, i ? "x%d" : "%d", s[i]);
+            w += snprintf(b + w, n - (size_t)w, i ? "x%" PRId64 : "%" PRId64, s[i]);
     }
 }
 
@@ -196,7 +196,8 @@ static int text_vocab(const char *path, int items, unsigned tnorm, nmz_vocab **o
     }
     if (nmz_dataset_load_text(&ds, path, &to) != NMZ_OK) return lib_fail("cannot read the text for the vocabulary");
     if (items < 0) {
-        int nl = nmz_vocab_index(ds->vocab, '\n'), lines = 0, short_lines = 0, longest = 0, len = 0, i;
+        int nl = nmz_vocab_index(ds->vocab, '\n');
+        int64_t lines = 0, short_lines = 0, longest = 0, len = 0, i;
         for (i = 0; i <= ds->n_samples; i++) { /* seq_len 1: x[i] is character i (y holds the last) */
             int id = i < ds->n_samples ? (int)ds->x[i] : (int)ds->y[i - 1];
             if (id == nl) {
@@ -244,7 +245,8 @@ static int text_vocab(const char *path, int items, unsigned tnorm, nmz_vocab **o
  * is built or explained */
 static int forecast_loss_layers(int is_text, lspec *out, const char *spec) {
     nmz_net *probe = NULL;
-    int one = 1, bad;
+    int64_t one = 1;
+    int bad;
     if (is_text)
         return fail1("a text model predicts the next character with cross-entropy; huber, gauss and heads are for "
                      "tables of numbers%s", NULL);
@@ -278,7 +280,7 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
     }
     if (kind == NMZ_LOSS_GAUSSIAN_NLL) {
         nmz_net_loss_head(net, 0, &h);
-        snprintf(why, sizeof why, "%d mean(s), then %d log-variance(s) s; L = 1/2 (s + (t-mu)^2 e^-s) per target "
+        snprintf(why, sizeof why, "%" PRId64 " mean(s), then %" PRId64 " log-variance(s) s; L = 1/2 (s + (t-mu)^2 e^-s) per target "
                                   "(without 1/2 log 2pi)",
                  h.count / 2, h.count / 2);
         explain(env, "loss", spec ? spec : nmz_loss_name(kind), "[yours]", why);
@@ -286,7 +288,7 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
         snprintf(val, sizeof val, "[%g, %g]", (double)NMZ_GAUSS_LOGVAR_MIN, (double)NMZ_GAUSS_LOGVAR_MAX);
         explain(env, "  log-variance s", val, "[default]",
                 "clamped for stability; predict gives the means and sigma = e^(s/2)");
-        snprintf(val, sizeof val, "%d per row", nmz_net_target_size(net));
+        snprintf(val, sizeof val, "%" PRId64 " per row", nmz_net_target_size(net));
         explain(env, "  targets", val, "[auto]", "one per mean: the data has half as many target columns as outputs");
         return;
     }
@@ -294,15 +296,15 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
     snprintf(val, sizeof val, "%d head%s", n, n == 1 ? "" : "s");
     explain(env, "loss", val, "[yours]", "L = sum over heads of w * (the head's mean over rows); every output in one head");
     for (i = 0; i < n; i++) {
-        int a, b;
+        int64_t a, b;
         nmz_net_loss_head(net, i, &h);
         a = h.first;
         b = h.first + h.count - 1;
         snprintf(what, sizeof what, "  head %d: %s", i + 1, nmz_head_kind_name(h.kind));
         if (a == b)
-            snprintf(val, sizeof val, "%d", a);
+            snprintf(val, sizeof val, "%" PRId64, a);
         else
-            snprintf(val, sizeof val, "%d-%d", a, b);
+            snprintf(val, sizeof val, "%" PRId64 "-%" PRId64, a, b);
         if (h.weight != 1.0f) snprintf(val + strlen(val), sizeof val - strlen(val), " w=%g", (double)h.weight);
         switch (h.kind) {
         case NMZ_HEAD_MSE: snprintf(why, sizeof why, "1/2 (y-t)^2 per output"); break;
@@ -314,17 +316,17 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
             snprintf(why, sizeof why, "yes/no from a logit: p = sigmoid(z) inside, -t log p - (1-t) log(1-p); predict gives p");
             break;
         case NMZ_HEAD_CE:
-            snprintf(why, sizeof why, "one of %d classes: softmax inside, -sum t log p, gradient p - t; predict gives p",
+            snprintf(why, sizeof why, "one of %" PRId64 " classes: softmax inside, -sum t log p, gradient p - t; predict gives p",
                      h.count);
             break;
         default:
-            snprintf(why, sizeof why, "%d mean(s), then %d log-variance(s) for %d target(s); predict gives mean and sigma",
+            snprintf(why, sizeof why, "%" PRId64 " mean(s), then %" PRId64 " log-variance(s) for %" PRId64 " target(s); predict gives mean and sigma",
                      h.count / 2, h.count / 2, h.count / 2);
             break;
         }
         explain(env, what, val, "[yours]", why);
     }
-    snprintf(val, sizeof val, "%d per row", nmz_net_target_size(net));
+    snprintf(val, sizeof val, "%" PRId64 " per row", nmz_net_target_size(net));
     explain(env, "  targets", val, "[auto]",
             "in the order of the outputs; a gauss head reads one per mean, a ce head one-hot rows");
 }
@@ -354,7 +356,7 @@ static void scan_specs(const lspec *sp, int n, spec_scan *f) {
 /* STEPSxFEATURES is a numeric sequence [T, F] when the net has a sequence
  * layer and no conv/pool layer; otherwise HxW stays a 1-channel image.
  * parse_input read it as [1, T, F]. */
-static int numeric_sequence(const char *input, const lspec *specs, int n, int *rank, int *shape) {
+static int numeric_sequence(const char *input, const lspec *specs, int n, int *rank, int64_t *shape) {
     spec_scan f;
     const char *x = strchr(input, 'x');
     memset(&f, 0, sizeof f);
@@ -385,11 +387,11 @@ static int pool_is_2d(const lspec *sp) {
 /* a square max pool with a square stride is the maxpool2d layer */
 /* what a block's attention mode does, for --explain, in a net whose layers so far make a prefix of `prefix`
  * positions (an image's squares, NMZ_LAYER_PREFIX) */
-static void attn_why(nmz_attn_mode m, int prefix, char *b, size_t n) {
+static void attn_why(nmz_attn_mode m, int64_t prefix, char *b, size_t n) {
     if (m == NMZ_ATTN_FULL)
         snprintf(b, n, "each position sees every position (an image's squares); such a model cannot generate text");
     else if (m == NMZ_ATTN_PREFIX && prefix)
-        snprintf(b, n, "the %d squares (the prefix) see one another; a position after them sees them and the positions "
+        snprintf(b, n, "the %" PRId64 " squares (the prefix) see one another; a position after them sees them and the positions "
                        "before it", prefix);
     else if (m == NMZ_ATTN_PREFIX)
         snprintf(b, n, "a prefix (an image's squares) sees all of itself, later positions what comes before them; "
@@ -399,8 +401,9 @@ static void attn_why(nmz_attn_mode m, int prefix, char *b, size_t n) {
 }
 
 /* the positions the net's layers so far make its prefix (nmz__net_finish_build sets net->prefix the same way) */
-static int prefix_so_far(const nmz_net *net) {
-    int i, p = 0;
+static int64_t prefix_so_far(const nmz_net *net) {
+    int i;
+    int64_t p = 0;
     for (i = 0; i < nmz_net_layer_count(net); i++) {
         const nmz_layer *l = nmz_net_layer((nmz_net *)net, i);
         if (l->ops->flags & NMZ_LAYER_PREFIX) p = nmz__layer_prefix(l);
@@ -542,9 +545,9 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
     case LS_POOL:
         snprintf(what, wn, "%s %s->%s", sp->pool_avg ? "avgpool" : "maxpool", in, outs);
         if (sp->sh && (sp->sh != sp->kh || sp->sw != sp->kw))
-            snprintf(val, vn, "%dx%d s%dx%d", sp->kh, sp->kw, sp->sh, sp->sw);
+            snprintf(val, vn, "%" PRId64 "x%" PRId64 " s%" PRId64 "x%" PRId64, sp->kh, sp->kw, sp->sh, sp->sw);
         else
-            snprintf(val, vn, "%dx%d", sp->kh, sp->kw);
+            snprintf(val, vn, "%" PRId64 "x%" PRId64, sp->kh, sp->kw);
         if (!*why)
             *why = sp->pool_avg ? "keeps the mean of each window: smooths, and every input gets its share of the "
                                   "gradient"
@@ -584,7 +587,7 @@ static void explain_ext(const lspec *sp, const nmz_layer *l, const char *in, con
         break;
     case LS_UNPATCH:
         snprintf(what, wn, "unpatch %s->%s", in, outs);
-        snprintf(val, vn, "%dx%d", sp->kh, sp->kh);
+        snprintf(val, vn, "%" PRId64 "x%" PRId64, sp->kh, sp->kh);
         if (!*why) *why = "the image's positions laid back out as squares of the image; the other positions are dropped";
         break;
     case LS_LAST:
@@ -623,10 +626,12 @@ static void explain_join_parts(const nmz_model_env *env, const nmz_layer *l) {
     for (i = 0; i < nmz_layer_join_count(l); i++) {
         const nmz_join_branch *b = nmz_layer_join_branch(l, i);
         char what[64], d[200];
-        int prefix = 0;
+        int64_t prefix = 0;
         int ts = b->rank == 2; /* a diffusion model's timestep */
-        if (b->rank == 3) snprintf(d, sizeof d, "image %dx%dx%d (channels x height x width)", b->shape[0], b->shape[1], b->shape[2]);
-        else if (ts) snprintf(d, sizeof d, "the noise's step t: its sinusoidal embedding (%d values), one position", b->shape[1]);
+        if (b->rank == 3)
+            snprintf(d, sizeof d, "image %" PRId64 "x%" PRId64 "x%" PRId64 " (channels x height x width)", b->shape[0], b->shape[1],
+                     b->shape[2]);
+        else if (ts) snprintf(d, sizeof d, "the noise's step t: its sinusoidal embedding (%" PRId64 " values), one position", b->shape[1]);
         else snprintf(d, sizeof d, "text (its ids)");
         snprintf(what, sizeof what, "  branch %d", i + 1);
         explain(env, what, b->rank == 3 ? "image" : ts ? "timestep" : "text", ts ? "[auto]" : "[yours]", d);
@@ -736,7 +741,8 @@ static int sees_every_position(const lspec *sp) {
  * a dense layer to the width. 1, or 0 with the error set */
 static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
     lspec *jn = &specs[0], *up = &specs[tl->out_index], *img = NULL, *ts;
-    int b, k, kp = 0, P, text_first = 0, C, H, W;
+    int b, k, text_first = 0;
+    int64_t kp = 0, P, C, H, W;
     for (b = 0; b < jn->n_sub; b++) {
         if (jn->sub[b].in_rank == 3) img = &jn->sub[b];
         else text_first = !img;
@@ -748,9 +754,9 @@ static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
     H = img->in_shape[1];
     W = img->in_shape[2];
     P = (H / kp) * (W / kp);
-    if (H % up->kh || W % up->kh || (long long)(H / up->kh) * (W / up->kh) != P) {
-        nmz__fail(NMZ_ERR_ARG, "'%d:unpatch:k=%d': the join's image %dx%dx%d is %d squares of %dx%d; unpatch lays out "
-                  "as many (k=%d)", up->n, up->kh, C, H, W, P, kp, kp, kp);
+    if (H % up->kh || W % up->kh || nmz__mul64(H / up->kh, W / up->kh) != P) {
+        nmz__fail(NMZ_ERR_ARG, "'%" PRId64 ":unpatch:k=%" PRId64 "': the join's image %" PRId64 "x%" PRId64 "x%" PRId64 " is %" PRId64
+                  " squares of %" PRId64 "x%" PRId64 "; unpatch lays out as many (k=%" PRId64 ")", up->n, up->kh, C, H, W, P, kp, kp, kp);
         return 0;
     }
     if (!diffusion) {
@@ -760,8 +766,8 @@ static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
     for (k = 1; k < tl->out_index; k++)
         if (!sees_every_position(&specs[k])) return 0;
     if (up->n != C) {
-        nmz__fail(NMZ_ERR_ARG, "'%d:out': a diffusion model writes an image of the join's image's shape, %dx%dx%d: "
-                  "write %d:unpatch:k=%d %d:out", up->n, C, H, W, C, up->kh, C);
+        nmz__fail(NMZ_ERR_ARG, "'%" PRId64 ":out': a diffusion model writes an image of the join's image's shape, %" PRId64 "x%" PRId64
+                  "x%" PRId64 ": write %" PRId64 ":unpatch:k=%" PRId64 " %" PRId64 ":out", up->n, C, H, W, C, up->kh, C);
         return 0;
     }
     { /* room for one more branch */
@@ -792,8 +798,9 @@ static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
 
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **result) {
     lspec *specs = NULL;
-    int n_specs = 0, i, rank = 0, shape[NMZ_MAX_RANK], loss_set = 0, rc = 1, has_conv = 0, last_dense = -1, pass;
-    int norm_set = 0, seed_set = 0, n_dense = 0, *dense_sizes = NULL;
+    int n_specs = 0, i, rank = 0, loss_set = 0, rc = 1, has_conv = 0, last_dense = -1, pass;
+    int64_t shape[NMZ_MAX_RANK], *dense_sizes = NULL;
+    int norm_set = 0, seed_set = 0, n_dense = 0;
     int diffusion = 0; /* --diffusion: text to image */
     uint64_t seed = 0;
     unsigned mask = 0;
@@ -806,7 +813,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     const char *input_text = NULL;
     char buf[160], what[200];
     const nmz_layer *prev;
-    int is_text = 0, items = -1, items_set = 0, has_rnn = 0, V = 0, items_used = 0, has_tf = 0, ctx_len = 0, n_blocks = 0;
+    int is_text = 0, items = -1, items_set = 0, has_rnn = 0, V = 0, items_used = 0, has_tf = 0, n_blocks = 0;
+    int64_t ctx_len = 0;
     int vocab_ascii = 0; /* --vocab ascii: printable ASCII and newline, fixed */
     int has_attn = 0, tied = 0, is_join = 0, gen_auto = 0;
     float min_share = 0.0f, warm_share = 0.0f; /* the schedule's shares of the run (nmz__schedule_shares) */
@@ -821,9 +829,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     char *data_file = NULL; /* --data's file (data_file_of) */
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
     char **keep = NULL;     /* each res( ... ) made one argument */
-    int n_pos = 0, n_keep = 0, img_out = 0; /* img_out: C of an image output, C:out */
+    int n_pos = 0, n_keep = 0;
+    int64_t img_out = 0; /* C of an image output, C:out */
     text_layout tl;
-    int gen_length = 0, gen_set = 0, data_flag = 0;
+    int64_t gen_length = 0;
+    int gen_set = 0, data_flag = 0;
     double gen_temp = 0;
     const char *gen_end = NULL, *chat_user = NULL, *chat_agent = NULL;
     memset(&tl, 0, sizeof tl);
@@ -854,13 +864,13 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (!opt_value(argc, argv, &i)) goto out;
                 data_flag = 1;
             } else if (!strcmp(a, "--length")) { /* generation settings stored with the model */
-                long gl;
+                int64_t gl;
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                if (!parse_int(v, 1, INT_MAX, &gl)) {
+                if (!parse_int(v, 1, INT64_MAX, &gl)) {
                     fail1("--length needs the number of characters (tokens) to generate, a positive integer, got '%s'", v);
                     goto out;
                 }
-                gen_length = (int)gl;
+                gen_length = gl;
                 gen_set = 1;
             } else if (!strcmp(a, "--temperature")) {
                 if (!(v = opt_value(argc, argv, &i))) goto out;
@@ -887,7 +897,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 gen_set = 1;
             } else if (!strcmp(a, "--bpe")) { /* a byte-level BPE tokenizer of N tokens, trained on --data */
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                long bs = 0;
+                int64_t bs = 0;
                 if (!parse_int(v, 257, NMZ_MAX_VOCAB, &bs)) { /* (token ids are floats: 2^24 at most) */
                     nmz__fail(NMZ_ERR_ARG, "--bpe N: a byte-level tokenizer has 257 .. %d tokens (256 bytes, merges, "
                               "<|endoftext|>), got '%s'", NMZ_MAX_VOCAB, v);
@@ -953,7 +963,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (!nmz__model_group_res(pos_args, &n_pos, keep, &n_keep)) goto out;
     if (nmz__model_old_form(input_text, pos_args, n_pos)) goto out; /* said in the current form */
     {
-        int w = 0, map = 0, check = 1; /* the width reaching the first layer (a text model's: embed's) */
+        int64_t w = 0; /* the width reaching the first layer (a text model's: embed's) */
+        int map = 0, check = 1;
         char from[64] = "embed";
         if (nmz__model_is_join(input_text)) { /* join( image ... + text LEN D:embed ) LAYER... V:out */
             memmove(pos_args + 1, pos_args, (size_t)n_pos * sizeof *pos_args);
@@ -972,7 +983,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 goto out;
             }
         } else if (input_text && nmz__model_is_patches(pos_args, n_pos)) { /* CxHxW N:patch:k=K ... OUT */
-            int r = 0, sh[NMZ_MAX_RANK];
+            int r = 0;
+            int64_t sh[NMZ_MAX_RANK];
             if (!nmz__model_parse_input(input_text, &r, sh) || r != 3) {
                 fail1("N:patch cuts an image: an input like 1x28x28 or 3x32x32 (channels x height x width), got '%s'",
                       input_text);
@@ -981,8 +993,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             if (!nmz__model_parse_patches(pos_args, n_pos, sh[0], sh[1], sh[2], specs, &n_specs, 0)) goto out;
             snprintf(from, sizeof from, "the input %s", input_text);
         } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
-            int steps = 0, feats = 0;
-            if (sscanf(input_text, "%dx%d", &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
+            int64_t steps = 0, feats = 0;
+            if (sscanf(input_text, "%" SCNd64 "x%" SCNd64, &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
                 fail1("a time-series model takes its input as STEPSxFEATURES (e.g. new 64x4 32:lstm 32:last 1), got '%s'",
                       input_text);
                 goto out;
@@ -991,10 +1003,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             w = feats;
             snprintf(from, sizeof from, "the input's features");
         } else {
-            int r = 0, sh[NMZ_MAX_RANK];
+            int r = 0;
+            int64_t sh[NMZ_MAX_RANK];
             const char *last = n_pos ? pos_args[n_pos - 1] : "";
             size_t nd = strspn(last, "0123456789");
-            if (nd && !strcmp(last + nd, ":out")) img_out = atoi(last); /* C:out: the image the last layer gives */
+            if (nd && !strcmp(last + nd, ":out")) img_out = (int64_t)strtoll(last, NULL, 10); /* C:out: the image the last layer gives */
             for (i = 0; i < n_pos - (img_out > 0); i++) {
                 if (!nmz__model_parse_layer(pos_args[i], &specs[n_specs])) goto out;
                 n_specs++;
@@ -1012,7 +1025,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 nmz__fail(NMZ_ERR_ARG, "'%s': an image output follows image layers (conv, pool, bn, res( ... )), not %s",
                           pos_args[n_pos - 1], from);
             else
-                nmz__fail(NMZ_ERR_ARG, "'%s': the image reaching it has %d channels (from %s); write %d:out",
+                nmz__fail(NMZ_ERR_ARG, "'%s': the image reaching it has %" PRId64 " channels (from %s); write %" PRId64 ":out",
                           pos_args[n_pos - 1], w, from, w);
             goto out;
         }
@@ -1103,12 +1116,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     text_ready:
         if (tl.out_n && tl.out_n != V) { /* the output's number is the vocabulary's size */
             if (bpe)
-                nmz__fail(NMZ_ERR_ARG, "%d:out: the tokenizer has %d tokens; write %d:out", tl.out_n, V, V);
+                nmz__fail(NMZ_ERR_ARG, "%" PRId64 ":out: the tokenizer has %d tokens; write %d:out", tl.out_n, V, V);
             else if (vocab_ascii)
-                nmz__fail(NMZ_ERR_ARG, "%d:out: the vocabulary has %d characters (printable ASCII and newline, --vocab "
+                nmz__fail(NMZ_ERR_ARG, "%" PRId64 ":out: the vocabulary has %d characters (printable ASCII and newline, --vocab "
                           "ascii); write %d:out", tl.out_n, V, V);
             else
-                nmz__fail(NMZ_ERR_ARG, "%d:out: the vocabulary has %d characters (those of %s); write %d:out", tl.out_n, V,
+                nmz__fail(NMZ_ERR_ARG, "%" PRId64 ":out: the vocabulary has %d characters (those of %s); write %d:out", tl.out_n, V,
                           data, V);
             goto out;
         }
@@ -1173,7 +1186,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
 
     /* defaults */
     dense_sizes[0] = 1;
-    for (i = 0; i < rank; i++) dense_sizes[0] *= shape[i] ? shape[i] : V;
+    for (i = 0; i < rank; i++) { /* (past int64_t: refused when the net is made) */
+        int64_t p = nmz__mul64(dense_sizes[0], shape[i] ? shape[i] : V);
+        dense_sizes[0] = p < 0 ? INT64_MAX : p;
+    }
     if (img_out) dense_sizes[++n_dense] = dense_sizes[0]; /* (the defaults' "output": an image's values) */
     if (nmz_quick_defaults(n_dense + 1, dense_sizes, &q) != NMZ_OK) {
         lib_fail("new");
@@ -1302,7 +1318,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.min_lr = o.learning_rate * min_share; /* the same for a reader before 2.1.0, which takes min_lr */
     }
     if (ctx_len && o.seq_len > ctx_len) {
-        nmz__fail(NMZ_ERR_ARG, "sequence length %d is longer than the model's text length %d (the number after `text`)",
+        nmz__fail(NMZ_ERR_ARG, "sequence length %" PRId64 " is longer than the model's text length %" PRId64 " (the number after `text`)",
                   o.seq_len, ctx_len);
         goto out;
     }
@@ -1317,7 +1333,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         double seqs = (nl >= 0 ? (double)vocab->counts[nl] : (double)n_chars / (o.seq_len > 0 ? o.seq_len : 64)) *
                       (1.0 - o.val_fraction);
         double total = ceil(seqs / o.batch_size) * o.max_epochs;
-        o.warmup_steps = (int)(total * warm_share > 10 ? total * warm_share : 10);
+        o.warmup_steps = (int64_t)(total * warm_share > 10 ? total * warm_share : 10);
     }
 
     /* build, explaining as we go */
@@ -1337,12 +1353,12 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         else if (is_text)
             say(ev, "Input text   %s as ids 0..%d\n", bpe ? "byte-level BPE tokens" : "characters (Unicode code points)", V - 1);
         else if (rank == 3)
-            say(ev, "Input %s   %d channel(s) of %dx%d per sample\n", input_text, shape[0], shape[1], shape[2]);
+            say(ev, "Input %s   %" PRId64 " channel(s) of %" PRId64 "x%" PRId64 " per sample\n", input_text, shape[0], shape[1], shape[2]);
         else if (is_seq)
-            say(ev, "Input %s   %d steps of %d number%s per sample (a numeric sequence, not token ids)\n", input_text,
+            say(ev, "Input %s   %" PRId64 " steps of %" PRId64 " number%s per sample (a numeric sequence, not token ids)\n", input_text,
                 shape[0], shape[1], shape[1] == 1 ? "" : "s");
         else
-            say(ev, "Input %s   %d value(s) per sample\n", input_text, shape[0]);
+            say(ev, "Input %s   %" PRId64 " value(s) per sample\n", input_text, shape[0]);
         for (i = 0; i < n_specs; i++) {
             lspec *sp = &specs[i];
             nmz_layer *l = NULL;
@@ -1352,14 +1368,14 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (nmz_net_add(net, nmz_layer_flatten()) != NMZ_OK) goto libfail;
                 prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
                 shape_str(buf, sizeof buf, prev, 0);
-                snprintf(what, sizeof what, "flatten %s->%d", buf, prev->out_shape[0]);
+                snprintf(what, sizeof what, "flatten %s->%" PRId64, buf, prev->out_shape[0]);
                 explain(ev, what, "", "[auto]", "dense layers need a flat vector: the maps are laid out in one row");
             }
             if (sp->kind == LS_UNPATCH) { /* every position to C·k·k values first */
                 if (nmz_net_add(net, nmz_layer_dense(sp->n * sp->kh * sp->kh, sp->init)) != NMZ_OK) goto libfail;
                 prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
                 shape_str(buf, sizeof buf, prev, 0);
-                snprintf(what, sizeof what, "dense %s->Tx%d", buf, prev->out_shape[1]);
+                snprintf(what, sizeof what, "dense %s->Tx%" PRId64, buf, prev->out_shape[1]);
                 explain(ev, what, "linear", "[auto]", "unpatch's: every position to the values of one square (C*k*k)");
             }
             if (sp->kind == LS_PATCH) { /* the image's squares first, each one row */
@@ -1367,9 +1383,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (nmz_net_add(net, nmz_layer_patches(sp->kh)) != NMZ_OK) goto libfail;
                 prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
                 shape_str(buf, sizeof buf, prev, 0);
-                snprintf(what, sizeof what, "patches %s->%dx%d", buf, prev->out_shape[0], prev->out_shape[1]);
-                snprintf(pval, sizeof pval, "%dx%d", sp->kh, sp->kh);
-                snprintf(pwhy, sizeof pwhy, "the image cut into %d squares of %dx%d, each laid out in one row",
+                snprintf(what, sizeof what, "patches %s->%" PRId64 "x%" PRId64, buf, prev->out_shape[0], prev->out_shape[1]);
+                snprintf(pval, sizeof pval, "%" PRId64 "x%" PRId64, sp->kh, sp->kh);
+                snprintf(pwhy, sizeof pwhy, "the image cut into %" PRId64 " squares of %" PRId64 "x%" PRId64 ", each laid out in one row",
                          prev->out_shape[0], sp->kh, sp->kh);
                 explain(ev, what, pval, "[yours]", pwhy);
             }
@@ -1417,7 +1433,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                               : bpe         ? "z = h*E^T + b reuses the embedding matrix E: one table for tokens in and out"
                                             : "z = h*E^T + b reuses the embedding matrix E: one table for characters in and out";
                     if (!why && is_out && is_text && tl.out_auto_untied) {
-                        snprintf(uw, sizeof uw, "a table of its own: the width that reaches it (%d) is not embed's (%d), so "
+                        snprintf(uw, sizeof uw, "a table of its own: the width that reaches it (%" PRId64 ") is not embed's (%" PRId64 "), so "
                                  "embed's table cannot be read backwards", tl.out_auto_untied, tl.width);
                         why = uw;
                     }
@@ -1436,7 +1452,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     break;
                 case LS_CONV:
                     snprintf(what, sizeof what, "conv %s->%s", in, outs);
-                    snprintf(val, sizeof val, "%dx %dx%d %s", sp->n, sp->kh, sp->kw, nmz_act_name(sp->act));
+                    snprintf(val, sizeof val, "%" PRId64 "x %" PRId64 "x%" PRId64 " %s", sp->n, sp->kh, sp->kw, nmz_act_name(sp->act));
                     if (!why) why = sp->act_set ? act_reason(sp->act)
                                                 : "relu after a convolution is the standard choice; pairs with He init";
                     break;
@@ -1446,7 +1462,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                         break;
                     }
                     snprintf(what, sizeof what, "maxpool %s->%s", in, outs);
-                    snprintf(val, sizeof val, "%dx%d", sp->kh, sp->kw);
+                    snprintf(val, sizeof val, "%" PRId64 "x%" PRId64, sp->kh, sp->kw);
                     if (!why) why = "keeps the largest value of each window; halves the map for a 2x2 window";
                     break;
                 case LS_DROPOUT:
@@ -1455,7 +1471,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     if (!why) why = "randomly zero this fraction during training: discourages co-adapted units";
                     break;
                 case LS_EMBED:
-                    snprintf(what, sizeof what, "embed %d %s->%d", V, bpe ? "tokens" : "chars", sp->n);
+                    snprintf(what, sizeof what, "embed %d %s->%" PRId64, V, bpe ? "tokens" : "chars", sp->n);
                     val[0] = '\0';
                     if (!why)
                         why = bpe ? "a learned vector per token (row id of a V x D table)"
@@ -1479,25 +1495,26 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     break;
                 case LS_POS:
                     snprintf(what, sizeof what, "pos %s->%s", in, outs);
-                    snprintf(val, sizeof val, "%s %d", sp->posk == NMZ_POS_LEARNED ? "learned" : "sin", sp->n);
+                    snprintf(val, sizeof val, "%s %" PRId64, sp->posk == NMZ_POS_LEARNED ? "learned" : "sin", sp->n);
                     if (!why)
                         why = sp->posk == NMZ_POS_LEARNED
                                   ? "a learned vector per position 0..CTX-1 is added: attention alone cannot tell order"
                                   : "fixed sin/cos waves of many frequencies are added: attention alone cannot tell order";
                     break;
                 case LS_BLOCK: {
-                    int hd = 0, heads = 0;
+                    int64_t hd = 0;
+                    int heads = 0;
                     char d[160];
                     nmz__attention_dims(nmz__block_sub(l, 1), &heads, &hd, NULL); /* the resolved head size */
                     snprintf(what, sizeof what, "block %s->%s", in, outs);
-                    snprintf(val, sizeof val, "%d heads x %d", heads, hd);
+                    snprintf(val, sizeof val, "%d heads x %" PRId64, heads, hd);
                     if (sp->heads_set == (NMZ__HEADS_SET | NMZ__HEAD_DIM_SET))
-                        snprintf(d, sizeof d, "heads and head_dim as written: attention %d wide, projected back to %d",
+                        snprintf(d, sizeof d, "heads and head_dim as written: attention %" PRId64 " wide, projected back to %" PRId64,
                                  heads * hd, l->in_shape[1]);
                     else if (sp->heads_set == NMZ__HEADS_SET)
-                        snprintf(d, sizeof d, "heads=%d: width / heads = %d numbers each", heads, hd);
+                        snprintf(d, sizeof d, "heads=%d: width / heads = %" PRId64 " numbers each", heads, hd);
                     else if (sp->heads_set == NMZ__HEAD_DIM_SET)
-                        snprintf(d, sizeof d, "head_dim=%d: width / head_dim = %d heads", hd, heads);
+                        snprintf(d, sizeof d, "head_dim=%" PRId64 ": width / head_dim = %d heads", hd, heads);
                     else
                         snprintf(d, sizeof d, "one head per 64 of the width (heads=H or head_dim=K chooses)");
                     snprintf(bwhy, sizeof bwhy, "%s; pre-LN with residuals: h = x + attn(LN(x)), y = h + ffn(LN(h))", d);
@@ -1519,11 +1536,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (sp->kind == LS_JOIN) explain_join_parts(ev, l);
                 if (sp->kind == LS_BLOCK) {
                     char fwhy[200];
-                    size_t pc = 0;
+                    int64_t pc = 0;
                     int p;
                     for (p = 0; p < nmz_layer_param_count(l); p++) pc += nmz_layer_param_value(l, p)->size;
-                    snprintf(val, sizeof val, "%d %s", sp->ff ? sp->ff : 4 * l->in_shape[1], nmz_act_name(sp->act));
-                    snprintf(fwhy, sizeof fwhy, "%s; %zu weights in this block%s",
+                    snprintf(val, sizeof val, "%" PRId64 " %s", sp->ff ? sp->ff : 4 * l->in_shape[1], nmz_act_name(sp->act));
+                    snprintf(fwhy, sizeof fwhy, "%s; %" PRId64 " weights in this block%s",
                              sp->act == NMZ_ACT_GELU ? "feed-forward x*Phi(x) (a smooth relu); hidden size 4D by default"
                                                      : "feed-forward with relu; hidden size 4D by default",
                              pc, sp->rate > 0 ? "; dropout on both residual branches" : "");
@@ -1591,9 +1608,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 "q/k/v/output and feed-forward matrices Glorot uniform (He before relu); LayerNorm g = 1, b = 0; "
                 "learned positions N(0, 0.02^2)");
     if (img_out) {
-        int c = 0, h = 0, w = 0;
+        int64_t c = 0, h = 0, w = 0;
         nmz_net_image_output(net, &c, &h, &w);
-        snprintf(buf, sizeof buf, "image %dx%dx%d", c, h, w);
+        snprintf(buf, sizeof buf, "image %" PRId64 "x%" PRId64 "x%" PRId64, c, h, w);
         explain(env, "out", buf, "[yours]", "the image the last layer gives (C:out has no weights)");
     }
     if (diffusion) {
@@ -1674,7 +1691,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     }
     if (o.schedule == NMZ_SCHED_WARMUP_COSINE) {
         if (o.warmup_fraction > 0.0f) snprintf(buf, sizeof buf, "%g%% of updates", 100.0 * o.warmup_fraction);
-        else snprintf(buf, sizeof buf, "%d batches", o.warmup_steps);
+        else snprintf(buf, sizeof buf, "%" PRId64 " batches", o.warmup_steps);
         explain(env, "  warm-up", buf, tag_of(mask & NMZ_SET_WARMUP),
                 o.warmup_fraction > 0.0f
                     ? "of each run's updates (epochs x batches; at least 10): early Adam steps are noisy, and big "
@@ -1682,8 +1699,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     : "early Adam steps are noisy, and big early updates can stall attention (--warmup 5% follows the "
                       "run's length)");
     }
-    snprintf(buf, sizeof buf, "%d", o.batch_size);
-    snprintf(what, sizeof what, "mini-batches of %d (the whole set when it is smaller): one update per batch", o.batch_size);
+    snprintf(buf, sizeof buf, "%" PRId64, o.batch_size);
+    snprintf(what, sizeof what, "mini-batches of %" PRId64 " (the whole set when it is smaller): one update per batch", o.batch_size);
     explain(env, "batch size", buf, tag_of(mask & NMZ_SET_BATCH),
             (mask & NMZ_SET_BATCH) ? what : qt.why_batch);
     snprintf(buf, sizeof buf, "%d", o.max_epochs);
@@ -1757,7 +1774,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         explain(env, "items", items_used ? "one per line" : "running text", items_set ? "[yours]" : "[auto]",
                 items_used ? "newline = end of an item: `generate --count N` makes N separate items"
                            : "the text is one long stream");
-        snprintf(buf, sizeof buf, "%d", o.seq_len);
+        snprintf(buf, sizeof buf, "%" PRId64, o.seq_len);
         if (is_join)
             explain(env, "text length", buf, "[yours]",
                     diffusion ? "the longest text, with its start and end: the text's positions"
@@ -1789,7 +1806,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                : "no early stopping");
     }
     if (is_text && !diffusion) { /* stored with the model; generate's options override them for one run */
-        if (gen_length) snprintf(buf, sizeof buf, "%d", gen_length);
+        if (gen_length) snprintf(buf, sizeof buf, "%" PRId64, gen_length);
         else snprintf(buf, sizeof buf, "none");
         explain(env, "output length", buf, gen_auto ? "[auto]" : gen_length ? "[yours]" : "[default]",
                 gen_auto ? "the text's length after its start: a text written after an image stops at its end, at the latest here"
@@ -1825,16 +1842,17 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         say(env, "note: no position encoding (pos:learned:N or pos:sin:N): attention cannot tell where a %s is\n",
             is_seq ? "step" : "character");
     if (has_tf) {
-        int li, heads = 0, hd = 0;
+        int li, heads = 0;
+        int64_t hd = 0;
         for (li = 0; li < nmz_net_layer_count(net) && !heads; li++) {
             const nmz_layer *bl = nmz_net_layer(net, li);
             if (bl->ops == &nmz__block_ops) nmz__attention_dims(nmz__block_sub(bl, 1), &heads, &hd, NULL);
         }
-        say(env, "Transformer: context %d %s, %d block(s) x %d heads of %d, %zu parameters%s\n", ctx_len,
+        say(env, "Transformer: context %" PRId64 " %s, %d block(s) x %d heads of %" PRId64 ", %" PRId64 " parameters%s\n", ctx_len,
             has_conv ? "squares" : is_seq ? "steps" : bpe ? "tokens" : "characters", n_blocks, heads, hd, nmz_net_param_count(net),
             tied ? " (the output shares the embedding)" : "");
     }
-    say(env, "Created a network with %zu parameters.\n", nmz_net_param_count(net));
+    say(env, "Created a network with %" PRId64 " parameters.\n", nmz_net_param_count(net));
     *result = net;
     net = NULL;
     rc = 0;

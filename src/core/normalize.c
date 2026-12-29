@@ -101,7 +101,7 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
         size_t len = e ? (size_t)(e - p) : strlen(p);
         char *item, *end;
         double lr;
-        long ep = 0;
+        long long ep = 0;
         if (len == 0) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: an empty item in '%s'", s);
         /* (NMZ_MAX_LR_STEPS: the arrays of nmz_train_opts, a public struct passed by value) */
         if (n == NMZ_MAX_LR_STEPS) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: at most %d steps", NMZ_MAX_LR_STEPS);
@@ -111,7 +111,7 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
         x = strrchr(item, 'x');
         if (x) {
             errno = 0;
-            ep = strtol(x + 1, &end, 10);
+            ep = strtoll(x + 1, &end, 10);
             if (end == x + 1 || *end || errno || ep < 1 || ep > INT_MAX) {
                 nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s': the epochs after x must be a whole number >= 1", item);
                 free(item);
@@ -147,13 +147,15 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
  * Transformer's early updates through LayerNorm and attention can be large),
  * then a cosine from η towards η_min: batch W+1 uses η, batch S uses a rate
  * one step above η_min (with η_min = 0 the last update is not wasted). */
-float nmz_schedule_lr_step(const nmz_train_opts *o, long step, long total, long per_epoch) {
+float nmz_schedule_lr_step(const nmz_train_opts *o, int64_t step, int64_t total, int64_t per_epoch) {
     const double pi = 3.14159265358979323846;
     double lr, frac;
-    long W;
+    int64_t W;
     if (!o) return 0.0f;
-    if (o->schedule != NMZ_SCHED_WARMUP_COSINE)
-        return nmz_schedule_lr(o, per_epoch > 0 ? (int)((step - 1) / per_epoch) + 1 : 1);
+    if (o->schedule != NMZ_SCHED_WARMUP_COSINE) { /* (the epoch, an int: clamped) */
+        const int64_t ep = per_epoch > 0 ? (step - 1) / per_epoch : 0;
+        return nmz_schedule_lr(o, ep < INT_MAX ? (int)ep + 1 : INT_MAX);
+    }
     lr = o->learning_rate;
     W = o->warmup_steps > 0 ? o->warmup_steps : 0;
     if (step < 1) step = 1;
@@ -167,20 +169,20 @@ float nmz_schedule_lr_step(const nmz_train_opts *o, long step, long total, long 
 
 static size_t sample_size(const nmz_net *net);
 
-int nmz__norm_channel_count(const nmz_net *net) {
+int64_t nmz__norm_channel_count(const nmz_net *net) {
     if (net->in_rank == 3) return net->in_shape[0];
     return net->in_shape[net->in_rank - 1];
 }
 
-int nmz__norm_group_count(const nmz_net *net) {
-    if (net->norm_per_element) return (int)sample_size(net);
+int64_t nmz__norm_group_count(const nmz_net *net) {
+    if (net->norm_per_element) return (int64_t)sample_size(net);
     return nmz__norm_channel_count(net);
 }
 
-int nmz__norm_group_of(const nmz_net *net, size_t e) {
-    if (net->norm_per_element) return (int)e;
-    if (net->in_rank == 3) return (int)(e / ((size_t)net->in_shape[1] * net->in_shape[2]));
-    return (int)(e % (size_t)net->in_shape[net->in_rank - 1]);
+int64_t nmz__norm_group_of(const nmz_net *net, int64_t e) {
+    if (net->norm_per_element) return e;
+    if (net->in_rank == 3) return e / (net->in_shape[1] * net->in_shape[2]);
+    return e % net->in_shape[net->in_rank - 1];
 }
 
 nmz_status nmz_net_set_normalization_groups(nmz_net *net, nmz_norm_groups g) {
@@ -208,7 +210,7 @@ void nmz__norm_free(nmz_net *net) {
     net->norm_ver++; /* a device copy of the values is out of date */
 }
 
-nmz_status nmz__norm_alloc(nmz_net *net, int groups) {
+nmz_status nmz__norm_alloc(nmz_net *net, int64_t groups) {
     nmz__norm_free(net);
     net->norm_offset = calloc((size_t)groups, sizeof(float));
     net->norm_scale = malloc((size_t)groups * sizeof(float));
@@ -241,8 +243,10 @@ nmz_status nmz_net_fit_normalization(nmz_net *net, const nmz_dataset *ds) {
     return nmz_net_fit_normalization_parts(net, &ds, NULL, 1);
 }
 
-nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *const *parts, const int *counts, int n) {
-    int groups, g, k;
+nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *const *parts, const int64_t *counts,
+                                           int n) {
+    int64_t groups, g;
+    int k;
     size_t per, i, e;
     double *sum = NULL, *sq = NULL, *mn = NULL, *mx = NULL, *cnt = NULL;
     nmz_status s;
@@ -252,8 +256,8 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
         if (!ds || (!ds->x && !ds->lazy) || ds->n_samples < 1 || (counts && (counts[k] < 1 || counts[k] > ds->n_samples)))
             return nmz__fail(NMZ_ERR_ARG, "net or dataset is NULL/empty");
         if (ds->n_inputs != nmz_net_input_size(net))
-            return nmz__fail(NMZ_ERR_SHAPE, "dataset has %d inputs, the network expects %d", ds->n_inputs,
-                             nmz_net_input_size(net));
+            return nmz__fail(NMZ_ERR_SHAPE, "dataset has %" PRId64 " inputs, the network expects %" PRId64,
+                             ds->n_inputs, nmz_net_input_size(net));
     }
     if (net->norm == NMZ_NORM_NONE) return NMZ_OK;
     groups = nmz__norm_group_count(net);
@@ -286,7 +290,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
                     if (e == 0 && i / chunk != c0) {
                         size_t m = rows - (i / chunk) * chunk < chunk ? rows - (i / chunk) * chunk : chunk;
                         c0 = i / chunk;
-                        if ((s = nmz__dataset_rows(ds, NULL, (int)(c0 * chunk), (int)m, buf)) != NMZ_OK) {
+                        if ((s = nmz__dataset_rows(ds, NULL, (int64_t)(c0 * chunk), (int64_t)m, buf)) != NMZ_OK) {
                             free(buf);
                             goto out;
                         }
@@ -295,7 +299,7 @@ nmz_status nmz_net_fit_normalization_parts(nmz_net *net, const nmz_dataset *cons
                 } else {
                     v = ds->x[i * per + e];
                 }
-                g = nmz__norm_group_of(net, e);
+                g = nmz__norm_group_of(net, (int64_t)e);
                 sum[g] += v;
                 sq[g] += v * v;
                 cnt[g] += 1.0;
@@ -329,7 +333,7 @@ out:
     return s;
 }
 
-nmz_norm nmz_net_normalization(const nmz_net *net, int *fitted, int *groups, const float **offset,
+nmz_norm nmz_net_normalization(const nmz_net *net, int *fitted, int64_t *groups, const float **offset,
                                const float **scale) {
     if (fitted) *fitted = net ? net->norm_fitted : 0;
     if (groups) *groups = net ? net->norm_groups : 0;

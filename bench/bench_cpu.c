@@ -234,7 +234,8 @@ int main(int argc, char **argv) {
         nmz_net *f = NULL;
         nmz_tensor xb = NMZ_TENSOR_EMPTY;
         const nmz_tensor *yr, *yf;
-        int shp[4], r, ep;
+        int64_t shp[4];
+        int r, ep;
         double lr_[2] = {0, 0}, lf_[2] = {0, 0}, fwd;
         float *keep;
         TRY(nmz_model_new(nargs, margs, &env, &f));

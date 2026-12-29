@@ -175,15 +175,15 @@ static const nmz_trace_event *find_ev(const nmz_trace_recorder *rec, nmz_trace_p
     return NULL;
 }
 
-static double norm(const float *v, int n) {
+static double norm(const float *v, int64_t n) {
     double s = 0;
-    int i;
+    int64_t i;
     for (i = 0; i < n; i++) s += (double)v[i] * v[i];
     return sqrt(s);
 }
 
-static void vec(const float *v, int n, int show) {
-    int i;
+static void vec(const float *v, int64_t n, int show) {
+    int64_t i;
     ex_printf("[");
     for (i = 0; i < n && i < show; i++) ex_printf("%s%s", i ? ", " : "", n3(v[i]));
     ex_printf(n > show ? ", ...]" : "]");
@@ -269,9 +269,11 @@ void attn_stats_print(const nmz_attn_stats *ap, const nmz_net *net) {
 
 /* weights [H, T, Tk] of one row b; head h; positions [from, to) on both axes. A key right of the diagonal is shown
  * when the query saw it (attn=full or a prefix: its weight is not 0), else left blank (a causal layer's: the future) */
-void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__units *un, int from, int to) {
-    const int H = w->shape[1], T = w->shape[2], Tk = w->shape[3], cw = attn_cell(un);
-    int t, j, ahead = 0;
+void attn_heatmap(const nmz_tensor *w, int64_t b, int h, const int *ids, const nmz__units *un, int64_t from, int64_t to) {
+    const int64_t H = w->shape[1], T = w->shape[2], Tk = w->shape[3];
+    const int cw = attn_cell(un);
+    int64_t t, j;
+    int ahead = 0;
     double mx = 1e-12;
     for (t = from; t < to; t++)
         for (j = from; j < to; j++) {
@@ -301,7 +303,7 @@ void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__
     ex_printf("\n");
     for (t = from; t < to; t++) {
         attn_line_start();
-        ex_printf("  %4d ", t);
+        ex_printf("  %4" PRId64 " ", t);
         put_cell(un, ids[t], cw);
         ex_printf("   ");
         for (j = from; j < to; j++) {
@@ -316,12 +318,13 @@ void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__
 
 static NMZ_THREAD_LOCAL int g_rows = 24;
 
-static void one_position(const nmz_trace_event *ev, const nmz__units *un, const int *ids, int p, int h, int full) {
+static void one_position(const nmz_trace_event *ev, const nmz__units *un, const int *ids, int64_t p, int h, int full) {
     const nmz_tensor *q = nmz_trace_find(ev, "q"), *k = nmz_trace_find(ev, "k"), *vv = nmz_trace_find(ev, "v");
     const nmz_tensor *sc = nmz_trace_find(ev, "scores"), *w = nmz_trace_find(ev, "weights"),
                      *cx = nmz_trace_find(ev, "context");
     double dd = 0, hh = 0, kk = 0, pf = 0;
-    int H, K, kh, d, T, Tk, E, KE, j, shown = 0, *order = NULL, n, best = 0, i;
+    int H, K, kh;
+    int64_t d, T, Tk, E, KE, j, shown = 0, *order = NULL, n, best = 0, i;
     const float *qp, *wr, *sr;
     nmz_trace_scalar_get(ev, "head_dim", &dd);
     nmz_trace_scalar_get(ev, "heads", &hh);
@@ -330,7 +333,7 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     H = (int)hh;
     K = kk >= 1 ? (int)kk : H; /* shared key | value heads: query head h reads key | value head h / (H / K) */
     kh = h / (H / K);
-    d = (int)dd;
+    d = (int64_t)dd;
     T = w->shape[2];
     Tk = w->shape[3];
     E = H * d;
@@ -338,21 +341,21 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     qp = q->data + (size_t)p * E + (size_t)h * d;
     wr = w->data + ((size_t)h * T + p) * Tk;
     sr = sc->data + ((size_t)h * T + p) * Tk;
-    n = p + 1 > (int)pf ? p + 1 : (int)pf; /* the keys it saw: 0 … n − 1 */
+    n = p + 1 > (int64_t)pf ? p + 1 : (int64_t)pf; /* the keys it saw: 0 … n − 1 */
     for (j = 1; j < n; j++)
         if (wr[j] > wr[best]) best = j;
-    ex_printf("  query position %d = ", p);
+    ex_printf("  query position %" PRId64 " = ", p);
     put_quoted(un, ids[p]);
     ex_printf(" (the model has read up to here and predicts the next %s)\n", noun(un));
     if (!strcmp(ev->layer_type, "rope_attention"))
         ex_printf("  q = x%sW_q, k = x%sW_k, each rotated by its position (RoPE)%s; head %d of %d reads key | value head "
-                  "%d of %d\n  (%d numbers per head):  q = ",
+                  "%d of %d\n  (%" PRId64 " numbers per head):  q = ",
                   sym("·", "*"), sym("·", "*"), cli_explain() ? ", so q·k sees how far apart two positions are" : "", h + 1, H,
                   kh + 1, K, d);
     else
-        ex_printf("  q = x%sW_q + b_q   (%d numbers per head; head %d's part):  q = ", sym("·", "*"), d, h + 1);
+        ex_printf("  q = x%sW_q + b_q   (%" PRId64 " numbers per head; head %d's part):  q = ", sym("·", "*"), d, h + 1);
     vec(qp, d, 8);
-    ex_printf("\n\n  for every position j <= %d:  score s_j = q%sk_j / %s%d = q%sk_j / %s,  weight a_j = e^s_j / %s e^s_i\n\n",
+    ex_printf("\n\n  for every position j <= %" PRId64 ":  score s_j = q%sk_j / %s%" PRId64 " = q%sk_j / %s,  weight a_j = e^s_j / %s e^s_i\n\n",
            n - 1, sym("·", "."), sym("√", "sqrt "), d, sym("·", "."), n3(sqrt((double)d)), sym("Σ", "sum"));
     ex_printf("     j  %-*s  k_j (first 3)                     score s_j   weight a_j\n", attn_cell(un) > 4 ? attn_cell(un) : 4,
               un->bpe ? "token" : "char");
@@ -361,13 +364,13 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     for (j = 0; j < n; j++) order[j] = j;
     if (!full && n > g_rows) { /* keep the g_rows heaviest, in position order */
         for (i = 0; i < g_rows; i++) {
-            int m = i, t2;
+            int64_t m = i, t2;
             for (j = i + 1; j < n; j++)
                 if (wr[order[j]] > wr[order[m]]) m = j;
             t2 = order[i], order[i] = order[m], order[m] = t2;
         }
         for (i = 1; i < g_rows; i++) { /* insertion sort by position */
-            int key = order[i];
+            int64_t key = order[i];
             for (j = i - 1; j >= 0 && order[j] > key; j--) order[j + 1] = order[j];
             order[j + 1] = key;
         }
@@ -383,15 +386,15 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
         snprintf(kb, sizeof kb, "[%s, %s, %s%s]", n3(kj[0]), d > 1 ? n3(kj[1]) : "", d > 2 ? n3(kj[2]) : "",
                  d > 3 ? ", ..." : "");
         attn_line_start();
-        ex_printf("  %4d  ", j);
+        ex_printf("  %4" PRId64 "  ", j);
         put_cell(un, ids[j], attn_cell(un) > 4 ? attn_cell(un) : 4);
         ex_printf("  %-32s %9s   %8s  ", kb, n3(sr[j]), n3(wr[j]));
         wbar(wr[j], 30);
         ex_printf(j == best ? "  <- largest\n" : "\n");
     }
-    if (shown < n) ex_printf("  (%d smaller weights not shown; --full lists all %d positions)\n", n - shown, n);
+    if (shown < n) ex_printf("  (%" PRId64 " smaller weights not shown; --full lists all %" PRId64 " positions)\n", n - shown, n);
     if (n < T) {
-        ex_printf("  %4d..%-4d masked: ", n, T - 1);
+        ex_printf("  %4" PRId64 "..%-4" PRId64 " masked: ", n, T - 1);
         for (j = n; j < T && j < n + 20; j++) put_unit(un, ids[j]);
         ex_printf("%s -> score -%s, weight 0 (a position may not look at the future)\n", T > n + 20 ? "..." : "",
                sym("∞", "inf"));
@@ -399,31 +402,33 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     free(order);
     { /* why the winner wins: the largest terms of q·k */
         const float *kb = k->data + (size_t)best * KE + (size_t)kh * d;
-        int top[3] = {-1, -1, -1}, m, r;
+        int64_t top[3] = {-1, -1, -1}, m;
+        int r;
         ex_printf("\n  why ");
         put_quoted(un, ids[best]);
-        ex_printf(" at %d: q%sk = %s q_d%sk_d = %s; the largest terms:", best, sym("·", "."), sym("Σ", "sum"),
+        ex_printf(" at %" PRId64 ": q%sk = %s q_d%sk_d = %s; the largest terms:", best, sym("·", "."), sym("Σ", "sum"),
                sym("·", "*"), n3(sr[best] * sqrt((double)d)));
         for (r = 0; r < 3 && r < d; r++) {
-            int bm = -1;
+            int64_t bm = -1;
             for (m = 0; m < d; m++) {
                 if (m == top[0] || m == top[1]) continue;
                 if (bm < 0 || fabs((double)qp[m] * kb[m]) > fabs((double)qp[bm] * kb[bm])) bm = m;
             }
             top[r] = bm;
-            ex_printf("%s d=%d: %s%s%s = %s", r ? "," : "", bm + 1, n3(qp[bm]), sym("·", "*"), n3(kb[bm]),
+            ex_printf("%s d=%" PRId64 ": %s%s%s = %s", r ? "," : "", bm + 1, n3(qp[bm]), sym("·", "*"), n3(kb[bm]),
                    n3((double)qp[bm] * kb[bm]));
         }
         ex_printf("\n");
     }
     { /* the weighted sum */
         const float *c = cx->data + (size_t)p * E + (size_t)h * d;
-        int top[3] = {-1, -1, -1}, r, m;
+        int64_t top[3] = {-1, -1, -1}, m;
+        int r;
         ex_printf("\n  context c = %s_j a_j%sv_j  (the values, mixed by the weights) = ", sym("Σ", "sum"), sym("·", "*"));
         vec(c, d, 8);
         ex_printf("\n  the largest contributions a_j%sv_j:\n", sym("·", "*"));
         for (r = 0; r < 3 && r <= p; r++) {
-            int bm = -1;
+            int64_t bm = -1;
             for (m = 0; m <= p; m++) {
                 if (m == top[0] || m == top[1]) continue;
                 if (bm < 0 || wr[m] > wr[bm]) bm = m;
@@ -432,10 +437,10 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
             {
                 const float *vj = vv->data + (size_t)bm * KE + (size_t)kh * d;
                 float tmp[8];
-                int q2;
+                int64_t q2;
                 for (q2 = 0; q2 < d && q2 < 8; q2++) tmp[q2] = wr[bm] * vj[q2];
                 attn_line_start();
-                ex_printf("    %s %s%s v_%d = ", n3(wr[bm]), sym("·", "*"), "", bm);
+                ex_printf("    %s %s%s v_%" PRId64 " = ", n3(wr[bm]), sym("·", "*"), "", bm);
                 vec(tmp, d < 8 ? d : 8, 4);
                 ex_printf("   (");
                 put_unit(un, ids[bm]);
@@ -445,16 +450,17 @@ static void one_position(const nmz_trace_event *ev, const nmz__units *un, const 
     }
 }
 
-static void all_heads(const nmz_trace_event *ev, const nmz__units *un, const int *ids, int p) {
+static void all_heads(const nmz_trace_event *ev, const nmz__units *un, const int *ids, int64_t p) {
     const nmz_tensor *w = nmz_trace_find(ev, "weights");
-    int H = w->shape[1], T = w->shape[2], Tk = w->shape[3], h, r, j;
+    int64_t H = w->shape[1], T = w->shape[2], Tk = w->shape[3], h, j;
+    int r;
     for (h = 0; h < H; h++) {
         const float *wr = w->data + ((size_t)h * T + p) * Tk;
-        int top[3] = {-1, -1, -1};
+        int64_t top[3] = {-1, -1, -1};
         attn_line_start();
-        ex_printf("  head %d:", h + 1);
+        ex_printf("  head %" PRId64 ":", h + 1);
         for (r = 0; r < 3 && r <= p; r++) {
-            int bm = -1;
+            int64_t bm = -1;
             for (j = 0; j <= p; j++) {
                 if (j == top[0] || j == top[1]) continue;
                 if (bm < 0 || wr[j] > wr[bm]) bm = j;
@@ -462,13 +468,13 @@ static void all_heads(const nmz_trace_event *ev, const nmz__units *un, const int
             top[r] = bm;
             ex_printf("   ");
             put_quoted(un, ids[bm]);
-            ex_printf("@%d %s", bm, n3(wr[bm]));
+            ex_printf("@%" PRId64 " %s", bm, n3(wr[bm]));
         }
         ex_printf("\n");
     }
 }
 
-static void residual(const nmz_trace_recorder *rec, int p) {
+static void residual(const nmz_trace_recorder *rec, int64_t p) {
     int k;
     const nmz_trace_event *b;
     ex_printf("  each block adds to the vector it receives (the residual stream): h = x + attn, y = h + ffn\n\n");
@@ -477,7 +483,7 @@ static void residual(const nmz_trace_recorder *rec, int p) {
     for (k = 0; (b = find_ev(rec, NMZ_TRACE_FORWARD, "block", k)) != NULL; k++) {
         const nmz_tensor *x = nmz_trace_find(b, "x"), *ao = nmz_trace_find(b, "attn_out"), *hh = nmz_trace_find(b, "h"),
                          *fo = nmz_trace_find(b, "ffn_out"), *y = nmz_trace_find(b, "y");
-        int D = x->shape[2], i;
+        int64_t D = x->shape[2], i;
         const float *xv = x->data + (size_t)p * D, *yv = y->data + (size_t)p * D;
         double na = norm(ao->data + (size_t)p * D, D), nf = norm(fo->data + (size_t)p * D, D), dot = 0;
         for (i = 0; i < D; i++) dot += (double)xv[i] * yv[i];
@@ -488,13 +494,14 @@ static void residual(const nmz_trace_recorder *rec, int p) {
     ex_printf("  (|.| = length of the vector; cos(x,y) near 1 = the block only nudged its direction)\n");
 }
 
-void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const print_opts *o, int pos, int attn_n,
+void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const print_opts *o, int64_t pos, int attn_n,
                       int head, const double *grad_e, const nmz_net *net) {
     const nmz_trace_event *emb = find_ev(rec, NMZ_TRACE_FORWARD, "embedding", 0);
     const nmz_trace_event *pe = find_ev(rec, NMZ_TRACE_FORWARD, "posenc", 0);
     const nmz_trace_event *loss = find_ev(rec, NMZ_TRACE_LOSS, "loss", 0), *ev, *soft = NULL;
     const nmz_tensor *idt, *e, *P = NULL, *tg = NULL, *pr = NULL;
-    int T, D, t, k, *ids, *tgt, n_attn = 0, H, p, h, nv = nmz__units_count(un), cw = attn_cell(un);
+    int64_t T, D, t, p;
+    int k, *ids, *tgt, n_attn = 0, H, h, nv = nmz__units_count(un), cw = attn_cell(un);
     double L = NAN, hh = 0;
     char title[200];
     if (!emb) {
@@ -543,7 +550,7 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
     } else { /* the most decisive head at that position */
         const nmz_tensor *w = nmz_trace_find(ev, "weights");
         double bm = -1;
-        int j;
+        int64_t j;
         h = 0;
         for (k = 0; k < H; k++)
             for (j = 0; j <= p; j++)
@@ -569,13 +576,13 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
 
     snprintf(title, sizeof title, "EMBEDDING + POSITION   x_t = e_t + p_t: what the %s is, plus where it is", noun(un));
     section(title);
-    ex_printf("  e_t = W_emb[id_t] (%d numbers)%s\n", D,
+    ex_printf("  e_t = W_emb[id_t] (%" PRId64 " numbers)%s\n", D,
            pe ? (strcmp(pe->detail, "learned") ? ";  p_t = sinusoidal position code (fixed)" : ";  p_t = learned row t of P")
            : !strcmp(ev->layer_type, "rope_attention") ? ";  p_t = 0: positions enter attention as rotations (RoPE)"
                                                         : ";  (no position encoding)");
     for (t = 0; t < T && t < (o->full ? T : 12); t++) {
         attn_line_start();
-        ex_printf("  t=%-3d ", t);
+        ex_printf("  t=%-3" PRId64 " ", t);
         put_cell(un, ids[t], cw);
         ex_printf("  e = ");
         vec(e->data + (size_t)t * D, D, 4);
@@ -585,14 +592,14 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
         }
         ex_printf("\n");
     }
-    if (!o->full && T > 12) ex_printf("  %s %d more positions (use --full)\n", sym("…", "..."), T - 12);
+    if (!o->full && T > 12) ex_printf("  %s %" PRId64 " more positions (use --full)\n", sym("…", "..."), T - 12);
 
     snprintf(title, sizeof title, "ATTENTION AT ONE POSITION   layer %d of %d, head %d of %d (--layer, --head, --pos)",
              attn_n > 0 ? attn_n : 1, n_attn, h + 1, H);
     section(title);
     one_position(ev, un, ids, p, h, o->full);
 
-    snprintf(title, sizeof title, "ALL HEADS OF LAYER %d AT POSITION %d   the three positions each head weighs most",
+    snprintf(title, sizeof title, "ALL HEADS OF LAYER %d AT POSITION %" PRId64 "   the three positions each head weighs most",
              attn_n > 0 ? attn_n : 1, p);
     section(title);
     all_heads(ev, un, ids, p);
@@ -600,9 +607,9 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
     snprintf(title, sizeof title, "ATTENTION HEATMAP   layer %d, head %d", attn_n > 0 ? attn_n : 1, h + 1);
     section(title);
     {
-        int from = !o->full && T > 64 ? T - 64 : 0;
+        int64_t from = !o->full && T > 64 ? T - 64 : 0;
         attn_heatmap(nmz_trace_find(ev, "weights"), 0, h, ids, un, from, T);
-        if (from) ex_printf("  (the last 64 positions; --full shows all %d)\n", T);
+        if (from) ex_printf("  (the last 64 positions; --full shows all %" PRId64 ")\n", T);
     }
 
     section("WHAT EACH HEAD ATTENDS TO   inferred from the weights on this text (`show attention --data FILE`\n"
@@ -617,12 +624,13 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
         nmz_attn_stats_free(&ap);
     }
 
-    snprintf(title, sizeof title, "THE RESIDUAL STREAM AT POSITION %d", p);
+    snprintf(title, sizeof title, "THE RESIDUAL STREAM AT POSITION %" PRId64, p);
     section(title);
     residual(rec, p);
 
     if (pr) {
-        int V = pr->shape[2], idx[5], r, j;
+        const int V = (int)pr->shape[2]; /* the vocabulary: at most NMZ_MAX_VOCAB */
+        int idx[5], r, j;
         const float *row = pr->data + (size_t)p * V;
         section("THE PREDICTION   softmax of the output at that position");
         for (r = 0; r < 5 && r < V; r++) {
@@ -650,7 +658,7 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
             ex_printf(": p = %s (rank %d of %d)\n", n3(row[tgt[p]]), rank, V);
         }
         if (!isnan(L))
-            ex_printf("  L = mean over the %d positions of -log p(target) = %s   (perplexity %s)\n", T, nm(L), nm(exp(L)));
+            ex_printf("  L = mean over the %" PRId64 " positions of -log p(target) = %s   (perplexity %s)\n", T, nm(L), nm(exp(L)));
     }
 
     if (grad_e) {
@@ -663,15 +671,16 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
                "  multiplies it by W_hh and tanh' once per step). How much arrives follows the attention weights.\n\n");
         ex_printf("  %5s  %-*s %10s   %s\n", "back", cw > 4 ? cw : 4, un->bpe ? "token" : "char", "|dL/dx_t|",
                   "layer-1 weight of the last position (mean over heads)");
-        for (k = 0; k < T; k++) {
-            int tt = T - 1 - k, hq;
+        int64_t bk;
+        for (bk = 0; bk < T; bk++) {
+            int64_t tt = T - 1 - bk, hq;
             double a = 0;
-            if (!o->full && k > 12 && k != T - 1 && k % 8) continue;
+            if (!o->full && bk > 12 && bk != T - 1 && bk % 8) continue;
             if (w1)
                 for (hq = 0; hq < w1->shape[1]; hq++)
                     a += w1->data[((size_t)hq * T + (T - 1)) * w1->shape[3] + tt] / w1->shape[1];
             attn_line_start();
-            ex_printf("  %5d  ", k);
+            ex_printf("  %5" PRId64 "  ", bk);
             put_cell(un, ids[tt], cw > 4 ? cw : 4);
             ex_printf(" %10s   %s  ", n3(grad_e[tt] / ref), n3(a));
             wbar(a, 30);

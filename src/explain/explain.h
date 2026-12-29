@@ -26,7 +26,7 @@ typedef struct nmz__ex_view {
     char *ring[NMZ__EX_RING];
     size_t ring_cap[NMZ__EX_RING];
     int ring_k;
-    int *focus;       /* per layer: known, channel, row, column (conv.c), for any number of layers */
+    int64_t *focus;   /* per layer: known, channel, row, column (conv.c), for any number of layers */
     size_t focus_n;   /* layers in focus */
 } nmz__ex_view;
 
@@ -104,8 +104,8 @@ int nmz__ex_cols(const char *s);
 const char *sym(const char *utf8, const char *ascii);
 const char *fmt_num(char *buf, size_t n, double v);
 void print_rule(void);
-void print_matrix(const char *title, const nmz_tensor *t, int max_rows);
-void print_matrix_cols(const char *title, const nmz_tensor *t, int max_rows, int max_cols);
+void print_matrix(const char *title, const nmz_tensor *t, int64_t max_rows);
+void print_matrix_cols(const char *title, const nmz_tensor *t, int64_t max_rows, int64_t max_cols);
 /* a weight's update table: its rows (kept: the recorder's, else chosen in own; NULL: out of memory), an item's value
  * at row r, the line over the table */
 const nmz__trace_rows *nmz__ex_update_rows(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o,
@@ -116,7 +116,7 @@ void print_sgd_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, co
 void print_trace_all(const nmz_trace_recorder *rec, const print_opts *o, int applied);
 void pr_focus_reset(void);
 char heat_char(double v, double lo, double hi);
-void print_heatmap(const float *v, int h, int w, int stride_row, const char *indent, int cell);
+void print_heatmap(const float *v, int64_t h, int64_t w, int64_t stride_row, const char *indent, int cell);
 void pr_normalize(const nmz_trace_event *ev, const print_opts *o);
 void pr_conv_forward(const nmz_trace_event *ev, const print_opts *o);
 void pr_conv_backward(const nmz_trace_event *ev, const print_opts *o);
@@ -128,7 +128,7 @@ int is_map(const nmz_tensor *t);
 void pr_act_map_forward(const nmz_trace_event *ev, const print_opts *o);
 void pr_act_map_backward(const nmz_trace_event *ev, const print_opts *o);
 void fmt_index(char *buf, size_t n, const nmz_tensor *t, size_t e);
-void fmt_index_shape(char *buf, size_t n, int rank, const int *shape, size_t e);
+void fmt_index_shape(char *buf, size_t n, int rank, const int64_t *shape, size_t e);
 void pr_adam_header(const nmz_trace_event *ev);
 void pr_adam_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, const print_opts *o);
 int seq_is_recurrent_type(const char *type);
@@ -140,8 +140,8 @@ void print_update_section(const nmz_trace_recorder *rec, const print_opts *o, in
 void attn_put_char(const nmz__units *u, int id);
 void attn_line_start(void);
 void attn_stats_print(const nmz_attn_stats *ap, const nmz_net *net);
-void attn_heatmap(const nmz_tensor *w, int b, int h, const int *ids, const nmz__units *u, int from, int to);
-void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int pos, int attn_n,
+void attn_heatmap(const nmz_tensor *w, int64_t b, int h, const int *ids, const nmz__units *u, int64_t from, int64_t to);
+void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *u, const print_opts *o, int64_t pos, int attn_n,
                       int head, const double *grad_e, const nmz_net *net);
 
 /* keep.c: what a view reads of a recorded pass, as a recorder's filter (nmz__trace_recorder_filter): the trace view
