@@ -12,7 +12,9 @@
 /* the elements of one tensor at most: shapes, matrix sizes (gemm's M, N, K and leading dimensions) and the
  * products of dimensions that the layers keep are int; see nmz__shape_size */
 #define NMZ_MAX_ELEMS ((size_t)1 << 31)
-#define NMZ_MAX_VOCAB 65536
+/* token ids travel as floats (an embedding's input, a text's targets): every whole number below 2^24 is exact in a
+ * float, so a vocabulary has at most 2^24 entries. A format bound, not a cap: memory is the other one */
+#define NMZ_MAX_VOCAB (1 << 24)
 
 /* thread-local storage: the last error message and a thread's own backend
  * selection */
@@ -32,6 +34,29 @@ nmz_status nmz__fail(nmz_status s, const char *fmt, ...)
     ;
 
 char *nmz__strdup(const char *s);
+/* a formatted text, malloc'd and whole whatever its length (NULL: no memory) */
+char *nmz__aprintf(const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 1, 2)))
+#endif
+    ;
+char *nmz__vaprintf(const char *fmt, va_list ap);
+/* A text that grows as it is written (error.c): start it zeroed ({0}); nmz__sb_add appends a formatted piece
+ * (-1 and b->oom set when there is no memory for it: the text so far stays whole), nmz__sb_str is "" before the
+ * first piece, nmz__sb_free gives it back (and zeroes it) */
+typedef struct nmz__sb {
+    char *s;
+    size_t len, cap;
+    int oom;
+} nmz__sb;
+int nmz__sb_add(nmz__sb *b, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+int nmz__sb_addn(nmz__sb *b, const char *s, size_t n); /* n bytes of s as they are */
+const char *nmz__sb_str(const nmz__sb *b);
+void nmz__sb_free(nmz__sb *b);
 /* the status of the last recorded failure on this thread */
 nmz_status nmz__last_status(void);
 
@@ -129,7 +154,7 @@ void nmz__fast_pool_release(void);
 int nmz__matmul_scratch(unsigned flags, int M, int N, int K, size_t *blocks);
 /* the CUDA backend, from its module (src/backends/cuda_loader.c): loaded on the first use of
  * "cuda" with the registry's lock held, or NULL and why */
-const nmz_backend *nmz__cuda_module_load(char *why, size_t n);
+const nmz_backend *nmz__cuda_module_load(char **why); /* NULL and *why (malloc'd; NULL: no memory) */
 const nmz_backend *nmz__cuda_module_open(const char *file, char *why, size_t n); /* that file (tests) */
 const char *nmz__cuda_module_dir(void);                                         /* "" until one is loaded */
 enum { NMZ__BOTH = 0, NMZ__HOST = 1, NMZ__DEVICE = 2 }; /* which copy is newer */
@@ -266,7 +291,8 @@ nmz_status nmz__op_failed(void);
  * CUDA libraries loaded at run time ("cublas", 13 → cublas64_13.dll or
  * libcublas.so.13) */
 FILE *nmz__fopen(const char *path, const char *mode);
-const char *nmz__abspath(const char *path, char *buf, size_t n); /* for messages */
+/* the absolute form of path for messages, whole (malloc'd; NULL: no memory, then show path itself) */
+char *nmz__abspath_dup(const char *path);
 nmz_status nmz__open_fail(const char *path, int err);            /* "no file /abs/path" */
 /* the import registry's architectures (import.c) */
 nmz_status nmz__import_gpt2(nmz_net **out, const char *dir, const char *weights, nmz_line_fn print, void *user);
@@ -382,6 +408,10 @@ int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);
 void nmz__lock(void);
 void nmz__unlock(void);
+/* the calling thread's last-error text (NULL: none yet), and a new one in its place (malloc'd; the old one is freed,
+ * and so is this one when the thread ends). -1: it could not be kept (then the caller frees it) */
+char *nmz__thread_text(void);
+int nmz__thread_text_set(char *text);
 /* seek and tell past 2 GiB (safetensors.c) */
 int nmz__fseek64(FILE *f, int64_t off, int whence);
 int64_t nmz__ftell64(FILE *f);
@@ -392,7 +422,7 @@ const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n)
 void *nmz__cuda_lib_open(const char *file); /* the CUDA module's folder first, then the system's search */
 void *nmz__cuda_lib_open_in(const char *dir, const char *file); /* in dir (cuDNN), or by the system's search */
 void *nmz__cuda_lib_symbol(void *lib, const char *name);
-const char *nmz__env_utf8(const char *name, char *buf, size_t n);
+char *nmz__env_dup(const char *name); /* a variable's value in UTF-8, whole, malloc'd ("" unset; NULL: no memory) */
 /* the code point that s[0..n) starts with, and its length in bytes; 0 when s does not start with a whole UTF-8
  * character (text.c) */
 size_t nmz__utf8_one(const unsigned char *s, size_t n, uint32_t *cp);
@@ -462,9 +492,9 @@ void nmz__view_done(nmz_net *net);
 void nmz__view_last_need(size_t *host, size_t *dev);
 int nmz__is_file(const char *path);
 int nmz__is_dir(const char *path);
-int nmz__exe_dir(char *out, size_t n);                    /* the running program's folder; 0 = found */
+char *nmz__exe_dir_dup(void); /* the running program's folder, malloc'd; NULL = not found (or no memory) */
 int nmz__nvidia_driver_found(void);                      /* NVIDIA's driver library is there (not loaded) */
-void *nmz__lib_load(const char *path, char *why, size_t n); /* a shared library by path, or NULL and why */
+void *nmz__lib_load(const char *path, char **why); /* a shared library by path, or NULL and *why (malloc'd) */
 void nmz__lib_free(void *lib);
 /* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN) and where
  * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
@@ -517,6 +547,14 @@ uint32_t nmz__crc32(uint32_t crc, const void *data, size_t n);
 uint32_t nmz__crc32_shift(uint32_t crc, uint64_t n);
 /* batchnorm.c: running statistics kept outside the parameters (early stopping) */
 int nmz__layer_stat_tensors(nmz_layer *l, nmz_tensor **out, int max);
+/* every tensor a list op gives (fn(l, out, max) puts up to max of them in out and returns how many there are, like
+ * the buffers op): in stack when they fit in its `room`, else in a malloc'd list (free it when it is not stack);
+ * NULL when there is no memory for the list (net.c) */
+typedef int (*nmz__tensor_list_fn)(nmz_layer *l, nmz_tensor **out, int max);
+nmz_tensor **nmz__tensors_of(nmz__tensor_list_fn fn, nmz_layer *l, nmz_tensor **stack, int room, int *n);
+/* a layer's description whole (its describe op cuts at the buffer it is given): malloc'd, NULL when there is no
+ * memory (net.c) */
+char *nmz__layer_describe_dup(const nmz_layer *l);
 
 /* CSV reading, shared by dataset.c and the tables (csv.c, nmzd.c): the whole file (NUL bytes
  * refused), split into rows of trimmed fields that point into the buffer

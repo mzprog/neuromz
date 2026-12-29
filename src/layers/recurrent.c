@@ -22,6 +22,7 @@
  * slicing one time step out of [B, T, F], and the recurrent init rules. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,7 +177,7 @@ static nmz_status embed_load(nmz_layer **out, nmz_reader *r) {
     int i;
     for (i = 0; i < 4; i++) nmz_read_u32(r, &v[i]);
     if (r->err) return r->err;
-    if (v[0] == 0 || v[0] > NMZ_MAX_VOCAB || v[1] == 0 || v[1] > 100000 || v[2] >= NMZ_INIT_COUNT ||
+    if (v[0] == 0 || v[0] > NMZ_MAX_VOCAB || v[1] == 0 || v[1] > INT_MAX || v[2] >= NMZ_INIT_COUNT ||
         v[3] >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt embedding config");
     *out = nmz_layer_embedding((int)v[0], (int)v[1], (nmz_init)v[2]);
@@ -223,7 +224,7 @@ const nmz_layer_ops nmz__embedding_ops = {"embedding",  embed_setup,       embed
 nmz_layer *nmz_layer_embedding(int vocab, int dim, nmz_init init) {
     embed_layer *e;
     nmz_layer *l;
-    if (vocab < 1 || vocab > NMZ_MAX_VOCAB || dim < 1 || dim > 100000 || (int)init < 0 || init >= NMZ_INIT_COUNT ||
+    if (vocab < 1 || vocab > NMZ_MAX_VOCAB || dim < 1 || (int)init < 0 || init >= NMZ_INIT_COUNT ||
         init == NMZ_INIT_ORTHOGONAL) {
         nmz__fail(NMZ_ERR_ARG, "embedding needs a vocabulary size 1..%d, a dimension >= 1 and init auto, xavier or he",
                   NMZ_MAX_VOCAB);
@@ -716,7 +717,7 @@ static nmz_status rnn_load(nmz_layer **out, nmz_reader *rd) {
     nmz_read_u32(rd, &units);
     nmz_read_u32(rd, &init);
     if (nmz_read_u32(rd, &resolved) != NMZ_OK) return rd->err;
-    if (units == 0 || units > 100000 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
+    if (units == 0 || units > INT_MAX || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt rnn config");
     *out = nmz_layer_rnn((int)units, (nmz_init)init);
     if (!*out) return NMZ_ERR_NOMEM;
@@ -846,7 +847,7 @@ const nmz_layer_ops nmz__rnn_ops = {"rnn",        rnn_setup,       rnn_init,  rn
 nmz_layer *nmz_layer_rnn(int units, nmz_init init) {
     rnn_layer *r;
     nmz_layer *l;
-    if (units < 1 || units > 100000 || (int)init < 0 || init >= NMZ_INIT_COUNT) {
+    if (units < 1 || (int)init < 0 || init >= NMZ_INIT_COUNT) {
         nmz__fail(NMZ_ERR_ARG, "rnn needs a positive number of units");
         return NULL;
     }

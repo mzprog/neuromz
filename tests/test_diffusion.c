@@ -69,7 +69,7 @@ static void test_unpatch_shapes(void) {
     /* refused: no square side, an image that k does not cut, a sequence that does not hold the squares */
     CHECK(nmz_layer_unpatch(0, 2, 4, 4, 0) == NULL);
     CHECK(nmz_layer_unpatch(3, 2, 4, 4, 0) == NULL && strstr(nmz_last_error(), "not a multiple of 3"));
-    CHECK(nmz_layer_unpatch(4096, 4096, 4096, 4096, 0) == NULL && strstr(nmz_last_error(), "2^28"));
+    CHECK(nmz_layer_unpatch(4096, 4096, 65536, 65536, 0) == NULL && strstr(nmz_last_error(), "more values than an int"));
     {
         int shape[2] = {3, 8};
         net = NULL;

@@ -37,6 +37,7 @@
 #include "internal.h"
 #include "transformer_parts.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -345,6 +346,8 @@ static nmz_status rope_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         a->d = a->D / a->H;
     }
     if (a->d % 2) return nmz__fail(NMZ_ERR_SHAPE, "rope_attention: the head size %d is odd (the rotation turns pairs)", a->d);
+    if ((long long)a->H * a->d > INT_MAX / 2) /* (the keys and values side by side: 2 x kv heads x head size) */
+        return nmz__fail(NMZ_ERR_ARG, "rope_attention: %d heads x %d is more than an int counts", a->H, a->d);
     HD = a->H * a->d;
     KD = a->K * a->d;
     s2[0] = a->D;
@@ -807,7 +810,7 @@ static nmz_status rope_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_u32(r, &max_len);
     nmz_read_u32(r, &bias);
     if (nmz_read_f64(r, &theta) != NMZ_OK) return r->err;
-    if (H < 1 || H > 4096 || K < 1 || K > H || H % K || d > 65536 || max_len > 100000000 || bias > 1 || !(theta > 1))
+    if (H < 1 || H > INT_MAX || K < 1 || K > H || H % K || d > INT_MAX || max_len > INT_MAX || bias > 1 || !(theta > 1))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt rope_attention config");
     *out = nmz_layer_rope_attention((int)H, (int)K, (int)d, theta, (int)max_len, (int)bias);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
@@ -971,6 +974,8 @@ static nmz_status glu_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     nmz_status s;
     if ((s = need_rank2(in_rank, "glu_ffn")) != NMZ_OK) return s;
     k->D = in_shape[1];
+    if (!k->F && k->D > INT_MAX / 4) /* (the default hidden size, 4 x features, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "glu_ffn: 4 x %d features is more than an int counts (give the hidden size)", k->D);
     if (!k->F) k->F = 4 * k->D;
     s2[0] = k->D;
     s2[1] = k->F;
@@ -1123,7 +1128,7 @@ static nmz_status glu_load(nmz_layer **out, nmz_reader *r) {
     uint32_t F = 0, act = 0;
     nmz_read_u32(r, &F);
     if (nmz_read_u32(r, &act) != NMZ_OK) return r->err;
-    if (F > 10000000 || (act != NMZ_ACT_SIGMOID && act != NMZ_ACT_GELU_TANH))
+    if (F > INT_MAX || (act != NMZ_ACT_SIGMOID && act != NMZ_ACT_GELU_TANH))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt glu_ffn config");
     *out = nmz_layer_glu_ffn((int)F, act == NMZ_ACT_GELU_TANH);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
@@ -1191,7 +1196,7 @@ const nmz_layer_ops nmz__glu_ffn_ops = {"glu_ffn",       glu_setup, glu_init, gl
 nmz_layer *nmz_layer_glu_ffn(int hidden, int gelu) {
     glu_layer *k;
     nmz_layer *l;
-    if (hidden < 0 || hidden > 10000000) {
+    if (hidden < 0) {
         nmz__fail(NMZ_ERR_ARG, "glu_ffn needs a hidden size >= 0 (0 = 4 x features)");
         return NULL;
     }

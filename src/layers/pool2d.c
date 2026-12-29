@@ -15,6 +15,7 @@
  * older maxpool2d layer, so earlier specs and model files are unchanged. */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,8 @@ static nmz_status p2_setup(nmz_layer *l, int in_rank, const int *in_shape, int *
     if (p->H < p->kh || p->W < p->kw)
         return nmz__fail(NMZ_ERR_SHAPE, "%s pool window %dx%d is larger than the input %dx%d", nmz_pool_name(p->kind),
                          p->kh, p->kw, p->H, p->W);
+    if ((long long)p->kh * p->kw > INT_MAX) /* (a window's values, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "pool2d: a %dx%d window is more than an int counts", p->kh, p->kw);
     p->OH = (p->H - p->kh) / p->sh + 1;
     p->OW = (p->W - p->kw) / p->sw + 1;
     *out_rank = 3;
@@ -202,8 +205,8 @@ static nmz_status p2_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_u32(r, &kw);
     nmz_read_u32(r, &sh);
     if (nmz_read_u32(r, &sw) != NMZ_OK) return r->err;
-    if (kind >= NMZ_POOL_COUNT || kh == 0 || kh > 1000 || kw == 0 || kw > 1000 || sh == 0 || sh > 1000 || sw == 0 ||
-        sw > 1000)
+    if (kind >= NMZ_POOL_COUNT || kh == 0 || kh > INT_MAX || kw == 0 || kw > INT_MAX || sh == 0 || sh > INT_MAX ||
+        sw == 0 || sw > INT_MAX)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt pool2d config");
     *out = nmz_layer_pool2d((nmz_pool)kind, (int)kh, (int)kw, (int)sh, (int)sw);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
@@ -262,9 +265,9 @@ nmz_layer *nmz_layer_pool2d(nmz_pool kind, int kh, int kw, int sh, int sw) {
     }
     if (sh == 0) sh = kh;
     if (sw == 0) sw = kw;
-    if (kh <= 0 || kh > 1000 || kw <= 0 || kw > 1000 || sh <= 0 || sh > 1000 || sw <= 0 || sw > 1000) {
-        nmz__fail(NMZ_ERR_ARG, "pool2d needs a window and strides between 1 and 1000 (got %dx%d, stride %dx%d)", kh, kw,
-                  sh, sw);
+    if (kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0) {
+        nmz__fail(NMZ_ERR_ARG, "pool2d needs a window and strides of 1 or more (got %dx%d, stride %dx%d)", kh, kw, sh,
+                  sw);
         return NULL;
     }
     p = calloc(1, sizeof *p);

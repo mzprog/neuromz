@@ -173,7 +173,7 @@ nmz_status nmz__host_memory_check(size_t need, const char *what) { return room_c
  * backward buffers by slot, and the backends' work space: the buffers an op holds at once, by the backend's
  * index, a kept one at the largest any op asks (as the fast kernels' pool and a device's buffers settle), less
  * what the thread holds already. */
-#define PLAN_BLOCKS 64
+#define PLAN_BLOCKS 64 /* the buffers asked of a backend at first: it says how many there are, and is asked again */
 
 typedef struct plan_tensor {
     const nmz_tensor *t; /* NULL: a tensor of the run's own (a batch), counted whole */
@@ -208,8 +208,8 @@ struct nmz_memory_plan {
     const nmz_backend *dev; /* the net's device (NULL on the CPU) */
     plan_tensor *t;
     int n, cap;
-    size_t blocks[2][PLAN_BLOCKS]; /* the work space a backend keeps (its pool, its buffers), by its index: [0] a
-                                    * host backend's, [1] the device's */
+    size_t *blocks[2]; /* the work space a backend keeps (its pool, its buffers), by its index: [0] a host backend's,
+                        * [1] the device's (n_blocks of them, malloc'd) */
     const nmz_backend *blocks_be[2];
     int n_blocks[2];
     /* the planned tensors' bytes beyond what they hold, as planned so far (host, device): what an op that frees its
@@ -484,26 +484,54 @@ static int plan_ran(nmz_memory_plan *p, int op, size_t floats) {
     return 0;
 }
 
+/* a backend's scratch(op, arg) buffers, all of them: in stack (PLAN_BLOCKS) when they fit, else malloc'd (free it
+ * when it is not stack); *n < 0: declined; NULL: no memory for the list */
+static size_t *scratch_blocks(const nmz_backend *be, int op, const long *arg, size_t *stack, int *n) {
+    size_t *b;
+    int k;
+    *n = be->scratch(be, op, arg, stack, PLAN_BLOCKS);
+    if (*n <= PLAN_BLOCKS) return stack;
+    if ((size_t)*n > SIZE_MAX / sizeof *b || !(b = calloc((size_t)*n, sizeof *b))) return NULL;
+    k = be->scratch(be, op, arg, b, *n);
+    if (k < *n) *n = k < 0 ? 0 : k;
+    return b;
+}
+
 int nmz__plan_scratch(nmz_memory_plan *p, int op, const long *arg) {
-    size_t b[PLAN_BLOCKS];
+    size_t stack[PLAN_BLOCKS], *b;
     int n, i, d;
     if (!p || p->failed || !p->be || !p->be->scratch) return 1;
-    n = p->be->scratch(p->be, op, arg, b, PLAN_BLOCKS);
+    b = scratch_blocks(p->be, op, arg, stack, &n);
     if (n < 0) return 0; /* declined: the layer's generic ops run */
-    if (n > PLAN_BLOCKS) n = PLAN_BLOCKS;
+    if (!b) {
+        p->failed = 1;
+        return 1;
+    }
     d = plan_on_device(p);
     if (!p->be->scratch_kept) { /* freed when the op returns: on top of what is there when it runs */
         size_t sum = 0, at;
         for (i = 0; i < n; i++) sum = nmz__add_sat(sum, b[i]);
+        if (b != stack) free(b);
         if (plan_ran(p, op, sum)) return 1;
         at = nmz__add_sat(p->live[d], taken(d ? p->dev : NULL, d ? sum : nmz__add_sat(sum, p->pass_batch)));
         if (at > p->op_peak[d]) p->op_peak[d] = at;
         return 1;
     }
     p->blocks_be[d] = p->be;
+    if (n > p->n_blocks[d]) { /* room for them all, the new ones at 0 */
+        size_t *g = (size_t)n <= SIZE_MAX / sizeof *g ? realloc(p->blocks[d], (size_t)n * sizeof *g) : NULL;
+        if (!g) {
+            if (b != stack) free(b);
+            p->failed = 1;
+            return 1;
+        }
+        memset(g + p->n_blocks[d], 0, (size_t)(n - p->n_blocks[d]) * sizeof *g);
+        p->blocks[d] = g;
+        p->n_blocks[d] = n;
+    }
     for (i = 0; i < n; i++) /* each buffer at the largest any op asks of it */
         if (b[i] > p->blocks[d][i]) p->blocks[d][i] = b[i];
-    if (n > p->n_blocks[d]) p->n_blocks[d] = n;
+    if (b != stack) free(b);
     return 1;
 }
 
@@ -651,8 +679,8 @@ static size_t taken(const nmz_backend *be, size_t n) {
 static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_more, size_t *dev_kept,
                       size_t *tensors) {
     const nmz_backend *dev = p->dev;
-    size_t more[2] = {0, 0}, kept[2], slot[PLAN_BACKEND_SLOT + 1], held[PLAN_BLOCKS];
-    int i, d, n_held;
+    size_t more[2] = {0, 0}, kept[2], slot[PLAN_BACKEND_SLOT + 1], stack[PLAN_BLOCKS], *held;
+    int i, d, n_held, m;
     memset(slot, 0, sizeof slot);
     for (i = 0; i < p->n; i++) {
         const plan_tensor *e = &p->t[i];
@@ -669,9 +697,14 @@ static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_m
     for (d = 0; d < 2; d++) {
         if (p->op_peak[d] > more[d]) more[d] = p->op_peak[d];
         const nmz_backend *be = p->blocks_be[d] ? p->blocks_be[d] : d ? dev : NULL;
-        n_held = be && be->scratch && be->scratch_kept ? be->scratch(be, NMZ_SCRATCH_HELD, NULL, held, PLAN_BLOCKS) : 0;
-        if (n_held > PLAN_BLOCKS) n_held = PLAN_BLOCKS;
-        for (i = 0; i < PLAN_BLOCKS; i++) {
+        n_held = 0;
+        held = stack;
+        if (be && be->scratch && be->scratch_kept && !(held = scratch_blocks(be, NMZ_SCRATCH_HELD, NULL, stack, &n_held)))
+            held = stack, n_held = PLAN_BLOCKS; /* (no memory for the list: the first ones, the others counted as not held) */
+        if (n_held < 0) n_held = 0;
+        m = p->n_blocks[d] > n_held ? p->n_blocks[d] : n_held;
+        if (d && m < PLAN_BACKEND_SLOT + 1) m = PLAN_BACKEND_SLOT + 1;
+        for (i = 0; i < m; i++) {
             size_t need = i < p->n_blocks[d] ? p->blocks[d][i] : 0, have = i < n_held ? held[i] : 0;
             if (d && i <= PLAN_BACKEND_SLOT && slot[i] > need) need = slot[i];
             if (need > have) {
@@ -680,6 +713,7 @@ static void plan_more(const nmz_memory_plan *p, size_t *dev_more, size_t *host_m
                 kept[d] = nmz__add_sat(kept[d], add);
             }
         }
+        if (held != stack) free(held);
     }
     *dev_more = more[1];
     *host_more = more[0];
@@ -708,6 +742,8 @@ static size_t run_more(nmz_net *net, int batch, int chunk, int T, int carry, int
     free(p.t);
     free(p.ev);
     free(p.ops);
+    free(p.blocks[0]);
+    free(p.blocks[1]);
     free((void *)p.host_w);
     return p.failed ? SIZE_MAX : device ? dev : host;
 }
@@ -752,15 +788,18 @@ nmz_status nmz__dataset_memory_check(size_t samples, size_t inputs, size_t outpu
 }
 
 nmz_status nmz__file_memory_check(const char *path) {
-    char what[600];
+    char *what;
     int64_t n;
+    nmz_status s;
     FILE *f = nmz__fopen(path, "rb");
     if (!f) return NMZ_OK; /* the reader says why */
     n = nmz__fseek64(f, 0, SEEK_END) == 0 ? nmz__ftell64(f) : -1;
     fclose(f);
     if (n <= 0) return NMZ_OK;
-    snprintf(what, sizeof what, "reading '%.500s'", path);
-    return nmz__host_memory_check((size_t)n, what);
+    what = nmz__aprintf("reading '%s'", path);
+    s = nmz__host_memory_check((uint64_t)n > SIZE_MAX ? SIZE_MAX : (size_t)n, what ? what : "reading a file");
+    free(what);
+    return s;
 }
 
 int nmz__optimizer_uses_v(int optimizer) { return optimizer == NMZ_OPT_ADAM || optimizer == NMZ_OPT_ADAMW; }
@@ -974,6 +1013,8 @@ void nmz__view_need(nmz_net *net, const nmz__pass *ps, int n, size_t *dev, size_
     free(p.t);
     free(p.ev);
     free(p.ops);
+    free(p.blocks[0]);
+    free(p.blocks[1]);
     free((void *)p.host_w);
     if (p.failed) {
         *dev = *host = SIZE_MAX;

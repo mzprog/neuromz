@@ -8,10 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NMZ_TABLE_MAX_CLASSES 10000 /* as nmz_dataset_load_csv */
-#define NMZ_TABLE_MAX_COLS 1000000
-#define NMZ_TABLE_MAX_STR 4096
-#define NMZ_TABLE_MAX_SECTIONS 64
+/* no fixed counts: a table's columns, a column's classes, a .nmzd string's length and its sections are bounded by
+ * memory (and a .nmzd file by its own bytes) since 2.3.0 */
 
 struct nmz_table {
     int rows, cols;   /* rows include an undecided first row */

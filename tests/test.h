@@ -104,6 +104,13 @@ extern const test_case loss_tests[];
 extern const test_case ts_layer_tests[];
 extern const test_case join_tests[];
 extern const test_case diffusion_tests[];
+extern const test_case limits_tests[];
+extern const test_case limits_io_tests[];
+extern const test_case limits_text_tests[];
+
+/* test_limits.c: fn(arg) in a child process whose address space may grow by `extra` bytes past this one's: 1 when it
+ * returned non-zero, 0 when it returned 0 or died, -1 when the case cannot run here (AddressSanitizer, not Linux) */
+int test_limited(size_t extra, int (*fn)(void *), void *arg);
 
 /* run fn(args[i]) for i < n, each in its own thread; wait for all (1 = ok) */
 typedef void (*test_thread_fn)(void *arg);

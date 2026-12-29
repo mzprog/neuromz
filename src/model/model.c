@@ -62,16 +62,21 @@ static void say(const nmz_model_env *env, const char *fmt, ...)
 #endif
     ;
 static void say(const nmz_model_env *env, const char *fmt, ...) {
-    char line[1024];
+    char *line;
     va_list ap;
     size_t n;
     if (!env || !env->print) return;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    line = nmz__vaprintf(fmt, ap); /* whole */
     va_end(ap);
+    if (!line) {
+        env->print("(out of memory: a line of the explanation is not shown)", env->user);
+        return;
+    }
     n = strlen(line);
     if (n && line[n - 1] == '\n') line[n - 1] = '\0';
     env->print(line, env->user);
+    free(line);
 }
 
 /* a seed of its own for every new model without --seed: the clock, the time, an address and a counter,
@@ -90,13 +95,13 @@ uint64_t nmz_random_seed(void) {
 /* ----------------------------------------------------------- explaining */
 
 /* a stored text on one line: a newline as \n, a backslash as \\ ("none" for NULL) */
-static void shown_text(char *buf, size_t n, const char *s) {
-    size_t w = 0;
-    if (!s) {
-        snprintf(buf, n, "none");
-        return;
-    }
-    for (; *s && w + 3 < n; s++) {
+static char *shown_text(const char *s) { /* whole, malloc'd (NULL: no memory) */
+    size_t w = 0, n;
+    char *buf;
+    if (!s) return nmz__strdup("none");
+    n = strlen(s);
+    if (n > (SIZE_MAX - 1) / 2 || !(buf = malloc(2 * n + 1))) return NULL;
+    for (; *s; s++) {
         if (*s == '\n' || *s == '\\') {
             buf[w++] = '\\';
             buf[w++] = *s == '\n' ? 'n' : '\\';
@@ -105,6 +110,7 @@ static void shown_text(char *buf, size_t n, const char *s) {
         }
     }
     buf[w] = '\0';
+    return buf;
 }
 
 void nmz_model_format(char *buf, size_t n, const char *what, const char *value, const char *tag, const char *why) {
@@ -112,9 +118,7 @@ void nmz_model_format(char *buf, size_t n, const char *what, const char *value, 
 }
 
 static void explain(const nmz_model_env *env, const char *what, const char *value, const char *tag, const char *why) {
-    char line[1024];
-    nmz_model_format(line, sizeof line, what, value, tag, why);
-    if (env && env->print) env->print(line, env->user);
+    if (env && env->print) say(env, "  %-24s %-15s %-9s %s", what, value, tag, why ? why : ""); /* (nmz_model_format's) */
 }
 
 static const char *tag_of(int set) { return set ? "[yours]" : "[default]"; }
@@ -135,17 +139,24 @@ static void shape_str(char *b, size_t n, const nmz_layer *l, int out) {
 /* a CSV of input,output rows: its name ends in .csv, or its first line names the columns input
  * and output (a server keeps a dataset as NAME.data) */
 static int csv_rows_file(const char *path) {
-    char line[4096];
+    nmz__sb first = {NULL, 0, 0, 0};
     size_t pl = strlen(path), n;
     int in = 0, out = 0;
-    char *p, *f;
+    char *p, *f, *line, chunk[4096];
     FILE *fp;
     if (pl > 4 && (!strcmp(path + pl - 4, ".csv") || !strcmp(path + pl - 4, ".CSV"))) return 1;
     if (!(fp = nmz__fopen(path, "rb"))) return 0;
-    n = fread(line, 1, sizeof line - 1, fp);
+    while ((n = fread(chunk, 1, sizeof chunk, fp)) > 0) { /* the first line, whole */
+        size_t k = 0;
+        while (k < n && chunk[k] != '\r' && chunk[k] != '\n') k++;
+        if (nmz__sb_addn(&first, chunk, k) != 0 || k < n) break;
+    }
     fclose(fp);
-    line[n] = '\0';
-    if ((p = strpbrk(line, "\r\n")) != NULL) *p = '\0';
+    if (first.oom || !first.s) {
+        nmz__sb_free(&first);
+        return 0;
+    }
+    line = first.s;
     for (f = line; f; f = p) {
         char *e;
         p = strchr(f, ',');
@@ -156,6 +167,7 @@ static int csv_rows_file(const char *path) {
         in |= !strcmp(f, "input");
         out |= !strcmp(f, "output");
     }
+    nmz__sb_free(&first);
     return in && out;
 }
 
@@ -250,16 +262,18 @@ static int forecast_loss_layers(int is_text, lspec *out, const char *spec) {
 
 /* the loss lines of `new` for huber, gaussian_nll and heads */
 static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) {
-    char spec[160], why[300], what[64], val[64];
-    int i, n = nmz_net_loss_head_count(net);
+    char why[300], what[64], val[64]; /* (numbers in fixed words: they fit) */
+    int i, n = nmz_net_loss_head_count(net), k = nmz_net_loss_spec(net, NULL, 0);
+    char *spec = k > 0 ? malloc((size_t)k + 1) : NULL; /* the spec, whole (one line names every head) */
     nmz_loss kind = nmz_net_loss_kind(net);
     nmz_loss_head h;
-    nmz_net_loss_spec(net, spec, sizeof spec);
+    if (spec) nmz_net_loss_spec(net, spec, (size_t)k + 1);
     if (kind == NMZ_LOSS_HUBER) {
         nmz_net_loss_head(net, 0, &h);
         snprintf(why, sizeof why, "1/2 e^2 while |y-t| <= %g, then %g*(|e| - %g): a far-off target pulls with at most %g",
                  (double)h.delta, (double)h.delta, 0.5 * h.delta, (double)h.delta);
-        explain(env, "loss", spec, "[yours]", why);
+        explain(env, "loss", spec ? spec : nmz_loss_name(kind), "[yours]", why);
+        free(spec);
         return;
     }
     if (kind == NMZ_LOSS_GAUSSIAN_NLL) {
@@ -267,7 +281,8 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
         snprintf(why, sizeof why, "%d mean(s), then %d log-variance(s) s; L = 1/2 (s + (t-mu)^2 e^-s) per target "
                                   "(without 1/2 log 2pi)",
                  h.count / 2, h.count / 2);
-        explain(env, "loss", spec, "[yours]", why);
+        explain(env, "loss", spec ? spec : nmz_loss_name(kind), "[yours]", why);
+        free(spec);
         snprintf(val, sizeof val, "[%g, %g]", (double)NMZ_GAUSS_LOGVAR_MIN, (double)NMZ_GAUSS_LOGVAR_MAX);
         explain(env, "  log-variance s", val, "[default]",
                 "clamped for stability; predict gives the means and sigma = e^(s/2)");
@@ -275,6 +290,7 @@ static void explain_forecast_loss(const nmz_model_env *env, const nmz_net *net) 
         explain(env, "  targets", val, "[auto]", "one per mean: the data has half as many target columns as outputs");
         return;
     }
+    free(spec); /* (each head on its own line) */
     snprintf(val, sizeof val, "%d head%s", n, n == 1 ? "" : "s");
     explain(env, "loss", val, "[yours]", "L = sum over heads of w * (the head's mean over rows); every output in one head");
     for (i = 0; i < n; i++) {
@@ -436,22 +452,27 @@ static nmz_layer *make_part(const lspec *sp, int V, nmz_layer **act) {
 
 /* join( A + B ): every branch's layers (an image's squares first, then their dense; a text's embedding) */
 static nmz_layer *make_join(const lspec *sp, int V) {
-    nmz_join_branch b[8];
-    nmz_layer *parts[8][64];
+    nmz_join_branch *b = sp->n_sub > 0 ? calloc((size_t)sp->n_sub, sizeof *b) : NULL;
+    nmz_layer ***parts = sp->n_sub > 0 ? calloc((size_t)sp->n_sub, sizeof *parts) : NULL, *j = NULL;
     int i, k;
-    memset(b, 0, sizeof b);
+    if (!b || !parts) {
+        nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto fail;
+    }
     for (i = 0; i < sp->n_sub; i++) {
         const lspec *br = &sp->sub[i];
         b[i].rank = br->in_rank;
         memcpy(b[i].shape, br->in_shape, sizeof br->in_shape);
+        /* each part: its layer, an image's squares before it, an activation after it */
+        if (br->n_sub < 0 || (size_t)br->n_sub > (SIZE_MAX / sizeof **parts - 1) / 3 ||
+            !(parts[i] = malloc((3 * (size_t)br->n_sub + 1) * sizeof **parts))) {
+            nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto fail;
+        }
         b[i].layers = parts[i];
         for (k = 0; k < br->n_sub; k++) {
             const lspec *p = &br->sub[k];
             nmz_layer *act = NULL, *l;
-            if (b[i].n_layers + 3 > 64) {
-                fail1("a join branch has too many layers%s", NULL);
-                goto fail;
-            }
             if (p->kind == LS_PATCH && !(parts[i][b[i].n_layers++] = nmz_layer_patches(p->kh))) goto fail;
             if (!(l = p->kind == LS_EMBED ? nmz_layer_embedding(V, p->n, p->init) : make_part(p, V, &act))) goto fail;
             parts[i][b[i].n_layers++] = l;
@@ -460,10 +481,18 @@ static nmz_layer *make_join(const lspec *sp, int V) {
             if (act) parts[i][b[i].n_layers++] = act;
         }
     }
-    return nmz_layer_join(sp->n_sub, b);
+    j = nmz_layer_join(sp->n_sub, b); /* (it takes the layers, or frees them) */
+    for (i = 0; i < sp->n_sub; i++) free(parts[i]);
+    free(parts);
+    free(b);
+    return j;
 fail:
-    for (i = 0; i < sp->n_sub; i++)
-        for (k = 0; k < b[i].n_layers; k++) nmz_layer_free(parts[i][k]);
+    for (i = 0; b && parts && i < sp->n_sub; i++) {
+        for (k = 0; parts[i] && k < b[i].n_layers; k++) nmz_layer_free(parts[i][k]);
+        free(parts[i]);
+    }
+    free(parts);
+    free(b);
     return NULL;
 }
 
@@ -478,20 +507,27 @@ static nmz_layer *make_ext_layer(const lspec *sp, int V) {
     case LS_POOL: return make_pool(sp);
     case LS_JOIN: return make_join(sp, V);
     case LS_RES: {
-        nmz_layer *parts[128];
+        nmz_layer **parts, *r;
         int i, k = 0;
+        /* each part: its layer and an activation after it */
+        if (sp->n_sub < 0 || (size_t)sp->n_sub > (SIZE_MAX / sizeof *parts - 1) / 2 ||
+            !(parts = malloc((2 * (size_t)sp->n_sub + 1) * sizeof *parts))) {
+            nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            return NULL;
+        }
         for (i = 0; i < sp->n_sub; i++) {
             nmz_layer *act = NULL, *l = make_part(&sp->sub[i], V, &act);
-            if (!l || k + 2 > 128) {
-                nmz_layer_free(l);
+            if (!l) {
                 while (k--) nmz_layer_free(parts[k]);
-                if (l) fail1("res(...) has too many layers%s", NULL);
+                free(parts);
                 return NULL;
             }
             parts[k++] = l;
             if (act) parts[k++] = act;
         }
-        return nmz_layer_residual(k, parts);
+        r = nmz_layer_residual(k, parts);
+        free(parts);
+        return r;
     }
     default: break;
     }
@@ -573,10 +609,10 @@ static void explain_res_parts(const nmz_model_env *env, const nmz_layer *l, int 
     int i;
     for (i = 0; i < nmz_layer_residual_count(l); i++) {
         const nmz_layer *p = nmz_layer_residual_part(l, i);
-        char what[64], d[160];
-        snprintf(what, sizeof what, "%*sf%d", 2 * depth, "", i);
-        nmz_layer_describe(p, d, sizeof d);
-        explain(env, what, nmz_layer_type(p), "[part]", d);
+        char *what = nmz__aprintf("%*sf%d", 2 * depth, "", i), *d = nmz__layer_describe_dup(p);
+        explain(env, what ? what : "f", nmz_layer_type(p), "[part]", d ? d : "(no memory for its description)");
+        free(what);
+        free(d);
         if (nmz_layer_residual_count(p)) explain_res_parts(env, p, depth + 1);
     }
 }
@@ -596,9 +632,10 @@ static void explain_join_parts(const nmz_model_env *env, const nmz_layer *l) {
         explain(env, what, b->rank == 3 ? "image" : ts ? "timestep" : "text", ts ? "[auto]" : "[yours]", d);
         for (k = 0; k < b->n_layers; k++) {
             const nmz_layer *p = b->layers[k];
-            nmz_layer_describe(p, d, sizeof d);
+            char *pd = nmz__layer_describe_dup(p);
             snprintf(what, sizeof what, "    %s", nmz_layer_type(p));
-            explain(env, what, "", "[part]", d);
+            explain(env, what, "", "[part]", pd ? pd : "(no memory for its description)");
+            free(pd);
             if (p->ops->flags & NMZ_LAYER_PREFIX) prefix = nmz__layer_prefix(p);
             if (nmz_layer_attention_mode(p) >= 0) {
                 attn_why((nmz_attn_mode)nmz_layer_attention_mode(p), prefix, d, sizeof d);
@@ -615,16 +652,16 @@ static void explain_res_inits(const nmz_model_env *env, const nmz_layer *l, cons
     int i;
     for (i = 0; i < nmz_layer_residual_count(l); i++) {
         const nmz_layer *p = nmz_layer_residual_part(l, i);
-        char what[96];
+        char *what = nmz__aprintf("%s.f%d", prefix, i); /* (whole, however deep) */
         int init = nmz_layer_init_used(p);
-        snprintf(what, sizeof what, "%s.f%d", prefix, i);
+        if (!what) continue;
         if (nmz_layer_residual_count(p)) explain_res_inits(env, p, what, reason);
-        if (init < 0) continue;
-        {
-            char w2[128];
-            snprintf(w2, sizeof w2, "%s (%s)", what, nmz_layer_type(p));
-            explain(env, w2, nmz_init_name((nmz_init)init), "[auto]", reason(init));
+        if (init >= 0) {
+            char *w2 = nmz__aprintf("%s (%s)", what, nmz_layer_type(p));
+            explain(env, w2 ? w2 : what, nmz_init_name((nmz_init)init), "[auto]", reason(init));
+            free(w2);
         }
+        free(what);
     }
 }
 
@@ -639,6 +676,45 @@ static void explain_seq_settings(const nmz_model_env *env, const nmz_train_opts 
 }
 
 /* ------------------------------------------------------------------ new */
+
+/* --data NAME's file, whole (*path malloc'd): env->data_path's, or NAME itself. The callback writes into buffers of
+ * the sizes it is given (cutting, like snprintf), so it is asked again with twice the room while its path or its
+ * message fills its buffer. 0, or 1 with the error set (`what`: what is not available) */
+static int data_file_of(const nmz_model_env *env, const char *name, char **path, const char *what) {
+    size_t n = 1024 + strlen(name);
+    *path = NULL;
+    if (!env || !env->data_path) {
+        if (!(*path = nmz__strdup(name))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 1;
+        return 0;
+    }
+    for (;;) {
+        char *p = malloc(n), *err = malloc(n);
+        int r;
+        if (!p || !err) {
+            free(p);
+            free(err);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 1;
+        }
+        snprintf(p, n, "%s", name);
+        err[0] = '\0';
+        r = env->data_path(name, p, n, err, n, env->user);
+        if ((r ? strlen(err) : strlen(p)) + 1 >= n && n <= SIZE_MAX / 2) { /* it may have been cut: more room */
+            free(p);
+            free(err);
+            n *= 2;
+            continue;
+        }
+        if (r) {
+            nmz__fail(NMZ_ERR_IO, "%s", err[0] ? err : what);
+            free(p);
+            free(err);
+            return 1;
+        }
+        free(err);
+        *path = p;
+        return 0;
+    }
+}
 
 /* a diffusion model's layer after the join: every position sees every other (the timestep is the last one), so
  * blocks attend fully and no recurrent layer reads them in order. 1, or 0 with the error set */
@@ -672,11 +748,9 @@ static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
     H = img->in_shape[1];
     W = img->in_shape[2];
     P = (H / kp) * (W / kp);
-    if (H % up->kh || W % up->kh || (H / up->kh) * (W / up->kh) != P) {
-        char msg[300];
-        snprintf(msg, sizeof msg, "'%d:unpatch:k=%d': the join's image %dx%dx%d is %d squares of %dx%d; unpatch lays out "
-                 "as many (k=%d)", up->n, up->kh, C, H, W, P, kp, kp, kp);
-        nmz__fail(NMZ_ERR_ARG, "%s", msg);
+    if (H % up->kh || W % up->kh || (long long)(H / up->kh) * (W / up->kh) != P) {
+        nmz__fail(NMZ_ERR_ARG, "'%d:unpatch:k=%d': the join's image %dx%dx%d is %d squares of %dx%d; unpatch lays out "
+                  "as many (k=%d)", up->n, up->kh, C, H, W, P, kp, kp, kp);
         return 0;
     }
     if (!diffusion) {
@@ -686,14 +760,18 @@ static int join_image_out(lspec *specs, const text_layout *tl, int diffusion) {
     for (k = 1; k < tl->out_index; k++)
         if (!sees_every_position(&specs[k])) return 0;
     if (up->n != C) {
-        char msg[300];
-        snprintf(msg, sizeof msg, "'%d:out': a diffusion model writes an image of the join's image's shape, %dx%dx%d: "
-                 "write %d:unpatch:k=%d %d:out", up->n, C, H, W, C, up->kh, C);
-        nmz__fail(NMZ_ERR_ARG, "%s", msg);
+        nmz__fail(NMZ_ERR_ARG, "'%d:out': a diffusion model writes an image of the join's image's shape, %dx%dx%d: "
+                  "write %d:unpatch:k=%d %d:out", up->n, C, H, W, C, up->kh, C);
         return 0;
     }
-    if (jn->n_sub >= 8 || !(ts = &jn->sub[jn->n_sub], ts->sub = calloc(1, sizeof *ts->sub)))
-        return fail1("out of memory%s", NULL), 0;
+    { /* room for one more branch */
+        lspec *g = (size_t)jn->n_sub + 1 <= SIZE_MAX / sizeof *g ? realloc(jn->sub, ((size_t)jn->n_sub + 1) * sizeof *g) : NULL;
+        if (!g) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
+        jn->sub = g;
+        ts = &jn->sub[jn->n_sub];
+        memset(ts, 0, sizeof *ts);
+        if (!(ts->sub = calloc(1, sizeof *ts->sub))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
+    }
     ts->kind = LS_BRANCH; /* the timestep: its sinusoidal embedding, a dense layer to the width (linear) */
     ts->in_rank = 2;
     ts->in_shape[0] = 1;
@@ -740,7 +818,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     const char *tok_path = NULL;
     size_t n_chars = 0, n_bad = 0, n_removed = 0, bpe_bytes = 0;
     unsigned tnorm = 0;
-    char data_file[1024];
+    char *data_file = NULL; /* --data's file (data_file_of) */
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
     char **keep = NULL;     /* each res( ... ) made one argument */
     int n_pos = 0, n_keep = 0, img_out = 0; /* img_out: C of an image output, C:out */
@@ -778,7 +856,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             } else if (!strcmp(a, "--length")) { /* generation settings stored with the model */
                 long gl;
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                if (!parse_int(v, 1, 100000000, &gl)) {
+                if (!parse_int(v, 1, INT_MAX, &gl)) {
                     fail1("--length needs the number of characters (tokens) to generate, a positive integer, got '%s'", v);
                     goto out;
                 }
@@ -809,12 +887,13 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 gen_set = 1;
             } else if (!strcmp(a, "--bpe")) { /* a byte-level BPE tokenizer of N tokens, trained on --data */
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                bpe_size = atoi(v);
-                if (bpe_size < 257 || bpe_size > 1000000) {
-                    fail1("--bpe N: a byte-level tokenizer has 257 .. 1000000 tokens (256 bytes, merges, <|endoftext|>), got '%s'",
-                          v);
+                long bs = 0;
+                if (!parse_int(v, 257, NMZ_MAX_VOCAB, &bs)) { /* (token ids are floats: 2^24 at most) */
+                    nmz__fail(NMZ_ERR_ARG, "--bpe N: a byte-level tokenizer has 257 .. %d tokens (256 bytes, merges, "
+                              "<|endoftext|>), got '%s'", NMZ_MAX_VOCAB, v);
                     goto out;
                 }
+                bpe_size = (int)bs;
             } else if (!strcmp(a, "--tokenizer")) { /* GPT-2's vocab.json + merges.txt (a directory), or a model's */
                 if (!(tok_path = opt_value(argc, argv, &i))) goto out;
             } else if (!strcmp(a, "--strip-diacritics")) {
@@ -990,14 +1069,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (nmz__load_tokenizer(tok_path, &bpe) != NMZ_OK) goto out;
             } else {
                 static const char *const specials[1] = {"<|endoftext|>"};
-                snprintf(data_file, sizeof data_file, "%s", data);
-                if (env && env->data_path) {
-                    char err[400] = "";
-                    if (env->data_path(data, data_file, sizeof data_file, err, sizeof err, env->user)) {
-                        nmz__fail(NMZ_ERR_IO, "%s", err[0] ? err : "the data set for the tokenizer is not available");
-                        goto out;
-                    }
-                }
+                if (data_file_of(env, data, &data_file, "the data set for the tokenizer is not available")) goto out;
                 if (nmz_bpe_train_file(&bpe, data_file, bpe_size, specials, 1, &bpe_bytes) != NMZ_OK) goto out;
             }
             V = nmz_bpe_size(bpe);
@@ -1019,37 +1091,25 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             V = vocab->size;
             goto text_ready;
         }
-        snprintf(data_file, sizeof data_file, "%s", data);
-        if (env && env->data_path) {
-            char err[400] = "";
-            if (env->data_path(data, data_file, sizeof data_file, err, sizeof err, env->user)) {
-                nmz__fail(NMZ_ERR_IO, "%s", err[0] ? err : "the data set for the vocabulary is not available");
-                goto out;
-            }
-        }
+        if (data_file_of(env, data, &data_file, "the data set for the vocabulary is not available")) goto out;
         if (text_vocab(data_file, items, tnorm, &vocab, &items_used, &n_chars, &n_bad, &n_removed)) {
-            if (!strncmp(data, "data/", 5)) { /* the books the program's data-text target downloads */
-                char msg[600];
-                nmz_status ls = nmz__last_status();
-                snprintf(msg, sizeof msg, "%s", nmz_last_error());
-                nmz__fail(ls, "%s\n       (%s comes with `cmake --build build --target data-text`, or pass another --vocab FILE)",
-                          msg, data);
-            }
+            if (!strncmp(data, "data/", 5)) /* the books the program's data-text target downloads */
+                nmz__fail(nmz__last_status(),
+                          "%s\n       (%s comes with `cmake --build build --target data-text`, or pass another --vocab FILE)",
+                          nmz_last_error(), data);
             goto out;
         }
         V = vocab->size;
     text_ready:
         if (tl.out_n && tl.out_n != V) { /* the output's number is the vocabulary's size */
-            char msg[600];
             if (bpe)
-                snprintf(msg, sizeof msg, "%d:out: the tokenizer has %d tokens; write %d:out", tl.out_n, V, V);
+                nmz__fail(NMZ_ERR_ARG, "%d:out: the tokenizer has %d tokens; write %d:out", tl.out_n, V, V);
             else if (vocab_ascii)
-                snprintf(msg, sizeof msg, "%d:out: the vocabulary has %d characters (printable ASCII and newline, --vocab "
-                         "ascii); write %d:out", tl.out_n, V, V);
+                nmz__fail(NMZ_ERR_ARG, "%d:out: the vocabulary has %d characters (printable ASCII and newline, --vocab "
+                          "ascii); write %d:out", tl.out_n, V, V);
             else
-                snprintf(msg, sizeof msg, "%d:out: the vocabulary has %d characters (those of %s); write %d:out", tl.out_n, V,
-                         data, V);
-            nmz__fail(NMZ_ERR_ARG, "%s", msg);
+                nmz__fail(NMZ_ERR_ARG, "%d:out: the vocabulary has %d characters (those of %s); write %d:out", tl.out_n, V,
+                          data, V);
             goto out;
         }
     } else if (!nmz__model_parse_input(input_text, &rank, shape)) {
@@ -1344,7 +1404,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 nmz_net_add(net, nmz_layer_activation(sp->act, sp->alpha)) != NMZ_OK)
                 goto libfail;
             {
-                char in[48], outs[48], val[64], bwhy[256];
+                char in[48], outs[48], val[64], bwhy[256], uw[200]; /* (numbers in fixed words: they fit) */
                 const char *why = NULL;
                 shape_str(in, sizeof in, l, 0);
                 shape_str(outs, sizeof outs, l, 1);
@@ -1357,7 +1417,6 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                               : bpe         ? "z = h*E^T + b reuses the embedding matrix E: one table for tokens in and out"
                                             : "z = h*E^T + b reuses the embedding matrix E: one table for characters in and out";
                     if (!why && is_out && is_text && tl.out_auto_untied) {
-                        static char uw[200];
                         snprintf(uw, sizeof uw, "a table of its own: the width that reaches it (%d) is not embed's (%d), so "
                                  "embed's table cannot be read backwards", tl.out_auto_untied, tl.width);
                         why = uw;
@@ -1746,12 +1805,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                                       "texts end)"
                 : gen_end ? "generation stops when the model writes this text (not printed)"
                         : "generation stops after the length (`set end TEXT` stores an end text)");
-        shown_text(buf, sizeof buf, chat_user);
-        explain(env, "chat user", buf, chat_user ? "[yours]" : "[default]",
-                chat_user ? "chat writes this before each of your lines" : "none: chat needs it (`set chat-user TEXT`)");
-        shown_text(buf, sizeof buf, chat_agent);
-        explain(env, "chat agent", buf, chat_agent ? "[yours]" : "[default]",
-                chat_agent ? "chat writes this before the model's answer" : "none: chat needs it (`set chat-agent TEXT`)");
+        {
+            char *t = shown_text(chat_user);
+            explain(env, "chat user", t ? t : "(no memory to show it)", chat_user ? "[yours]" : "[default]",
+                    chat_user ? "chat writes this before each of your lines" : "none: chat needs it (`set chat-user TEXT`)");
+            free(t);
+            t = shown_text(chat_agent);
+            explain(env, "chat agent", t ? t : "(no memory to show it)", chat_agent ? "[yours]" : "[default]",
+                    chat_agent ? "chat writes this before the model's answer" : "none: chat needs it (`set chat-agent TEXT`)");
+            free(t);
+        }
     }
     snprintf(buf, sizeof buf, "%llu", (unsigned long long)seed);
     explain(env, "seed", buf, seed_set ? "[yours]" : "[random]",
@@ -1787,6 +1850,7 @@ out:
     free(specs);
     free(dense_sizes);
     free(pos_args);
+    free(data_file);
     for (i = 0; i < n_keep; i++) free(keep[i]);
     free(keep);
     if (rc == 0) return NMZ_OK;

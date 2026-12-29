@@ -20,12 +20,11 @@
  * `detail` = "b<i>.<j>[.<theirs>]". The copies in and out are the backend's, so the join runs where its parts run. */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define JOIN_MAX_BRANCHES 8
-#define JOIN_MAX_PARTS 64
 
 typedef struct branch {
     nmz_join_branch spec; /* its input shape and its parts */
@@ -122,13 +121,12 @@ const nmz_layer *nmz__join_param_part(const nmz_layer *l, int i, int *index) {
 
 /* ------------------------------------------------------------- shapes */
 
-static void width_list(const join_layer *j, char *buf, size_t n) {
-    int i, w = 0;
-    buf[0] = '\0';
-    for (i = 0; i < j->n && w >= 0 && (size_t)w < n; i++) {
+static void width_list(const join_layer *j, nmz__sb *w) {
+    int i;
+    for (i = 0; i < j->n; i++) {
         const nmz_layer *last = j->b[i].spec.layers[j->b[i].spec.n_layers - 1];
-        w += snprintf(buf + w, n - (size_t)w, "%s%s %d", i ? ", " : "", j->b[i].in_size ? "image" : "text",
-                      last->out_rank == 2 ? last->out_shape[1] : 0);
+        nmz__sb_add(w, "%s%s %d", i ? ", " : "", j->b[i].in_size ? "image" : "text",
+                    last->out_rank == 2 ? last->out_shape[1] : 0);
     }
 }
 
@@ -149,11 +147,9 @@ static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int
             s->in_rank = rank;
             memcpy(s->in_shape, shape, sizeof(int) * (size_t)rank);
             if (s->ops->setup(s, rank, shape, &s->out_rank, s->out_shape) != NMZ_OK) {
-                char msg[480];
                 nmz_status st = nmz__last_status();
-                snprintf(msg, sizeof msg, "%s", nmz_last_error());
                 return nmz__fail(st != NMZ_OK ? st : NMZ_ERR_SHAPE, "join branch %d, part %d (%s): %s", i + 1, k + 1,
-                                 s->ops->type, msg);
+                                 s->ops->type, nmz_last_error());
             }
             if (s->ops->flags & NMZ_LAYER_PREFIX) b->prefix = nmz__layer_prefix(s);
             rank = s->out_rank;
@@ -162,16 +158,22 @@ static nmz_status join_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         if (rank != 2 || (i == j->text) != (shape[0] == NMZ_ANY_LENGTH))
             return nmz__fail(NMZ_ERR_SHAPE, "join branch %d does not end with a sequence of positions [L, width]", i + 1);
         if (i && shape[1] != j->D) {
-            char w[160];
-            width_list(j, w, sizeof w);
-            return nmz__fail(NMZ_ERR_SHAPE, "join: the branches end at different widths (%s): each must end at the "
-                                            "width of the layers after the join", w);
+            nmz__sb w = {NULL, 0, 0, 0};
+            nmz_status st;
+            width_list(j, &w);
+            st = nmz__fail(NMZ_ERR_SHAPE, "join: the branches end at different widths (%s): each must end at the "
+                                          "width of the layers after the join", w.oom ? "..." : nmz__sb_str(&w));
+            nmz__sb_free(&w);
+            return st;
         }
         j->D = shape[1];
         b->in_size = b->steps = 0;
         if (i != j->text) {
             size_t sz = 0;
-            if (nmz__shape_size(b->spec.rank, b->spec.shape, &sz) != NMZ_OK || sz > 100000000u) return nmz__last_status();
+            if (nmz__shape_size(b->spec.rank, b->spec.shape, &sz) != NMZ_OK) return nmz__last_status();
+            /* (a sample's values and positions are counted in ints) */
+            if (sz > (size_t)(INT_MAX - j->fixed_in) || shape[0] > INT_MAX - j->fixed_steps)
+                return nmz__fail(NMZ_ERR_SHAPE, "join: the images' values or positions are more than an int holds");
             b->in_size = (int)sz;
             b->steps = shape[0];
             j->fixed_in += b->in_size;
@@ -232,13 +234,13 @@ typedef struct relay {
 static void relay_fn(const nmz_trace_event *ev, void *user) {
     const relay *rl = user;
     nmz_trace_event e = *ev;
-    char detail[96];
-    if (ev->detail && ev->detail[0])
-        snprintf(detail, sizeof detail, "b%d.%d.%s", rl->b, rl->k, ev->detail);
-    else
-        snprintf(detail, sizeof detail, "b%d.%d", rl->b, rl->k);
-    e.detail = detail;
+    char small[96], *big = NULL;
+    int n = ev->detail && ev->detail[0] ? snprintf(small, sizeof small, "b%d.%d.%s", rl->b, rl->k, ev->detail)
+                                        : snprintf(small, sizeof small, "b%d.%d", rl->b, rl->k);
+    if (n >= (int)sizeof small) big = nmz__aprintf("b%d.%d.%s", rl->b, rl->k, ev->detail); /* whole */
+    e.detail = big ? big : small;
     rl->fn(&e, rl->user);
+    free(big);
 }
 
 /* part k of branch i's context: a fixed branch runs whole (nothing carried), with its own prefix */
@@ -375,35 +377,65 @@ static nmz_status join_save(const nmz_layer *l, nmz_writer *w) {
     return s;
 }
 
+/* room for one more of n items of `size` bytes at *list (*cap of them; grown as the file is read: a corrupt count
+ * ends with the file, not in a huge allocation) */
+static int grow_list(void **list, uint32_t *cap, uint32_t have, uint32_t n, size_t size) {
+    uint32_t more;
+    void *g;
+    if (have < *cap) return 1;
+    more = *cap ? (*cap > n - *cap ? n - *cap : *cap) : (n < 8 ? n : 8);
+    if ((size_t)*cap + more > SIZE_MAX / size || !(g = realloc(*list, ((size_t)*cap + more) * size))) return 0;
+    memset((char *)g + (size_t)*cap * size, 0, (size_t)more * size);
+    *list = g;
+    *cap += more;
+    return 1;
+}
+
 static nmz_status join_load(nmz_layer **out, nmz_reader *rd) {
-    nmz_join_branch b[JOIN_MAX_BRANCHES];
-    nmz_layer *parts[JOIN_MAX_BRANCHES][JOIN_MAX_PARTS];
-    uint32_t n = 0, i, k, v;
+    nmz_join_branch *b = NULL;
+    uint32_t n = 0, i, k, v, nb = 0, cap = 0;
     nmz_status s = NMZ_OK;
-    memset(b, 0, sizeof b);
     if (nmz_read_u32(rd, &n) != NMZ_OK) return rd->err;
-    if (n < 2 || n > JOIN_MAX_BRANCHES) return nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (%u branches)", n);
+    if (n < 2 || n > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (%u branches)", n);
     for (i = 0; i < n && s == NMZ_OK; i++) {
-        b[i].layers = parts[i];
+        uint32_t pcap = 0;
+        if (!grow_list((void **)&b, &cap, i, n, sizeof *b)) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            break;
+        }
+        nb = i + 1;
         if ((s = nmz_read_u32(rd, &v)) != NMZ_OK || v < 1 || v > 3) {
             s = s ? s : nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (a branch's input of rank %u)", v);
             break;
         }
         b[i].rank = (int)v;
-        for (k = 0; k < v && s == NMZ_OK; k++)
-            if ((s = nmz_read_u32(rd, (uint32_t *)&b[i].shape[k])) == NMZ_OK && b[i].shape[k] > 100000)
+        for (k = 0; k < v && s == NMZ_OK; k++) { /* (an int: NMZ_ANY_LENGTH, -1, is a text's) */
+            uint32_t d = 0;
+            if ((s = nmz_read_u32(rd, &d)) == NMZ_OK && d > (uint32_t)INT_MAX && d != (uint32_t)NMZ_ANY_LENGTH)
                 s = nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (a branch's input shape)");
-        if (s == NMZ_OK && ((s = nmz_read_u32(rd, &v)) != NMZ_OK || v < 1 || v > JOIN_MAX_PARTS))
+            b[i].shape[k] = (int)d;
+        }
+        if (s == NMZ_OK && ((s = nmz_read_u32(rd, &v)) != NMZ_OK || v < 1 || v > INT_MAX))
             s = s ? s : nmz__fail(NMZ_ERR_FORMAT, "corrupt join config (%u parts)", v);
-        for (k = 0; s == NMZ_OK && k < v; k++)
-            if ((s = nmz__load_layer_config(rd, &parts[i][k])) == NMZ_OK) b[i].n_layers++;
+        for (k = 0; s == NMZ_OK && k < v; k++) {
+            if (!grow_list((void **)&b[i].layers, &pcap, k, v, sizeof *b[i].layers)) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                break;
+            }
+            if ((s = nmz__load_layer_config(rd, &b[i].layers[k])) == NMZ_OK) b[i].n_layers++;
+        }
     }
     if (s != NMZ_OK) {
-        for (i = 0; i < n; i++)
-            for (k = 0; k < (uint32_t)b[i].n_layers; k++) nmz_layer_free(parts[i][k]);
+        for (i = 0; i < nb; i++) {
+            for (k = 0; k < (uint32_t)b[i].n_layers; k++) nmz_layer_free(b[i].layers[k]);
+            free(b[i].layers);
+        }
+        free(b);
         return s;
     }
-    *out = nmz_layer_join((int)n, b);
+    *out = nmz_layer_join((int)n, b); /* (it copies the lists and takes the layers) */
+    for (i = 0; i < nb; i++) free(b[i].layers);
+    free(b);
     return *out ? NMZ_OK : nmz__last_status() ? nmz__last_status() : NMZ_ERR_FORMAT;
 }
 
@@ -531,14 +563,14 @@ nmz_layer *nmz_layer_join(int n, const nmz_join_branch *branches) {
     join_layer *j;
     nmz_layer *l = NULL;
     int i, k, text = -1;
-    if (n < 2 || n > JOIN_MAX_BRANCHES || !branches) {
-        nmz__fail(NMZ_ERR_ARG, "join takes 2 to %d branches (got %d)", JOIN_MAX_BRANCHES, n);
+    if (n < 2 || !branches) {
+        nmz__fail(NMZ_ERR_ARG, "join takes at least 2 branches (got %d)", n);
         goto fail;
     }
     for (i = 0; i < n; i++) {
         const nmz_join_branch *b = &branches[i];
-        if (b->n_layers < 1 || b->n_layers > JOIN_MAX_PARTS || !b->layers || b->rank < 1 || b->rank > 3) {
-            nmz__fail(NMZ_ERR_ARG, "join branch %d: an input of rank 1 to 3 and 1 to %d layers", i + 1, JOIN_MAX_PARTS);
+        if (b->n_layers < 1 || !b->layers || b->rank < 1 || b->rank > 3) {
+            nmz__fail(NMZ_ERR_ARG, "join branch %d: an input of rank 1 to 3 and at least 1 layer", i + 1);
             goto fail;
         }
         for (k = 0; k < b->n_layers; k++)
@@ -590,8 +622,8 @@ nmz_layer *nmz_layer_join(int n, const nmz_join_branch *branches) {
     }
     return l;
 fail:
-    for (i = 0; branches && i < n && i < JOIN_MAX_BRANCHES; i++)
-        for (k = 0; k < branches[i].n_layers && k < JOIN_MAX_PARTS; k++) nmz_layer_free(branches[i].layers[k]);
+    for (i = 0; branches && i < n; i++)
+        for (k = 0; branches[i].layers && k < branches[i].n_layers; k++) nmz_layer_free(branches[i].layers[k]);
     return NULL;
 }
 

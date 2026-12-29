@@ -41,12 +41,40 @@ void nmz_layer_free(nmz_layer *l) {
 
 const char *nmz_layer_type(const nmz_layer *l) { return l && l->ops ? l->ops->type : "?"; }
 
-void nmz_layer_describe(const nmz_layer *l, char *buf, size_t n) {
-    if (!buf || n == 0) return;
+static void describe_in(const nmz_layer *l, char *buf, size_t n) {
+    buf[0] = '\0';
     if (!l || !l->ops || !l->ops->describe)
         snprintf(buf, n, "?");
     else
         l->ops->describe(l, buf, n);
+}
+
+/* the layer's description whole: its describe op writes into a buffer of n bytes (cutting, like snprintf), so the
+ * buffer grows until the text leaves room (malloc'd; NULL: no memory) */
+char *nmz__layer_describe_dup(const nmz_layer *l) {
+    size_t n = 128;
+    for (;;) {
+        char *buf = malloc(n);
+        if (!buf) return NULL;
+        describe_in(l, buf, n);
+        if (strlen(buf) + 1 < n || n > (size_t)INT_MAX) return buf;
+        free(buf);
+        n *= 2;
+    }
+}
+
+int nmz_layer_describe(const nmz_layer *l, char *buf, size_t n) {
+    char *d = nmz__layer_describe_dup(l);
+    size_t len;
+    if (!d) { /* no memory: what fits */
+        if (!buf || n == 0) return 0;
+        describe_in(l, buf, n);
+        return (int)strlen(buf);
+    }
+    len = strlen(d);
+    if (buf && n) snprintf(buf, n, "%s", d);
+    free(d);
+    return len > (size_t)INT_MAX ? INT_MAX : (int)len;
 }
 
 int nmz_layer_param_count(const nmz_layer *l) {
@@ -642,6 +670,22 @@ static int input_fits(const nmz_net *net, const nmz_tensor *x) {
 
 /* ------------------------------------------------------------- backends */
 
+nmz_tensor **nmz__tensors_of(nmz__tensor_list_fn fn, nmz_layer *l, nmz_tensor **stack, int room, int *n) {
+    nmz_tensor **list;
+    int k = fn(l, stack, room);
+    *n = k > 0 ? k : 0;
+    if (*n <= room) return stack;
+    if ((size_t)*n > SIZE_MAX / sizeof *list || !(list = malloc((size_t)*n * sizeof *list))) return NULL;
+    k = fn(l, list, *n);
+    if (k < *n) *n = k > 0 ? k : 0;
+    return list;
+}
+
+static nmz_tensor **layer_buffers(nmz_layer *l, nmz_tensor **stack, int room, int *n) {
+    *n = 0;
+    return l->ops->buffers ? nmz__tensors_of(l->ops->buffers, l, stack, room, n) : stack;
+}
+
 /* Give device memory back: the activations and the layers' caches (keep:
  * their contents come to the host first) and, unless only_buffers, the
  * parameters, gradients and optimizer state (always kept). */
@@ -656,10 +700,10 @@ static void release_device(nmz_net *net, int only_buffers, int keep) {
     nmz__tensor_drop_device(&net->tgt, keep);
     for (i = 0; i < net->n_layers; i++) {
         nmz_layer *l = net->layers[i];
-        nmz_tensor *buf[64];
-        if (!l->ops->buffers) continue;
-        n = l->ops->buffers(l, buf, 64);
-        for (j = 0; j < n && j < 64; j++) nmz__tensor_drop_device(buf[j], keep);
+        nmz_tensor *stack[64], **buf = layer_buffers(l, stack, 64, &n);
+        if (!buf) buf = stack, n = 64; /* no memory even for the list: the ones that fit (all stays correct) */
+        for (j = 0; j < n; j++) nmz__tensor_drop_device(buf[j], keep);
+        if (buf != stack) free(buf);
     }
     if (only_buffers) return;
     for (i = 0; i < net->n_params; i++) {
@@ -723,14 +767,14 @@ size_t nmz_net_host_bytes(const nmz_net *net) {
     b += tensor_bytes(&net->norm_t) + tensor_bytes(&net->in1) + tensor_bytes(&net->out1) + tensor_bytes(&net->tgt);
     for (i = 0; i < net->n_layers; i++) {
         nmz_layer *l = net->layers[i];
-        nmz_tensor *buf[64];
+        nmz_tensor *stack[64], **buf;
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             nmz_param p = layer_param(l, j);
             b += tensor_bytes(p.value) + tensor_bytes(p.grad);
         }
-        if (!l->ops->buffers) continue;
-        n = l->ops->buffers(l, buf, 64);
-        for (j = 0; j < n && j < 64; j++) b += tensor_bytes(buf[j]);
+        if (!(buf = layer_buffers(l, stack, 64, &n))) buf = stack, n = 64; /* (no memory for the list: those) */
+        for (j = 0; j < n; j++) b += tensor_bytes(buf[j]);
+        if (buf != stack) free(buf);
     }
     return b;
 }
@@ -983,10 +1027,12 @@ static nmz_status host_loss_backward(nmz_net *net, const nmz_tensor *t, double *
         nmz_ctx ctx = make_ctx(net, -1, net->training);
         nmz_trace_scalar sc = {"L", *L};
         nmz_trace_item it[2] = {{"y", y}, {"t", t}}, it3[3] = {{"y", y}, {"t", t}, {"dL/dy", &net->dacts[net->n_layers]}};
-        char spec[160];
-        if (nmz_net_loss_spec(net, spec, sizeof spec) <= 0) snprintf(spec, sizeof spec, "%s", nmz_loss_name(net->loss));
-        nmz_trace_emit(&ctx, NMZ_TRACE_LOSS, "loss", spec, 1, &sc, 2, it);
-        nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", spec, 0, NULL, 3, it3);
+        int k = nmz_net_loss_spec(net, NULL, 0);
+        char *spec = k > 0 ? malloc((size_t)k + 1) : NULL; /* (whole: a reader shows each head from it) */
+        if (spec) nmz_net_loss_spec(net, spec, (size_t)k + 1);
+        nmz_trace_emit(&ctx, NMZ_TRACE_LOSS, "loss", spec ? spec : nmz_loss_name(net->loss), 1, &sc, 2, it);
+        nmz_trace_emit(&ctx, NMZ_TRACE_BACKWARD, "loss", spec ? spec : nmz_loss_name(net->loss), 0, NULL, 3, it3);
+        free(spec);
     }
     return NMZ_OK;
 }
@@ -1501,8 +1547,7 @@ nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *c
     uint64_t *h = NULL;
     int i, n = 0;
     if (!net || n_items < 0 || (n_items > 0 && !items)) return nmz__fail(NMZ_ERR_ARG, "bad data source arguments");
-    if (path && strlen(path) > 4096) return nmz__fail(NMZ_ERR_ARG, "data path too long");
-    if (n_items > 10000000) return nmz__fail(NMZ_ERR_ARG, "too many items (at most 10 000 000)");
+    if ((size_t)n_items > SIZE_MAX / sizeof *h) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (path && !(p = nmz__strdup(path))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (n_items > 0) {
         if (!(h = malloc((size_t)n_items * sizeof *h))) {
@@ -1538,14 +1583,41 @@ int nmz_net_item_count(const nmz_net *net) { return net ? net->n_item_hash : 0; 
  * diffusion model's "join( text 40 + image 3x32x32 + timestep ) 256 -> block 256 attn=full x6 -> unpatch 3x32x32")
  * writes them (positions, dropout and the output's LayerNorm are parts of the others; a block's attention mode when
  * it is not causal, "block 64 attn=full"); three or more equal ones in a row as "block 768 x12" */
+/* the line's items, each whole (malloc'd), and the line itself */
+typedef struct {
+    char **item;
+    int n, cap, oom;
+} line_items;
+
+static void item_add(line_items *it, char *text) {
+    if (!text || it->oom) {
+        free(text);
+        it->oom = 1;
+        return;
+    }
+    if (it->n == it->cap) {
+        int cap = it->cap ? (it->cap > INT_MAX / 2 ? INT_MAX : it->cap * 2) : 16;
+        char **g = cap > it->cap && (size_t)cap <= SIZE_MAX / sizeof *g ? realloc(it->item, (size_t)cap * sizeof *g) : NULL;
+        if (!g) {
+            free(text);
+            it->oom = 1;
+            return;
+        }
+        it->item = g;
+        it->cap = cap;
+    }
+    it->item[it->n++] = text;
+}
+
 int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
-    char items[64][48];
-    int ni = 0, i, len, w = 0, k;
+    line_items it = {NULL, 0, 0, 0};
+    nmz__sb line = {NULL, 0, 0, 0};
+    int i, len, k;
     if (n) buf[0] = '\0';
     if (!net || (!net->vocab && !net->bpe) || !nmz_net_is_sequence(net)) return 0;
     len = nmz_net_context_length(net);
     if (len <= 0) len = net->train.seq_len;
-    for (i = 0; i < net->n_layers && ni < 64; i++) {
+    for (i = 0; i < net->n_layers && !it.oom; i++) {
         const nmz_layer *l = net->layers[i];
         const char *t = l->ops->type;
         int last = l->out_rank > 0 ? l->out_shape[l->out_rank - 1] : 0, inw = l->in_rank > 0 ? l->in_shape[l->in_rank - 1] : 0;
@@ -1555,56 +1627,59 @@ int nmz_net_text_line(const nmz_net *net, char *buf, size_t n) {
             (!strcmp(net->layers[i + 1]->ops->type, "tied_output") || !strcmp(net->layers[i + 1]->ops->type, "dense")))
             continue; /* the output's */
         if (!strcmp(t, "dense") && i + 1 < net->n_layers && net->layers[i + 1]->ops == &nmz__unpatch_ops) continue; /* its */
-        if (l->ops == &nmz__unpatch_ops) {
-            snprintf(items[ni++], sizeof items[ni], "unpatch %dx%dx%d", l->out_shape[0], l->out_shape[1], l->out_shape[2]);
-            continue;
-        }
-        if (!strcmp(t, "embedding")) snprintf(items[ni], sizeof items[ni], "embed %d", last);
+        if (l->ops == &nmz__unpatch_ops)
+            item_add(&it, nmz__aprintf("unpatch %dx%dx%d", l->out_shape[0], l->out_shape[1], l->out_shape[2]));
+        else if (!strcmp(t, "embedding")) item_add(&it, nmz__aprintf("embed %d", last));
         else if (!strcmp(t, "block") && nmz_layer_attention_mode(l) != NMZ_ATTN_CAUSAL)
-            snprintf(items[ni], sizeof items[ni], "block %d attn=%s", inw,
-                     nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(l)));
-        else if (!strcmp(t, "block")) snprintf(items[ni], sizeof items[ni], "block %d", inw);
-        else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru")) snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
-        else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense"))) snprintf(items[ni], sizeof items[ni], "out %d", last);
-        else snprintf(items[ni], sizeof items[ni], "%s %d", t, last);
-        ni++;
+            item_add(&it, nmz__aprintf("block %d attn=%s", inw, nmz_attn_mode_name((nmz_attn_mode)nmz_layer_attention_mode(l))));
+        else if (!strcmp(t, "block")) item_add(&it, nmz__aprintf("block %d", inw));
+        else if (!strcmp(t, "rnn") || !strcmp(t, "lstm") || !strcmp(t, "gru")) item_add(&it, nmz__aprintf("%s %d", t, last));
+        else if (is_last && (!strcmp(t, "tied_output") || !strcmp(t, "dense"))) item_add(&it, nmz__aprintf("out %d", last));
+        else item_add(&it, nmz__aprintf("%s %d", t, last));
     }
     if (nmz_layer_join_count(net->layers[0])) { /* its inputs as written */
         for (i = 0; i < nmz_layer_join_count(net->layers[0]); i++) {
             const nmz_join_branch *b = nmz_layer_join_branch(net->layers[0], i);
             const char *sep = i ? " + " : "join( ";
             if (b->rank == 3)
-                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%simage %dx%dx%d", sep,
-                              b->shape[0], b->shape[1], b->shape[2]);
+                nmz__sb_add(&line, "%simage %dx%dx%d", sep, b->shape[0], b->shape[1], b->shape[2]);
             else if (b->shape[0] == NMZ_ANY_LENGTH)
-                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%stext %d", sep, len);
+                nmz__sb_add(&line, "%stext %d", sep, len);
             else
-                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, "%stimestep", sep);
+                nmz__sb_add(&line, "%stimestep", sep);
         }
-        w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " ) %d",
-                      net->layers[0]->out_shape[1]);
+        nmz__sb_add(&line, " ) %d", net->layers[0]->out_shape[1]);
     } else {
-        w = snprintf(buf, n, "text %d", len);
+        nmz__sb_add(&line, "text %d", len);
     }
-    for (i = 0; i < ni; i = k) {
-        for (k = i + 1; k < ni && !strcmp(items[k], items[i]); k++) {
+    for (i = 0; i < it.n; i = k) {
+        for (k = i + 1; k < it.n && !strcmp(it.item[k], it.item[i]); k++) {
         }
         if (k - i >= 3)
-            w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " -> %s x%d", items[i], k - i);
+            nmz__sb_add(&line, " -> %s x%d", it.item[i], k - i);
         else {
             int r;
-            for (r = i; r < k; r++)
-                w += snprintf(n > (size_t)w ? buf + w : NULL, n > (size_t)w ? n - (size_t)w : 0, " -> %s", items[r]);
+            for (r = i; r < k; r++) nmz__sb_add(&line, " -> %s", it.item[r]);
         }
     }
-    return w;
+    for (i = 0; i < it.n; i++) free(it.item[i]);
+    free(it.item);
+    if (it.oom || line.oom || line.len > (size_t)INT_MAX) { /* no memory for the whole line (or longer than an int) */
+        nmz__sb_free(&line);
+        nmz__fail(NMZ_ERR_NOMEM, "out of memory (the model's line)");
+        return 0;
+    }
+    if (n) snprintf(buf, n, "%s", nmz__sb_str(&line));
+    k = (int)line.len;
+    nmz__sb_free(&line);
+    return k;
 }
 
 /* ------------------------------------------------- generation settings */
 
 nmz_status nmz_net_set_gen_length(nmz_net *net, int length) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    if (length < 0 || length > 100000000) return nmz__fail(NMZ_ERR_ARG, "the output length is 1 .. 100000000 (0: none), got %d", length);
+    if (length < 0) return nmz__fail(NMZ_ERR_ARG, "the output length is >= 1 (0: none), got %d", length);
     net->gen_length = length;
     return NMZ_OK;
 }
@@ -1622,7 +1697,6 @@ nmz_status nmz_net_set_gen_end(nmz_net *net, const char *end) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
     if (end && *end) {
         size_t n = strlen(end);
-        if (n > 4096) return nmz__fail(NMZ_ERR_ARG, "the end text is at most 4096 bytes, got %zu", n);
         if (!(p = malloc(n + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         memcpy(p, end, n + 1);
     }
@@ -1632,11 +1706,10 @@ nmz_status nmz_net_set_gen_end(nmz_net *net, const char *end) {
 }
 
 /* a stored text: a copy of s (NULL or "": none) */
-static nmz_status set_text(char **slot, const char *s, const char *what) {
+static nmz_status set_text(char **slot, const char *s) {
     char *p = NULL;
     if (s && *s) {
         size_t n = strlen(s);
-        if (n > 4096) return nmz__fail(NMZ_ERR_ARG, "the %s is at most 4096 bytes, got %zu", what, n);
         if (!(p = malloc(n + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         memcpy(p, s, n + 1);
     }
@@ -1647,17 +1720,17 @@ static nmz_status set_text(char **slot, const char *s, const char *what) {
 
 nmz_status nmz_net_set_chat_user(nmz_net *net, const char *prefix) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    return set_text(&net->chat_user, prefix, "user prefix");
+    return set_text(&net->chat_user, prefix);
 }
 
 nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    return set_text(&net->chat_agent, prefix, "agent prefix");
+    return set_text(&net->chat_agent, prefix);
 }
 
 nmz_status nmz_net_set_app_data(nmz_net *net, const char *text) {
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    return set_text(&net->app_data, text, "program's data");
+    return set_text(&net->app_data, text);
 }
 
 const char *nmz_net_app_data(const nmz_net *net) { return net ? net->app_data : NULL; }
@@ -1701,7 +1774,7 @@ int nmz_net_is_sequence(const nmz_net *net) { return net && net->in_shape[0] == 
 
 int nmz_net_summary(const nmz_net *net, char *buf, size_t n) {
     int i, len = 0, w;
-    char desc[128];
+    char *desc;
 #define APPEND(...)                                                                    \
     do {                                                                               \
         w = snprintf(buf ? buf + (len < (int)n ? len : (int)n) : NULL,                 \
@@ -1716,13 +1789,17 @@ int nmz_net_summary(const nmz_net *net, char *buf, size_t n) {
         int p, np = nmz_layer_param_count(l);
         size_t count = 0;
         for (p = 0; p < np; p++) count += layer_param(l, p).value->size;
-        nmz_layer_describe(l, desc, sizeof desc);
-        APPEND("  [%d] %-40s out=%-5d params=%zu\n", i, desc, nmz_layer_output_size(l), count);
+        desc = nmz__layer_describe_dup(l);
+        APPEND("  [%d] %-40s out=%-5d params=%zu\n", i, desc ? desc : "(no memory for its description)",
+               nmz_layer_output_size(l), count);
+        free(desc);
     }
     if (NMZ__HOST_LOSS(net->loss)) { /* the loss with its parameters */
-        char spec[512];
-        nmz_net_loss_spec(net, spec, sizeof spec);
-        APPEND("loss: %s\n", spec);
+        int k = nmz_net_loss_spec(net, NULL, 0);
+        char *spec = k > 0 ? malloc((size_t)k + 1) : NULL;
+        if (spec) nmz_net_loss_spec(net, spec, (size_t)k + 1);
+        APPEND("loss: %s\n", spec ? spec : nmz_loss_name(net->loss));
+        free(spec);
     } else {
         APPEND("loss: %s\n", nmz_loss_name(net->loss));
     }

@@ -135,7 +135,7 @@ nmz_status nmz__table_alloc(nmz_table **out, int rows, int cols, const char *pat
     if (!t) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     t->rows = rows;
     t->cols = cols;
-    t->v = malloc((size_t)rows * (size_t)cols * sizeof(float) + 1);
+    t->v = malloc(nmz__add_sat(nmz__mul_sat(nmz__mul_sat((size_t)rows, (size_t)cols), sizeof(float)), 1));
     t->nclass = calloc((size_t)cols, sizeof *t->nclass);
     t->v64 = calloc((size_t)cols, sizeof *t->v64);
     t->classes = calloc((size_t)cols, sizeof *t->classes);
@@ -157,8 +157,7 @@ nmz_status nmz_table_create(nmz_table **out, int rows, int cols, const float *va
     nmz_table *t = NULL;
     nmz_status s;
     int c;
-    if (!out || rows < 1 || cols < 1 || cols > NMZ_TABLE_MAX_COLS || !values)
-        return nmz__fail(NMZ_ERR_ARG, "a table needs rows, 1..%d columns and values", NMZ_TABLE_MAX_COLS);
+    if (!out || rows < 1 || cols < 1 || !values) return nmz__fail(NMZ_ERR_ARG, "a table needs rows, columns and values");
     *out = NULL;
     if ((s = nmz__table_alloc(&t, rows, cols, "")) != NMZ_OK) return s;
     memcpy(t->v, values, (size_t)rows * (size_t)cols * sizeof(float));
@@ -235,16 +234,16 @@ static const char *col_name(const view *v, int c, char *buf, size_t n) {
 
 static int line_of(const view *v, int r) { return v->t->line ? v->t->line[r] : r + 1; }
 
+/* s[0..n) as a whole number 0..INT_MAX (any length: leading zeros too) */
 static int is_int(const char *s, size_t n, long *out) {
-    char tmp[32], *end;
-    long x;
-    if (n == 0 || n >= sizeof tmp) return 0;
-    memcpy(tmp, s, n);
-    tmp[n] = '\0';
-    if (tmp[0] < '0' || tmp[0] > '9') return 0;
-    errno = 0;
-    x = strtol(tmp, &end, 10);
-    if (*end || errno || x < 0 || x > INT_MAX) return 0;
+    long x = 0;
+    size_t i;
+    if (n == 0) return 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        if (x > (INT_MAX - (s[i] - '0')) / 10) return 0;
+        x = x * 10 + (s[i] - '0');
+    }
     *out = x;
     return 1;
 }
@@ -363,7 +362,7 @@ static nmz_status labels_get(const view *v, int c, labels *l) {
     memset(l, 0, sizeof *l);
     l->row0_id = -1;
     if (v->t->undecided && !v->header) { /* row 0 is data */
-        l->map = calloc(NMZ_TABLE_MAX_CLASSES + 1u, sizeof *l->map);
+        l->map = calloc((size_t)v->t->nclass[c] + 1u, sizeof *l->map);
         if (!l->map) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         if (nmz__table_remap_with_row0(v->t, c, l->map, &l->names, &l->n) != NMZ_OK) {
             free(l->map);
@@ -825,7 +824,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     nmz_window_opts w = wp ? *wp : nmz_window_defaults();
     view v;
     int *ic = NULL, *tc = NULL, *sc = NULL, ni = 0, nt = 0, ns = 0, ref = -1, series = -1, one_hot = 0, line, col;
-    int *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1, tmode[NMZ_MAX_TARGET_MODES];
+    int *starts = NULL, n_win = 0, cap = 0, r, k, j, *so = NULL, nso = 0, mark = -1, *tmode = NULL;
     const char *text;
     char text_buf[64];
     nmz_dataset *ds = NULL;
@@ -833,7 +832,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
     nmz_status s;
     if (!t || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
-    if (w.window < 1 || w.window > 1000000) return nmz__fail(NMZ_ERR_ARG, "the window must be 1..1000000 rows");
+    if (w.window < 1) return nmz__fail(NMZ_ERR_ARG, "the window must be at least 1 row");
     if (w.stride < 1) return nmz__fail(NMZ_ERR_ARG, "the stride must be >= 1");
     if (w.horizon < 0) return nmz__fail(NMZ_ERR_ARG, "the horizon must be >= 0");
     if ((int)w.scale < 0 || w.scale >= NMZ_WSCALE_COUNT) return nmz__fail(NMZ_ERR_ARG, "invalid window scaling");
@@ -907,7 +906,12 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             }
         }
     }
-    for (k = 0; k < NMZ_MAX_TARGET_MODES; k++) tmode[k] = w.scale != NMZ_WSCALE_NONE ? w.scale_targets : 0;
+    /* a mode per target column (no count is fixed) */
+    if (!(tmode = malloc((size_t)(nt > 0 ? nt : 1) * sizeof *tmode))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    for (k = 0; k < (nt > 0 ? nt : 1); k++) tmode[k] = w.scale != NMZ_WSCALE_NONE ? w.scale_targets : 0;
     if (w.target_modes) { /* one per target, or one for all */
         const char *p = w.target_modes;
         int n = 0, all;
@@ -920,11 +924,8 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                 s = nmz__fail(NMZ_ERR_ARG, "target scaling '%.*s': each is none, same or diff", (int)len, p);
                 goto done;
             }
-            if (n == NMZ_MAX_TARGET_MODES) {
-                s = nmz__fail(NMZ_ERR_ARG, "at most %d target scaling modes", NMZ_MAX_TARGET_MODES);
-                goto done;
-            }
-            tmode[n++] = m;
+            if (n < nt || n == 0) tmode[n] = m;
+            if (n < INT_MAX) n++; /* (more than the targets: refused below) */
             p = c ? c + 1 : p + len;
         }
         all = n == 1;
@@ -932,11 +933,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
             s = nmz__fail(NMZ_ERR_ARG, "%d target scaling modes for %d target columns (give one, or one per target)", n, nt);
             goto done;
         }
-        if (nt > NMZ_MAX_TARGET_MODES && !all) {
-            s = nmz__fail(NMZ_ERR_ARG, "a mode per target takes at most %d targets", NMZ_MAX_TARGET_MODES);
-            goto done;
-        }
-        for (k = 1; all && k < NMZ_MAX_TARGET_MODES; k++) tmode[k] = tmode[0];
+        for (k = 1; all && k < nt; k++) tmode[k] = tmode[0];
     }
     if (first_bad(&v, ic, ni, &line, &text, &col)) {
         s = bad_field(&v, "column", line, col, text);
@@ -973,13 +970,13 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         } else {
             end = t->rows;
         }
-        for (p = r; p + w.window - 1 + w.horizon < end; p += w.stride) {
+        for (p = r; (long long)p + w.window - 1 + w.horizon < end; p = w.stride < end - p ? p + w.stride : end) {
             if (mark >= 0) { /* only the rows the column marks end a window */
                 double m = num_at(&v, mark, p + w.window - 1);
                 if (m == 0.0 || isnan(m)) continue;
             }
             if (n_win == cap) {
-                int *q = realloc(starts, (size_t)(cap = cap ? cap * 2 : 1024) * sizeof *q);
+                int *q = realloc(starts, (size_t)(cap = cap ? (cap > INT_MAX / 2 ? INT_MAX : cap * 2) : 1024) * sizeof *q);
                 if (!q) {
                     s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                     goto done;
@@ -1055,7 +1052,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
         s = make_targets(&v, tc, nt, one_hot, ds, trow, n_win);
         free(trow);
         if (s != NMZ_OK) goto done;
-        for (j = 0; j < nt && w.scale != NMZ_WSCALE_NONE && !one_hot; j++) scaled |= tmode[j < NMZ_MAX_TARGET_MODES ? j : 0];
+        for (j = 0; j < nt && w.scale != NMZ_WSCALE_NONE && !one_hot; j++) scaled |= tmode[j];
         for (k = 0; k < n_win; k++) {
             double off = 0.0, mul = 1.0;
             if (!w.lazy) nmz__wsrc_fill(src, k, ds->x + (size_t)k * ds->n_inputs);
@@ -1064,7 +1061,7 @@ nmz_status nmz_table_windows(const nmz_table *t, const nmz_select *selp, const n
                 const int tr = src->starts[k] + w.window - 1 + w.horizon;
                 nmz__wsrc_scale(src, src->starts[k], &off, &mul);
                 for (j = 0; j < nt; j++) {
-                    int m = tmode[j < NMZ_MAX_TARGET_MODES ? j : 0];
+                    int m = tmode[j];
                     double y = num64_at(&v, tc[j], tr);
                     if (m == 1) ys[j] = (float)(src->add ? (y - off) * mul + src->add : (y - off) * mul);
                     else if (m == 2) ys[j] = (float)(y * mul);
@@ -1085,5 +1082,6 @@ done:
     free(tc);
     free(sc);
     free(so);
+    free(tmode);
     return s;
 }

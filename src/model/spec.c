@@ -38,18 +38,18 @@ int nmz__model_parse_input(const char *s, int *rank, int *shape) {
     if (p1) *p1++ = '\0';
     p2 = p1 ? strchr(p1, 'x') : NULL;
     if (p2) *p2++ = '\0';
-    if (!parse_int(copy, 1, 1000000, &a)) goto out;
+    if (!parse_int(copy, 1, INT_MAX, &a)) goto out;
     if (!p1) {
         *rank = 1;
         shape[0] = (int)a;
-    } else if (!parse_int(p1, 1, 100000, &b)) {
+    } else if (!parse_int(p1, 1, INT_MAX, &b)) {
         goto out;
     } else if (!p2) {
         *rank = 3; /* HxW = 1 channel */
         shape[0] = 1;
         shape[1] = (int)a;
         shape[2] = (int)b;
-    } else if (!parse_int(p2, 1, 100000, &c)) {
+    } else if (!parse_int(p2, 1, INT_MAX, &c)) {
         goto out;
     } else {
         *rank = 3;
@@ -79,45 +79,59 @@ static void free_parts(lspec *parts, int n) {
     free(parts);
 }
 
-/* split "a:b:c" (at most 16 parts) into tok; the copy is returned (free it) */
-static char *split_colons(const char *s, char **tok, int *nt) {
-    char *copy = nmz__strdup(s);
-    int i;
+/* split "a:b:c" into *tok (as many parts as there are); one allocation holds the parts and their list: it is
+ * returned (free it; NULL: no memory) */
+static char *split_colons(const char *s, char ***tok, int *nt) {
+    size_t len = strlen(s), parts = 1, i;
+    char *block, *copy;
+    char **t;
     *nt = 0;
-    if (!copy) return NULL;
-    tok[(*nt)++] = copy;
-    for (i = 0; copy[i] && *nt < 16; i++)
+    for (i = 0; i < len; i++) parts += s[i] == ':';
+    if (parts > (size_t)INT_MAX || parts > (SIZE_MAX - len - 1) / sizeof *t) return NULL;
+    if (!(block = malloc(parts * sizeof *t + len + 1))) return NULL;
+    t = (char **)(void *)block;
+    copy = block + parts * sizeof *t;
+    memcpy(copy, s, len + 1);
+    t[(*nt)++] = copy;
+    for (i = 0; copy[i]; i++)
         if (copy[i] == ':') {
             copy[i] = '\0';
-            tok[(*nt)++] = copy + i + 1;
+            t[(*nt)++] = copy + i + 1;
         }
-    return copy;
+    *tok = t;
+    return block;
 }
 
 /* K or KxL */
 static int parse_kernel(const char *s, int *kh, int *kw) {
     long a, b;
-    char buf[32], *x;
-    if (strlen(s) >= sizeof buf) return 0;
-    strcpy(buf, s);
+    char *buf = nmz__strdup(s), *x;
+    int ok = 0;
+    if (!buf) return 0;
     x = strchr(buf, 'x');
     if (x) *x++ = '\0';
-    if (!parse_int(buf, 1, 1000, &a)) return 0;
-    b = a;
-    if (x && !parse_int(x, 1, 1000, &b)) return 0;
-    *kh = (int)a;
-    *kw = (int)b;
-    return 1;
+    if (parse_int(buf, 1, INT_MAX, &a)) {
+        b = a;
+        if (!x || parse_int(x, 1, INT_MAX, &b)) {
+            *kh = (int)a;
+            *kw = (int)b;
+            ok = 1;
+        }
+    }
+    free(buf);
+    return ok;
 }
 
 /* the number a layer starts with, and where its type begins (at ':' or the end); 0 when it starts otherwise */
-static int lead_number(const char *s, long hi, long *n, const char **rest) {
-    char buf[16];
+static int lead_number(const char *s, long *n, const char **rest) {
     size_t nd = strspn(s, "0123456789");
-    if (!nd || nd >= sizeof buf || (s[nd] && s[nd] != ':')) return 0;
-    memcpy(buf, s, nd);
-    buf[nd] = '\0';
-    if (!parse_int(buf, 1, hi, n)) return 0;
+    char *end;
+    long v;
+    if (!nd || (s[nd] && s[nd] != ':')) return 0;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (end != s + nd || errno || v < 1 || v > INT_MAX) return 0;
+    *n = v;
     *rest = s + nd;
     return 1;
 }
@@ -125,10 +139,10 @@ static int lead_number(const char *s, long hi, long *n, const char **rest) {
 static int not_a_layer(const char *s) {
     size_t nd = strspn(s, "0123456789");
     if (nd && (!s[nd] || s[nd] == ':')) {
-        nmz__fail(NMZ_ERR_ARG, "'%.200s': a layer's number is a positive integer (units, filters or a width)", s);
+        nmz__fail(NMZ_ERR_ARG, "'%s': a layer's number is a positive integer (units, filters or a width)", s);
         return 0;
     }
-    nmz__fail(NMZ_ERR_ARG, "'%.200s' is not a layer: every layer is written NUMBER:type:option=value, e.g. 64:relu, "
+    nmz__fail(NMZ_ERR_ARG, "'%s' is not a layer: every layer is written NUMBER:type:option=value, e.g. 64:relu, "
                            "8:conv:k=3, 8:pool:k=2, 64:bn, 64:dropout:rate=0.1, res( 16:relu 16 ) (see `help new`)",
               s);
     return 0;
@@ -150,7 +164,7 @@ static int parse_res(const char *s, lspec *sp, part_parser parse_part) {
     if (i != len || depth != 0)
         return fail1("res( ... ): unbalanced parentheses or text after the closing one in '%s'", s), 0;
     for (i = 4, depth = 0; i < len; i++) {
-        char c = s[i], part[512];
+        char c = s[i], *part;
         size_t m;
         if (c == '(') depth++;
         if (c == ')' && i != len - 1) depth--;
@@ -160,30 +174,30 @@ static int parse_res(const char *s, lspec *sp, part_parser parse_part) {
             start = i + 1;
             continue;
         }
-        if (m >= sizeof part || n == 64) {
-            free_parts(parts, n);
-            return fail1(n == 64 ? "res( ... ) takes at most 64 layers: '%s'" : "res( ... ): a layer is too long in '%s'",
-                         s),
-                   0;
-        }
         if (n == cap) {
-            lspec *p2 = realloc(parts, (size_t)(cap = cap ? 2 * cap : 4) * sizeof *p2);
+            int nc = cap ? (cap > INT_MAX / 2 ? INT_MAX : 2 * cap) : 4;
+            lspec *p2 = nc > cap && (size_t)nc <= SIZE_MAX / sizeof *p2 ? realloc(parts, (size_t)nc * sizeof *p2) : NULL;
             if (!p2) {
                 free_parts(parts, n);
-                return fail1("out of memory%s", NULL), 0;
+                return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
             }
             parts = p2;
+            cap = nc;
+        }
+        if (!(part = malloc(m + 1))) {
+            free_parts(parts, n);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
         }
         memcpy(part, s + start, m);
         part[m] = '\0';
         if (!parse_part(part, &parts[n])) {
-            char msg[600];
             nmz_status st = nmz__last_status();
-            snprintf(msg, sizeof msg, "%s", nmz_last_error());
+            free(part);
             free_parts(parts, n);
-            nmz__fail(st, "in %s: %s", s, msg);
+            nmz__fail(st, "in %s: %s", s, nmz_last_error());
             return 0;
         }
+        free(part);
         n++;
         start = i + 1;
     }
@@ -265,13 +279,23 @@ static int option_int(const char *v, long hi, int *out, const char *what, const 
 }
 
 /* one option of a layer (after its number and type): ACT[=ALPHA], INIT, or NAME=VALUE. 1 ok, 0 error */
+static int parse_modifier_in(char *buf, const char *tok, lspec *sp, const char *whole);
+
 static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
-    char buf[64], *eq;
+    char *buf = nmz__strdup(tok);
+    int r;
+    if (!buf) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
+    r = parse_modifier_in(buf, tok, sp, whole);
+    free(buf);
+    return r;
+}
+
+/* parse_modifier's work on buf, a copy of tok it may write in */
+static int parse_modifier_in(char *buf, const char *tok, lspec *sp, const char *whole) {
+    char *eq;
     double d;
     long n;
     int r;
-    if (strlen(tok) >= sizeof buf) return fail1("layer spec part too long: '%s'", tok), 0;
-    strcpy(buf, tok);
     eq = strchr(buf, '=');
     if (eq) *eq++ = '\0';
     switch (sp->kind) {
@@ -289,11 +313,11 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
                 return fail1("k needs the kernel size, K or KxL (e.g. k=3 or k=3x5), in '%s'", whole), 0;
             return 1;
         }
-        if (eq && !strcmp(buf, "stride")) return option_int(eq, 1000, &sp->stride, "stride", whole);
+        if (eq && !strcmp(buf, "stride")) return option_int(eq, INT_MAX, &sp->stride, "stride", whole);
         if (eq && !strcmp(buf, "pad")) {
             sp->pad_set = 1;
             if (!strcmp(eq, "same")) sp->pad = NMZ_PAD_SAME;
-            else if (parse_int(eq, 0, 1000, &n)) sp->pad = (int)n;
+            else if (parse_int(eq, 0, INT_MAX, &n)) sp->pad = (int)n;
             else return fail1("pad must be a number >= 0 or 'same' in '%s'", whole), 0;
             return 1;
         }
@@ -357,9 +381,9 @@ static int parse_modifier(const char *tok, lspec *sp, const char *whole) {
         return fail1("'%s': proj takes pos=, an activation (linear tanh relu ...) and an init (auto xavier he)", whole),
                0;
     case LS_BLOCK:
-        if (eq && !strcmp(buf, "heads")) return option_int(eq, 1024, &sp->heads, "heads", whole);
-        if (eq && !strcmp(buf, "head_dim")) return option_int(eq, 100000, &sp->head_dim, "head_dim", whole);
-        if (eq && !strcmp(buf, "ff")) return option_int(eq, 1000000, &sp->ff, "ff", whole);
+        if (eq && !strcmp(buf, "heads")) return option_int(eq, INT_MAX, &sp->heads, "heads", whole);
+        if (eq && !strcmp(buf, "head_dim")) return option_int(eq, INT_MAX, &sp->head_dim, "head_dim", whole);
+        if (eq && !strcmp(buf, "ff")) return option_int(eq, INT_MAX, &sp->ff, "ff", whole);
         if (eq && !strcmp(buf, "attn")) {
             if (nmz_attn_mode_parse(eq, &sp->attn) != NMZ_OK)
                 return fail1("attn is causal, full or prefix (e.g. 64:attn=full), in '%s'", whole), 0;
@@ -421,14 +445,14 @@ static int parse_options(char **tok, int nt, int first, lspec *sp, const char *w
 /* one layer of a numeric or image model, and of a time-series model's head:
  * N[:ACT][:INIT] (dense), N:conv, N:pool, N:bn, N:dropout, res( ... ) */
 int nmz__model_parse_layer(const char *s, lspec *sp) {
-    char *copy, *tok[16];
+    char *copy, **tok;
     const char *rest;
     int nt, ok = 0;
     long n;
     memset(sp, 0, sizeof *sp);
     if (!strncmp(s, "res(", 4)) return parse_res(s, sp, nmz__model_parse_layer); /* the parts have their own ':' */
-    if (!lead_number(s, 1000000, &n, &rest)) return not_a_layer(s);
-    if (!(copy = split_colons(s, tok, &nt))) return fail1("out of memory%s", NULL), 0;
+    if (!lead_number(s, &n, &rest)) return not_a_layer(s);
+    if (!(copy = split_colons(s, &tok, &nt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
     sp->n = (int)n;
     sp->kind = LS_DENSE;
     if (nt >= 2 && !strcmp(tok[1], "conv")) {
@@ -482,10 +506,6 @@ static int parse_block(char **tok, int nt, long n, const char *a, lspec *sp) {
                                    "heads=H with it sets both)", a, sp->head_dim, sp->n);
             return 0;
         }
-        if (sp->n / sp->head_dim > 1024) {
-            nmz__fail(NMZ_ERR_ARG, "'%s': width / head_dim = %d heads, more than 1024", a, sp->n / sp->head_dim);
-            return 0;
-        }
         sp->heads = sp->n / sp->head_dim;
     }
     if (!sp->heads) sp->heads = default_heads(sp->n);
@@ -499,7 +519,7 @@ static int parse_block(char **tok, int nt, long n, const char *a, lspec *sp) {
 
 int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                           text_layout *tl) {
-    char *tok[16], *copy = NULL;
+    char **tok = NULL, *copy = NULL;
     const char *rest;
     int nt, k, i, cur, ns = 0, ok = 0, n_layers = 0, have_out = 0, nobias = 0;
     long n;
@@ -509,16 +529,16 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
     memset(&embed, 0, sizeof embed);
     memset(&out, 0, sizeof out);
     memset(&unpatch, 0, sizeof unpatch);
-    if (na < 1 || !parse_int(args[0], 1, 1000000, &n)) {
+    if (na < 1 || !parse_int(args[0], 1, INT_MAX, &n)) {
         return fail1("a text model needs its maximum text length first, e.g. new text 320 64:embed 64 64 96:out%s", ""), 0;
     }
     tl->length = (int)n;
-    if (na < 2 || !lead_number(args[1], 100000, &n, &rest) || strncmp(rest, ":embed", 6) || (rest[6] && rest[6] != ':'))
+    if (na < 2 || !lead_number(args[1], &n, &rest) || strncmp(rest, ":embed", 6) || (rest[6] && rest[6] != ':'))
         return fail1("a text model needs D:embed after its length, D the model's width, e.g. new text 320 64:embed 64 "
                      "64 96:out%s",
                      ""),
                0;
-    if (!(copy = split_colons(args[1], tok, &nt))) return fail1("out of memory%s", NULL), 0;
+    if (!(copy = split_colons(args[1], &tok, &nt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
     embed.kind = LS_EMBED;
     embed.n = (int)n;
     tl->pos_kind = NMZ_POS_LEARNED;
@@ -550,7 +570,7 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
             fail1("'%s' after the output: N:out is the last layer", a);
             goto out;
         }
-        if (!strncmp(a, "res(", 4) || !lead_number(a, 100000000, &n, &rest)) {
+        if (!strncmp(a, "res(", 4) || !lead_number(a, &n, &rest)) {
             if (strncmp(a, "res(", 4)) not_a_layer(a);
             else fail1("'%s' is not a layer of a text model: WIDTH (a Transformer block), WIDTH:rnn|lstm|gru, "
                        "WIDTH:dropout:rate=R, N:out (see `help new text`)", a);
@@ -561,8 +581,8 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
             n_layers++;
             continue;
         }
-        if (!(copy = split_colons(a, tok, &nt))) {
-            fail1("out of memory%s", NULL);
+        if (!(copy = split_colons(a, &tok, &nt))) {
+            nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto out;
         }
         if (unpatch.kind && (nt < 2 || strcmp(tok[1], "out"))) {
@@ -572,12 +592,16 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
         if (nt >= 2 && !strcmp(tok[1], "unpatch")) { /* C:unpatch:k=K: the image's positions as the image */
             long kk = 0;
             for (k = 2; k < nt; k++)
-                if (strncmp(tok[k], "k=", 2) || !parse_int(tok[k] + 2, 1, 4096, &kk)) {
+                if (strncmp(tok[k], "k=", 2) || !parse_int(tok[k] + 2, 1, INT_MAX, &kk)) {
                     fail1("'%s': unpatch takes k=K, the side of the squares it lays out (as the image's patch:k=K)", a);
                     goto out;
                 }
-            if (!kk || n < 1 || n > 4096) {
+            if (!kk || n < 1) {
                 fail1("'%s': write C:unpatch:k=K, C the image's channels and K its squares' side (e.g. 3:unpatch:k=4)", a);
+                goto out;
+            }
+            if ((long long)kk * kk > INT_MAX / n) { /* (each position to C*k*k values) */
+                fail1("'%s': C*k*k, the values of one square, is more than an int counts", a);
                 goto out;
             }
             unpatch.kind = LS_UNPATCH;
@@ -589,14 +613,14 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
             continue;
         }
         if (unpatch.kind) { /* C:out: the image unpatch lays out, no weights and no options */
-            if (nt > 2 || !parse_int(tok[0], 1, 4096, &n) || n != unpatch.n) {
+            if (nt > 2 || !parse_int(tok[0], 1, INT_MAX, &n) || n != unpatch.n) {
                 fail1(nt > 2 ? "'%s': an image output has no options" : "'%s': unpatch lays out an image of the channels it "
                                                                         "names: write them in C:out as in C:unpatch", a);
                 goto out;
             }
             tl->image_out = (int)n;
             have_out = 1;
-        } else if (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, 100000000, &n)) {
+        } else if (nt >= 2 && !strcmp(tok[1], "out") && parse_int(tok[0], 1, INT_MAX, &n)) {
             int first = 2;
             tl->out_n = (int)n;
             out.kind = LS_DENSE;
@@ -625,7 +649,7 @@ int nmz__model_parse_text(char *const *args, int na, lspec *specs, int *n_specs,
                 tl->out_auto_untied = cur;
             }
             have_out = 1;
-        } else if (n > 100000 || (nt >= 2 && (!strcmp(tok[1], "conv") || !strcmp(tok[1], "pool") ||
+        } else if ((nt >= 2 && (!strcmp(tok[1], "conv") || !strcmp(tok[1], "pool") ||
                                               !strcmp(tok[1], "bn") || !strcmp(tok[1], "embed") ||
                                               !strcmp(tok[1], "proj") || !strcmp(tok[1], "last") ||
                                               !strcmp(tok[1], "mean")))) {
@@ -707,15 +731,15 @@ int nmz__model_is_series(char *const *args, int na) {
 
 /* a part of a time-series model's res( ... ): W (a block), W:rnn|lstm|gru, W:dropout:rate=R, res( ... ) */
 static int parse_series_part(const char *s, lspec *sp) {
-    char *tok[16], *copy;
+    char *copy, **tok;
     const char *rest;
     int nt, ok = 0, r;
     long n;
     memset(sp, 0, sizeof *sp);
     if (!strncmp(s, "res(", 4)) return parse_res(s, sp, parse_series_part);
-    if (!lead_number(s, 100000, &n, &rest)) return not_a_layer(s);
+    if (!lead_number(s, &n, &rest)) return not_a_layer(s);
     if (!strncmp(rest, ":dropout", 8)) return nmz__model_parse_layer(s, sp);
-    if (!(copy = split_colons(s, tok, &nt))) return fail1("out of memory%s", NULL), 0;
+    if (!(copy = split_colons(s, &tok, &nt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
     r = parse_recurrent(tok, nt, n, s, sp);
     ok = r > 0 || (r < 0 && parse_block(tok, nt, n, s, sp));
     free(copy);
@@ -724,7 +748,7 @@ static int parse_series_part(const char *s, lspec *sp) {
 
 int nmz__model_parse_series(char *const *args, int na, int steps, int features, lspec *specs, int *n_specs,
                             int seq_out) {
-    char *tok[16], *copy = NULL;
+    char **tok = NULL, *copy = NULL;
     const char *rest;
     int i, k, nt, ns = 0, ok = 0, pooled = 0, blocks = 0, n_layers = 0, pos_set = 0;
     int pos_kind = -1; /* -1 none, else nmz_posenc */
@@ -772,7 +796,7 @@ int nmz__model_parse_series(char *const *args, int na, int steps, int features, 
             for (k = 0; k < sp->n_sub; k++) blocks += sp->sub[k].kind == LS_BLOCK;
             continue;
         }
-        if (!lead_number(a, 100000, &n, &rest)) {
+        if (!lead_number(a, &n, &rest)) {
             not_a_layer(a);
             goto out;
         }
@@ -781,8 +805,8 @@ int nmz__model_parse_series(char *const *args, int na, int steps, int features, 
             n_layers++;
             continue;
         }
-        if (!(copy = split_colons(a, tok, &nt))) {
-            fail1("out of memory%s", NULL);
+        if (!(copy = split_colons(a, &tok, &nt))) {
+            nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto out;
         }
         if (nt >= 2 && !strcmp(tok[1], "proj")) {
@@ -878,24 +902,32 @@ int nmz__model_is_patches(char *const *args, int na) {
 
 /* the series parser's error about the proj, said of the patch the user wrote */
 static void patch_error(const char *proj, const char *patch) {
-    char msg[512], out[600];
+    char *msg = nmz__strdup(nmz_last_error()), *out, *again;
     const char *at;
     size_t pl = strlen(proj);
-    snprintf(msg, sizeof msg, "%s", nmz_last_error());
-    if (!(at = strstr(msg, proj)) || at == msg || at[-1] != '\'' || at[pl] != '\'') return;
-    snprintf(out, sizeof out, "%.*s%s%s", (int)(at - msg), msg, patch, at + pl);
-    if ((at = strstr(out, "proj takes pos=")) != NULL) {
-        snprintf(msg, sizeof msg, "%.*spatch takes k=K, pos=%s", (int)(at - out), out, at + strlen("proj takes pos="));
-        snprintf(out, sizeof out, "%s", msg);
+    if (!msg) return;
+    if (!(at = strstr(msg, proj)) || at == msg || at[-1] != '\'' || at[pl] != '\'' || (size_t)(at - msg) > INT_MAX) {
+        free(msg);
+        return;
+    }
+    out = nmz__aprintf("%.*s%s%s", (int)(at - msg), msg, patch, at + pl);
+    free(msg);
+    if (!out) return;
+    if ((at = strstr(out, "proj takes pos=")) != NULL && (size_t)(at - out) <= INT_MAX &&
+        (again = nmz__aprintf("%.*spatch takes k=K, pos=%s", (int)(at - out), out, at + strlen("proj takes pos="))) != NULL) {
+        free(out);
+        out = again;
     }
     nmz__fail(NMZ_ERR_ARG, "%s", out);
+    free(out);
 }
 
 /* N:patch:k=K[:OPTIONS] becomes N:proj[:OPTIONS] of a series of the squares, and the output gets the mean over the
  * squares before it unless N:mean or N:last is written; then the proj is the patch (the patches layer before it) */
 int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lspec *specs, int *n_specs,
                              int seq_out) {
-    char *tok[16], *copy = NULL, **a2 = NULL, proj[200];
+    char **tok = NULL, *copy = NULL, **a2 = NULL, *proj;
+    nmz__sb pj = {NULL, 0, 0, 0}; /* N:proj and the patch's options, whole */
     int i, nt, k = 0, n2 = 0, pooled = 0, ok = 0, w;
     long n;
     const char *rest;
@@ -906,18 +938,22 @@ int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lsp
                    0;
         pooled |= series_word(args[i], "mean") || series_word(args[i], "last");
     }
-    if (!lead_number(args[0], 100000, &n, &rest) || !(copy = split_colons(args[0], tok, &nt)))
-        return not_a_layer(args[0]);
-    snprintf(proj, sizeof proj, "%ld:proj", n);
+    if (!lead_number(args[0], &n, &rest)) return not_a_layer(args[0]);
+    if (!(copy = split_colons(args[0], &tok, &nt))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory"), 0;
+    nmz__sb_add(&pj, "%ld:proj", n);
     for (i = 2; i < nt; i++) {
         long v;
         if (!strncmp(tok[i], "k=", 2)) {
-            if (!parse_int(tok[i] + 2, 1, 4096, &v)) break;
+            if (!parse_int(tok[i] + 2, 1, INT_MAX, &v)) break;
             k = (int)v;
-        } else if (strlen(proj) + strlen(tok[i]) + 2 < sizeof proj) {
-            strcat(proj, ":");
-            strcat(proj, tok[i]);
+        } else {
+            nmz__sb_add(&pj, ":%s", tok[i]);
         }
+    }
+    proj = pj.s;
+    if (pj.oom || !proj) {
+        nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto out;
     }
     if (i < nt || !k) {
         fail1("'%s': patch needs k=K, the side of its squares (e.g. 64:patch:k=7 for 28x28 images)", args[0]);
@@ -939,6 +975,10 @@ int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lsp
     for (i = 1; i < na - !seq_out; i++) a2[n2++] = args[i];
     if (!pooled && !seq_out) a2[n2++] = "1:mean"; /* (its width set below) */
     if (!seq_out) a2[n2++] = args[na - 1];
+    if ((long long)(H / k) * (W / k) > INT_MAX || (long long)k * k > INT_MAX / (C > 0 ? C : 1)) { /* (the squares, their values) */
+        nmz__fail(NMZ_ERR_ARG, "'%s': the image's squares or their values are more than an int counts", args[0]);
+        goto out;
+    }
     if (!nmz__model_parse_series(a2, n2, (H / k) * (W / k), C * k * k, specs, n_specs, seq_out)) {
         patch_error(proj, args[0]);
         goto out;
@@ -957,6 +997,7 @@ int nmz__model_parse_patches(char *const *args, int na, int C, int H, int W, lsp
     ok = 1;
 out:
     free(a2);
+    nmz__sb_free(&pj);
     free(copy);
     return ok;
 }
@@ -1055,7 +1096,7 @@ static int parse_branch(char **w, int n, lspec *b, const char **text_len, const 
         return nmz__model_parse_patches(w + 2, n - 2, sh[0], sh[1], sh[2], b->sub, &b->n_sub, 1);
     }
     if (n >= 1 && !strcmp(w[0], "text")) {
-        if (n != 3 || !parse_int(w[1], 1, 1000000, &v))
+        if (n != 3 || !parse_int(w[1], 1, INT_MAX, &v))
             return fail1(n > 3 ? "'%s': a text branch is text LEN D:embed; the layers that read the image and the text "
                                  "come after the join"
                                : "join: a text branch is text LEN D:embed, LEN its longest text (e.g. text 1024 "
@@ -1085,12 +1126,13 @@ static int branch_width(const lspec *b, int *w) {
 int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs, text_layout *tl) {
     char **w = NULL, *all = NULL, *c, **keep = NULL;
     const char *text_len = NULL, *embed = NULL;
-    int nw = 0, i, close = -1, level = 0, nb = 0, start = 0, ok = 0, ns = 0, D = 0, width;
-    lspec *b = calloc(9, sizeof *b), *tx = NULL;
-    char **targs = NULL, widths[200] = "";
+    int nw = 0, i, close = -1, level = 0, nb = 0, start = 0, ok = 0, ns = 0, D = 0, width, room = 0;
+    lspec *b = NULL, *tx = NULL; /* the branches (nb; room for one per "+" and one) */
+    char **targs = NULL;
+    nmz__sb widths = {NULL, 0, 0, 0}; /* "image 512, text 512": the branches' widths, for the error */
     size_t total = 1;
     for (i = 0; i < na; i++) total += strlen(args[i]) + 1;
-    if (!b || !(all = malloc(total)) || !(w = calloc(total / 2 + 2, sizeof *w))) goto nomem;
+    if (!(all = malloc(total)) || !(w = calloc(total / 2 + 2, sizeof *w))) goto nomem;
     /* the words, also several in one argument (join( ... ) quoted in a shell); "join(" and ")" may touch the
      * words next to them; the parentheses of res( ... ) inside are its own */
     for (*all = '\0', i = 0; i < na; i++) strcat(strcat(all, i ? " " : ""), i ? args[i] : args[0] + 5);
@@ -1125,12 +1167,10 @@ int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs,
               "512:patch:k=8 + text 1024 512:embed ) 512:attn=prefix 96:out%s", "");
         goto out;
     }
+    for (i = 0; i <= close; i++) room += i == close || !strcmp(w[i], "+");
+    if (!(b = calloc((size_t)room, sizeof *b))) goto nomem;
     for (i = 0; i <= close; i++) { /* the branches, split at "+" */
         if (i < close && strcmp(w[i], "+")) continue;
-        if (nb == 8) {
-            fail1("join reads an image, then its text: join( image CxHxW D:patch:k=K ... + text LEN D:embed )%s", "");
-            goto out;
-        }
         if (!parse_branch(w + start, i - start, &b[nb], &text_len, &embed)) goto out;
         nb++;
         start = i + 1;
@@ -1168,14 +1208,13 @@ int nmz__model_parse_join(char *const *args, int na, lspec *specs, int *n_specs,
         } else if (!branch_width(&b[i], &width)) {
             goto out;
         }
-        snprintf(widths + strlen(widths), sizeof widths - strlen(widths), "%s%s %d", i ? ", " : "",
-                 b[i].in_rank == 1 ? "text" : "image", width);
+        nmz__sb_add(&widths, "%s%s %d", i ? ", " : "", b[i].in_rank == 1 ? "text" : "image", width);
         b[i].n = width;
     }
     for (i = 0; i < nb; i++)
         if (b[i].n != D) {
             nmz__fail(NMZ_ERR_ARG, "join: the branches end at different widths (%s): each must end at the width of "
-                                   "the layers after the join", widths);
+                                   "the layers after the join", widths.oom ? "?" : nmz__sb_str(&widths));
             goto out;
         }
     memset(&specs[0], 0, sizeof specs[0]);
@@ -1194,10 +1233,11 @@ nomem:
     fail1("out of memory%s", NULL);
 out:
     if (b)
-        for (i = 0; i < 9; i++) nmz__model_free_spec_parts(&b[i]);
+        for (i = 0; i < room; i++) nmz__model_free_spec_parts(&b[i]);
     free(b);
     free(tx);
     free(targs);
+    nmz__sb_free(&widths);
     free(w);
     free(all);
     for (i = 0; keep && keep[i]; i++) free(keep[i]);

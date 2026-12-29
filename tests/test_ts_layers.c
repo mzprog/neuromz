@@ -454,7 +454,7 @@ static void test_res_by_hand_and_errors(void) {
     parts[0] = nmz_layer_rnn(4, NMZ_INIT_AUTO);
     parts[1] = nmz_layer_lstm(4, NMZ_INIT_AUTO, 1);
     CHECK(nmz_layer_residual(2, parts) == NULL && strstr(nmz_last_error(), "both carry state"));
-    CHECK(nmz_layer_residual(0, parts) == NULL && strstr(nmz_last_error(), "1 to 64 layers"));
+    CHECK(nmz_layer_residual(0, parts) == NULL && strstr(nmz_last_error(), "at least 1 layer"));
     nmz_net_free(net);
 }
 
@@ -1032,7 +1032,6 @@ static void test_grammar_errors(void) {
         {"16 res( 4:embed ) 3", "'embed' in '4:embed' is not an activation or init"},
         {"64x4 256:proj 256:head_dim=48 256:last 1", "'256:head_dim=48': head_dim=48 does not divide the width 256"},
         {"64x4 256:proj res( 256:head_dim=48 ) 256:last 1", "'256:head_dim=48': head_dim=48 does not divide"},
-        {"64x4 4096:proj 4096:head_dim=2 4096:last 1", "'4096:head_dim=2': width / head_dim = 2048 heads, more than 1024"},
         {"64x4 256:proj 256:heads=3 256:last 1", "3 heads do not split the width 256 evenly"},
         /* older forms: the whole command in the current form */
         {"1x28x28 conv:8:3:relu pool:2 flatten dropout:0.25 dense:10:softmax",

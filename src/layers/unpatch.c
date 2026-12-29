@@ -10,6 +10,8 @@
  * im2col, a transpose, a copy back), so the layer runs on every backend. */
 #include "internal.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +48,7 @@ static nmz_status u_setup(nmz_layer *l, int in_rank, const int *in_shape, int *o
     if (in_shape[1] != t->F)
         return nmz__fail(NMZ_ERR_SHAPE, "unpatch k=%d of %d channel(s) reads %d values a position, got %d", t->k, t->C,
                          t->F, in_shape[1]);
-    if (in_shape[0] != NMZ_ANY_LENGTH && (t->at >= 0 ? t->at + t->P : -t->at) > in_shape[0])
+    if (in_shape[0] != NMZ_ANY_LENGTH && (t->at >= 0 ? (long long)t->at + t->P : -(long long)t->at) > in_shape[0])
         return nmz__fail(NMZ_ERR_SHAPE, "unpatch: the sequence has %d positions, not the image's %d squares", in_shape[0],
                          t->P);
     *out_rank = 3;
@@ -163,8 +165,7 @@ static nmz_status u_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_u32(r, &w);
     nmz_read_u32(r, &at);
     if (r->err) return r->err;
-    if (k == 0 || k > 4096 || c == 0 || c > 4096 || h > 100000 || w > 100000 || (int32_t)at < -100000000 ||
-        (int32_t)at > 100000000)
+    if (k == 0 || k > INT_MAX || c == 0 || c > INT_MAX || h > INT_MAX || w > INT_MAX || (int32_t)at == INT32_MIN)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt unpatch layer config");
     *out = nmz_layer_unpatch((int)k, (int)c, (int)h, (int)w, (int32_t)at);
     return *out ? NMZ_OK : nmz__last_status() ? nmz__last_status() : NMZ_ERR_FORMAT;
@@ -218,16 +219,17 @@ const nmz_layer_ops nmz__unpatch_ops = {"unpatch",  u_setup, no_init,  u_forward
 nmz_layer *nmz_layer_unpatch(int k, int C, int H, int W, int at) {
     unpatch_layer *t;
     nmz_layer *l;
-    if (k < 1 || k > 4096 || C < 1 || C > 4096 || H < 1 || W < 1 || H > 100000 || W > 100000) {
-        nmz__fail(NMZ_ERR_ARG, "unpatch k=%d: an image of 1..4096 channels and squares of 1..4096", k);
+    if (k < 1 || C < 1 || H < 1 || W < 1 || at == INT_MIN) {
+        nmz__fail(NMZ_ERR_ARG, "unpatch k=%d: an image of 1 or more channels, rows and columns, and squares of 1 or "
+                               "more", k);
         return NULL;
     }
     if (H % k || W % k) {
         nmz__fail(NMZ_ERR_ARG, "unpatch k=%d: the image is %dx%d, not a multiple of %d", k, H, W, k);
         return NULL;
     }
-    if ((long long)C * H * W > (1LL << 28)) { /* also bounds C·k·k and the squares (k <= H, W) */
-        nmz__fail(NMZ_ERR_ARG, "unpatch: an image of %dx%dx%d is more than 2^28 values", C, H, W);
+    if ((long long)H * W > INT_MAX / C) { /* (an int counts its values; that also bounds C·k·k and the squares, k <= H, W) */
+        nmz__fail(NMZ_ERR_ARG, "unpatch: an image of %dx%dx%d is more values than an int counts", C, H, W);
         return NULL;
     }
     if (!(t = calloc(1, sizeof *t))) {

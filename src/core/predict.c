@@ -14,6 +14,7 @@
  * ± t(0.975, repeats − 1) · sd / √repeats. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,16 +95,25 @@ static const char *feature_name(const nmz_dataset *ds, int f, char *buf, size_t 
     return buf;
 }
 
-static nmz_status add_name(char ***names, int *n, int *cap, const char *s) {
-    if (*n == *cap) {
-        char **q = realloc(*names, (size_t)(*cap = *cap ? *cap * 2 : 16) * sizeof *q);
-        if (!q) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-        *names = q;
+/* a name added to the list, which takes it (malloc'd; NULL: there was no memory for it) */
+static nmz_status add_own(char ***names, int *n, int *cap, char *own) {
+    if (own && *n == *cap) {
+        int nc = *cap ? (*cap > INT_MAX / 2 ? INT_MAX : *cap * 2) : 16;
+        char **q = nc > *cap && (size_t)nc <= SIZE_MAX / sizeof *q ? realloc(*names, (size_t)nc * sizeof *q) : NULL;
+        if (!q) {
+            free(own);
+            own = NULL;
+        } else {
+            *names = q;
+            *cap = nc;
+        }
     }
-    if (!((*names)[*n] = nmz__strdup(s))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    (*n)++;
+    if (!own) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    (*names)[(*n)++] = own;
     return NMZ_OK;
 }
+
+static nmz_status add_name(char ***names, int *n, int *cap, const char *s) { return add_own(names, n, cap, nmz__strdup(s)); }
 
 static int find_feature(const nmz_dataset *ds, int F, const char *s, size_t len) {
     int f;
@@ -121,7 +131,7 @@ static int find_feature(const nmz_dataset *ds, int F, const char *s, size_t len)
 static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, int F, char ***names_out, int *n_out,
                               int **start_out, int **members_out) {
     const char *p = spec;
-    char **nm = NULL, buf[64];
+    char **nm = NULL, *buf = NULL; /* (the group's name, in nm) */
     int n = 0, cap = 0, *start = NULL, *mem = NULL, n_mem = 0, cap_mem = 0, *mark = NULL, e;
     nmz_status s = NMZ_OK;
     if (!(mark = calloc((size_t)ds->n_inputs + 1, sizeof *mark)) || !(start = malloc(sizeof *start))) {
@@ -151,20 +161,29 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
         }
         {
             const char *ne = eq;
+            char *own;
             while (ne > p && (ne[-1] == ' ' || ne[-1] == '\t')) ne--;
-            snprintf(buf, sizeof buf, "%.*s", (int)(ne - p) < 63 ? (int)(ne - p) : 63, p);
+            if ((own = malloc((size_t)(ne - p) + 1)) != NULL) {
+                memcpy(own, p, (size_t)(ne - p));
+                own[ne - p] = '\0';
+            }
+            if ((s = add_own(&nm, &n, &cap, own)) != NMZ_OK) break;
+            buf = nm[n - 1];
         }
-        if ((s = add_name(&nm, &n, &cap, buf)) != NMZ_OK) break;
         for (q = eq + 1; q < end && s == NMZ_OK;) {
             const char *c = memchr(q, ',', (size_t)(end - q));
             size_t il = c ? (size_t)(c - q) : (size_t)(end - q);
-            char item[64], *x;
+            char *item, *x;
             long a, b;
             int f, t;
             while (il && (*q == ' ' || *q == '\t')) q++, il--;
             while (il && (q[il - 1] == ' ' || q[il - 1] == '\t')) il--;
-            if (!il || il >= sizeof item) {
-                s = nmz__fail(NMZ_ERR_ARG, "--groups: an empty or too long item in group '%s'", buf);
+            if (!il) {
+                s = nmz__fail(NMZ_ERR_ARG, "--groups: an empty item in group '%s'", buf);
+                break;
+            }
+            if (!(item = malloc(il + 1))) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
                 break;
             }
             memcpy(item, q, il);
@@ -180,12 +199,15 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
                 for (t = 0; t < T; t++) mark[t * F + f] = n;
             } else {
                 s = nmz__fail(NMZ_ERR_ARG, "--groups: no input named '%s'", item);
+                free(item);
                 break;
             }
             if (b >= a && (a < 0 || b >= ds->n_inputs)) {
                 s = nmz__fail(NMZ_ERR_ARG, "--groups: inputs %s are out of range (0..%d)", item, ds->n_inputs - 1);
+                free(item);
                 break;
             }
+            free(item);
             for (; a <= b; a++) mark[a] = n; /* group n - 1 + 1: marks are 1-based */
             q = c ? c + 1 : end;
         }
@@ -235,7 +257,7 @@ static nmz_status parse_named(const nmz_dataset *ds, const char *spec, int T, in
 nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **group_of, char ***names,
                                  int *n_groups) {
     int T, F, e, n = 0, cap = 0, *go;
-    char **nm = NULL, buf[64], fb[24];
+    char **nm = NULL, fb[24];
     nmz_status s = NMZ_OK;
     if (!ds || !group_of || !names || !n_groups) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     sample_tf(ds, &T, &F);
@@ -245,9 +267,8 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
         for (e = 0; e < ds->n_inputs && s == NMZ_OK; e++) {
             int t = e / F, f = e % F;
             go[e] = e;
-            if (T > 1) snprintf(buf, sizeof buf, "%s@%d", feature_name(ds, f, fb, sizeof fb), T - 1 - t);
-            else snprintf(buf, sizeof buf, "%s", feature_name(ds, f, fb, sizeof fb));
-            s = add_name(&nm, &n, &cap, buf);
+            if (T > 1) s = add_own(&nm, &n, &cap, nmz__aprintf("%s@%d", feature_name(ds, f, fb, sizeof fb), T - 1 - t));
+            else s = add_name(&nm, &n, &cap, feature_name(ds, f, fb, sizeof fb));
         }
     } else if (!strcmp(spec, "features")) {
         for (e = 0; e < ds->n_inputs; e++) go[e] = e % F;
@@ -270,9 +291,8 @@ nmz_status nmz_importance_groups(const nmz_dataset *ds, const char *spec, int **
         for (e = 0; e < ds->n_inputs; e++) go[e] = (T - 1 - e / F) / per;
         for (e = 0; e * per < T && s == NMZ_OK; e++) {
             int hi = (e + 1) * per - 1 < T - 1 ? (e + 1) * per - 1 : T - 1;
-            if (per == 1) snprintf(buf, sizeof buf, "age %d", e);
-            else snprintf(buf, sizeof buf, "ages %d-%d", e * per, hi);
-            s = add_name(&nm, &n, &cap, buf);
+            if (per == 1) s = add_own(&nm, &n, &cap, nmz__aprintf("age %d", e));
+            else s = add_own(&nm, &n, &cap, nmz__aprintf("ages %d-%d", e * per, hi));
         }
     } else { /* NAME=COLS;NAME=COLS: an input in one group only here (nmz_importance_set_parse allows overlaps) */
         int *gs = NULL, *gm = NULL, g, k;
@@ -423,7 +443,7 @@ nmz_status nmz_net_importance(nmz_net *net, const nmz_dataset *dsp, const int *g
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !group_of || !out || n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
-    if (o.repeats < 1 || o.repeats > 1000) return nmz__fail(NMZ_ERR_ARG, "repeats must be 1..1000");
+    if (o.repeats < 1) return nmz__fail(NMZ_ERR_ARG, "repeats must be >= 1");
     ds = *dsp;
     if (o.limit > 0 && o.limit < ds.n_samples) ds.n_samples = o.limit;
     if (ds.n_samples < 2) return nmz__fail(NMZ_ERR_ARG, "permutation importance needs at least 2 samples");
@@ -747,7 +767,7 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
     nmz_status s = NMZ_OK;
     if (!net || !dsp || !set || !out || set->n_groups < 1) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
-    if (o.repeats < 1 || o.repeats > 1000) return nmz__fail(NMZ_ERR_ARG, "repeats must be 1..1000");
+    if (o.repeats < 1) return nmz__fail(NMZ_ERR_ARG, "repeats must be >= 1");
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     ds = *dsp;
     if (o.limit > 0 && o.limit < ds.n_samples) ds.n_samples = o.limit;
@@ -764,6 +784,8 @@ nmz_status nmz_net_importance_set(nmz_net *net, const nmz_dataset *dsp, const nm
         for (k = set->start[g]; k < set->start[g + 1]; k++)
             if (set->members[k] < 0 || set->members[k] >= n_in)
                 return nmz__fail(NMZ_ERR_ARG, "group %d names input %d of %d", g + 1, set->members[k], n_in);
+    if (n_groups > 0 && o.repeats > (INT_MAX - 1) / n_groups) /* (the passes are counted in an int: on_pass) */
+        return nmz__fail(NMZ_ERR_ARG, "%d groups x %d repeats: too many passes to count", n_groups, o.repeats);
     total_passes = 1 + n_groups * o.repeats;
     imp = calloc(1, sizeof *imp);
     if (o.sample > 0 && o.sample < ds.n_samples) { /* rows drawn at random, read into a copy */

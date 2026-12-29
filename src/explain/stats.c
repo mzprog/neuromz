@@ -11,9 +11,22 @@ static void print_gate_block(const nmz_gate_layer *a, const nmz_net *net) {
     static const char *const gnames[3] = {"z  update gate", "r  reset gate ", ""};
     int H = a->units, k, j, keep = a->lstm ? 1 : 0, open = 0, closed = 0, top[5], nt = 0;
     long total = a->steps * H;
-    char desc[160];
-    nmz_layer_describe(nmz_net_layer((nmz_net *)net, a->layer), desc, sizeof desc);
-    ex_printf("\nlayer %d: %s\n", a->layer, desc);
+    char *desc = NULL;
+    size_t dn = 160;
+    for (;;) { /* the description whole: a buffer it fills may have cut it, so twice the room */
+        char *d = realloc(desc, dn);
+        if (!d) {
+            if (nmz__ex()) nmz__ex()->oom = 1;
+            break;
+        }
+        desc = d;
+        desc[0] = '\0';
+        nmz_layer_describe(nmz_net_layer((nmz_net *)net, a->layer), desc, dn);
+        if (strlen(desc) < dn - 1 || dn > SIZE_MAX / 2) break;
+        dn *= 2;
+    }
+    ex_printf("\nlayer %d: %s\n", a->layer, desc ? desc : "?");
+    free(desc);
     ex_printf("  %-16s %7s   %8s %8s %8s %8s    (share of all %ld values)\n", "gate", "mean", "< 0.1", "0.1-0.5",
            "0.5-0.9", "> 0.9", total);
     for (k = 0; k < (a->lstm ? 4 : 3); k++) {

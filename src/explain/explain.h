@@ -12,6 +12,10 @@
 
 typedef nmz_explain_opts print_opts;
 
+/* the texts a view formats for one line (labels of units, padded): a ring of growing buffers, so several can be
+ * passed to one ex_printf; how many at once, never how long */
+#define NMZ__EX_RING 32
+
 typedef struct nmz__ex_view {
     nmz_explain_opts o;
     nmz_line_fn print;
@@ -19,6 +23,11 @@ typedef struct nmz__ex_view {
     char *line; /* the line being written */
     size_t len, cap;
     int oom;
+    char *ring[NMZ__EX_RING];
+    size_t ring_cap[NMZ__EX_RING];
+    int ring_k;
+    int *focus;       /* per layer: known, channel, row, column (conv.c), for any number of layers */
+    size_t focus_n;   /* layers in focus */
 } nmz__ex_view;
 
 /* the calling thread's view: begun with the caller's options and line function, ended (the last partial line
@@ -48,6 +57,11 @@ const char *nmz__ex_char_label(uint32_t cp, char *buf, size_t n);
 /* a text model's unit as the view shows it (nmz__unit_label in the view's ASCII mode), and the display columns of
  * a label (one per character) */
 const char *nmz__ex_unit_label(const nmz__units *u, int id, char *buf, size_t n);
+/* the next of the view's ring buffers, of n bytes at least (NULL: no memory, or no view; the view then reports
+ * NMZ_ERR_NOMEM) */
+char *nmz__ex_ring(size_t n);
+/* a unit's label whole (nmz__ex_unit_label, however long its token), in the view's ring ("?" without memory) */
+const char *nmz__ex_label(const nmz__units *u, int id);
 int nmz__ex_cols(const char *s);
 #define unit_label nmz__ex_unit_label
 #define ex_cols nmz__ex_cols

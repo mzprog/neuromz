@@ -18,12 +18,15 @@
  * its own data to the host. */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define RES_MAX_PARTS 64
-#define RES_MAX_DEPTH 8 /* nested res(...) in a model file */
+/* res(...) inside res(...): every pass recurses once per level on the C stack (a thread's may be 512 KiB), so a
+ * nesting deeper than this is refused cleanly where it is built or read, never a crashed stack. Not a size of the
+ * model: any number of parts, any number of res layers side by side */
+#define RES_MAX_DEPTH 256
 
 typedef struct res_layer {
     int n;
@@ -35,6 +38,8 @@ typedef struct res_layer {
     int stateful;     /* the part that carries state, or −1 */
     nmz_tensor none;  /* the (empty) state when no part carries one */
     const nmz_tensor *last_x; /* input of the last forward (gradcheck's kink detector) */
+    int *dev;         /* res_memory's: part i computes on the device */
+    int depth;        /* 1, or 1 + its deepest res part's */
 } res_layer;
 
 static void shape_text(char *b, size_t n, int rank, const int *s) {
@@ -90,13 +95,13 @@ typedef struct relay {
 static void relay_fn(const nmz_trace_event *ev, void *user) {
     const relay *rl = user;
     nmz_trace_event e = *ev;
-    char detail[96];
-    if (ev->detail && ev->detail[0])
-        snprintf(detail, sizeof detail, "f%d.%s", rl->part, ev->detail);
-    else
-        snprintf(detail, sizeof detail, "f%d", rl->part);
-    e.detail = detail;
+    char small[96], *big = NULL;
+    int n = ev->detail && ev->detail[0] ? snprintf(small, sizeof small, "f%d.%s", rl->part, ev->detail)
+                                        : snprintf(small, sizeof small, "f%d", rl->part);
+    if (n >= (int)sizeof small) big = nmz__aprintf("f%d.%s", rl->part, ev->detail); /* whole */
+    e.detail = big ? big : small;
     rl->fn(&e, rl->user);
+    free(big);
 }
 
 static nmz_ctx part_ctx(const nmz_ctx *ctx, relay *rl, int i) {
@@ -113,10 +118,8 @@ static nmz_ctx part_ctx(const nmz_ctx *ctx, relay *rl, int i) {
 
 /* "res part 2 (dense): <the part's message>" */
 static nmz_status part_fail(int i, const nmz_layer *sub) {
-    char msg[480];
     nmz_status s = nmz__last_status();
-    snprintf(msg, sizeof msg, "%s", nmz_last_error());
-    return nmz__fail(s != NMZ_OK ? s : NMZ_ERR_SHAPE, "res part %d (%s): %s", i, sub->ops->type, msg);
+    return nmz__fail(s != NMZ_OK ? s : NMZ_ERR_SHAPE, "res part %d (%s): %s", i, sub->ops->type, nmz_last_error());
 }
 
 static nmz_status res_setup(nmz_layer *l, int in_rank, const int *in_shape, int *out_rank, int *out_shape) {
@@ -253,23 +256,38 @@ static nmz_status res_save(const nmz_layer *l, nmz_writer *w) {
 static NMZ_THREAD_LOCAL int g_load_depth = 0;
 
 static nmz_status res_load(nmz_layer **out, nmz_reader *rd) {
-    uint32_t n = 0, i;
-    nmz_layer *parts[RES_MAX_PARTS];
+    uint32_t n = 0, i, cap = 0;
+    nmz_layer **parts = NULL;
     nmz_status s = NMZ_OK;
     if (nmz_read_u32(rd, &n) != NMZ_OK) return rd->err;
-    if (n == 0 || n > RES_MAX_PARTS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt res config (%u parts)", n);
+    if (n == 0 || n > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt res config (%u parts)", n);
     if (g_load_depth >= RES_MAX_DEPTH)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt res config (nested more than %d deep)", RES_MAX_DEPTH);
     g_load_depth++;
     for (i = 0; i < n; i++) {
+        if (i == cap) { /* grown as the parts are read: a corrupt count ends with the file */
+            uint32_t more = cap ? (cap > n - cap ? n - cap : cap) : (n < 16 ? n : 16);
+            nmz_layer **g = (size_t)cap + more > SIZE_MAX / sizeof *g ? NULL : realloc(parts, ((size_t)cap + more) * sizeof *g);
+            if (!g) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                while (i--) nmz_layer_free(parts[i]);
+                break;
+            }
+            parts = g;
+            cap += more;
+        }
         if ((s = nmz__load_layer_config(rd, &parts[i])) != NMZ_OK) {
             while (i--) nmz_layer_free(parts[i]);
             break;
         }
     }
     g_load_depth--;
-    if (s != NMZ_OK) return s;
+    if (s != NMZ_OK) {
+        free(parts);
+        return s;
+    }
     *out = nmz_layer_residual((int)n, parts);
+    free(parts);
     return *out ? NMZ_OK : nmz__last_status() ? nmz__last_status() : NMZ_ERR_FORMAT;
 }
 
@@ -302,6 +320,7 @@ static void res_destroy(nmz_layer *l) {
     free(r->sub);
     free(r->buf);
     free(r->dbuf);
+    free(r->dev);
     free_names(r);
     nmz_tensor_free(&r->none);
     free(r);
@@ -331,7 +350,7 @@ static void res_memory(nmz_layer *l, int rows, int T, int training, nmz_memory_p
     const nmz_tensor *io[4];
     size_t n[4], prev = 0;
     nmz__plan_item it[3];
-    int i, dev[RES_MAX_PARTS];
+    int i, *dev = r->dev;
     nmz__plan_get_io(p, io, n);
     for (i = 0; i < r->n; i++) {
         nmz_layer *sub = r->sub[i];
@@ -374,15 +393,22 @@ const nmz_layer_ops nmz__residual_ops = {"residual",      res_setup, res_init, r
 nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers) {
     res_layer *r = NULL;
     nmz_layer *l = NULL;
-    int i, stateful = -1;
-    if (n < 1 || n > RES_MAX_PARTS || !layers) {
-        nmz__fail(NMZ_ERR_ARG, "res needs 1 to %d layers for f (got %d)", RES_MAX_PARTS, n);
+    int i, stateful = -1, depth = 1;
+    if (n < 1 || !layers) {
+        nmz__fail(NMZ_ERR_ARG, "res needs at least 1 layer for f (got %d)", n);
         goto fail;
     }
     for (i = 0; i < n; i++) {
         const nmz_layer *s = layers[i];
         if (!s) {
             nmz__fail(NMZ_ERR_ARG, "res part %d is NULL (did its factory fail?)", i);
+            goto fail;
+        }
+        if (s->ops == &nmz__residual_ops && ((const res_layer *)s->self)->depth + 1 > depth)
+            depth = ((const res_layer *)s->self)->depth + 1;
+        if (depth > RES_MAX_DEPTH) {
+            nmz__fail(NMZ_ERR_ARG, "res( ... ) nested more than %d deep (each level is a recursion of every pass)",
+                      RES_MAX_DEPTH);
             goto fail;
         }
         if (s->ops->flags & NMZ_LAYER_DISCRETE_INPUT || s->ops->bind) {
@@ -402,12 +428,14 @@ nmz_layer *nmz_layer_residual(int n, nmz_layer *const *layers) {
         }
     }
     if (!(r = calloc(1, sizeof *r)) || !(r->sub = calloc((size_t)n, sizeof *r->sub)) ||
-        !(r->buf = calloc((size_t)n, sizeof *r->buf)) || !(r->dbuf = calloc((size_t)n, sizeof *r->dbuf))) {
+        !(r->buf = calloc((size_t)n, sizeof *r->buf)) || !(r->dbuf = calloc((size_t)n, sizeof *r->dbuf)) ||
+        !(r->dev = calloc((size_t)n, sizeof *r->dev))) {
         nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto fail;
     }
     r->n = n;
     r->stateful = stateful;
+    r->depth = depth;
     for (i = 0; i < n; i++) r->sub[i] = layers[i];
     if (!(l = nmz_layer_alloc(&nmz__residual_ops, r))) {
         r->n = 0; /* the parts are freed below */
@@ -419,9 +447,10 @@ fail:
         free(r->sub);
         free(r->buf);
         free(r->dbuf);
+        free(r->dev);
         free(r);
     }
-    for (i = 0; layers && i < n && i < RES_MAX_PARTS; i++) nmz_layer_free(layers[i]);
+    for (i = 0; layers && i < n; i++) nmz_layer_free(layers[i]);
     return NULL;
 }
 

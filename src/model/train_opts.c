@@ -52,7 +52,7 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         } else { /* batches, or a share of the run's updates */
             float f = 0.0f;
             int pc = percent(v, &f);
-            if (pc < 0 || (!pc && !parse_int(v, 0, 100000000L, &n)))
+            if (pc < 0 || (!pc && !parse_int(v, 0, INT_MAX, &n)))
                 return -fail1("--warmup needs a number of batches >= 0 or a share of the run's updates (5%%), got "
                               "'%s'", v);
             if (pc) o->warmup_fraction = f;
@@ -77,7 +77,7 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
     }
     if (!strcmp(a, "--accumulate")) { /* mini-batches an update */
         if (!(v = opt_value(argc, argv, i))) return -1;
-        if (!parse_int(v, 1, 1000000L, &n))
+        if (!parse_int(v, 1, INT_MAX, &n))
             return -fail1("--accumulate needs the mini-batches of an update, 1 or more, got '%s'", v);
         o->accumulate = (int)n;
         *mask |= NMZ_SET_ACCUMULATE;
@@ -94,11 +94,11 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
             o->clip_norm = (float)d;
             *mask |= NMZ_SET_CLIP;
         } else if (!strcmp(a, "--patience")) {
-            if (!parse_int(v, 0, 100000, &n)) return -fail1("--patience needs an integer >= 0, got '%s'", v);
+            if (!parse_int(v, 0, INT_MAX, &n)) return -fail1("--patience needs an integer >= 0, got '%s'", v);
             o->patience = (int)n;
             *mask |= NMZ_SET_PATIENCE;
         } else {
-            if (!parse_int(v, 1, 100000, &n)) return -fail1("--seq-len needs a positive integer, got '%s'", v);
+            if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--seq-len needs a positive integer, got '%s'", v);
             o->seq_len = (int)n;
             *mask |= NMZ_SET_SEQLEN;
         }
@@ -120,12 +120,12 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         *mask |= NMZ_SET_MOMENTUM;
         break;
     case 2:
-        if (!parse_int(v, 1, 1000000000L, &n)) return -fail1("--batch needs a positive integer, got '%s'", v);
+        if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--batch needs a positive integer, got '%s'", v);
         o->batch_size = (int)n;
         *mask |= NMZ_SET_BATCH;
         break;
     case 3:
-        if (!parse_int(v, 1, 1000000000L, &n)) return -fail1("--epochs needs a positive integer, got '%s'", v);
+        if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--epochs needs a positive integer, got '%s'", v);
         o->max_epochs = (int)n;
         *mask |= NMZ_SET_EPOCHS;
         break;
@@ -155,7 +155,7 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
         *mask |= NMZ_SET_SCHEDULE;
         break;
     case 10:
-        if (!parse_int(v, 1, 1000000000L, &n)) return -fail1("--step-size needs a positive integer, got '%s'", v);
+        if (!parse_int(v, 1, INT_MAX, &n)) return -fail1("--step-size needs a positive integer, got '%s'", v);
         o->step_size = (int)n;
         *mask |= NMZ_SET_SCHEDULE;
         break;

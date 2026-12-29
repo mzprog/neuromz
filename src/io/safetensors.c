@@ -10,18 +10,24 @@
 #include "internal.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define ST_MAX_TENSORS 100000
+/* the format's own bound on the header (safetensors' reference reader refuses a larger one): kept, it is the
+ * spec's; the tensors in it are not counted, memory is the only bound */
 #define ST_MAX_HEADER (100u * 1024u * 1024u)
+/* nmz_safetensors_info's shape[8] (the public call): a tensor of more dimensions is read, its shape refused there */
+#define ST_INFO_RANK 8
 
 typedef struct st_tensor {
     char *name;
-    char dtype[8];
+    char *dtype;
     int rank;
-    int64_t shape[8];
+    int64_t *shape; /* rank of them */
     uint64_t begin, end;
+    int oom; /* no memory for its shape */
 } st_tensor;
 
 struct nmz_safetensors {
@@ -148,13 +154,14 @@ static const char *parse_tensor(const char *p, const char *e, st_tensor *t) {
         if (!strcmp(key, "dtype")) {
             char *v = NULL;
             p = parse_string(p, e, &v);
-            if (p && v && strlen(v) < sizeof t->dtype) {
-                strcpy(t->dtype, v);
+            if (p && v && !t->dtype) {
+                t->dtype = v;
+                v = NULL;
                 have |= 1;
             }
             free(v);
         } else if (!strcmp(key, "shape") || !strcmp(key, "data_offsets")) {
-            int is_shape = key[0] == 's', k = 0;
+            int is_shape = key[0] == 's', k = 0, cap = 0;
             uint64_t v;
             if (p >= e || *p != '[') p = NULL;
             else p++;
@@ -166,9 +173,20 @@ static const char *parse_tensor(const char *p, const char *e, st_tensor *t) {
                 }
                 if (!(p = parse_u64(p, e, &v))) break;
                 if (is_shape) {
-                    if (k >= 8 || v > (uint64_t)INT64_MAX) {
+                    if (v > (uint64_t)INT64_MAX || k == INT_MAX || (have & 2)) {
                         p = NULL;
                         break;
+                    }
+                    if (k == cap) {
+                        int c2 = cap ? (cap > INT_MAX / 2 ? INT_MAX : cap * 2) : 8;
+                        int64_t *q = realloc(t->shape, (size_t)c2 * sizeof *q);
+                        if (!q) {
+                            t->oom = 1;
+                            p = NULL;
+                            break;
+                        }
+                        t->shape = q;
+                        cap = c2;
                     }
                     t->shape[k] = (int64_t)v;
                 } else if (k < 2) {
@@ -201,7 +219,11 @@ void nmz_safetensors_close(nmz_safetensors *st) {
     int i;
     if (!st) return;
     if (st->f) fclose(st->f);
-    for (i = 0; i < st->n; i++) free(st->t[i].name);
+    for (i = 0; i < st->n; i++) {
+        free(st->t[i].name);
+        free(st->t[i].dtype);
+        free(st->t[i].shape);
+    }
     free(st->t);
     free(st);
 }
@@ -274,14 +296,23 @@ nmz_status nmz_safetensors_open(nmz_safetensors **out, const char *path) {
             t.name = name;
             if (!(p = parse_tensor(p, e, &t))) {
                 free(name);
+                free(t.dtype);
+                free(t.shape);
+                if (t.oom) {
+                    s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                    goto done;
+                }
                 break;
             }
             if (st->n == cap) {
-                int c2 = cap ? cap * 2 : 64;
-                st_tensor *q = c2 <= ST_MAX_TENSORS ? realloc(st->t, (size_t)c2 * sizeof *q) : NULL;
+                int c2 = cap ? (cap > INT_MAX / 2 ? INT_MAX : cap * 2) : 64;
+                st_tensor *q = c2 > cap ? realloc(st->t, (size_t)c2 * sizeof *q) : NULL;
                 if (!q) {
                     free(name);
-                    s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (or more than %d tensors)", ST_MAX_TENSORS);
+                    free(t.dtype);
+                    free(t.shape);
+                    s = c2 > cap ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
+                                 : nmz__fail(NMZ_ERR_FORMAT, "%s: more tensors than an int counts", path);
                     goto done;
                 }
                 st->t = q;
@@ -300,9 +331,14 @@ nmz_status nmz_safetensors_open(nmz_safetensors **out, const char *path) {
     for (i = 0; i < st->n; i++) { /* every tensor inside the file, of its shape's size */
         st_tensor *t = &st->t[i];
         uint64_t count = 1, es = dtype_size(t->dtype);
-        int k;
-        for (k = 0; k < t->rank; k++) count *= (uint64_t)t->shape[k];
-        if (t->end < t->begin || st->data_start + t->end > st->file_size || (es && (t->end - t->begin) != count * es)) {
+        int k, big = 0;
+        for (k = 0; k < t->rank; k++) {
+            uint64_t d = (uint64_t)t->shape[k];
+            if (d && count > UINT64_MAX / d) big = 1;
+            else count *= d;
+        }
+        if (es && count > UINT64_MAX / es) big = 1;
+        if (t->end < t->begin || t->end > st->file_size - st->data_start || (es && (big || (t->end - t->begin) != count * es))) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: tensor '%s' does not fit its offsets", path, t->name);
             goto done;
         }
@@ -332,8 +368,11 @@ int nmz_safetensors_find(const nmz_safetensors *st, const char *name) {
 nmz_status nmz_safetensors_info(const nmz_safetensors *st, int i, int *rank, int64_t shape[8], const char **dtype) {
     int k;
     if (!st || i < 0 || i >= st->n) return nmz__fail(NMZ_ERR_ARG, "no tensor %d", i);
+    if (shape && st->t[i].rank > ST_INFO_RANK)
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "tensor '%s' has %d dimensions; its shape is given for up to %d",
+                         st->t[i].name, st->t[i].rank, ST_INFO_RANK);
     if (rank) *rank = st->t[i].rank;
-    for (k = 0; shape && k < 8; k++) shape[k] = k < st->t[i].rank ? st->t[i].shape[k] : 0;
+    for (k = 0; shape && k < ST_INFO_RANK; k++) shape[k] = k < st->t[i].rank ? st->t[i].shape[k] : 0;
     if (dtype) *dtype = st->t[i].dtype;
     return NMZ_OK;
 }

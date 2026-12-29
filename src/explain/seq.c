@@ -43,22 +43,19 @@ static const char *n3(double v) {
     return b;
 }
 
-static const char *ch(const nmz__units *u, int id) {
-    static NMZ_THREAD_LOCAL char pool[16][64];
-    static NMZ_THREAD_LOCAL int k = 0;
-    return unit_label(u, id, pool[k++ % 16], sizeof pool[0]);
-}
+/* a unit's label, whole (the view's ring) */
+static const char *ch(const nmz__units *u, int id) { return nmz__ex_label(u, id); }
 
-/* label padded to `w` characters (not bytes) */
+/* label padded to `w` characters (not bytes), whole however long */
 static const char *chp(const nmz__units *v, int id, int w) {
-    static NMZ_THREAD_LOCAL char pool[16][80];
-    static NMZ_THREAD_LOCAL int k = 0;
-    char *b = pool[k++ % 16];
     const char *c = ch(v, id);
-    int n = 0, i;
-    for (i = 0; c[i]; i++) n += ((unsigned char)c[i] & 0xC0) != 0x80;
-    snprintf(b, sizeof pool[0], "%s", c);
-    for (i = (int)strlen(b); n < w && i < (int)sizeof pool[0] - 1; n++) b[i++] = ' ', b[i] = '\0';
+    size_t len = strlen(c);
+    int n = ex_cols(c);
+    char *b = nmz__ex_ring(len + (size_t)(n < w ? w - n : 0) + 1);
+    if (!b) return c;
+    memcpy(b, c, len);
+    for (; n < w; n++) b[len++] = ' ';
+    b[len] = '\0';
     return b;
 }
 

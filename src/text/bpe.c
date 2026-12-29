@@ -818,11 +818,11 @@ nmz_status nmz_bpe_train(nmz_bpe **out, const char *text, size_t n, int vocab_si
     nmz_status st = NMZ_OK;
     if (!out || (!text && n)) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
-    if (n_specials < 0 || n_specials > 64 || (n_specials && !specials))
-        return nmz__fail(NMZ_ERR_ARG, "0..64 special tokens");
-    if (vocab_size < 256 + n_specials || vocab_size > 1000000)
-        return nmz__fail(NMZ_ERR_ARG, "a byte-level vocabulary needs 256 + %d special tokens at least (and at most 1000000), got %d",
-                         n_specials, vocab_size);
+    if (n_specials < 0 || (n_specials && !specials)) return nmz__fail(NMZ_ERR_ARG, "n_specials must be >= 0, with specials set");
+    /* token ids are floats in a model (exact below 2^24): the vocabulary's only bound besides memory */
+    if ((long long)vocab_size < 256LL + n_specials || vocab_size > NMZ_MAX_VOCAB)
+        return nmz__fail(NMZ_ERR_ARG, "a byte-level vocabulary needs 256 + %d special tokens at least (and at most %d), got %d",
+                         n_specials, NMZ_MAX_VOCAB, vocab_size);
     for (i = 0; i < n_specials; i++)
         if (!specials[i] || !*specials[i]) return nmz__fail(NMZ_ERR_ARG, "an empty special token");
     memset(&c, 0, sizeof c);
@@ -927,6 +927,29 @@ done:
 
 /* ------------------------------------------------- GPT-2's file format */
 
+/* room for n bytes in *buf (*cap of them now): 0 = no memory */
+static int bytes_room(unsigned char **buf, size_t *cap, size_t n) {
+    unsigned char *p;
+    if (n <= *cap && *buf) return 1;
+    if (!(p = realloc(*buf, n ? n : 1))) return 0;
+    *buf = p;
+    *cap = n ? n : 1;
+    return 1;
+}
+
+/* the special tokens found as GPT-2's are: longer than a byte and made by no merge ("<|endoftext|>"), every one of
+ * them in id order (b->special grown to hold them). 0 = no memory */
+static int find_specials(nmz_bpe *b, const int *made) {
+    int i, k = 0, *sp;
+    for (i = 0; i < b->n; i++) k += b->len[i] > 1 && !made[i];
+    if (!(sp = realloc(b->special, ((size_t)k + 1) * sizeof *sp))) return 0;
+    b->special = sp;
+    b->n_special = 0;
+    for (i = 0; i < b->n; i++)
+        if (b->len[i] > 1 && !made[i]) b->special[b->n_special++] = i;
+    return 1;
+}
+
 /* GPT-2's bytes_to_unicode: printable bytes stand for themselves, the
  * others for 256, 257, … in byte order */
 static void byte_map(uint32_t fwd[256], int inv[324]) {
@@ -941,9 +964,11 @@ static void byte_map(uint32_t fwd[256], int inv[324]) {
 
 static nmz_status read_all(const char *path, char **buf, size_t *len) {
     FILE *f = nmz__fopen(path, "rb");
-    long sz;
+    int64_t sz;
     if (!f) return nmz__open_fail(path, errno);
-    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+    /* 64-bit offsets: a file past 2 GiB too (long is 32 bits on Windows) */
+    if (nmz__fseek64(f, 0, SEEK_END) != 0 || (sz = nmz__ftell64(f)) < 0 || nmz__fseek64(f, 0, SEEK_SET) != 0 ||
+        (uint64_t)sz >= SIZE_MAX) {
         fclose(f);
         return nmz__fail(NMZ_ERR_IO, "cannot read '%s'", path);
     }
@@ -1033,8 +1058,10 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
     char *vj = NULL, *mt = NULL;
     size_t vn = 0, mn = 0, i;
     uint32_t fwd[256];
-    int inv[324], max_id = -1, count = 0, nm = 0, bad = 0, *made = NULL;
-    unsigned char tok[1024];
+    int inv[324], count = 0, nm = 0, bad = 0, *made = NULL;
+    long max_id = -1;
+    size_t entries = 0, cap_tok = 0;
+    unsigned char *tok = NULL; /* a token's bytes: no longer than its JSON text, so vn bytes hold any */
     nmz_bpe *b = NULL;
     tmap tm;
     const char *p, *end;
@@ -1053,20 +1080,31 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
             long v;
             while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
             v = strtol(q, NULL, 10);
-            if (v > max_id) max_id = (int)v;
-            count++;
+            if (v > max_id) max_id = v;
+            entries++;
         } else if (*p == '"') { /* skip strings (they may hold ':') */
             for (p++; p < end && *p != '"'; p++)
                 if (*p == '\\') p++;
         }
     }
-    if (count < 256 || max_id + 1 != count || max_id > 10000000) {
-        s = nmz__fail(NMZ_ERR_FORMAT, "%s: not a GPT-2 vocab.json (%d entries, largest id %d)", vocab_json, count, max_id);
+    /* ids are floats in a model (exact below 2^24): the only bound besides memory */
+    if (entries < 256 || max_id < 0 || (size_t)max_id + 1 != entries || entries > (size_t)NMZ_MAX_VOCAB) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: not a GPT-2 vocab.json (%zu entries, largest id %ld; at most %d)", vocab_json,
+                      entries, max_id, NMZ_MAX_VOCAB);
         goto done;
     }
+    count = (int)entries;
     for (p = mt, i = 0; p < mt + mn; p++)
         if (*p == '\n') i++;
-    if ((s = bpe_alloc(&b, count, (int)i + 1, 16)) != NMZ_OK) goto done;
+    if (i >= (size_t)INT_MAX) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: %zu lines, more merges than a tokenizer holds (%d)", merges_txt, i, INT_MAX - 1);
+        goto done;
+    }
+    if (!bytes_room(&tok, &cap_tok, vn + 1)) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
+    if ((s = bpe_alloc(&b, count, (int)i + 1, 0)) != NMZ_OK) goto done;
     b->n = count;
     /* pass 2: the tokens */
     for (p = vj; p < end;) {
@@ -1074,7 +1112,7 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
         long v;
         while (p < end && *p != '"') p++;
         if (p >= end) break;
-        p = json_token(p + 1, end, inv, tok, sizeof tok, &n, &bad);
+        p = json_token(p + 1, end, inv, tok, cap_tok, &n, &bad);
         while (p < end && *p != ':') p++;
         if (p >= end) break;
         v = strtol(p + 1, (char **)&p, 10);
@@ -1117,7 +1155,7 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
         const char *eol = memchr(p, '\n', (size_t)(mt + mn - p)), *sp;
         const char *le = eol ? eol : mt + mn;
         size_t na = 0, nb2 = 0;
-        unsigned char a[512], bb[512], ab[1024];
+        unsigned char *ab = tok; /* A's bytes, then B's (at most the line's own bytes: the buffer holds vn + 1) */
         int la, lb, lab, bad2 = 0;
         if (le > p && le[-1] == '\r') le--;
         if (le == p || (le - p >= 8 && !memcmp(p, "#version", 8))) {
@@ -1130,27 +1168,30 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
             goto done;
         }
         /* each half is code points of the byte map (no quotes, no escapes) */
+        if ((size_t)(le - p) + 1 > cap_tok && !bytes_room(&tok, &cap_tok, (size_t)(le - p) + 1)) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        ab = tok;
         {
             const char *q;
             for (q = p; q < sp;) {
                 int k;
                 uint32_t cp = next_cp((const unsigned char *)q, 0, (size_t)(sp - q), &k);
                 q += k;
-                if (cp >= 324 || inv[cp] < 0 || na >= sizeof a) bad2 = 1;
-                else a[na++] = (unsigned char)inv[cp];
+                if (cp >= 324 || inv[cp] < 0) bad2 = 1;
+                else ab[na++] = (unsigned char)inv[cp];
             }
             for (q = sp + 1; q < le;) {
                 int k;
                 uint32_t cp = next_cp((const unsigned char *)q, 0, (size_t)(le - q), &k);
                 q += k;
-                if (cp >= 324 || inv[cp] < 0 || nb2 >= sizeof bb) bad2 = 1;
-                else bb[nb2++] = (unsigned char)inv[cp];
+                if (cp >= 324 || inv[cp] < 0) bad2 = 1;
+                else ab[na + nb2++] = (unsigned char)inv[cp];
             }
         }
-        memcpy(ab, a, na);
-        memcpy(ab + na, bb, nb2);
-        la = bad2 ? -1 : tmap_find(&tm, b, a, na);
-        lb = bad2 ? -1 : tmap_find(&tm, b, bb, nb2);
+        la = bad2 ? -1 : tmap_find(&tm, b, ab, na);
+        lb = bad2 ? -1 : tmap_find(&tm, b, ab + na, nb2);
         lab = bad2 ? -1 : tmap_find(&tm, b, ab, na + nb2);
         if (la < 0 || lb < 0 || lab < 0) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: line %d merges tokens that vocab.json does not have", merges_txt, nm + 2);
@@ -1164,11 +1205,10 @@ nmz_status nmz_bpe_load_gpt2(nmz_bpe **out, const char *vocab_json, const char *
         p = eol ? eol + 1 : mt + mn;
     }
     b->n_merges = nm;
-    /* special tokens: longer than a byte and made by no merge ("<|endoftext|>") */
-    for (i = 0; i < (size_t)count && b->n_special < 16; i++)
-        if (b->len[i] > 1 && !made[i]) b->special[b->n_special++] = (int)i;
-    s = finish(b);
+    /* special tokens: longer than a byte and made by no merge ("<|endoftext|>"), all of them */
+    s = find_specials(b, made) ? finish(b) : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 done:
+    free(tok);
     free(vj);
     free(mt);
     free(tm.h);
@@ -1181,15 +1221,16 @@ done:
     return s;
 }
 
-/* the bytes of a token written in GPT-2's byte-to-character map (no quotes, no escapes): 0 = ok */
-static int unmap(const char *s, size_t len, const int *inv, unsigned char *out, size_t cap, size_t *n) {
+/* the bytes of a token written in GPT-2's byte-to-character map (no quotes, no escapes): 0 = ok (out holds len
+ * bytes at least: a token's bytes are no more than its text's) */
+static int unmap(const char *s, size_t len, const int *inv, unsigned char *out, size_t *n) {
     size_t i = 0;
     *n = 0;
     while (i < len) {
         int k;
         uint32_t cp = next_cp((const unsigned char *)s, i, len, &k);
         i += (size_t)k;
-        if (cp >= 324 || inv[cp] < 0 || *n >= cap) return -1;
+        if (cp >= 324 || inv[cp] < 0) return -1;
         out[(*n)++] = (unsigned char)inv[cp];
     }
     return 0;
@@ -1201,7 +1242,8 @@ static int unmap(const char *s, size_t len, const int *inv, unsigned char *out, 
 nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *const *merges, int n_merges, const char *what) {
     uint32_t fwd[256];
     int inv[324], *made = NULL, i, nm = 0;
-    unsigned char tok[1024];
+    unsigned char *tok = NULL; /* a token's (or a merge's) bytes, as long as its text */
+    size_t cap_tok = 0;
     nmz_bpe *b = NULL;
     tmap tm;
     nmz_status s;
@@ -1209,12 +1251,18 @@ nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *
     *out = NULL;
     memset(&tm, 0, sizeof tm);
     byte_map(fwd, inv);
-    if (n < 256 || n > 10000000 || n_merges < 0) return nmz__fail(NMZ_ERR_FORMAT, "%s: %d tokens is not a byte-level BPE", what, n);
-    if ((s = bpe_alloc(&b, n, n_merges + 1, 16)) != NMZ_OK) return s;
+    /* ids are floats in a model (exact below 2^24): the only bound besides memory */
+    if (n < 256 || n > NMZ_MAX_VOCAB || n_merges < 0 || n_merges == INT_MAX)
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: %d tokens is not a byte-level BPE (256..%d)", what, n, NMZ_MAX_VOCAB);
+    if ((s = bpe_alloc(&b, n, n_merges + 1, 0)) != NMZ_OK) return s;
     b->n = n;
     for (i = 0; i < n; i++) {
-        size_t len = 0;
-        if (!tokens[i] || unmap(tokens[i], strlen(tokens[i]), inv, tok, sizeof tok, &len)) {
+        size_t len = 0, tl = tokens[i] ? strlen(tokens[i]) : 0;
+        if (tokens[i] && !bytes_room(&tok, &cap_tok, tl)) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        if (!tokens[i] || unmap(tokens[i], tl, inv, tok, &len)) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: token %d is not in GPT-2's byte-to-character map", what, i);
             goto done;
         }
@@ -1240,18 +1288,20 @@ nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *
     }
     for (i = 0; i < n_merges; i++) {
         const char *m = merges[i], *sp = m ? strchr(m, ' ') : NULL;
-        unsigned char a[512], bb[512], ab[1024];
-        size_t na = 0, nb2 = 0;
+        size_t na = 0, nb2 = 0, ml = m ? strlen(m) : 0;
+        unsigned char *ab;
         int la, lb, lab;
-        if (!sp || unmap(m, (size_t)(sp - m), inv, a, sizeof a, &na) ||
-            unmap(sp + 1, strlen(sp + 1), inv, bb, sizeof bb, &nb2)) {
+        if (!bytes_room(&tok, &cap_tok, ml)) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
+        ab = tok; /* A's bytes, then B's */
+        if (!sp || unmap(m, (size_t)(sp - m), inv, ab, &na) || unmap(sp + 1, strlen(sp + 1), inv, ab + na, &nb2)) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: merge %d is not \"A B\" in GPT-2's byte map", what, i);
             goto done;
         }
-        memcpy(ab, a, na);
-        memcpy(ab + na, bb, nb2);
-        la = tmap_find(&tm, b, a, na);
-        lb = tmap_find(&tm, b, bb, nb2);
+        la = tmap_find(&tm, b, ab, na);
+        lb = tmap_find(&tm, b, ab + na, nb2);
         lab = tmap_find(&tm, b, ab, na + nb2);
         if (la < 0 || lb < 0 || lab < 0) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: merge %d joins tokens the vocabulary does not have", what, i);
@@ -1264,10 +1314,9 @@ nmz_status nmz__bpe_from_lists(nmz_bpe **out, char *const *tokens, int n, char *
         nm++;
     }
     b->n_merges = nm;
-    for (i = 0; i < n && b->n_special < 16; i++)
-        if (b->len[i] > 1 && !made[i]) b->special[b->n_special++] = i;
-    s = finish(b);
+    s = find_specials(b, made) ? finish(b) : nmz__fail(NMZ_ERR_NOMEM, "out of memory");
 done:
+    free(tok);
     free(tm.h);
     free(tm.id);
     free(made);
@@ -1342,13 +1391,14 @@ nmz_status nmz_bpe_train_file(nmz_bpe **out, const char *path, int vocab_size, c
 /* --tokenizer PATH: a directory with GPT-2's vocab.json and merges.txt, or a
  * model file whose tokenizer is taken */
 nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out) {
-    char vj[1100], mt[1100];
+    char *vj, *mt;
     FILE *f;
+    nmz_status s;
     size_t n = strlen(path);
     *out = NULL;
     if (n >= 4 && !strcmp(path + n - 4, ".nmz")) {
         nmz_net *net = NULL;
-        nmz_status s = nmz_net_load(&net, path);
+        s = nmz_net_load(&net, path);
         if (s != NMZ_OK) return s;
         if (!nmz_net_tokenizer(net)) {
             nmz_net_free(net);
@@ -1358,13 +1408,20 @@ nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out) {
         nmz_net_free(net);
         return s;
     }
-    snprintf(vj, sizeof vj, "%.1000s/vocab.json", path);
-    snprintf(mt, sizeof mt, "%.1000s/merges.txt", path);
-    if (!(f = nmz__fopen(vj, "rb")))
-        return nmz__fail(NMZ_ERR_IO, "--tokenizer %s: no vocab.json there (a directory with GPT-2's vocab.json and "
-                                     "merges.txt, or a .nmz model with a tokenizer)", path);
-    fclose(f);
-    return nmz_bpe_load_gpt2(out, vj, mt);
+    vj = nmz__aprintf("%s/vocab.json", path);
+    mt = nmz__aprintf("%s/merges.txt", path);
+    if (!vj || !mt) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    } else if (!(f = nmz__fopen(vj, "rb"))) {
+        s = nmz__fail(NMZ_ERR_IO, "--tokenizer %s: no vocab.json there (a directory with GPT-2's vocab.json and "
+                                  "merges.txt, or a .nmz model with a tokenizer)", path);
+    } else {
+        fclose(f);
+        s = nmz_bpe_load_gpt2(out, vj, mt);
+    }
+    free(vj);
+    free(mt);
+    return s;
 }
 
 /* ------------------------------------------------- in model files (io/nmz.c) */
@@ -1396,22 +1453,32 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
     uint32_t version = 0, n = 0, nm = 0, ns = 0, v, i;
     nmz_bpe *b = NULL;
     nmz_status s;
-    unsigned char buf[4096];
     *out = NULL;
     nmz_read_u32(r, &version);
     if (nmz_read_u32(r, &n) != NMZ_OK) return nmz__last_status();
-    if ((version != 1 && version != 2) || n < 256 || n > 10000000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
-    if ((s = bpe_alloc(&b, (int)n, 1, 64)) != NMZ_OK) return s;
+    /* (2.2 read at most 10,000,000 tokens of 4096 bytes and 64 special tokens; ids are floats in a model, exact
+     * below 2^24: that is the bound now, and a token is as long as it is) */
+    if ((version != 1 && version != 2) || n < 256 || n > (uint32_t)NMZ_MAX_VOCAB)
+        return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
+    if ((s = bpe_alloc(&b, (int)n, 1, 0)) != NMZ_OK) return s;
     b->n = (int)n;
     for (i = 0; i < n; i++) {
-        if (nmz_read_u32(r, &v) != NMZ_OK || v > sizeof buf || get(r, buf, v) != NMZ_OK) {
+        unsigned char *t;
+        if (nmz_read_u32(r, &v) != NMZ_OK || v > (uint32_t)INT_MAX) {
             nmz_bpe_free(b);
             return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
         }
-        if ((s = set_token(b, (int)i, buf, v)) != NMZ_OK) {
+        if (!(t = malloc(v ? v : 1))) {
             nmz_bpe_free(b);
-            return s;
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory (a token of %u bytes)", (unsigned)v);
         }
+        if (get(r, t, v) != NMZ_OK) {
+            free(t);
+            nmz_bpe_free(b);
+            return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
+        }
+        b->tok[i] = t; /* its own bytes, as set_token would copy them */
+        b->len[i] = (int)v;
     }
     if (nmz_read_u32(r, &nm) != NMZ_OK || nm > n) {
         nmz_bpe_free(b);
@@ -1438,9 +1505,17 @@ nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_rea
         b->mres[i] = (int)d;
     }
     b->n_merges = (int)nm;
-    if (nmz_read_u32(r, &ns) != NMZ_OK || ns > 64) {
+    if (nmz_read_u32(r, &ns) != NMZ_OK || ns > n) { /* each one a token */
         nmz_bpe_free(b);
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt bpe section");
+    }
+    {
+        int *sp = realloc(b->special, ((size_t)ns + 1) * sizeof *sp);
+        if (!sp) {
+            nmz_bpe_free(b);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
+        b->special = sp;
     }
     for (i = 0; i < ns; i++) {
         if (nmz_read_u32(r, &v) != NMZ_OK) {

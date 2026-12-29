@@ -6,6 +6,7 @@
  * Tensors are [1, n] (one sample) when called from `trace` / `step`. */
 #include "explain.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -60,37 +61,14 @@ static const char *pnum(double v) {
 
 /* ---------------------------------------------------------- string builder */
 
-typedef struct sb {
-    char *s;
-    size_t len, cap;
-} sb;
-
-static void sb_add(sb *b, const char *fmt, ...) {
-    va_list ap;
-    int need;
-    va_start(ap, fmt);
-    need = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (need < 0) return;
-    if (b->len + (size_t)need + 1 > b->cap) {
-        size_t cap = (b->len + (size_t)need + 1) * 2;
-        char *p = realloc(b->s, cap);
-        if (!p) return;
-        b->s = p;
-        b->cap = cap;
-    }
-    va_start(ap, fmt);
-    vsnprintf(b->s + b->len, b->cap - b->len, fmt, ap);
-    va_end(ap);
-    b->len += (size_t)need;
+/* a line built piece by piece (internal.h's nmz__sb): whole, or the view says it ran out of memory */
+typedef nmz__sb sb;
+#define sb_add nmz__sb_add
+static const char *sb_str(sb *b) {
+    if (b->oom && nmz__ex()) nmz__ex()->oom = 1;
+    return nmz__sb_str(b);
 }
-
-static const char *sb_str(sb *b) { return b->s ? b->s : ""; }
-static void sb_free(sb *b) {
-    free(b->s);
-    b->s = NULL;
-    b->len = b->cap = 0;
-}
+#define sb_free nmz__sb_free
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -175,7 +153,7 @@ static void dense_forward(const nmz_trace_event *ev, const print_opts *o) {
     ex_printf("  z_j = b_j + %s_i x_i%sW_ij        x = this layer's input, W_ij = weight from input i to unit j\n",
            S_SUM, S_DOT);
     for (j = 0; j < u; j++) {
-        sb line = {NULL, 0, 0};
+        sb line = {0};
         if (over_limit(j, u, o)) break;
         sb_add(&line, "  z_%d = %s", j + 1, num(at(b, j)));
         for (i = 0; i < n; i++) {
@@ -237,11 +215,24 @@ static void act_forward(const nmz_trace_event *ev, const print_opts *o) {
 
 /* the heads of a loss spec ("bce", "mse:0-1,bce:2", "huber", "gauss"), each with its output and target columns, for
  * n outputs: 0 = not a heads loss */
-static int heads_of(const char *spec, int n, nmz_loss_head *h, int max) {
+/* room for every head a loss spec can name (each takes a character at least): free it; NULL without memory (the
+ * view reports it) or without a spec */
+static nmz_loss_head *heads_new(const char *spec) {
+    nmz_loss_head *h;
+    size_t n = spec ? strlen(spec) + 1 : 0;
+    if (!n) return NULL;
+    if (n > (size_t)INT_MAX || !(h = malloc(n * sizeof *h))) {
+        if (nmz__ex()) nmz__ex()->oom = 1;
+        return NULL;
+    }
+    return h;
+}
+
+static int heads_of(const char *spec, int n, nmz_loss_head *h) {
     nmz_loss kind;
     int nh = 0, i, tc = 0;
-    if (!spec || !strcmp(spec, "mse") || !strcmp(spec, "cross_entropy")) return 0;
-    if (nmz_loss_spec_parse(spec, &kind, h, max, &nh) != NMZ_OK || nh < 1) return 0;
+    if (!spec || !h || !strcmp(spec, "mse") || !strcmp(spec, "cross_entropy")) return 0;
+    if (nmz_loss_spec_parse(spec, &kind, h, (int)(strlen(spec) + 1), &nh) != NMZ_OK || nh < 1) return 0;
     for (i = 0; i < nh; i++) {
         if (h[i].count == 0) {
             h[i].first = 0;
@@ -335,12 +326,14 @@ static void loss_event(const nmz_trace_event *ev, const print_opts *o) {
     const nmz_tensor *y = nmz_trace_find(ev, "y"), *t = nmz_trace_find(ev, "t");
     int n = width(y), k;
     double L = NAN, sum = 0;
-    nmz_loss_head h[NMZ_MAX_LOSS_HEADS];
-    int nh = heads_of(ev->detail, n, h, NMZ_MAX_LOSS_HEADS);
+    nmz_loss_head *h = heads_new(ev->detail);
+    int nh = heads_of(ev->detail, n, h);
     if (nh > 0) {
         heads_loss_event(ev, h, nh, o);
+        free(h);
         return;
     }
+    free(h);
     nmz_trace_scalar_get(ev, "L", &L);
     ex_printf("\nLOSS  (%s)\n", ev->detail);
     if (!strcmp(ev->detail, "mse")) {
@@ -382,10 +375,10 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
         }
     } else {
         const nmz_tensor *y = nmz_trace_find(ev, "y"), *t = nmz_trace_find(ev, "t"), *g = nmz_trace_find(ev, "dL/dy");
-        nmz_loss_head h[NMZ_MAX_LOSS_HEADS];
+        nmz_loss_head *h = heads_new(ev->detail);
         int nh, i;
         n = width(y);
-        if ((nh = heads_of(ev->detail, n, h, NMZ_MAX_LOSS_HEADS)) > 0) { /* each head's own derivative */
+        if ((nh = heads_of(ev->detail, n, h)) > 0) { /* each head's own derivative */
             ex_printf("\n[loss] %s   (backward)   %sL/%sy = w_h%s%s%s/%sy, B = batch size = 1\n", ev->detail, S_D, S_D, S_DOT,
                    S_D, sym("ℓ", "l"), S_D);
             for (i = 0; i < nh; i++) {
@@ -414,8 +407,10 @@ static void loss_backward(const nmz_trace_event *ev, const print_opts *o) {
                         ex_printf("    %sL/%sy_%d = %s\n", S_D, S_D, c + 1, num(at(g, c)));
                 }
             }
+            free(h);
             return;
         }
+        free(h);
         ex_printf("\n[loss] %s   (backward)\n", ev->detail);
         ex_printf("  %sL/%sy_k = (y_k %s t_k) / B        B = batch size = 1\n", S_D, S_D, S_MINUS);
         for (k = 0; k < n; k++) {
@@ -487,7 +482,7 @@ static void dense_backward(const nmz_trace_event *ev, const print_opts *o) {
         ex_printf("  %sL/%sx_i = %s_j W_ij %s %s_j        (passed down: it is %sL/%sa of the layer below%s)\n", S_D, S_D,
                S_SUM, S_DOT, S_DELTA, S_D, S_D, ev->layer == 0 ? "; here: of the input" : "");
         for (i = 0; i < n; i++) {
-            sb line = {NULL, 0, 0};
+            sb line = {0};
             if (over_limit(i, n, o)) break;
             sb_add(&line, "  %sL/%sx_%d =", S_D, S_D, i + 1);
             for (j = 0; j < u; j++) {

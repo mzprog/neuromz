@@ -6,6 +6,7 @@
 #include "internal.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,19 +35,17 @@ static inline int parse_double(const char *s, double *out) {
 
 /* record "fmt" with one string argument as the error; returns 1 (as the
  * program's cli_fail did, so `return -fail1(...)` reads the same) */
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 0)))
+#endif
 static inline int fail1(const char *fmt, const char *arg) {
-    char msg[600];
-    snprintf(msg, sizeof msg, fmt, arg ? arg : "");
-    nmz__fail(NMZ_ERR_ARG, "%s", msg);
+    nmz__fail(NMZ_ERR_ARG, fmt, arg ? arg : "");
     return 1;
 }
 
-/* "WHAT: <the library's message>" */
+/* "WHAT: <the library's message>" (whole: nmz__fail formats the new text before the old one goes) */
 static inline int lib_fail(const char *what) {
-    char msg[512];
-    nmz_status s = nmz__last_status();
-    snprintf(msg, sizeof msg, "%s", nmz_last_error());
-    nmz__fail(s, "%s: %s", what, msg);
+    nmz__fail(nmz__last_status(), "%s: %s", what, nmz_last_error());
     return 1;
 }
 

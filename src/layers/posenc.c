@@ -12,6 +12,7 @@
 #include "internal.h"
 #include "transformer_parts.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,7 +182,7 @@ static nmz_status pos_load(nmz_layer **out, nmz_reader *r) {
     uint32_t kind = 0, len = 0;
     nmz_read_u32(r, &kind);
     if (nmz_read_u32(r, &len) != NMZ_OK) return r->err;
-    if (kind >= NMZ_POS_COUNT || len == 0 || len > 100000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt posenc config");
+    if (kind >= NMZ_POS_COUNT || len == 0 || len > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt posenc config");
     *out = nmz_layer_posenc((nmz_posenc)kind, (int)len);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
@@ -244,8 +245,8 @@ int nmz__posenc_length(const nmz_layer *l) { return l && l->ops == &nmz__posenc_
 nmz_layer *nmz_layer_posenc(nmz_posenc kind, int max_len) {
     pos_layer *p;
     nmz_layer *l;
-    if ((int)kind < 0 || kind >= NMZ_POS_COUNT || max_len < 1 || max_len > 100000) {
-        nmz__fail(NMZ_ERR_ARG, "posenc needs a kind (learned/sinusoidal) and a context length 1..100000");
+    if ((int)kind < 0 || kind >= NMZ_POS_COUNT || max_len < 1) {
+        nmz__fail(NMZ_ERR_ARG, "posenc needs a kind (learned/sinusoidal) and a context length of 1 or more");
         return NULL;
     }
     p = calloc(1, sizeof *p);

@@ -22,6 +22,9 @@
  * at their offset, like a safetensors tensor. */
 #include "weights.h"
 
+#include <limits.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,8 +42,9 @@ static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t
 static uint16_t le16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint64_t le64(const unsigned char *p) { return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32; }
 
+/* tail: the end of central directory record (22 bytes) and its longest comment (65535): the zip format's, kept */
 static int zip_entries(FILE *f, zentry **out, int *n_out, char *why, size_t wn) {
-    unsigned char tail[65557], *eocd = NULL, h[64];
+    unsigned char tail[65557], *eocd = NULL, h[64], *ex = NULL;
     int64_t size, start, cd_off, cd_size;
     int64_t i, n;
     size_t got;
@@ -67,11 +71,16 @@ static int zip_entries(FILE *f, zentry **out, int *n_out, char *why, size_t wn) 
         cd_size = (int64_t)le64(h + 40);
         cd_off = (int64_t)le64(h + 48);
     }
-    if (n < 1 || n > 1000000 || cd_off < 0 || cd_off + cd_size > size) return snprintf(why, wn, "a corrupt zip directory"), -1;
-    if (!(e = calloc((size_t)n, sizeof *e))) return snprintf(why, wn, "out of memory"), -1;
+    /* each entry of the directory takes at least 46 bytes of it: more entries than that are corrupt */
+    if (n < 1 || cd_off < 0 || cd_size < 0 || cd_off > size || cd_size > size - cd_off || n > cd_size / 46)
+        return snprintf(why, wn, "a corrupt zip directory"), -1;
+    if (n > INT_MAX) return snprintf(why, wn, "more entries than NeuroMZ counts (an int)"), -1;
+    if (!(e = calloc((size_t)n, sizeof *e)) || !(ex = malloc(65535))) { /* an extra field's longest (its u16 length) */
+        free(e);
+        return snprintf(why, wn, "out of memory"), -2;
+    }
     if (nmz__fseek64(f, cd_off, SEEK_SET) != 0) goto bad;
     for (i = 0; i < n; i++) {
-        unsigned char ex[1024];
         uint16_t nl, xl, cl;
         int64_t csize, lho;
         if (fread(h, 1, 46, f) != 46 || le32(h) != 0x02014b50u) goto bad;
@@ -84,7 +93,7 @@ static int zip_entries(FILE *f, zentry **out, int *n_out, char *why, size_t wn) 
         cl = le16(h + 32);
         if (!(e[k].name = malloc((size_t)nl + 1)) || fread(e[k].name, 1, nl, f) != nl) goto bad;
         e[k].name[nl] = '\0';
-        if (xl > sizeof ex || fread(ex, 1, xl, f) != xl) goto bad;
+        if (fread(ex, 1, xl, f) != xl) goto bad;
         { /* zip64 sizes and offset in the extra field, in this order, for the fields that were 0xFFFFFFFF */
             int p = 0;
             while (p + 4 <= xl) {
@@ -105,13 +114,18 @@ static int zip_entries(FILE *f, zentry **out, int *n_out, char *why, size_t wn) 
     for (i = 0; i < k; i++) { /* the data follows the local header and its own name and extra field */
         if (nmz__fseek64(f, e[i].data, SEEK_SET) != 0 || fread(h, 1, 30, f) != 30 || le32(h) != 0x04034b50u) goto bad;
         e[i].data += 30 + le16(h + 26) + le16(h + 28);
+        /* a stored entry's bytes are in the file (a compressed one's size is its size unpacked) */
+        if (e[i].data < 0 || e[i].data > size || (e[i].method == 0 && (e[i].size < 0 || e[i].size > size - e[i].data)))
+            goto bad;
     }
+    free(ex);
     *out = e;
     *n_out = k;
     return 0;
 bad:
     for (i = 0; i < k + 1 && i < n; i++) free(e[i].name);
     free(e);
+    free(ex);
     return snprintf(why, wn, "a corrupt zip directory"), -1;
 }
 
@@ -129,8 +143,8 @@ struct pval {
     int n, cap;
     /* V_STORAGE: s = key, dtype; V_TENSOR: storage key, dtype, offset, shape, stride */
     int dtype;
-    char dtype_name[24];
-    int64_t offset, shape[8], stride[8];
+    const char *dtype_name; /* storage_dtype's */
+    int64_t offset, shape[W_RANK], stride[W_RANK];
     int rank;
     pval *next_all;  /* every value made, to free them */
 };
@@ -142,8 +156,26 @@ typedef struct pvm {
     pval **memo;
     int64_t n_memo;
     pval *all;
-    char why[300];
+    size_t size;  /* the pickle's bytes */
+    char *why;    /* malloc'd: why it stopped */
+    int oom;
 } pvm;
+
+/* why the machine stops (the first reason kept); -1 */
+static int pv_why(pvm *m, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+static int pv_why(pvm *m, const char *fmt, ...) {
+    va_list ap;
+    if (m->why || m->oom) return -1;
+    va_start(ap, fmt);
+    m->why = nmz__vaprintf(fmt, ap);
+    va_end(ap);
+    if (!m->why) m->oom = 1;
+    return -1;
+}
 
 static pval *mk(pvm *m, int kind) {
     pval *v = calloc(1, sizeof *v);
@@ -155,11 +187,11 @@ static pval *mk(pvm *m, int kind) {
 }
 
 static int push(pvm *m, pval *v) {
-    if (!v) return snprintf(m->why, sizeof m->why, "out of memory"), -1;
+    if (!v) return (m->oom = 1, -1);
     if (m->sp == m->cap) {
         int cap = m->cap ? m->cap * 2 : 64;
         pval **s = realloc(m->stack, (size_t)cap * sizeof *s);
-        if (!s) return snprintf(m->why, sizeof m->why, "out of memory"), -1;
+        if (!s) return (m->oom = 1, -1);
         m->stack = s;
         m->cap = cap;
     }
@@ -194,7 +226,7 @@ static pval *pop_mark(pvm *m, int kind) {
 }
 
 static int need(pvm *m, size_t n) {
-    if ((size_t)(m->end - m->p) < n) return snprintf(m->why, sizeof m->why, "the pickle is cut off"), -1;
+    if ((size_t)(m->end - m->p) < n) return pv_why(m, "the pickle is cut off");
     return 0;
 }
 
@@ -208,11 +240,12 @@ static pval *str_of(pvm *m, size_t n) {
 }
 
 static int memo_put(pvm *m, int64_t idx, pval *v) {
-    if (idx < 0 || idx > 10000000) return snprintf(m->why, sizeof m->why, "a memo index out of range"), -1;
+    /* a pickler numbers its memo from 0, one entry per opcode at most: an index past the pickle's bytes is corrupt */
+    if (idx < 0 || (uint64_t)idx > m->size) return pv_why(m, "a memo index out of range");
     if (idx >= m->n_memo) {
         int64_t n = idx + 1 > m->n_memo * 2 ? idx + 1 : m->n_memo * 2;
         pval **t = realloc(m->memo, (size_t)n * sizeof *t);
-        if (!t) return snprintf(m->why, sizeof m->why, "out of memory"), -1;
+        if (!t) return (m->oom = 1, -1);
         memset(t + m->n_memo, 0, (size_t)(n - m->n_memo) * sizeof *t);
         m->memo = t;
         m->n_memo = n;
@@ -221,8 +254,8 @@ static int memo_put(pvm *m, int64_t idx, pval *v) {
     return 0;
 }
 
-/* a storage class's element type */
-static int storage_dtype(const char *g, char *name, size_t n) {
+/* a storage class's element type (and its name) */
+static int storage_dtype(const char *g, const char **name) {
     static const struct {
         const char *cls;
         int dtype;
@@ -235,17 +268,16 @@ static int storage_dtype(const char *g, char *name, size_t n) {
     size_t i;
     for (i = 0; i < sizeof k / sizeof k[0]; i++)
         if (!strcmp(g, k[i].cls)) {
-            snprintf(name, n, "%s", k[i].name);
+            if (name) *name = k[i].name;
             return k[i].dtype;
         }
     return -1;
 }
 
 static int is_known_global(const char *g) {
-    char tmp[24];
     return !strcmp(g, "collections.OrderedDict") || !strcmp(g, "torch._utils._rebuild_tensor_v2") ||
            !strcmp(g, "torch._utils._rebuild_parameter") || !strcmp(g, "torch._utils._rebuild_parameter_with_state") ||
-           storage_dtype(g, tmp, sizeof tmp) >= 0;
+           storage_dtype(g, NULL) >= 0;
 }
 
 static char *dupstr(const char *s) { /* strdup is not ISO C (MSVC names it _strdup) */
@@ -276,11 +308,15 @@ static pval *reduce(pvm *m, const pval *g, const pval *args) {
         st = args->items[0];
         sz = args->items[2];
         sd = args->items[3];
-        if (st->kind != V_STORAGE || sz->kind != V_TUPLE || sd->kind != V_TUPLE || sz->n != sd->n || sz->n > 8) return NULL;
+        if (st->kind != V_STORAGE || sz->kind != V_TUPLE || sd->kind != V_TUPLE || sz->n != sd->n) return NULL;
+        if (sz->n > W_RANK) {
+            pv_why(m, "a tensor of %d dimensions; NeuroMZ's parameters have at most %d", sz->n, NMZ_MAX_RANK);
+            return NULL;
+        }
         if (!(t = mk(m, V_TENSOR))) return NULL;
         t->s = st->s ? dupstr(st->s) : NULL;
         t->dtype = st->dtype;
-        snprintf(t->dtype_name, sizeof t->dtype_name, "%s", st->dtype_name);
+        t->dtype_name = st->dtype_name;
         t->offset = as_int(args->items[1], &ok);
         t->rank = sz->n;
         for (k = 0; k < sz->n; k++) {
@@ -315,7 +351,7 @@ static int run(pvm *m) {
         case 'N': if (push(m, mk(m, V_NONE))) return -1; break;
         case 0x88:
         case 0x89:
-            if (!(v = mk(m, V_BOOL))) return snprintf(m->why, sizeof m->why, "out of memory"), -1;
+            if (!(v = mk(m, V_BOOL))) return (m->oom = 1, -1);
             v->i = op == 0x88;
             if (push(m, v)) return -1;
             break;
@@ -334,7 +370,7 @@ static int run(pvm *m) {
             uint64_t u = 0;
             if (need(m, 1)) return -1;
             nb = *m->p++;
-            if (nb > 8 || need(m, (size_t)nb) || !(v = mk(m, V_INT))) return snprintf(m->why, sizeof m->why, "a long integer"), -1;
+            if (nb > 8 || need(m, (size_t)nb) || !(v = mk(m, V_INT))) return pv_why(m, "a long integer");
             for (k = nb - 1; k >= 0; k--) u = u << 8 | m->p[k];
             if (nb && nb < 8 && (m->p[nb - 1] & 0x80)) u |= ~(uint64_t)0 << (8 * nb);
             v->i = (int64_t)u;
@@ -378,7 +414,7 @@ static int run(pvm *m) {
         case 0x86:
         case 0x87: {
             int k, c = op - 0x84;
-            if (m->sp < c || !(v = mk(m, V_TUPLE))) return snprintf(m->why, sizeof m->why, "a tuple of an empty stack"), -1;
+            if (m->sp < c || !(v = mk(m, V_TUPLE))) return pv_why(m, "a tuple of an empty stack");
             for (k = m->sp - c; k < m->sp; k++)
                 if (add_item(v, m->stack[k])) return -1;
             m->sp -= c;
@@ -389,13 +425,13 @@ static int run(pvm *m) {
         case 'd': if (push(m, pop_mark(m, V_DICT))) return -1; break;
         case 'a': /* APPEND */
             if (!(v = pop(m)) || m->sp < 1 || m->stack[m->sp - 1]->kind != V_LIST || add_item(m->stack[m->sp - 1], v))
-                return snprintf(m->why, sizeof m->why, "APPEND to a value that is not a list"), -1;
+                return pv_why(m, "APPEND to a value that is not a list");
             break;
         case 'e': { /* APPENDS */
             pval *items = pop_mark(m, V_TUPLE);
             int k;
             if (!items || m->sp < 1 || m->stack[m->sp - 1]->kind != V_LIST)
-                return snprintf(m->why, sizeof m->why, "APPENDS to a value that is not a list"), -1;
+                return pv_why(m, "APPENDS to a value that is not a list");
             for (k = 0; k < items->n; k++)
                 if (add_item(m->stack[m->sp - 1], items->items[k])) return -1;
             break;
@@ -405,13 +441,13 @@ static int run(pvm *m) {
             a = pop(m);
             if (!a || !b || m->sp < 1 || m->stack[m->sp - 1]->kind != V_DICT || add_item(m->stack[m->sp - 1], a) ||
                 add_item(m->stack[m->sp - 1], b))
-                return snprintf(m->why, sizeof m->why, "SETITEM on a value that is not a dict"), -1;
+                return pv_why(m, "SETITEM on a value that is not a dict");
             break;
         case 'u': { /* SETITEMS */
             pval *items = pop_mark(m, V_TUPLE);
             int k;
             if (!items || items->n % 2 || m->sp < 1 || m->stack[m->sp - 1]->kind != V_DICT)
-                return snprintf(m->why, sizeof m->why, "SETITEMS on a value that is not a dict"), -1;
+                return pv_why(m, "SETITEMS on a value that is not a dict");
             for (k = 0; k < items->n; k++)
                 if (add_item(m->stack[m->sp - 1], items->items[k])) return -1;
             break;
@@ -420,15 +456,15 @@ static int run(pvm *m) {
             const unsigned char *nl1 = memchr(m->p, '\n', (size_t)(m->end - m->p)), *nl2;
             if (!nl1 || !(nl2 = memchr(nl1 + 1, '\n', (size_t)(m->end - nl1 - 1))) || !(v = mk(m, V_GLOBAL)) ||
                 !(v->s = malloc((size_t)(nl2 - m->p) + 1)))
-                return snprintf(m->why, sizeof m->why, "a corrupt GLOBAL"), -1;
+                return pv_why(m, "a corrupt GLOBAL");
             memcpy(v->s, m->p, (size_t)(nl1 - m->p));
             v->s[nl1 - m->p] = '.';
             memcpy(v->s + (nl1 - m->p) + 1, nl1 + 1, (size_t)(nl2 - nl1 - 1));
             v->s[nl2 - m->p] = '\0';
             m->p = nl2 + 1;
             if (!is_known_global(v->s))
-                return snprintf(m->why, sizeof m->why, "the pickle names %.200s, which a state dict does not use; NeuroMZ runs no "
-                                                       "code from a model file", v->s), -1;
+                return pv_why(m, "the pickle names %s, which a state dict does not use; NeuroMZ runs no code from a model "
+                                 "file", v->s);
             if (push(m, v)) return -1;
             break;
         }
@@ -437,11 +473,11 @@ static int run(pvm *m) {
             a = pop(m);
             if (!a || !b || a->kind != V_STR || b->kind != V_STR || !(v = mk(m, V_GLOBAL)) ||
                 !(v->s = malloc(strlen(a->s) + strlen(b->s) + 2)))
-                return snprintf(m->why, sizeof m->why, "a corrupt STACK_GLOBAL"), -1;
+                return pv_why(m, "a corrupt STACK_GLOBAL");
             sprintf(v->s, "%s.%s", a->s, b->s);
             if (!is_known_global(v->s))
-                return snprintf(m->why, sizeof m->why, "the pickle names %.200s, which a state dict does not use; NeuroMZ runs no "
-                                                       "code from a model file", v->s), -1;
+                return pv_why(m, "the pickle names %s, which a state dict does not use; NeuroMZ runs no code from a model "
+                                 "file", v->s);
             if (push(m, v)) return -1;
             break;
         }
@@ -466,16 +502,16 @@ static int run(pvm *m) {
             if (need(m, op == 'h' ? 1 : 4)) return -1;
             n = op == 'h' ? m->p[0] : (int64_t)le32(m->p);
             m->p += op == 'h' ? 1 : 4;
-            if (n < 0 || n >= m->n_memo || !m->memo[n]) return snprintf(m->why, sizeof m->why, "a memo entry that is not there"), -1;
+            if (n < 0 || n >= m->n_memo || !m->memo[n]) return pv_why(m, "a memo entry that is not there");
             if (push(m, m->memo[n])) return -1;
             break;
         case 'Q': { /* BINPERSID: ("storage", StorageClass, key, location, numel) */
             pval *pid = pop(m);
             if (!pid || pid->kind != V_TUPLE || pid->n < 3 || pid->items[0]->kind != V_STR || strcmp(pid->items[0]->s, "storage") ||
                 pid->items[1]->kind != V_GLOBAL || pid->items[2]->kind != V_STR || !(v = mk(m, V_STORAGE)))
-                return snprintf(m->why, sizeof m->why, "a persistent id that is not a storage"), -1;
-            v->dtype = storage_dtype(pid->items[1]->s, v->dtype_name, sizeof v->dtype_name);
-            if (v->dtype < 0) return snprintf(m->why, sizeof m->why, "a storage of %.100s", pid->items[1]->s), -1;
+                return pv_why(m, "a persistent id that is not a storage");
+            v->dtype = storage_dtype(pid->items[1]->s, &v->dtype_name);
+            if (v->dtype < 0) return pv_why(m, "a storage of %s", pid->items[1]->s);
             if (!(v->s = dupstr(pid->items[2]->s))) return -1;
             if (push(m, v)) return -1;
             break;
@@ -483,9 +519,9 @@ static int run(pvm *m) {
         case 'R': { /* REDUCE: callable(args), made here only for the known globals */
             pval *args = pop(m), *g = pop(m);
             if (!args || !g || g->kind != V_GLOBAL)
-                return snprintf(m->why, sizeof m->why, "REDUCE of something that is not a known function"), -1;
+                return pv_why(m, "REDUCE of something that is not a known function");
             if (!(v = reduce(m, g, args)))
-                return snprintf(m->why, sizeof m->why, "%.200s with arguments NeuroMZ does not expect", g->s), -1;
+                return pv_why(m, "%s with arguments NeuroMZ does not expect", g->s);
             if (push(m, v)) return -1;
             break;
         }
@@ -493,11 +529,11 @@ static int run(pvm *m) {
             a = pop(m);
             b = pop(m);
             if (!a || !b || b->kind != V_GLOBAL || strcmp(b->s, "collections.OrderedDict"))
-                return snprintf(m->why, sizeof m->why, "NEWOBJ of %.200s", b && b->s ? b->s : "?"), -1;
+                return pv_why(m, "NEWOBJ of %s", b && b->s ? b->s : "?");
             if (push(m, mk(m, V_DICT))) return -1;
             break;
         case 'b': /* BUILD: an object's state (an OrderedDict's _metadata): dropped */
-            if (!pop(m) || m->sp < 1) return snprintf(m->why, sizeof m->why, "BUILD on an empty stack"), -1;
+            if (!pop(m) || m->sp < 1) return pv_why(m, "BUILD on an empty stack");
             break;
         case '0': /* POP */
             if (!pop(m)) return -1;
@@ -509,10 +545,10 @@ static int run(pvm *m) {
             if (m->sp < 1 || push(m, m->stack[m->sp - 1])) return -1;
             break;
         default:
-            return snprintf(m->why, sizeof m->why, "pickle opcode 0x%02X, which a state dict does not use", op), -1;
+            return pv_why(m, "pickle opcode 0x%02X, which a state dict does not use", op);
         }
     }
-    return snprintf(m->why, sizeof m->why, "the pickle has no STOP"), -1;
+    return pv_why(m, "the pickle has no STOP");
 }
 
 static void pvm_free(pvm *m) {
@@ -526,6 +562,7 @@ static void pvm_free(pvm *m) {
     }
     free(m->stack);
     free(m->memo);
+    free(m->why);
 }
 
 /* the dict of tensors: the top value, or its "state_dict" / "model" entry */
@@ -540,30 +577,35 @@ static const pval *state_dict(const pval *top) {
     return NULL;
 }
 
-nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
-    char why[300], abs[1200], prefix[256] = "";
+static nmz_status torch_read(nmz__weights *w, const char *path, const char *abs) {
+    char why[300], *prefix = NULL, *want = NULL, *entry = NULL;
     zentry *e = NULL;
-    int n = 0, i, k;
+    int n = 0, i, k, z;
     FILE *f = nmz__fopen(path, "rb");
     unsigned char *pkl = NULL;
     pvm m;
     const pval *sd;
     nmz_status s = NMZ_OK;
-    nmz__abspath(path, abs, sizeof abs);
     if (!f) return nmz__fail(NMZ_ERR_IO, "cannot open %s", abs);
-    w->files[0] = f;
+    w->file = f;
     {
         unsigned char h[2];
         if (fread(h, 1, 2, f) == 2 && h[0] == 0x80)
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: a PyTorch file from before PyTorch 1.6 (one pickle, no zip): load and "
                                                   "torch.save it again with a newer PyTorch, or save its safetensors", abs);
     }
-    if (zip_entries(f, &e, &n, why, sizeof why)) return nmz__fail(NMZ_ERR_FORMAT, "%s: %s", abs, why);
+    if ((z = zip_entries(f, &e, &n, why, sizeof why)) != 0)
+        return z == -2 ? nmz__fail(NMZ_ERR_NOMEM, "out of memory") : nmz__fail(NMZ_ERR_FORMAT, "%s: %s", abs, why);
     memset(&m, 0, sizeof m);
     for (i = 0; i < n; i++) { /* <prefix>/data.pkl */
         size_t L = strlen(e[i].name);
-        if (L >= 9 && !strcmp(e[i].name + L - 9, "/data.pkl") && L - 9 < sizeof prefix) {
-            snprintf(prefix, sizeof prefix, "%.*s", (int)(L - 9), e[i].name);
+        if (L >= 9 && !strcmp(e[i].name + L - 9, "/data.pkl")) {
+            if (!(prefix = malloc(L - 8))) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            memcpy(prefix, e[i].name, L - 9);
+            prefix[L - 9] = '\0';
             break;
         }
     }
@@ -571,13 +613,19 @@ nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: a zip archive without data.pkl: not a torch.save file", abs);
         goto done;
     }
-    if (e[i].method != 0 || e[i].size > (256 << 20)) {
+    if (e[i].method != 0) {
         s = nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: data.pkl is compressed (method %d); torch.save stores it as it is", abs, e[i].method);
         goto done;
     }
+    if (e[i].size < 0 || (uint64_t)e[i].size >= SIZE_MAX) {
+        s = nmz__fail(NMZ_ERR_FORMAT, "%s: a corrupt size of data.pkl", abs);
+        goto done;
+    }
+    if (!(want = nmz__aprintf("%s/byteorder", prefix))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
     for (k = 0; k < n; k++) { /* a big-endian file */
-        char want[300];
-        snprintf(want, sizeof want, "%s/byteorder", prefix);
         if (!strcmp(e[k].name, want) && e[k].size >= 3) {
             char bo[8] = "";
             if (nmz__fseek64(f, e[k].data, SEEK_SET) == 0 && fread(bo, 1, 3, f) == 3 && !strncmp(bo, "big", 3)) {
@@ -586,15 +634,22 @@ nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
             }
         }
     }
-    if (!(pkl = malloc((size_t)e[i].size)) || nmz__fseek64(f, e[i].data, SEEK_SET) != 0 ||
-        fread(pkl, 1, (size_t)e[i].size, f) != (size_t)e[i].size) {
+    if ((s = nmz__host_memory_check((size_t)e[i].size, "reading the pickle of a PyTorch file (data.pkl)")) != NMZ_OK)
+        goto done;
+    if (!(pkl = malloc(e[i].size ? (size_t)e[i].size : 1))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (data.pkl: %lld bytes)", (long long)e[i].size);
+        goto done;
+    }
+    if (nmz__fseek64(f, e[i].data, SEEK_SET) != 0 || fread(pkl, 1, (size_t)e[i].size, f) != (size_t)e[i].size) {
         s = nmz__fail(NMZ_ERR_FORMAT, "%s: cannot read data.pkl", abs);
         goto done;
     }
     m.p = pkl;
     m.end = pkl + e[i].size;
+    m.size = (size_t)e[i].size;
     if (run(&m) || m.sp < 1) {
-        s = nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: %s", abs, m.why[0] ? m.why : "an empty pickle");
+        s = m.oom ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
+                  : nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: %s", abs, m.why ? m.why : "an empty pickle");
         goto done;
     }
     if (!(sd = state_dict(m.stack[m.sp - 1]))) {
@@ -603,21 +658,32 @@ nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
     }
     for (k = 0; k + 1 < sd->n; k += 2) {
         const pval *key = sd->items[k], *t = sd->items[k + 1];
-        char entry[600];
         nmz__wtensor *wt;
-        int64_t count = 1, want = 1, es;
-        int d, j;
+        int64_t count = 1, want_stride = 1, es;
+        int d, j, big = 0;
         if (key->kind != V_STR || t->kind != V_TENSOR) continue; /* not a tensor (a buffer's metadata, a number) */
         for (d = t->rank - 1; d >= 0; d--) { /* contiguous: row-major strides */
-            if (t->shape[d] != 1 && t->stride[d] != want) break;
-            want *= t->shape[d];
+            if (t->shape[d] != 1 && t->stride[d] != want_stride) break;
+            if (t->shape[d] < 0 || (t->shape[d] && want_stride > INT64_MAX / 8 / t->shape[d])) {
+                big = 1;
+                break;
+            }
+            want_stride *= t->shape[d];
+        }
+        if (big) {
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: tensor '%s' has a corrupt shape", abs, key->s);
+            goto done;
         }
         if (d >= 0) {
             s = nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: tensor '%s' is not contiguous (strides); save it with .contiguous()", abs, key->s);
             goto done;
         }
-        for (d = 0; d < t->rank; d++) count *= t->shape[d];
-        snprintf(entry, sizeof entry, "%s/data/%s", prefix, t->s);
+        for (d = 0; d < t->rank; d++) count *= t->shape[d]; /* (at most INT64_MAX / 8: the strides' check) */
+        free(entry);
+        if (!(entry = nmz__aprintf("%s/data/%s", prefix, t->s))) {
+            s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            goto done;
+        }
         for (j = 0; j < n && strcmp(e[j].name, entry); j++) {
         }
         if (j == n || e[j].method != 0) {
@@ -632,19 +698,30 @@ nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
         wt->rank = t->rank;
         memcpy(wt->shape, t->shape, sizeof wt->shape);
         wt->dtype = t->dtype;
-        snprintf(wt->dtype_name, sizeof wt->dtype_name, "%s", t->dtype_name);
-        wt->offset = e[j].data + t->offset * es;
-        wt->nbytes = count * es;
-        if (es && t->offset * es + count * es > e[j].size) {
+        wt->dtype_name = t->dtype_name;
+        if (es && (t->offset < 0 || t->offset > INT64_MAX / 8 || t->offset * es > e[j].size ||
+                   count * es > e[j].size - t->offset * es)) {
             s = nmz__fail(NMZ_ERR_FORMAT, "%s: tensor '%s' runs past its storage", abs, key->s);
             goto done;
         }
+        wt->offset = e[j].data + t->offset * es;
+        wt->nbytes = count * es;
     }
     if (!w->n) s = nmz__fail(NMZ_ERR_FORMAT, "%s: its state dict has no tensors", abs);
 done:
     pvm_free(&m);
     free(pkl);
+    free(prefix);
+    free(want);
+    free(entry);
     for (i = 0; i < n; i++) free(e[i].name);
     free(e);
+    return s;
+}
+
+nmz_status nmz__torch_open(nmz__weights *w, const char *path) {
+    char *abs = nmz__abspath_dup(path);
+    nmz_status s = torch_read(w, path, abs ? abs : path);
+    free(abs);
     return s;
 }

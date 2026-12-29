@@ -22,6 +22,7 @@
 #include "weights.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -34,33 +35,19 @@ static void tell(nmz_line_fn print, void *user, const char *fmt, ...)
 #endif
     ;
 static void tell(nmz_line_fn print, void *user, const char *fmt, ...) {
-    char line[512];
+    char *line;
     va_list ap;
     if (!print) return;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    line = nmz__vaprintf(fmt, ap);
     va_end(ap);
-    print(line, user);
+    print(line ? line : "(out of memory for this line)", user);
+    free(line);
 }
 
 /* config.json: the value after "key": (a number, true/false, null, or a string) */
-static const char *cfg_value(const char *js, const char *key) {
-    char pat[80];
-    const char *p;
-    if (!js) return NULL;
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    if (!(p = strstr(js, pat))) return NULL;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
-    return p;
-}
-
-static int cfg_num(const char *js, const char *key, double *v) {
-    const char *p = cfg_value(js, key);
-    if (!p || !((*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return 0;
-    *v = strtod(p, NULL);
-    return 1;
-}
+#define cfg_value nmz__json_value
+#define cfg_num nmz__json_number
 
 /* 1 true, 0 false, -1 absent or null */
 static int cfg_bool(const char *js, const char *key) {
@@ -71,27 +58,31 @@ static int cfg_bool(const char *js, const char *key) {
     return -1;
 }
 
-static int cfg_str(const char *js, const char *key, char *out, size_t n) {
-    const char *p = cfg_value(js, key), *q;
-    if (!p || *p != '"' || !(q = strchr(p + 1, '"')) || (size_t)(q - p - 1) >= n) return 0;
-    memcpy(out, p + 1, (size_t)(q - p - 1));
-    out[q - p - 1] = '\0';
-    return 1;
-}
+/* GGUF's key of a setting: general.architecture's prefix + "." + gkey (malloc'd; NULL: no memory) */
+static char *gguf_key(const nmz__import_src *src, const char *gkey) { return nmz__aprintf("%s.%s", src->gguf_arch, gkey); }
 
-/* a setting: config.json's key, or GGUF's "llama." + gkey */
+/* a setting: config.json's key, or GGUF's "llama." + gkey (-1: no memory for the key) */
 static int setting(const nmz__import_src *src, const char *key, const char *gkey, double *v) {
     if (src->gguf) {
-        char k[96];
-        snprintf(k, sizeof k, "%s.%s", src->gguf_arch, gkey);
-        return nmz__weights_meta_num(src->w, k, v);
+        char *k = gguf_key(src, gkey);
+        int r = k ? nmz__weights_meta_num(src->w, k, v) : -1;
+        free(k);
+        return r;
     }
     return cfg_num(src->cfg, key, v);
 }
 
+/* a setting as an int of at least lo into *out: 1 set, 0 absent; -1 (and *bad) not one, or no memory */
+static int int_setting(const nmz__import_src *src, const char *key, const char *gkey, int lo, int *out, int *bad) {
+    double v;
+    int r = setting(src, key, gkey, &v);
+    if (r < 0 || (r && !nmz__json_int(v, lo, out))) return *bad = 1, -1;
+    return r;
+}
+
 typedef struct names {
     int gguf;
-    char buf[160];
+    char buf[160]; /* the longest role below, "model.layers.", an int and a dot: bounded by this file's names */
 } names;
 
 /* the tensor of a role in layer i (-1: not in a layer) in the file's naming */
@@ -106,7 +97,7 @@ static const char *tname(names *n, const char *hf, const char *gg, int i) {
  * GGUF q or k whose rows are put back in Hugging Face's order first (heads of t->shape[1]/heads rows) */
 static nmz_status fill(const nmz__weights *w, const char *name, nmz_tensor *t, int transpose, int heads) {
     int i = nmz__weights_find(w, name), rank = 0, r, c;
-    int64_t shape[8];
+    int64_t shape[W_RANK];
     float *tmp, *dst = nmz__hw(t);
     nmz_status s;
     if (i < 0) return nmz__fail(NMZ_ERR_FORMAT, "the checkpoint has no tensor '%s'", name);
@@ -166,15 +157,18 @@ static nmz_status tokenizer(const nmz__import_src *src, int V, nmz_bpe **out, nm
         if (nt < 0 || nm < 0)
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "the file's tokenizer has no merges (tokenizer.ggml.merges): not a byte-level "
                                                   "BPE, the kind NeuroMZ reads");
-        if (nt > 10000000 || nm > 10000000) return nmz__fail(NMZ_ERR_FORMAT, "the tokenizer's lists are too long");
+        if (nt > INT_MAX || nm > INT_MAX) /* (the tokenizer counts in int) */
+            return nmz__fail(NMZ_ERR_FORMAT, "the tokenizer's lists are longer than an int counts");
         if ((s = nmz__bpe_from_lists(out, tok, (int)nt, mer, (int)nm, "the GGUF tokenizer")) != NMZ_OK) return s;
     } else {
-        char vj[1100], mt[1100];
-        snprintf(vj, sizeof vj, "%.1000s/vocab.json", src->dir);
-        snprintf(mt, sizeof mt, "%.1000s/merges.txt", src->dir);
-        if (!nmz__is_file(vj) || !nmz__is_file(mt))
-            return nmz__fail(NMZ_ERR_FORMAT, "%s: no vocab.json and merges.txt (a byte-level BPE tokenizer) beside the weights", src->dir);
-        if ((s = nmz_bpe_load_gpt2(out, vj, mt)) != NMZ_OK) return s;
+        char *vj = nmz__aprintf("%s/vocab.json", src->dir), *mt = nmz__aprintf("%s/merges.txt", src->dir);
+        if (!vj || !mt) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        else if (!nmz__is_file(vj) || !nmz__is_file(mt))
+            s = nmz__fail(NMZ_ERR_FORMAT, "%s: no vocab.json and merges.txt (a byte-level BPE tokenizer) beside the weights", src->dir);
+        else s = nmz_bpe_load_gpt2(out, vj, mt);
+        free(vj);
+        free(mt);
+        if (s != NMZ_OK) return s;
     }
     if (nmz_bpe_size(*out) != V) {
         s = nmz__fail(NMZ_ERR_FORMAT, "the tokenizer has %d tokens, the model %d", nmz_bpe_size(*out), V);
@@ -223,7 +217,9 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     double v;
     int L = 0, D = 0, H = 0, K = 0, F = 0, P = 0, V = 0, hd = 0, i, pass, tied, bias = 0, shape[1] = {NMZ_ANY_LENGTH};
     double eps = 1e-6, theta = 10000.0;
-    char act[32] = "silu";
+    char *act_cfg = NULL;
+    const char *act = "silu";
+    int bad = 0, gelu;
     names nm;
     nmz_net *net = NULL;
     nmz_bpe *bpe = NULL;
@@ -232,55 +228,76 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
     *out = NULL;
     nm.gguf = src->gguf;
     /* the settings */
-    if (setting(src, "num_hidden_layers", "block_count", &v)) L = (int)v;
-    if (setting(src, "hidden_size", "embedding_length", &v)) D = (int)v;
-    if (setting(src, "num_attention_heads", "attention.head_count", &v)) H = (int)v;
+    int_setting(src, "num_hidden_layers", "block_count", 1, &L, &bad);
+    int_setting(src, "hidden_size", "embedding_length", 1, &D, &bad);
+    int_setting(src, "num_attention_heads", "attention.head_count", 1, &H, &bad);
     K = H;
-    if (setting(src, "num_key_value_heads", "attention.head_count_kv", &v)) K = (int)v;
-    if (setting(src, "intermediate_size", "feed_forward_length", &v)) F = (int)v;
-    if (setting(src, "max_position_embeddings", "context_length", &v)) P = (int)v;
-    if (setting(src, "rms_norm_eps", "attention.layer_norm_rms_epsilon", &v)) eps = v;
-    if (setting(src, "rope_theta", "rope.freq_base", &v)) theta = v;
-    if (setting(src, "head_dim", "rope.dimension_count", &v)) hd = (int)v;
+    int_setting(src, "num_key_value_heads", "attention.head_count_kv", 1, &K, &bad);
+    int_setting(src, "intermediate_size", "feed_forward_length", 1, &F, &bad);
+    int_setting(src, "max_position_embeddings", "context_length", 0, &P, &bad);
+    if (setting(src, "rms_norm_eps", "attention.layer_norm_rms_epsilon", &v) > 0) eps = v;
+    if (setting(src, "rope_theta", "rope.freq_base", &v) > 0) theta = v;
+    int_setting(src, "head_dim", "rope.dimension_count", 1, &hd, &bad);
     if (src->gguf) {
         char *const *tok;
         int64_t nt = nmz__weights_meta_strs(w, "tokenizer.ggml.tokens", &tok);
-        char k[96];
+        char *k;
         const char *sc;
-        V = nt > 0 ? (int)nt : 0;
-        if (setting(src, "vocab_size", "vocab_size", &v)) V = (int)v;
-        snprintf(k, sizeof k, "%s.rope.scaling.type", src->gguf_arch);
-        if ((sc = nmz__weights_meta_str(w, k)) != NULL && strcmp(sc, "none"))
+        int r;
+        V = nt > 0 && nt <= INT_MAX ? (int)nt : 0;
+        int_setting(src, "vocab_size", "vocab_size", 1, &V, &bad);
+        if (!(k = gguf_key(src, "rope.scaling.type"))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        sc = nmz__weights_meta_str(w, k);
+        free(k);
+        if (sc != NULL && strcmp(sc, "none"))
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "rope scaling '%s': NeuroMZ's rotary positions are not scaled", sc);
         tied = nmz__weights_find(w, "output.weight") < 0;
         bias = nmz__weights_find(w, "blk.0.attn_q.bias") >= 0;
-        snprintf(k, sizeof k, "%s.attention.sliding_window", src->gguf_arch);
-        if (nmz__weights_meta_num(w, k, &v) && v > 0 && (P <= 0 || v < P))
+        if (!(k = gguf_key(src, "attention.sliding_window"))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        r = nmz__weights_meta_num(w, k, &v);
+        free(k);
+        if (r && v > 0 && (P <= 0 || v < P))
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "an attention window of %g positions: NeuroMZ's attention sees every earlier "
                                                   "position", v);
     } else {
         const char *rs = cfg_value(src->cfg, "rope_scaling");
-        if (cfg_num(src->cfg, "vocab_size", &v)) V = (int)v;
+        if (cfg_num(src->cfg, "vocab_size", &v) && !nmz__json_int(v, 1, &V)) bad = 1;
         if (rs && *rs != 'n')
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s/config.json: rope_scaling is set; NeuroMZ's rotary positions are not scaled",
                              src->dir);
-        cfg_str(src->cfg, "hidden_act", act, sizeof act);
+        if (nmz__json_string(src->cfg, "hidden_act", &act_cfg) < 0) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if (act_cfg) act = act_cfg;
         tied = cfg_bool(src->cfg, "tie_word_embeddings");
         if (tied < 0) tied = nmz__weights_find(w, "lm_head.weight") < 0; /* not said: tied when there is no lm_head */
         bias = nmz__weights_find(w, "model.layers.0.self_attn.q_proj.bias") >= 0; /* the weights say it */
-        if (cfg_num(src->cfg, "sliding_window", &v) && v > 0 && (P <= 0 || v < P) && cfg_bool(src->cfg, "use_sliding_window") != 0)
+        if (cfg_num(src->cfg, "sliding_window", &v) && v > 0 && (P <= 0 || v < P) && cfg_bool(src->cfg, "use_sliding_window") != 0) {
+            free(act_cfg);
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s/config.json: an attention window of %g positions (sliding_window): "
                                                   "NeuroMZ's attention sees every earlier position", src->dir, v);
-        if (cfg_bool(src->cfg, "mlp_bias") == 1)
+        }
+        if (cfg_bool(src->cfg, "mlp_bias") == 1) {
+            free(act_cfg);
             return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s/config.json: mlp_bias: NeuroMZ's gated feed-forward has no biases", src->dir);
+        }
     }
     if (!hd && H > 0) hd = D / H;
-    if (L < 1 || L > 1000 || D < 1 || H < 1 || K < 1 || H % K || hd < 2 || hd % 2 || F < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
-        P < 0 || !(eps > 0 && eps < 1) || !(theta > 1))
+    /* the weights hold 9 tensors a layer and 2 more (no fixed count of layers: a count past the tensors is no
+     * configuration) */
+    if (bad || L < 1 || D < 1 || H < 1 || K < 1 || H % K || hd < 2 || hd % 2 || F < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
+        P < 0 || !(eps > 0 && eps < 1) || !(theta > 1) || (int64_t)L > ((int64_t)nmz__weights_count(w) - 2) / 9) {
+        free(act_cfg);
         return nmz__fail(NMZ_ERR_FORMAT, "not a configuration NeuroMZ can build (layers %d, width %d, heads %d, key/value heads %d, "
-                                         "head size %d, feed-forward %d, vocabulary %d)", L, D, H, K, hd, F, V);
-    if (strcmp(act, "silu") && strcmp(act, "swish") && strcmp(act, "gelu_pytorch_tanh") && strcmp(act, "gelu_new"))
-        return nmz__fail(NMZ_ERR_UNSUPPORTED, "hidden_act '%s' (silu and gelu_pytorch_tanh are known)", act);
+                                         "head size %d, feed-forward %d, vocabulary %d; the weights have %d tensors)", L, D, H, K,
+                         hd, F, V, nmz__weights_count(w));
+    }
+    if (strcmp(act, "silu") && strcmp(act, "swish") && strcmp(act, "gelu_pytorch_tanh") && strcmp(act, "gelu_new")) {
+        nmz_status st = nmz__fail(NMZ_ERR_UNSUPPORTED, "hidden_act '%s' (silu and gelu_pytorch_tanh are known)", act);
+        free(act_cfg);
+        return st;
+    }
+    gelu = act[0] == 'g';
+    free(act_cfg);
+    act = gelu ? "gelu" : "silu";
     tell(print, user, "configuration: %d layers, %d heads (%d key/value) x %d, width %d, feed-forward %d, context %d, "
                       "vocabulary %d, rope theta %g, %s output",
          L, H, K, hd, D, F, P, V, theta, tied ? "tied" : "separate");
@@ -294,7 +311,7 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
             a[0] = nmz_layer_rmsnorm(eps);
             a[1] = nmz_layer_rope_attention(H, K, hd, theta, P, bias);
             f[0] = nmz_layer_rmsnorm(eps);
-            f[1] = nmz_layer_glu_ffn(F, act[0] == 'g');
+            f[1] = nmz_layer_glu_ffn(F, gelu);
             if (!a[0] || !a[1] || !f[0] || !f[1]) {
                 nmz_layer_free(a[0]);
                 nmz_layer_free(a[1]);

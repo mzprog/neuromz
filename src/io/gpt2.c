@@ -26,37 +26,12 @@
 #include "weights.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* the number after "key": in a small JSON file (or the string, quoted) */
-static int json_number(const char *js, const char *key, double *v) {
-    char pat[64];
-    const char *p;
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    if (!(p = strstr(js, pat))) return 0;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
-    if (!((*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return 0;
-    *v = strtod(p, NULL);
-    return 1;
-}
-
-static int json_string(const char *js, const char *key, char *out, size_t n) {
-    char pat[64];
-    const char *p, *q;
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    if (!(p = strstr(js, pat))) return 0;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
-    if (*p != '"' || !(q = strchr(p + 1, '"')) || (size_t)(q - p - 1) >= n) return 0;
-    memcpy(out, p + 1, (size_t)(q - p - 1));
-    out[q - p - 1] = '\0';
-    return 1;
-}
 
 static void tell(nmz_line_fn print, void *user, const char *fmt, ...)
 #if defined(__GNUC__)
@@ -64,26 +39,29 @@ static void tell(nmz_line_fn print, void *user, const char *fmt, ...)
 #endif
     ;
 static void tell(nmz_line_fn print, void *user, const char *fmt, ...) {
-    char line[512];
+    char *line;
     va_list ap;
     if (!print) return;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    line = nmz__vaprintf(fmt, ap);
     va_end(ap);
-    print(line, user);
+    print(line ? line : "(out of memory for this line)", user);
+    free(line);
 }
 
 /* copy tensor `name` (with or without "transformer.") into param `t` */
 static nmz_status fill(const nmz__weights *st, const char *name, nmz_tensor *t) {
-    char full[160];
     int i = nmz__weights_find(st, name), rank = 0, k;
-    int64_t shape[8];
+    int64_t shape[W_RANK];
+    nmz_status s;
     if (i < 0) {
-        snprintf(full, sizeof full, "transformer.%s", name);
+        char *full = nmz__aprintf("transformer.%s", name);
+        if (!full) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         i = nmz__weights_find(st, full);
+        free(full);
     }
     if (i < 0) return nmz__fail(NMZ_ERR_FORMAT, "the checkpoint has no tensor '%s'", name);
-    nmz__weights_info(st, i, &rank, shape, NULL);
+    if ((s = nmz__weights_info(st, i, &rank, shape, NULL)) != NMZ_OK) return s;
     if (rank != t->rank) return nmz__fail(NMZ_ERR_SHAPE, "'%s' has rank %d, the NeuroMZ parameter %d", name, rank, t->rank);
     for (k = 0; k < rank; k++)
         if (shape[k] != t->shape[k])
@@ -93,10 +71,13 @@ static nmz_status fill(const nmz__weights *st, const char *name, nmz_tensor *t) 
 }
 
 nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, void *user) {
-    char path[1100];
+    char *path;
+    nmz_status s;
     if (!out || !dir) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    snprintf(path, sizeof path, "%.1000s/model.safetensors", dir);
-    return nmz__import_gpt2(out, dir, path, print, user);
+    if (!(path = nmz__aprintf("%s/model.safetensors", dir))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    s = nmz__import_gpt2(out, dir, path, print, user);
+    free(path);
+    return s;
 }
 
 static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user);
@@ -127,47 +108,53 @@ nmz_status nmz__import_gpt2_src(nmz_net **out, const nmz__import_src *src, nmz_l
 }
 
 static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, const char *weights, nmz_line_fn print, void *user) {
-    char path[1100], vj[1100], mt[1100], act_name[32] = "", *cfg = NULL;
+    char *path = NULL, *vj = NULL, *mt = NULL, *act_name = NULL, *cfg = NULL;
     double v;
-    int L = 0, H = 0, D = 0, P = 0, V = 0, i, pass, shape[1] = {NMZ_ANY_LENGTH};
+    int L = 0, H = 0, D = 0, P = 0, V = 0, i, pass, shape[1] = {NMZ_ANY_LENGTH}, ok = 1, got;
     double eps = 1e-5;
     nmz_act act = NMZ_ACT_GELU_TANH;
     nmz_net *net = NULL;
     nmz_bpe *bpe = NULL;
     nmz_status s;
-    FILE *f;
-    long n;
     if (!out || !dir) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
     /* config.json */
-    snprintf(path, sizeof path, "%.1000s/config.json", dir);
-    if (!(f = nmz__fopen(path, "rb"))) return nmz__open_fail(path, errno);
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n <= 0 || n > 1000000 || !(cfg = malloc((size_t)n + 1)) || fread(cfg, 1, (size_t)n, f) != (size_t)n) {
-        fclose(f);
-        free(cfg);
-        return nmz__fail(NMZ_ERR_FORMAT, "%s: cannot read config.json", dir);
-    }
-    fclose(f);
-    cfg[n] = '\0';
-    if (json_number(cfg, "n_layer", &v)) L = (int)v;
-    if (json_number(cfg, "n_head", &v)) H = (int)v;
-    if (json_number(cfg, "n_embd", &v)) D = (int)v;
-    if (json_number(cfg, "n_positions", &v) || json_number(cfg, "n_ctx", &v)) P = (int)v;
-    if (json_number(cfg, "vocab_size", &v)) V = (int)v;
-    if (json_number(cfg, "layer_norm_epsilon", &v)) eps = v;
-    json_string(cfg, "activation_function", act_name, sizeof act_name);
+    if (!(path = nmz__aprintf("%s/config.json", dir))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    s = nmz__csv_read_all(path, &cfg);
+    free(path);
+    path = NULL;
+    if (s != NMZ_OK) return s;
+    /* the sizes as int (a number past an int, or not whole, is no configuration) */
+    if (nmz__json_number(cfg, "n_layer", &v)) ok &= nmz__json_int(v, 1, &L);
+    if (nmz__json_number(cfg, "n_head", &v)) ok &= nmz__json_int(v, 1, &H);
+    if (nmz__json_number(cfg, "n_embd", &v)) ok &= nmz__json_int(v, 1, &D);
+    if (nmz__json_number(cfg, "n_positions", &v) || nmz__json_number(cfg, "n_ctx", &v)) ok &= nmz__json_int(v, 1, &P);
+    if (nmz__json_number(cfg, "vocab_size", &v)) ok &= nmz__json_int(v, 1, &V);
+    if (nmz__json_number(cfg, "layer_norm_epsilon", &v)) eps = v;
+    got = nmz__json_string(cfg, "activation_function", &act_name);
     free(cfg);
-    if (L < 1 || L > 1000 || H < 1 || D < 1 || D % H || P < 1 || P > 1000000 || V < 257 || V > NMZ_MAX_VOCAB)
+    if (got < 0) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    /* the weights hold 12 tensors a block and 4 more: a block count past them is no configuration (no fixed
+     * count); the feed-forward's width, 4 x n_embd, is an int */
+    if (!ok || L < 1 || H < 1 || D < 1 || D % H || D > INT_MAX / 4 || P < 1 || V < 257 || V > NMZ_MAX_VOCAB ||
+        (int64_t)L > ((int64_t)nmz__weights_count(st) - 4) / 12) {
+        free(act_name);
         return nmz__fail(NMZ_ERR_FORMAT, "%s/config.json: not a GPT-2 configuration (n_layer %d, n_head %d, n_embd %d, n_positions %d, "
-                                         "vocab_size %d)", dir, L, H, D, P, V);
-    if (fabs(eps - NMZ_LAYERNORM_EPS) > 1e-12)
+                                         "vocab_size %d; the weights have %d tensors)", dir, L, H, D, P, V,
+                         nmz__weights_count(st));
+    }
+    if (fabs(eps - NMZ_LAYERNORM_EPS) > 1e-12) {
+        free(act_name);
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "layer_norm_epsilon %g: NeuroMZ's LayerNorm uses %g", eps, (double)NMZ_LAYERNORM_EPS);
-    if (!strcmp(act_name, "gelu")) act = NMZ_ACT_GELU;
-    else if (act_name[0] && strcmp(act_name, "gelu_new") && strcmp(act_name, "gelu_pytorch_tanh"))
-        return nmz__fail(NMZ_ERR_UNSUPPORTED, "activation_function '%s' (gelu_new, gelu_pytorch_tanh and gelu are known)", act_name);
+    }
+    if (act_name && !strcmp(act_name, "gelu")) {
+        act = NMZ_ACT_GELU;
+    } else if (act_name && act_name[0] && strcmp(act_name, "gelu_new") && strcmp(act_name, "gelu_pytorch_tanh")) {
+        s = nmz__fail(NMZ_ERR_UNSUPPORTED, "activation_function '%s' (gelu_new, gelu_pytorch_tanh and gelu are known)", act_name);
+        free(act_name);
+        return s;
+    }
+    free(act_name);
     tell(print, user, "configuration: %d layers, %d heads, width %d, context %d, vocabulary %d, %s", L, H, D, P, V,
          nmz_act_name(act));
     /* the net: measured first (its layers shaped, nothing allocated), then built when it fits */
@@ -195,7 +182,6 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
     if ((s = nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY)) != NMZ_OK || (s = nmz_net_build(net)) != NMZ_OK) goto done;
     tell(print, user, "built: %zu parameters", nmz_net_param_count(net));
     /* the weights */
-    snprintf(path, sizeof path, "%.1000s", weights);
     if ((s = fill(st, "wte.weight", nmz_layer_param_value(nmz_net_layer(net, 0), 0))) != NMZ_OK ||
         (s = fill(st, "wpe.weight", nmz_layer_param_value(nmz_net_layer(net, 1), 0))) != NMZ_OK)
         goto done;
@@ -210,7 +196,7 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
             goto done;
         }
         for (k = 0; k < 12; k++) {
-            char name[96];
+            char name[96]; /* "h.", an int, ".", the longest of k_from: bounded */
             snprintf(name, sizeof name, "h.%d.%s", i, k_from[k]);
             if ((s = fill(st, name, nmz_layer_param_value(blk, k))) != NMZ_OK) goto done;
         }
@@ -218,10 +204,14 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
     if ((s = fill(st, "ln_f.weight", nmz_layer_param_value(nmz_net_layer(net, 2 + L), 0))) != NMZ_OK ||
         (s = fill(st, "ln_f.bias", nmz_layer_param_value(nmz_net_layer(net, 2 + L), 1))) != NMZ_OK)
         goto done;
-    tell(print, user, "weights: %d tensors from %s", 2 + 12 * L + 2, path);
+    tell(print, user, "weights: %d tensors from %s", 2 + 12 * L + 2, weights);
     /* the tokenizer */
-    snprintf(vj, sizeof vj, "%.1000s/vocab.json", dir);
-    snprintf(mt, sizeof mt, "%.1000s/merges.txt", dir);
+    vj = nmz__aprintf("%s/vocab.json", dir);
+    mt = nmz__aprintf("%s/merges.txt", dir);
+    if (!vj || !mt) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        goto done;
+    }
     if ((s = nmz_bpe_load_gpt2(&bpe, vj, mt)) != NMZ_OK) goto done;
     if (nmz_bpe_size(bpe) != V) {
         s = nmz__fail(NMZ_ERR_FORMAT, "vocab.json has %d tokens, the model %d", nmz_bpe_size(bpe), V);
@@ -254,6 +244,8 @@ static nmz_status build(nmz_net **out, const char *dir, const nmz__weights *st, 
     net = NULL;
 done:
     nmz__measure_end(); /* (a refusal while measuring) */
+    free(vj);
+    free(mt);
     nmz_bpe_free(bpe);
     nmz_net_free(net);
     return s;

@@ -20,6 +20,8 @@
 #include "weights.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,8 +43,13 @@ void nmz__weights_close(nmz__weights *w) {
         free(w->meta[i].nums);
     }
     free(w->meta);
-    for (i = 0; i < W_MAX_FILES; i++)
-        if (w->files[i]) fclose(w->files[i]);
+    if (w->file) fclose(w->file);
+    for (i = 0; i < w->n_files; i++) {
+        free(w->file_names[i]);
+        free(w->file_paths[i]);
+    }
+    free(w->file_names);
+    free(w->file_paths);
     free(w->blob);
     free(w);
 }
@@ -67,23 +74,25 @@ int nmz__weights_find(const nmz__weights *w, const char *name) {
     return -1;
 }
 
-nmz_status nmz__weights_info(const nmz__weights *w, int i, int *rank, int64_t shape[8], const char **dtype) {
+nmz_status nmz__weights_info(const nmz__weights *w, int i, int *rank, int64_t shape[W_RANK], const char **dtype) {
     const nmz__wtensor *t;
     if (!w) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (w->st) return nmz_safetensors_info(w->st, i, rank, shape, dtype);
     if (i < 0 || i >= w->n) return nmz__fail(NMZ_ERR_ARG, "no tensor %d", i);
     t = &w->t[i];
+    if (shape && t->rank > W_RANK)
+        return nmz__fail(NMZ_ERR_UNSUPPORTED, "tensor '%s' has %d dimensions; NeuroMZ's parameters have at most %d", t->name,
+                         t->rank, NMZ_MAX_RANK);
     if (rank) *rank = t->rank;
     if (shape) memcpy(shape, t->shape, sizeof t->shape);
     if (dtype) *dtype = t->dtype_name;
     return NMZ_OK;
 }
 
-/* the values of a tensor of the generic table, widened to float32 */
-static nmz_status read_table(const nmz__weights *w, const nmz__wtensor *t, float *out, size_t count) {
+/* the values of a tensor of the generic table, widened to float32, from f (its file, open) */
+static nmz_status read_in(const nmz__weights *w, const nmz__wtensor *t, FILE *f, float *out, size_t count) {
     size_t es, n, done = 0;
     unsigned char buf[65536];
-    FILE *f = w->files[t->file];
     if (t->dtype == W_QUANT) { /* whole blocks read, then turned into float32 */
         int e = 0, bb = 0;
         size_t blocks, per, i;
@@ -122,7 +131,7 @@ static nmz_status read_table(const nmz__weights *w, const nmz__wtensor *t, float
     }
     n = t->nbytes / (int64_t)es >= 0 ? (size_t)(t->nbytes / (int64_t)es) : 0;
     if (n != count) return nmz__fail(NMZ_ERR_SHAPE, "tensor '%s' has %zu values, the caller wants %zu", t->name, n, count);
-    if (w->blob) { /* the whole file is in memory (small files read at once) */
+    if (w->blob && f == w->file) { /* the whole file is in memory (small files read at once) */
         const unsigned char *p = w->blob + t->offset;
         if (t->offset < 0 || t->offset + t->nbytes > (int64_t)w->blob_n)
             return nmz__fail(NMZ_ERR_FORMAT, "tensor '%s' is truncated", t->name);
@@ -171,6 +180,18 @@ static nmz_status read_table(const nmz__weights *w, const nmz__wtensor *t, float
     return NMZ_OK;
 }
 
+static nmz_status read_table(const nmz__weights *w, const nmz__wtensor *t, float *out, size_t count) {
+    FILE *f;
+    nmz_status s;
+    if (t->file <= 0) return read_in(w, t, w->file, out, count);
+    if (t->file >= w->n_files || !(f = nmz__fopen(w->file_paths[t->file], "rb")))
+        return nmz__fail(NMZ_ERR_IO, "tensor '%s': its data file %s cannot be opened", t->name,
+                         t->file < w->n_files ? w->file_paths[t->file] : "(none)");
+    s = read_in(w, t, f, out, count);
+    fclose(f);
+    return s;
+}
+
 nmz_status nmz__weights_read_f32(const nmz__weights *w, int i, float *out, size_t count) {
     if (!w || (!out && count)) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (w->st) return nmz_safetensors_read_f32(w->st, i, out, count);
@@ -188,6 +209,32 @@ nmz_status nmz__weights_read_f32(const nmz__weights *w, int i, float *out, size_
         return s;
     }
     return read_table(w, &w->t[i], out, count);
+}
+
+int nmz__weights_add_file(nmz__weights *w, const char *name, const char *path) {
+    char *n, *p;
+    if (w->n_files == 0) w->n_files = 1; /* [0]: the weights file itself */
+    if (w->n_files >= w->cap_files) {
+        int cap = w->cap_files ? (w->cap_files > INT_MAX / 2 ? INT_MAX : w->cap_files * 2) : 8;
+        char **a, **b;
+        if (cap <= w->n_files) return -1;
+        if (!(a = realloc(w->file_names, (size_t)cap * sizeof *a))) return -1;
+        w->file_names = a;
+        if (!(b = realloc(w->file_paths, (size_t)cap * sizeof *b))) return -1;
+        w->file_paths = b;
+        if (!w->cap_files) w->file_names[0] = w->file_paths[0] = NULL;
+        w->cap_files = cap;
+    }
+    n = nmz__strdup(name);
+    p = nmz__strdup(path);
+    if (!n || !p) {
+        free(n);
+        free(p);
+        return -1;
+    }
+    w->file_names[w->n_files] = n;
+    w->file_paths[w->n_files] = p;
+    return w->n_files++;
 }
 
 /* a tensor added to the generic table (the name copied); NULL when out of memory */
@@ -262,11 +309,13 @@ typedef struct greader {
     FILE *f;
     const char *path;
     int err;
+    uint64_t left; /* the bytes of the file after what was read */
 } greader;
 
 static int g_bytes(greader *g, void *p, size_t n) {
     if (g->err) return 0;
-    if (fread(p, 1, n, g->f) != n) g->err = 1;
+    if (n > g->left || fread(p, 1, n, g->f) != n) g->err = 1;
+    else g->left -= n;
     return !g->err;
 }
 
@@ -279,11 +328,11 @@ static uint64_t g_u(greader *g, int bytes) {
     return v;
 }
 
-/* a GGUF string: u64 length, bytes; NULL on error (or a length past 64 MiB) */
+/* a GGUF string: u64 length, bytes; NULL on error (a length past the file's end: corrupt) */
 static char *g_str(greader *g) {
     uint64_t n = g_u(g, 8);
     char *s;
-    if (g->err || n > (64u << 20)) {
+    if (g->err || n > g->left || n >= SIZE_MAX) {
         g->err = 1;
         return NULL;
     }
@@ -350,19 +399,30 @@ static nmz__meta *meta_new(nmz__weights *w, char *key) {
     return m;
 }
 
-static nmz_status gguf_open(nmz__weights *w, const char *path) {
+/* nmz__weights_meta_num's value as an integer of 1..max, 0 when absent; -1 present and not one */
+static int meta_uint(const nmz__weights *w, const char *key, double max, uint64_t *out) {
+    double a;
+    if (!nmz__weights_meta_num(w, key, &a)) return 0;
+    if (!(a >= 1 && a <= max) || a != (double)(uint64_t)a) return -1;
+    *out = (uint64_t)a;
+    return 1;
+}
+
+static nmz_status gguf_read(nmz__weights *w, const char *path, const char *abs) {
     greader g;
-    char magic[4], abs[1200];
+    char magic[4];
     uint32_t version;
     uint64_t n_tensors, n_kv, i, align = 32;
-    int64_t data_start;
+    int64_t data_start, size;
     FILE *f = nmz__fopen(path, "rb");
     if (!f) return nmz__open_fail(path, errno);
-    w->files[0] = f;
+    w->file = f;
     g.f = f;
     g.path = path;
     g.err = 0;
-    nmz__abspath(path, abs, sizeof abs);
+    if (nmz__fseek64(f, 0, SEEK_END) != 0 || (size = nmz__ftell64(f)) < 0 || nmz__fseek64(f, 0, SEEK_SET) != 0)
+        return nmz__fail(NMZ_ERR_IO, "%s: cannot find the file's size", abs);
+    g.left = (uint64_t)size;
     if (!g_bytes(&g, magic, 4) || memcmp(magic, "GGUF", 4)) return nmz__fail(NMZ_ERR_FORMAT, "%s: not a GGUF file", abs);
     version = (uint32_t)g_u(&g, 4);
     if (g.err) return nmz__fail(NMZ_ERR_FORMAT, "%s: a corrupt GGUF header (cut off)", abs);
@@ -370,7 +430,11 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
         return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: GGUF version %u; NeuroMZ reads versions 2 and 3", abs, version);
     n_tensors = g_u(&g, 8);
     n_kv = g_u(&g, 8);
-    if (g.err || n_tensors > 1000000 || n_kv > 1000000) return nmz__fail(NMZ_ERR_FORMAT, "%s: a corrupt GGUF header", abs);
+    /* each key/value takes at least 12 bytes of the file (an empty key's length, its type) and each tensor's info
+     * 32 (an empty name's length, one dimension, its type, its offset): counts past what the file holds are corrupt */
+    if (g.err || n_kv > g.left / 12 || n_tensors > g.left / 32 || n_tensors > (uint64_t)INT_MAX)
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: a corrupt GGUF header (%llu tensors and %llu keys in %lld bytes)", abs,
+                         (unsigned long long)n_tensors, (unsigned long long)n_kv, (long long)size);
     for (i = 0; i < n_kv && !g.err; i++) {
         char *key = g_str(&g);
         uint32_t t = (uint32_t)g_u(&g, 4);
@@ -389,7 +453,8 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
         } else if (t == 9) { /* an array: strings and numbers are kept, nested arrays skipped */
             uint32_t et = (uint32_t)g_u(&g, 4);
             uint64_t n = g_u(&g, 8), k;
-            if (g.err || n > (64u << 20)) {
+            /* each item takes at least a byte of the file (a string 8, its length) */
+            if (g.err || n > g.left / (et == 8 ? 8 : g_size(et) ? g_size(et) : 1) || n >= SIZE_MAX / sizeof(double)) {
                 g.err = 1;
                 break;
             }
@@ -414,10 +479,8 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
         }
     }
     if (g.err) return nmz__fail(g.err == 2 ? NMZ_ERR_NOMEM : NMZ_ERR_FORMAT, "%s: corrupt GGUF metadata", abs);
-    {
-        double a;
-        if (nmz__weights_meta_num(w, "general.alignment", &a) && a >= 1 && a <= 65536) align = (uint64_t)a;
-    }
+    if (meta_uint(w, "general.alignment", 4294967295.0, &align) < 0)
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: general.alignment is not a whole number of bytes (at least 1)", abs);
     for (i = 0; i < n_tensors && !g.err; i++) {
         char *name = g_str(&g);
         uint32_t nd, t, k;
@@ -433,6 +496,11 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
         }
         for (k = 0; k < nd; k++) {
             ne[k] = g_u(&g, 8);
+            if (ne[k] && count > (uint64_t)INT64_MAX / 8 / ne[k]) { /* more bytes than a file has */
+                free(name);
+                return nmz__fail(NMZ_ERR_FORMAT, "%s: corrupt GGUF tensor infos (a tensor of more values than a file holds)",
+                                 abs);
+            }
             count *= ne[k];
         }
         t = (uint32_t)g_u(&g, 4);
@@ -442,7 +510,7 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
         if (!wt) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         wt->rank = (int)nd;
         for (k = 0; k < nd; k++) wt->shape[k] = (int64_t)ne[nd - 1 - k]; /* outermost first */
-        snprintf(wt->dtype_name, sizeof wt->dtype_name, "%s", ggml_type_name(t, &q));
+        wt->dtype_name = ggml_type_name(t, &q);
         wt->quantised = q;
         wt->dtype = t == 0 ? W_F32 : t == 1 ? W_F16 : t == 30 ? W_BF16 : t == 28 ? W_F64 : W_OTHER;
         wt->offset = (int64_t)off; /* relative to the data for now */
@@ -462,9 +530,23 @@ static nmz_status gguf_open(nmz__weights *w, const char *path) {
     }
     if (g.err) return nmz__fail(NMZ_ERR_FORMAT, "%s: corrupt GGUF tensor infos", abs);
     data_start = nmz__ftell64(f);
-    data_start = (data_start + (int64_t)align - 1) / (int64_t)align * (int64_t)align;
-    for (i = 0; i < (uint64_t)w->n; i++) w->t[i].offset += data_start;
+    if (data_start < 0 || (uint64_t)data_start > (uint64_t)INT64_MAX - align)
+        return nmz__fail(NMZ_ERR_FORMAT, "%s: corrupt GGUF tensor infos", abs);
+    data_start = (int64_t)(((uint64_t)data_start + align - 1) / align * align);
+    for (i = 0; i < (uint64_t)w->n; i++) {
+        if ((uint64_t)w->t[i].offset > (uint64_t)(INT64_MAX - data_start))
+            return nmz__fail(NMZ_ERR_FORMAT, "%s: corrupt GGUF tensor infos (tensor '%s' past any file's end)", abs,
+                             w->t[i].name);
+        w->t[i].offset += data_start;
+    }
     return NMZ_OK;
+}
+
+static nmz_status gguf_open(nmz__weights *w, const char *path) {
+    char *abs = nmz__abspath_dup(path);
+    nmz_status s = gguf_read(w, path, abs ? abs : path);
+    free(abs);
+    return s;
 }
 
 /* -------------------------------------------------------------- open */

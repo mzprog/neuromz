@@ -35,6 +35,8 @@
 #include "internal.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,31 +67,70 @@ static wchar_t *widen(const char *s) {
 }
 #endif
 
-/* the absolute form of path, for messages: the current folder joined to a relative path, not
- * resolved further (the file may not exist); path itself when the folder is unknown */
-const char *nmz__abspath(const char *path, char *buf, size_t n) {
 #if defined(_WIN32)
-    wchar_t *wp = widen(path), full[4096];
-    DWORD k = wp ? GetFullPathNameW(wp, (DWORD)(sizeof full / sizeof full[0]), full, NULL) : 0;
-    free(wp);
-    if (k == 0 || k >= sizeof full / sizeof full[0] ||
-        WideCharToMultiByte(CP_UTF8, 0, full, -1, buf, (int)n, NULL, NULL) <= 0)
-        snprintf(buf, n, "%s", path);
-    return buf;
+/* a wide text as UTF-8, malloc'd (NULL: no memory, or not convertible) */
+static char *narrow_dup(const wchar_t *w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *out = n > 0 ? malloc((size_t)n) : NULL;
+    if (out && WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL) <= 0) {
+        free(out);
+        out = NULL;
+    }
+    return out;
+}
 #else
-    char cwd[4096];
-    if (path[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(buf, n, "%s", path);
-    else snprintf(buf, n, "%s/%s", strcmp(cwd, "/") ? cwd : "", path[0] == '.' && path[1] == '/' ? path + 2 : path);
-    return buf;
+/* the current folder, malloc'd whatever its length (NULL: unknown, or no memory) */
+static char *cwd_dup(void) {
+    size_t n = 256;
+    for (;;) {
+        char *buf = malloc(n);
+        if (!buf) return NULL;
+        if (getcwd(buf, n)) return buf;
+        free(buf);
+        if (errno != ERANGE || n > SIZE_MAX / 2) return NULL;
+        n *= 2;
+    }
+}
+#endif
+
+/* the absolute form of path, for messages: the current folder joined to a relative path, not resolved further (the
+ * file may not exist); path itself when the folder is unknown. Whole: malloc'd, NULL when there is no memory for it
+ * (the caller shows path itself) */
+char *nmz__abspath_dup(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = widen(path), *full;
+    DWORD k = wp ? GetFullPathNameW(wp, 0, NULL, NULL) : 0;
+    char *out = NULL;
+    full = k ? malloc((size_t)k * sizeof *full) : NULL;
+    if (full) {
+        DWORD got = GetFullPathNameW(wp, k, full, NULL);
+        if (got > 0 && got < k) out = narrow_dup(full);
+        free(full);
+    }
+    free(wp);
+    return out ? out : nmz__strdup(path);
+#else
+    char *cwd;
+    const char *rel;
+    char *out;
+    if (path[0] == '/') return nmz__strdup(path);
+    cwd = cwd_dup();
+    if (!cwd) return nmz__strdup(path);
+    rel = path[0] == '.' && path[1] == '/' ? path + 2 : path;
+    out = nmz__aprintf("%s/%s", strcmp(cwd, "/") ? cwd : "", rel);
+    free(cwd);
+    return out;
 #endif
 }
 
 /* a file that cannot be opened (err: its errno): "no file /abs/path", or "cannot open /abs/path: why" */
 nmz_status nmz__open_fail(const char *path, int err) {
-    char abs[4200];
-    nmz__abspath(path ? path : "(null)", abs, sizeof abs);
-    if (err == ENOENT) return nmz__fail(NMZ_ERR_IO, "no file %s", abs);
-    return nmz__fail(NMZ_ERR_IO, "cannot open %s: %s", abs, strerror(err));
+    const char *p = path ? path : "(null)";
+    char *abs = nmz__abspath_dup(p);
+    nmz_status s = err == ENOENT ? nmz__fail(NMZ_ERR_IO, "no file %s", abs ? abs : p)
+                                 : nmz__fail(NMZ_ERR_IO, "cannot open %s: %s", abs ? abs : p, strerror(err));
+    free(abs);
+    return s;
 }
 
 FILE *nmz__fopen(const char *path, const char *mode) {
@@ -157,6 +198,46 @@ void nmz__lock(void) { pthread_mutex_lock(&g_lock); }
 void nmz__unlock(void) { pthread_mutex_unlock(&g_lock); }
 #endif
 
+/* ------------------------------------------------- a thread's own text */
+
+/* The calling thread's last-error text: whatever its length, freed when the thread ends (a key's destructor; the
+ * main thread's stays until the process ends). */
+#if defined(_WIN32)
+static INIT_ONCE g_text_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_text_key = FLS_OUT_OF_INDEXES;
+static void WINAPI free_text(void *p) { free(p); }
+static BOOL CALLBACK make_text_key(PINIT_ONCE once, void *param, void **context) {
+    (void)once, (void)param, (void)context;
+    g_text_key = FlsAlloc(free_text);
+    return TRUE;
+}
+char *nmz__thread_text(void) {
+    InitOnceExecuteOnce(&g_text_once, make_text_key, NULL, NULL);
+    return g_text_key == FLS_OUT_OF_INDEXES ? NULL : FlsGetValue(g_text_key);
+}
+int nmz__thread_text_set(char *text) {
+    char *old = nmz__thread_text();
+    if (g_text_key == FLS_OUT_OF_INDEXES || !FlsSetValue(g_text_key, text)) return -1;
+    free(old);
+    return 0;
+}
+#else
+static pthread_once_t g_text_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_text_key;
+static int g_text_made;
+static void make_text_key(void) { g_text_made = pthread_key_create(&g_text_key, free) == 0; }
+char *nmz__thread_text(void) {
+    pthread_once(&g_text_once, make_text_key);
+    return g_text_made ? pthread_getspecific(g_text_key) : NULL;
+}
+int nmz__thread_text_set(char *text) {
+    char *old = nmz__thread_text();
+    if (!g_text_made || pthread_setspecific(g_text_key, text) != 0) return -1;
+    free(old);
+    return 0;
+}
+#endif
+
 /* -------------------------------------------- files, folders and the program's own */
 
 int nmz__is_file(const char *path) {
@@ -184,27 +265,69 @@ int nmz__is_dir(const char *path) {
 }
 
 /* the folder of the running program, UTF-8 (Windows: the exe's; Linux: /proc/self/exe's; macOS:
- * _NSGetExecutablePath's); 0 = found */
-int nmz__exe_dir(char *out, size_t n) {
-    char *a, *b;
+ * _NSGetExecutablePath's), malloc'd whatever its length; NULL = not found, or no memory */
+char *nmz__exe_dir_dup(void) {
+    char *out = NULL, *a, *b;
 #if defined(_WIN32)
-    wchar_t w[4096];
-    DWORD k = GetModuleFileNameW(NULL, w, 4096);
-    if (k == 0 || k >= 4096 || WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) <= 0) return -1;
+    DWORD cap = 260, k;
+    wchar_t *w = NULL;
+    for (;;) { /* GetModuleFileNameW cuts a name that does not fit: a larger buffer until it fits */
+        wchar_t *q = realloc(w, (size_t)cap * sizeof *w);
+        if (!q) {
+            free(w);
+            return NULL;
+        }
+        w = q;
+        k = GetModuleFileNameW(NULL, w, cap);
+        if (k == 0 || cap > 0x7fffffffu / 2) {
+            free(w);
+            return NULL;
+        }
+        if (k < cap) break;
+        cap *= 2;
+    }
+    out = narrow_dup(w);
+    free(w);
+    if (!out) return NULL;
 #elif defined(__APPLE__)
-    uint32_t size = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
-    if (n < 2 || _NSGetExecutablePath(out, &size) != 0) return -1;
+    uint32_t size = 0;
+    char probe[1];
+    if (_NSGetExecutablePath(probe, &size) == 0 || size == 0) return NULL; /* (it says the size it needs) */
+    if (!(out = malloc((size_t)size + 1)) || _NSGetExecutablePath(out, &size) != 0) {
+        free(out);
+        return NULL;
+    }
 #else
-    ssize_t k = n > 1 ? readlink("/proc/self/exe", out, n - 1) : -1;
-    if (k <= 0) return -1;
-    out[k] = '\0';
+    size_t cap = 256;
+    for (;;) { /* readlink cuts a name that does not fit: a larger buffer until one byte is left */
+        ssize_t k;
+        char *q = realloc(out, cap);
+        if (!q) {
+            free(out);
+            return NULL;
+        }
+        out = q;
+        k = readlink("/proc/self/exe", out, cap);
+        if (k <= 0 || cap > SIZE_MAX / 2) {
+            free(out);
+            return NULL;
+        }
+        if ((size_t)k < cap) {
+            out[k] = '\0';
+            break;
+        }
+        cap *= 2;
+    }
 #endif
     a = strrchr(out, '/');
     b = strrchr(out, '\\');
     if (b > a) a = b;
-    if (!a) return -1;
+    if (!a) {
+        free(out);
+        return NULL;
+    }
     *a = '\0';
-    return 0;
+    return out;
 }
 
 /* NVIDIA's driver is installed: its library (Windows nvcuda.dll, Linux libcuda.so.1) is in a folder the system
@@ -214,36 +337,41 @@ int nmz__nvidia_driver_found(void) {
 #if defined(_WIN32)
     static const char k_file[] = "nvcuda.dll", k_sep = ';', k_list[] = "PATH";
     static const char *const k_dirs[] = {NULL};
-    char sys[1024];
-    wchar_t w[1024];
-    UINT k = GetSystemDirectoryW(w, 1024);
-    if (k > 0 && k < 1024 && WideCharToMultiByte(CP_UTF8, 0, w, -1, sys, (int)sizeof sys, NULL, NULL) > 0) {
-        char file[1100];
-        snprintf(file, sizeof file, "%s\\%s", sys, k_file);
-        if (nmz__is_file(file)) return 1;
+    { /* the system folder, whatever its length */
+        UINT k = GetSystemDirectoryW(NULL, 0); /* (its size with the NUL) */
+        wchar_t *w = k ? malloc((size_t)k * sizeof *w) : NULL;
+        char *sys = w && GetSystemDirectoryW(w, k) > 0 ? narrow_dup(w) : NULL;
+        char *file = sys ? nmz__aprintf("%s\\%s", sys, k_file) : NULL;
+        int found = file && nmz__is_file(file);
+        free(w);
+        free(sys);
+        free(file);
+        if (found) return 1;
     }
 #else
     static const char k_file[] = "libcuda.so.1", k_sep = ':', k_list[] = "LD_LIBRARY_PATH";
     static const char *const k_dirs[] = {"/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64",
                                          "/usr/lib", "/usr/lib/wsl/lib", "/usr/local/nvidia/lib64", NULL};
 #endif
-    char list[8192], file[1100];
+    char *list = nmz__env_dup(k_list), *file; /* (the list whole, every folder in it whole) */
     const char *p, *q;
-    int i;
-    nmz__env_utf8(k_list, list, sizeof list);
-    for (p = list; *p; p = *q ? q + 1 : q) {
+    int i, found = 0;
+    for (p = list ? list : ""; *p && !found; p = *q ? q + 1 : q) {
         size_t len;
         for (q = p; *q && *q != k_sep; q++) {}
         len = (size_t)(q - p);
-        if (len == 0 || len >= 1024) continue;
-        snprintf(file, sizeof file, "%.*s/%s", (int)len, p, k_file);
-        if (nmz__is_file(file)) return 1;
+        if (len == 0 || len > INT_MAX) continue;
+        file = nmz__aprintf("%.*s/%s", (int)len, p, k_file);
+        found = file && nmz__is_file(file);
+        free(file);
     }
-    for (i = 0; k_dirs[i]; i++) {
-        snprintf(file, sizeof file, "%s/%s", k_dirs[i], k_file);
-        if (nmz__is_file(file)) return 1;
+    free(list);
+    for (i = 0; k_dirs[i] && !found; i++) {
+        file = nmz__aprintf("%s/%s", k_dirs[i], k_file);
+        found = file && nmz__is_file(file);
+        free(file);
     }
-    return 0;
+    return found;
 }
 
 #if defined(_WIN32)
@@ -271,30 +399,37 @@ static HMODULE quiet_load_a(const char *path, DWORD flags) {
 }
 #endif
 
-/* a shared library by its path (the CUDA module); NULL + why (the system's words) */
-void *nmz__lib_load(const char *path, char *why, size_t n) {
+/* a shared library by its path (the CUDA module); NULL + *why (the system's words, malloc'd; NULL when there was no
+ * memory for them) */
+void *nmz__lib_load(const char *path, char **why) {
 #if defined(_WIN32)
     wchar_t *wp = widen(path);
     HMODULE h = NULL;
     DWORD e = 0;
-    why[0] = '\0';
+    *why = NULL;
     if (wp) {
         /* the module's folder first for what it needs (cuBLAS): its own copies, then the system's search */
         h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
         e = GetLastError();
     }
     free(wp);
-    if (!h) {
-        wchar_t msg[256];
-        DWORD k = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, msg, 256, NULL);
-        while (k > 0 && (msg[k - 1] == L'\r' || msg[k - 1] == L'\n' || msg[k - 1] == L'.')) msg[--k] = 0;
-        if (k == 0 || WideCharToMultiByte(CP_UTF8, 0, msg, -1, why, (int)n, NULL, NULL) <= 0)
-            snprintf(why, n, "Windows error %lu", (unsigned long)e);
+    if (!h) { /* the system's text whole (it allocates it) */
+        wchar_t *msg = NULL;
+        DWORD k = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                 NULL, e, 0, (LPWSTR)&msg, 0, NULL);
+        while (msg && k > 0 && (msg[k - 1] == L'\r' || msg[k - 1] == L'\n' || msg[k - 1] == L'.')) msg[--k] = 0;
+        if (msg && k > 0) *why = narrow_dup(msg);
+        if (msg) LocalFree(msg);
+        if (!*why) *why = nmz__aprintf("Windows error %lu", (unsigned long)e);
     }
     return (void *)h;
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!h) snprintf(why, n, "%s", dlerror());
+    *why = NULL;
+    if (!h) {
+        const char *e = dlerror();
+        *why = nmz__strdup(e ? e : "the library cannot be loaded");
+    }
     return h;
 #endif
 }
@@ -323,37 +458,35 @@ void *nmz__cuda_lib_open(const char *file) {
 #if defined(_WIN32)
     HMODULE h = NULL;
     if (md[0]) { /* the CUDA module's folder first: the CUDA package brings cuBLAS with it */
-        char path[1200];
-        wchar_t *wp;
-        snprintf(path, sizeof path, "%s\\%s", md, file);
-        if ((wp = widen(path)) != NULL) {
-            h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
-            free(wp);
-        }
+        char *path = nmz__aprintf("%s\\%s", md, file);
+        wchar_t *wp = path ? widen(path) : NULL;
+        if (wp) h = quiet_load_w(wp, LOAD_WITH_ALTERED_SEARCH_PATH);
+        free(wp);
+        free(path);
     }
     if (!h) h = quiet_load_a(file, 0);
     if (!h) { /* next to the toolkit's DLLs, with their dependencies (cublasLt) */
-        char path[1024];
         const char *cp = getenv("CUDA_PATH");
         const char *subs[2] = {"\\bin\\x64\\", "\\bin\\"};
         int i;
         for (i = 0; !h && cp && i < 2; i++) {
-            snprintf(path, sizeof path, "%s%s%s", cp, subs[i], file);
-            h = quiet_load_a(path, LOAD_WITH_ALTERED_SEARCH_PATH);
+            char *path = nmz__aprintf("%s%s%s", cp, subs[i], file);
+            if (path) h = quiet_load_a(path, LOAD_WITH_ALTERED_SEARCH_PATH);
+            free(path);
         }
     }
     return (void *)h;
 #else
     void *h = NULL;
-    char path[1200];
-    if (md[0]) { /* the CUDA module's folder first */
-        snprintf(path, sizeof path, "%s/%s", md, file);
+    char *path;
+    if (md[0] && (path = nmz__aprintf("%s/%s", md, file)) != NULL) { /* the CUDA module's folder first */
         h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        free(path);
     }
     if (!h) h = dlopen(file, RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        snprintf(path, sizeof path, "/usr/local/cuda/lib64/%s", file);
+    if (!h && (path = nmz__aprintf("/usr/local/cuda/lib64/%s", file)) != NULL) {
         h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        free(path);
     }
     return h;
 #endif
@@ -363,9 +496,9 @@ void *nmz__cuda_lib_open(const char *file) {
  * Windows the directory goes first in this process's PATH too: cudnn64_9.dll loads its parts
  * (cudnn_cnn64_9.dll, ...) by name when it first needs them, and finds them there. */
 void *nmz__cuda_lib_open_in(const char *dir, const char *file) {
-    char path[1200];
+    char *path;
     if (!dir || !dir[0]) return nmz__cuda_lib_open(file);
-    if (snprintf(path, sizeof path, "%s/%s", dir, file) >= (int)sizeof path) return NULL;
+    if (!(path = nmz__aprintf("%s/%s", dir, file))) return NULL; /* (whatever its length) */
 #if defined(_WIN32)
     {
         wchar_t *wd = widen(dir), *wp = widen(path), *old;
@@ -393,26 +526,32 @@ void *nmz__cuda_lib_open_in(const char *dir, const char *file) {
         }
         free(wd);
         free(wp);
+        free(path);
         return (void *)h;
     }
 #else
-    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    {
+        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        free(path);
+        return h;
+    }
 #endif
 }
 
-/* an environment variable's value in UTF-8 ("" when unset): Windows' getenv gives the ANSI code page's bytes */
-const char *nmz__env_utf8(const char *name, char *buf, size_t n) {
+/* an environment variable's value in UTF-8, whole and malloc'd ("" when unset; NULL: no memory): Windows' getenv
+ * gives the ANSI code page's bytes */
+char *nmz__env_dup(const char *name) {
 #if defined(_WIN32)
     wchar_t *wn = widen(name), *v;
-    buf[0] = '\0';
+    char *out = NULL;
     v = wn ? _wgetenv(wn) : NULL;
-    if (v && WideCharToMultiByte(CP_UTF8, 0, v, -1, buf, (int)n, NULL, NULL) <= 0) buf[0] = '\0';
+    if (v) out = narrow_dup(v);
     free(wn);
+    return out ? out : nmz__strdup("");
 #else
     const char *v = getenv(name);
-    snprintf(buf, n, "%s", v ? v : "");
+    return nmz__strdup(v ? v : "");
 #endif
-    return buf;
 }
 
 void *nmz__cuda_lib_symbol(void *lib, const char *name) {

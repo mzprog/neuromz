@@ -39,6 +39,7 @@
  * once its whole prefix is in the first piece: both are refused with a carry otherwise. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,8 +99,10 @@ static nmz_status attn_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     } else {
         a->hd = a->hd_req;
     }
+    if (a->hd < 1 || (long long)a->heads * a->hd > INT_MAX / 3) /* (q, k and v: 3 x heads x head_dim, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "attention: 3 x heads x head_dim (%d x %d) is more than an int counts", a->heads,
+                         a->hd);
     a->E = a->heads * a->hd;
-    if (a->E > 100000) return nmz__fail(NMZ_ERR_ARG, "attention: heads x head_dim is too large");
     s2[0] = a->D;
     s2[1] = 3 * a->E;
     if ((s = nmz_tensor_init(&a->Wqkv, 2, s2)) != NMZ_OK || (s = nmz__tensor_shape_only(&a->dWqkv, 2, s2)) != NMZ_OK) return s;
@@ -491,7 +494,7 @@ static nmz_status attn_load(nmz_layer **out, nmz_reader *r) {
     int mode = 0;
     nmz_read_u32(r, &heads);
     if (nmz_read_u32(r, &hd) != NMZ_OK || nmz__read_attn_mode(r, &mode) != NMZ_OK) return r->err;
-    if (heads == 0 || heads > 1024 || hd > 100000) return nmz__fail(NMZ_ERR_FORMAT, "corrupt attention config");
+    if (heads == 0 || heads > INT_MAX || hd > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt attention config");
     *out = nmz_layer_attention((int)heads, (int)hd);
     if (*out) ((attn_layer *)(*out)->self)->mode = mode;
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
@@ -608,8 +611,8 @@ const nmz_layer_ops nmz__attention_ops = {"attention",  attn_setup, attn_init,  
 nmz_layer *nmz_layer_attention(int heads, int head_dim) {
     attn_layer *a;
     nmz_layer *l;
-    if (heads < 1 || heads > 1024 || head_dim < 0 || head_dim > 100000) {
-        nmz__fail(NMZ_ERR_ARG, "attention needs 1..1024 heads and a head size >= 0 (0 = features / heads)");
+    if (heads < 1 || head_dim < 0) {
+        nmz__fail(NMZ_ERR_ARG, "attention needs 1 or more heads and a head size >= 0 (0 = features / heads)");
         return NULL;
     }
     a = calloc(1, sizeof *a);

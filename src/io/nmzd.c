@@ -9,13 +9,17 @@
  *   2 = f64], u32 class count C, C × string; u32 section count, sections
  *   (string tag, u32 length, bytes); the values row-major, each column in
  *   its width; u32 CRC-32 of every byte before. Strings are u32 length +
- *   bytes (at most 4096). A file without float64 columns is version 1, so
- *   older readers keep reading it. */
+ *   bytes. A file without float64 columns is version 1, so older readers keep
+ *   reading it. Before 2.3.0 a string had at most 4096 bytes, a column at
+ *   most 10000 classes, a table 1000000 columns and 64 sections (the writer
+ *   cut longer strings): the counts are now bounded by the file's own bytes,
+ *   and a file past the old bounds is refused by older readers, whole. */
 #include "table_internal.h"
 
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,7 +53,7 @@ static uint64_t rd_u64(mreader *r) {
 static char *rd_str(mreader *r) {
     uint32_t n = rd_u32(r);
     char *s;
-    if (r->bad || n > NMZ_TABLE_MAX_STR || (size_t)(r->end - r->p) < n) {
+    if (r->bad || (size_t)(r->end - r->p) < n) {
         r->bad = 1;
         return NULL;
     }
@@ -57,7 +61,7 @@ static char *rd_str(mreader *r) {
         r->bad = 1;
         return NULL;
     }
-    s = malloc(n + 1u);
+    s = malloc((size_t)n + 1u);
     if (!s) {
         r->bad = 2;
         return NULL;
@@ -148,7 +152,7 @@ nmz_status nmz_table_load_nmzd_mem(nmz_table **out, const void *data, size_t n) 
         return nmz__fail(NMZ_ERR_FORMAT, ".nmzd: dtype %u (version 1 has only 1, float32)", (unsigned)dtype);
     if (version == 2 && dtype != NMZD_DTYPE_PER_COLUMN)
         return nmz__fail(NMZ_ERR_FORMAT, ".nmzd: dtype %u (version 2 has 3, one per column)", (unsigned)dtype);
-    if (cols < 1 || cols > NMZ_TABLE_MAX_COLS || rows < 1 || rows > (uint64_t)INT_MAX)
+    if (cols < 1 || cols > (uint32_t)INT_MAX || rows < 1 || rows > (uint64_t)INT_MAX)
         return nmz__fail(NMZ_ERR_FORMAT, ".nmzd: %llu rows of %u columns is out of range", (unsigned long long)rows,
                          (unsigned)cols);
     if (rows * (uint64_t)cols > ((uint64_t)SIZE_MAX / 8u) || rows * (uint64_t)cols * 4u > (uint64_t)n)
@@ -172,13 +176,14 @@ nmz_status nmz_table_load_nmzd_mem(nmz_table **out, const void *data, size_t n) 
         }
         nc = rd_u32(&r);
         if (r.bad) break;
-        if (nc > NMZ_TABLE_MAX_CLASSES || (nc && f64[c])) { /* labels are class ids: float32 */
+        /* labels are class ids: float32; each class name takes at least its 4-byte length */
+        if (nc > (uint32_t)INT_MAX || nc > (uint64_t)(r.end - r.p) / 4u || (nc && f64[c])) {
             r.bad = 1;
             break;
         }
         row_bytes += f64[c] ? 8u : 4u;
         if (nc) {
-            t->classes[c] = calloc(NMZ_TABLE_MAX_CLASSES, sizeof(char *));
+            t->classes[c] = calloc(nc, sizeof(char *));
             if (!t->classes[c]) {
                 r.bad = 2;
                 break;
@@ -190,7 +195,7 @@ nmz_status nmz_table_load_nmzd_mem(nmz_table **out, const void *data, size_t n) 
         }
     }
     n_sec = rd_u32(&r);
-    if (n_sec > NMZ_TABLE_MAX_SECTIONS) r.bad = 1;
+    if (n_sec > (uint64_t)(r.end - r.p) / 8u) r.bad = 1; /* each section takes at least 8 bytes (its tag's length, its own) */
     for (i = 0; i < n_sec && !r.bad; i++) {
         char *tag = rd_str(&r);
         uint32_t len = rd_u32(&r);
@@ -315,11 +320,7 @@ nmz_status nmz_table_load(nmz_table **out, const char *path, const nmz_table_opt
         fclose(f);
         s = nmz_table_load_nmzd_mem(out, buf, len);
         free(buf);
-        if (s != NMZ_OK) { /* the message names the file (copied: nmz__fail writes the same buffer) */
-            char why[512];
-            snprintf(why, sizeof why, "%s", nmz_last_error());
-            return nmz__fail(s, "%s: %s", path, why);
-        }
+        if (s != NMZ_OK) return nmz__fail(s, "%s: %s", path, nmz_last_error()); /* the message names the file */
         free((*out)->path);
         (*out)->path = nmz__strdup(path);
         if (!(*out)->path) {
@@ -372,11 +373,24 @@ static void w_u32(fwriter *w, uint32_t v) {
     w_bytes(w, b, 4);
 }
 
+/* a string whole (its length is a u32: one of 4 GiB or more cannot be written, w->err 2) */
 static void w_str(fwriter *w, const char *s) {
     size_t n = strlen(s);
-    if (n > NMZ_TABLE_MAX_STR) n = NMZ_TABLE_MAX_STR;
+    if (n > UINT32_MAX) {
+        w->err = 2;
+        return;
+    }
     w_u32(w, (uint32_t)n);
     w_bytes(w, s, n);
+}
+
+/* a section's length: the sum of these parts (0xFFFFFFFF + w->err 2 when it does not fit a u32) */
+static uint32_t w_len(fwriter *w, uint64_t n) {
+    if (n > UINT32_MAX) {
+        w->err = 2;
+        return 0;
+    }
+    return (uint32_t)n;
 }
 
 static void w_f64(fwriter *w, double d) {
@@ -410,13 +424,13 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
     fwriter *w;
     char *tmp;
     size_t n, i;
-    int c, keep, r0, data0 = 0, *maps = NULL, any64 = 0;
+    int c, keep, r0, data0 = 0, **maps = NULL, any64 = 0;
     nmz_status s = NMZ_OK;
     char ***cnames = NULL;
     int *cn = NULL;
     unsigned char *f64 = NULL; /* the columns written as float64 */
     if (!t || !path || !*path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    if (t->cols < 1 || t->cols > NMZ_TABLE_MAX_COLS) return nmz__fail(NMZ_ERR_ARG, "a table of %d columns", t->cols);
+    if (t->cols < 1) return nmz__fail(NMZ_ERR_ARG, "a table of %d columns", t->cols);
     if (t->broken_line)
         return nmz__fail(NMZ_ERR_FORMAT, "%s:%d: expected %d columns, found %d", t->path, t->broken_line, t->cols, t->broken_n);
     if (!(f64 = calloc((size_t)t->cols, 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -468,8 +482,8 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
     }
     r0 = t->undecided && !keep && !data0 ? 1 : 0; /* a header row: not written */
     if (data0) { /* label columns: the classes with row 0 among them */
-        const size_t ncol = (unsigned)t->cols; /* 1 .. NMZ_TABLE_MAX_COLS, checked above */
-        maps = calloc(ncol * (NMZ_TABLE_MAX_CLASSES + 1u), sizeof *maps);
+        const size_t ncol = (unsigned)t->cols;
+        maps = calloc(ncol, sizeof *maps); /* a label column's map: its own classes' size */
         cnames = calloc(ncol, sizeof *cnames);
         cn = calloc(ncol, sizeof *cn);
         if (!maps || !cnames || !cn) {
@@ -477,7 +491,10 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
             goto out;
         }
         for (c = 0; c < t->cols && s == NMZ_OK; c++)
-            if (t->nclass[c]) s = nmz__table_remap_with_row0(t, c, maps + (size_t)c * (NMZ_TABLE_MAX_CLASSES + 1u), &cnames[c], &cn[c]);
+            if (t->nclass[c]) {
+                if (!(maps[c] = calloc((size_t)t->nclass[c] + 1u, sizeof *maps[c]))) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                else s = nmz__table_remap_with_row0(t, c, maps[c], &cnames[c], &cn[c]);
+            }
         if (s != NMZ_OK) goto out;
     }
     n = strlen(path);
@@ -532,20 +549,19 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
         w_u32(w, 3);
         w_str(w, "row0");
         {
-            uint32_t len = 0;
-            for (c = 0; c < t->cols; c++) len += 4u + (uint32_t)(strlen(t->row0[c]) > NMZ_TABLE_MAX_STR ? NMZ_TABLE_MAX_STR : strlen(t->row0[c]));
-            w_u32(w, len);
+            uint64_t len = 0;
+            for (c = 0; c < t->cols; c++) len += 4u + (uint64_t)strlen(t->row0[c]);
+            w_u32(w, w_len(w, len));
             for (c = 0; c < t->cols; c++) w_str(w, t->row0[c]);
         }
         w_str(w, "csv_lines");
-        w_u32(w, (uint32_t)t->rows * 4u);
+        w_u32(w, w_len(w, (uint64_t)t->rows * 4u));
         for (k = 0; k < t->rows; k++) w_u32(w, t->line ? (uint32_t)t->line[k] : (uint32_t)k + 1u);
         w_str(w, "csv_bad");
         {
-            uint32_t len = 0;
-            for (c = 0; c < t->cols; c++)
-                len += 12u + (uint32_t)(t->bad_text[c] ? (strlen(t->bad_text[c]) > NMZ_TABLE_MAX_STR ? NMZ_TABLE_MAX_STR : strlen(t->bad_text[c])) : 0);
-            w_u32(w, len);
+            uint64_t len = 0;
+            for (c = 0; c < t->cols; c++) len += 12u + (uint64_t)(t->bad_text[c] ? strlen(t->bad_text[c]) : 0);
+            w_u32(w, w_len(w, len));
             for (c = 0; c < t->cols; c++) {
                 w_u32(w, (uint32_t)t->bad_line[c]);
                 w_u32(w, (uint32_t)t->empty_line[c]);
@@ -560,7 +576,7 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
         for (c = 0; c < t->cols; c++) {
             float v = row[c];
             if (data0 && t->nclass[c]) { /* the new class ids */
-                const int *map = maps + (size_t)c * (NMZ_TABLE_MAX_CLASSES + 1u);
+                const int *map = maps[c];
                 if (i == 0) {
                     int at = class_of(cnames[c], cn[c], t->row0[c]);
                     v = (float)at;
@@ -583,7 +599,9 @@ nmz_status nmz_table_save_nmzd_f64(const nmz_table *t, int header, const char *f
         if (!w->err && fwrite(b, 1, 4, w->f) != 4) w->err = 1;
     }
     if (fclose(w->f) != 0) w->err = 1;
-    if (w->err) s = nmz__fail(NMZ_ERR_IO, "write failed: %s", strerror(errno));
+    if (w->err == 2) s = nmz__fail(NMZ_ERR_UNSUPPORTED, "'%s': a text or a section of 4 GiB or more (.nmzd stores their "
+                                                         "lengths in 32 bits)", path);
+    else if (w->err) s = nmz__fail(NMZ_ERR_IO, "write failed: %s", strerror(errno));
     if (s == NMZ_OK && nmz__rename(tmp, path) != 0) {
         nmz__remove(path); /* rename() does not overwrite on Windows */
         if (nmz__rename(tmp, path) != 0) s = nmz__fail(NMZ_ERR_IO, "cannot replace '%s': %s", path, strerror(errno));
@@ -597,6 +615,8 @@ out:
         for (c = 0; c < t->cols; c++) free(cnames[c]);
     free(cnames);
     free(cn);
+    if (maps)
+        for (c = 0; c < t->cols; c++) free(maps[c]);
     free(maps);
     return s;
 }

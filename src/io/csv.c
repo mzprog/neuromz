@@ -32,7 +32,7 @@ static int sig_digits(const char *f) {
         zeros = 0;
     }
     if (!after_point) n += zeros; /* 1200: its zeros say its size */
-    return n > 255 ? 255 : n;
+    return n > 255 ? 255 : n; /* kept in a byte: more than any float holds (float64 keeps 17); it is compared with 7 */
 }
 
 /* a cell with no number in it: empty, or nan (any case) */
@@ -60,7 +60,7 @@ static int keep_f64(nmz_table *t, int c, int i) {
 nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_table_opts *o) {
     char *buf = NULL;
     nmz__csv_row *rows = NULL;
-    int n_rows = 0, cols, i, c, first, start;
+    int n_rows = 0, cols, i, c, first, start, cap;
     nmz_table *t = NULL;
     nmz_status s;
     if (o->delimiter == '\0' || o->delimiter == '\n' || o->delimiter == '"')
@@ -186,7 +186,8 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
             t->v64[c] = NULL;
         }
         if (!t->bad_line[c]) continue; /* numbers */
-        t->classes[c] = calloc(NMZ_TABLE_MAX_CLASSES, sizeof(char *));
+        cap = 16; /* the column's classes grow as labels come (no count is fixed) */
+        t->classes[c] = calloc((size_t)cap, sizeof(char *));
         if (!t->classes[c]) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto done;
@@ -196,10 +197,16 @@ nmz_status nmz__table_load_csv(nmz_table **out, const char *path, const nmz_tabl
             const char *lab = rows[i].f[c];
             int k = class_of(t->classes[c], t->nclass[c], lab);
             if (k < 0) {
-                if (t->nclass[c] == NMZ_TABLE_MAX_CLASSES) {
-                    s = nmz__fail(NMZ_ERR_FORMAT, "%s: more than %d classes in column %d", path, NMZ_TABLE_MAX_CLASSES,
-                                  c + 1);
-                    goto done;
+                if (t->nclass[c] == cap) {
+                    int nc = cap > INT_MAX / 2 ? INT_MAX : cap * 2;
+                    char **names = nc > cap ? realloc(t->classes[c], (size_t)nc * sizeof *names) : NULL;
+                    if (!names) {
+                        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory (%d classes in column %d)", t->nclass[c], c + 1);
+                        goto done;
+                    }
+                    memset(names + cap, 0, (size_t)(nc - cap) * sizeof *names);
+                    t->classes[c] = names;
+                    cap = nc;
                 }
                 if (!*lab && !t->empty_line[c]) t->empty_line[c] = rows[i].line;
                 if (!(t->classes[c][t->nclass[c]] = nmz__strdup(lab))) {

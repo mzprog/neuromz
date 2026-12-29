@@ -17,6 +17,8 @@
 #include "weights.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,56 +104,92 @@ static const import_arch k_archs[] = {
 #define N_ARCHS (sizeof k_archs / sizeof k_archs[0])
 
 static void say(nmz_line_fn print, void *user, const char *what, const char *a, const char *b) {
-    char line[1200];
+    char *line;
     if (!print) return;
-    snprintf(line, sizeof line, "%s%s%s", what, a, b);
-    print(line, user);
+    line = nmz__aprintf("%s%s%s", what, a, b);
+    print(line ? line : what, user); /* (no memory for the whole line: its start) */
+    free(line);
 }
 
-/* config.json's text from dir, or from its parent (an ONNX export's onnx/ folder); NULL when there is none */
-static char *read_config(const char *dir, char *used, size_t un) {
-    char path[1200];
-    int k;
-    for (k = 0; k < 2; k++) {
-        FILE *f;
-        long n;
-        char *cfg;
-        snprintf(path, sizeof path, k ? "%.1100s/../config.json" : "%.1100s/config.json", dir);
-        if (!(f = nmz__fopen(path, "rb"))) continue;
-        fseek(f, 0, SEEK_END);
-        n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (n <= 0 || n > 1000000 || !(cfg = malloc((size_t)n + 1)) || fread(cfg, 1, (size_t)n, f) != (size_t)n) {
-            fclose(f);
-            return NULL;
+/* ------------------------------------------------------- config.json */
+
+/* where the value of "key" starts in js (after its colon and white space): NULL when js has no such key */
+const char *nmz__json_value(const char *js, const char *key) {
+    size_t kl = strlen(key);
+    const char *p = js;
+    if (!js) return NULL;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p > js && p[-1] == '"' && p[kl] == '"') {
+            p += kl + 1;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
+            return p;
         }
-        fclose(f);
-        cfg[n] = '\0';
-        snprintf(used, un, "%s", path);
-        if (k) { /* the checkpoint's folder is the parent: its tokenizer files are there too */
-            char *slash = strrchr(used, '/');
-            if (slash) *slash = '\0';
-        } else {
-            char *slash = strrchr(used, '/');
-            if (slash) *slash = '\0';
-        }
-        return cfg;
+        p++;
     }
     return NULL;
+}
+
+int nmz__json_number(const char *js, const char *key, double *v) {
+    const char *p = nmz__json_value(js, key);
+    if (!p || !((*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return 0;
+    *v = strtod(p, NULL);
+    return 1;
+}
+
+int nmz__json_string(const char *js, const char *key, char **out) {
+    const char *p = nmz__json_value(js, key), *q;
+    *out = NULL;
+    if (!p || *p != '"' || !(q = strchr(p + 1, '"'))) return 0;
+    if (!(*out = malloc((size_t)(q - p)))) return -1;
+    memcpy(*out, p + 1, (size_t)(q - p - 1));
+    (*out)[q - p - 1] = '\0';
+    return 1;
+}
+
+int nmz__json_int(double v, int lo, int *out) {
+    if (!(v >= (double)lo && v <= (double)INT_MAX) || v != (double)(int)v) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+/* config.json's text from dir, or from its parent (an ONNX export's onnx/ folder), and the folder it is in
+ * (*used, malloc'd: the checkpoint's folder, its tokenizer files are there too). NMZ_ERR_IO when there is none */
+static nmz_status read_config(const char *dir, char **cfg, char **used) {
+    int k;
+    *cfg = *used = NULL;
+    for (k = 0; k < 2; k++) {
+        char *path = nmz__aprintf(k ? "%s/../config.json" : "%s/config.json", dir);
+        nmz_status s;
+        if (!path) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        if (!nmz__is_file(path)) {
+            free(path);
+            continue;
+        }
+        if ((s = nmz__csv_read_all(path, cfg)) != NMZ_OK) {
+            free(path);
+            return s;
+        }
+        *strrchr(path, '/') = '\0';
+        *used = path;
+        return NMZ_OK;
+    }
+    {
+        char *cp = nmz__aprintf("%s/config.json", dir), *abs = cp ? nmz__abspath_dup(cp) : NULL;
+        nmz_status s = nmz__fail(NMZ_ERR_IO, "no file %s (the settings of the weights are read from it)",
+                                 abs ? abs : cp ? cp : "config.json");
+        free(abs);
+        free(cp);
+        return s;
+    }
 }
 
 /* ------------------------------------------------------- the digit rule */
 
 /* the object after "key": in js (its braces matched, strings skipped): its start and length, 0 if none */
 static int json_object(const char *js, const char *key, const char **at, size_t *len) {
-    char pat[64];
-    const char *p, *q;
+    const char *p = nmz__json_value(js, key), *q;
     int depth = 0;
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    if (!(p = strstr(js, pat))) return 0;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
-    if (*p != '{') return 0;
+    if (!p || *p != '{') return 0;
     for (q = p; *q; q++) {
         if (*q == '"') {
             for (q++; *q && *q != '"'; q++)
@@ -196,20 +234,13 @@ static const char *find_in(const char *p, size_t n, const char *needle) {
  * space before them (the default); otherwise the longest run of digits in one token is the group (1: one by
  * one). No model's name is looked at. */
 void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *user) {
-    char path[1200], line[200];
-    FILE *f;
+    char line[200], *path = dir ? nmz__aprintf("%s/tokenizer.json", dir) : NULL;
     int rule = NMZ_BPE_DIGITS_GROUPED, from_file = 0, i;
-    snprintf(path, sizeof path, "%.1100s/tokenizer.json", dir ? dir : ".");
-    if (dir && (f = nmz__fopen(path, "rb")) != NULL) {
-        long n;
+    if (path && nmz__is_file(path)) { /* (a file that cannot be read: the vocabulary says it, as without one) */
         char *js = NULL;
-        fseek(f, 0, SEEK_END);
-        n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (n > 0 && n < (64L << 20) && (js = malloc((size_t)n + 1)) && fread(js, 1, (size_t)n, f) == (size_t)n) {
+        if (nmz__csv_read_all(path, &js) == NMZ_OK) {
             const char *pt, *d;
             size_t pl;
-            js[n] = '\0';
             if (json_object(js, "pre_tokenizer", &pt, &pl)) {
                 from_file = 1;
                 if ((d = find_in(pt, pl, "\"Digits\"")) != NULL) {
@@ -221,8 +252,8 @@ void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *us
             }
         }
         free(js);
-        fclose(f);
     }
+    free(path);
     if (!from_file) {
         int space_digit = 0, longest = 0;
         for (i = 0; i < nmz_bpe_size(b); i++) {
@@ -254,39 +285,62 @@ nmz_status nmz_import(nmz_net **out, const char *path, nmz_line_fn print, void *
     return nmz_import_ex(out, path, print, user, NULL);
 }
 
+/* a message naming path in its absolute form: fmt has one %s for it */
+static nmz_status fail_at(nmz_status st, const char *fmt, const char *path) {
+    char *abs = nmz__abspath_dup(path);
+    st = nmz__fail(st, fmt, abs ? abs : path);
+    free(abs);
+    return st;
+}
+
 /* the weights file and its folder for PATH (a folder: the first of the formats' file names there; a file: itself),
- * and its format; a Keras file is refused, saying why */
-static nmz_status resolve(const char *path, char *dir, size_t dn, char *weights, size_t wn, const import_format **out) {
-    char abs[1200];
+ * and its format; a Keras file is refused, saying why. *dir and *weights are malloc'd (NULL on an error) */
+static nmz_status resolve(const char *path, char **dir, char **weights, const import_format **out) {
     const import_format *fmt = NULL;
+    nmz_status s = NMZ_OK;
     size_t i;
     *out = NULL;
+    *dir = *weights = NULL;
     if (nmz__is_dir(path)) {
-        snprintf(dir, dn, "%.1000s", path);
+        if (!(*dir = nmz__strdup(path))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         for (i = 0; i < N_FORMATS && !fmt; i++) {
-            snprintf(weights, wn, "%.1000s/%s", dir, k_formats[i].file);
-            if (nmz__is_file(weights)) fmt = detect_file(weights);
+            free(*weights);
+            if (!(*weights = nmz__aprintf("%s/%s", path, k_formats[i].file))) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            if (nmz__is_file(*weights)) fmt = detect_file(*weights);
         }
         if (!fmt)
-            return nmz__fail(NMZ_ERR_FORMAT, "%s: no weights file NeuroMZ knows there (model.safetensors, model.gguf, "
-                                             "pytorch_model.bin, model.onnx)",
-                             nmz__abspath(path, abs, sizeof abs));
+            s = fail_at(NMZ_ERR_FORMAT, "%s: no weights file NeuroMZ knows there (model.safetensors, model.gguf, "
+                                        "pytorch_model.bin, model.onnx)", path);
     } else if (nmz__is_file(path)) {
         const char *slash = strrchr(path, '/'), *bs = strrchr(path, '\\');
         if (bs && (!slash || bs > slash)) slash = bs;
-        snprintf(weights, wn, "%.1000s", path);
-        if (slash) snprintf(dir, dn, "%.*s", (int)(slash - path), path);
-        else snprintf(dir, dn, ".");
-        if (!(fmt = detect_file(path)))
-            return nmz__fail(NMZ_ERR_FORMAT, "%s: not a model file NeuroMZ knows (safetensors, GGUF, PyTorch .bin, ONNX)",
-                             nmz__abspath(path, abs, sizeof abs));
+        *weights = nmz__strdup(path);
+        if (!slash) {
+            *dir = nmz__strdup(".");
+        } else if ((*dir = malloc((size_t)(slash - path) + 1)) != NULL) {
+            memcpy(*dir, path, (size_t)(slash - path));
+            (*dir)[slash - path] = '\0';
+        }
+        if (!*weights || !*dir) s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        else if (!(fmt = detect_file(path)))
+            s = fail_at(NMZ_ERR_FORMAT, "%s: not a model file NeuroMZ knows (safetensors, GGUF, PyTorch .bin, ONNX)", path);
     } else {
         return nmz__open_fail(path, ENOENT);
     }
-    if (!fmt->supported) /* Keras: HDF5 */
-        return nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: a Keras file; reading it needs the HDF5 library, which NeuroMZ does not "
-                                              "depend on: save the model's weights as safetensors (or ONNX) and import those",
-                         nmz__abspath(weights, abs, sizeof abs));
+    if (s == NMZ_OK && !fmt->supported) /* Keras: HDF5 */
+        s = fail_at(NMZ_ERR_UNSUPPORTED, "%s: a Keras file; reading it needs the HDF5 library, which NeuroMZ does not "
+                                         "depend on: save the model's weights as safetensors (or ONNX) and import those",
+                    *weights);
+done:
+    if (s != NMZ_OK) {
+        free(*dir);
+        free(*weights);
+        *dir = *weights = NULL;
+        return s;
+    }
     *out = fmt;
     return NMZ_OK;
 }
@@ -297,75 +351,155 @@ static const char *base_name(const char *p) {
     return slash ? slash + 1 : p;
 }
 
-/* 0 added; 1 out of memory; 2 a path too long for nmz_import_file */
-static int add_file(nmz_import_file **files, int *n, int *cap, const char *path, const char *prefix, const char *name) {
-    nmz_import_file *f;
-    if (strlen(path) >= sizeof f->path || strlen(prefix) + strlen(name) >= sizeof f->rel) return 2;
-    if (*n == *cap) {
-        nmz_import_file *g = realloc(*files, (size_t)(*cap = *cap ? 2 * *cap : 8) * sizeof *g);
-        if (!g) return 1;
-        *files = g;
+/* the files found so far: their paths and rel paths (malloc'd) */
+typedef struct file_list {
+    char **path, **rel;
+    int n, cap;
+} file_list;
+
+/* 0 added; -1 out of memory */
+static int add_file(file_list *l, const char *path, const char *prefix, const char *name) {
+    char *p, *r;
+    if (l->n == l->cap) {
+        int cap = l->cap ? (l->cap > INT_MAX / 2 ? INT_MAX : 2 * l->cap) : 8;
+        char **np, **nr;
+        if (cap == l->n) return -1;
+        if (!(np = realloc(l->path, (size_t)cap * sizeof *np))) return -1;
+        l->path = np;
+        if (!(nr = realloc(l->rel, (size_t)cap * sizeof *nr))) return -1;
+        l->rel = nr;
+        l->cap = cap;
     }
-    f = &(*files)[(*n)++];
-    snprintf(f->path, sizeof f->path, "%.1199s", path);
-    snprintf(f->rel, sizeof f->rel, "%.199s%.199s", prefix, name);
+    p = nmz__strdup(path);
+    r = nmz__aprintf("%s%s", prefix, name);
+    if (!p || !r) {
+        free(p);
+        free(r);
+        return -1;
+    }
+    l->path[l->n] = p;
+    l->rel[l->n++] = r;
     return 0;
 }
 
-nmz_status nmz_import_files(const char *path, nmz_import_file **files, int *n, char *import_rel, size_t irn) {
-    static const char *const beside[] = {"config.json", "vocab.json", "merges.txt", "tokenizer.json"};
-    char dir[1100], weights[1100], root[1200], p[1300], prefix[300] = "", abs[1200];
-    const import_format *fmt;
-    nmz__weights *w = NULL;
-    nmz_status s;
-    int cap = 0, i, parent = 0, r = 0;
-    if (!path || !files || !n || !import_rel) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    *files = NULL;
-    *n = 0;
-    if ((s = resolve(path, dir, sizeof dir, weights, sizeof weights, &fmt)) != NMZ_OK) return s;
-    snprintf(root, sizeof root, "%s", dir);
-    if (strcmp(fmt->name, "GGUF")) { /* config.json beside the weights, or in the folder above (an ONNX export) */
-        snprintf(p, sizeof p, "%.1100s/config.json", dir);
-        if (!nmz__is_file(p)) {
-            snprintf(p, sizeof p, "%.1100s/../config.json", dir);
-            if (!nmz__is_file(p)) {
-                snprintf(p, sizeof p, "%.1100s/config.json", dir);
-                return nmz__fail(NMZ_ERR_IO, "no file %s (the settings of the weights are read from it)",
-                                 nmz__abspath(p, abs, sizeof abs));
-            }
-            parent = 1;
-            snprintf(root, sizeof root, "%.1100s/..", dir);
-            snprintf(prefix, sizeof prefix, "%.290s/", base_name(dir));
-        }
+static void free_list(file_list *l) {
+    int i;
+    for (i = 0; i < l->n; i++) {
+        free(l->path[i]);
+        free(l->rel[i]);
     }
-    if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) return s;
-    if ((r = add_file(files, n, &cap, weights, prefix, base_name(weights))) != 0) goto done;
-    for (i = 1; i < W_MAX_FILES; i++) /* an ONNX file's external data, beside it */
-        if (w->files[i] && w->file_names[i][0]) {
-            snprintf(p, sizeof p, "%.600s/%.500s", dir, w->file_names[i]);
-            if ((r = add_file(files, n, &cap, p, prefix, w->file_names[i])) != 0) goto done;
-        }
-    if (strcmp(fmt->name, "GGUF")) /* the settings and the tokenizer's files, where the import reads them */
-        for (i = 0; i < (int)(sizeof beside / sizeof beside[0]); i++) {
-            snprintf(p, sizeof p, "%.1100s/%s", root, beside[i]);
-            if (nmz__is_file(p) && (r = add_file(files, n, &cap, p, "", beside[i])) != 0) goto done;
-        }
-    if (!nmz__is_dir(path)) snprintf(import_rel, irn, "%s%s", prefix, base_name(weights));
-    else snprintf(import_rel, irn, "%s", parent ? base_name(dir) : ".");
-done:
-    nmz__weights_close(w);
-    if (r) {
-        free(*files);
-        *files = NULL;
-        *n = 0;
-        return r == 1 ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
-                      : nmz__fail(NMZ_ERR_ARG, "%s: a path too long to send", nmz__abspath(path, abs, sizeof abs));
+    free(l->path);
+    free(l->rel);
+}
+
+/* the list as one malloc'd block: the n records, then their texts (one free() gives it all back) */
+static nmz_status list_block(const file_list *l, nmz_import_file **files) {
+    size_t total = (size_t)l->n * sizeof **files, k;
+    char *text;
+    int i;
+    for (i = 0; i < l->n; i++) {
+        size_t a = strlen(l->path[i]) + 1, b = strlen(l->rel[i]) + 1;
+        if (a > SIZE_MAX - total || b > SIZE_MAX - total - a) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        total += a + b;
+    }
+    if (!(*files = malloc(total ? total : 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    text = (char *)(*files + l->n);
+    for (i = 0; i < l->n; i++) {
+        k = strlen(l->path[i]) + 1;
+        memcpy(text, l->path[i], k);
+        (*files)[i].path = text;
+        text += k;
+        k = strlen(l->rel[i]) + 1;
+        memcpy(text, l->rel[i], k);
+        (*files)[i].rel = text;
+        text += k;
     }
     return NMZ_OK;
 }
 
+nmz_status nmz_import_files(const char *path, nmz_import_file **files, int *n, char *import_rel, size_t irn) {
+    static const char *const beside[] = {"config.json", "vocab.json", "merges.txt", "tokenizer.json"};
+    char *dir = NULL, *weights = NULL, *root = NULL, *p = NULL, *prefix = NULL, *rel = NULL;
+    const import_format *fmt;
+    nmz__weights *w = NULL;
+    file_list l;
+    nmz_status s;
+    int i, parent = 0;
+    if (!path || !files || !n || !import_rel) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    *files = NULL;
+    *n = 0;
+    memset(&l, 0, sizeof l);
+    if ((s = resolve(path, &dir, &weights, &fmt)) != NMZ_OK) return s;
+#define NMZ__OOM(x)                                                                                                    \
+    if (!(x)) {                                                                                                        \
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");                                                                 \
+        goto done;                                                                                                     \
+    }
+    NMZ__OOM(root = nmz__strdup(dir));
+    NMZ__OOM(prefix = nmz__strdup(""));
+    if (strcmp(fmt->name, "GGUF")) { /* config.json beside the weights, or in the folder above (an ONNX export) */
+        NMZ__OOM(p = nmz__aprintf("%s/config.json", dir));
+        if (!nmz__is_file(p)) {
+            free(p);
+            NMZ__OOM(p = nmz__aprintf("%s/../config.json", dir));
+            if (!nmz__is_file(p)) {
+                free(p);
+                NMZ__OOM(p = nmz__aprintf("%s/config.json", dir));
+                s = fail_at(NMZ_ERR_IO, "no file %s (the settings of the weights are read from it)", p);
+                goto done;
+            }
+            parent = 1;
+            free(root);
+            free(prefix);
+            root = prefix = NULL;
+            NMZ__OOM(root = nmz__aprintf("%s/..", dir));
+            NMZ__OOM(prefix = nmz__aprintf("%s/", base_name(dir)));
+        }
+        free(p);
+        p = NULL;
+    }
+    if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) goto done;
+    NMZ__OOM(add_file(&l, weights, prefix, base_name(weights)) == 0);
+    for (i = 1; i < w->n_files; i++) /* an ONNX file's external data, beside it */
+        if (w->file_names[i] && w->file_names[i][0]) {
+            NMZ__OOM(p = nmz__aprintf("%s/%s", dir, w->file_names[i]));
+            NMZ__OOM(add_file(&l, p, prefix, w->file_names[i]) == 0);
+            free(p);
+            p = NULL;
+        }
+    if (strcmp(fmt->name, "GGUF")) /* the settings and the tokenizer's files, where the import reads them */
+        for (i = 0; i < (int)(sizeof beside / sizeof beside[0]); i++) {
+            NMZ__OOM(p = nmz__aprintf("%s/%s", root, beside[i]));
+            if (nmz__is_file(p) && add_file(&l, p, "", beside[i]) != 0) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto done;
+            }
+            free(p);
+            p = NULL;
+        }
+    rel = !nmz__is_dir(path) ? nmz__aprintf("%s%s", prefix, base_name(weights)) : nmz__strdup(parent ? base_name(dir) : ".");
+    NMZ__OOM(rel);
+#undef NMZ__OOM
+    if (strlen(rel) >= irn) {
+        s = nmz__fail(NMZ_ERR_ARG, "import_rel has room for %zu bytes; '%s' needs %zu", irn, rel, strlen(rel) + 1);
+        goto done;
+    }
+    memcpy(import_rel, rel, strlen(rel) + 1);
+    if ((s = list_block(&l, files)) == NMZ_OK) *n = l.n;
+done:
+    nmz__weights_close(w);
+    free_list(&l);
+    free(dir);
+    free(weights);
+    free(root);
+    free(p);
+    free(prefix);
+    free(rel);
+    return s;
+}
+
 nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, void *user, nmz_import_report *report) {
-    char dir[1100], weights[1100], abs[1200], cfg_dir[1200], *cfg = NULL;
+    char *dir = NULL, *weights = NULL, *cfg_dir = NULL, *cfg = NULL;
     const import_format *fmt = NULL;
     const import_arch *arch = NULL;
     nmz__weights *w = NULL;
@@ -374,38 +508,38 @@ nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, voi
     nmz_status s;
     if (!out || !path) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *out = NULL;
-    if (report) memset(report, 0, sizeof *report);
-    if ((s = resolve(path, dir, sizeof dir, weights, sizeof weights, &fmt)) != NMZ_OK) return s;
-    if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) return s;
+    if (report) {
+        memset(report, 0, sizeof *report);
+        report->format = report->architecture = "";
+    }
+    if ((s = resolve(path, &dir, &weights, &fmt)) != NMZ_OK) return s;
+    if ((s = nmz__weights_open(&w, weights, fmt->name)) != NMZ_OK) goto done;
     memset(&src, 0, sizeof src);
     src.weights = weights;
     src.format = fmt->name;
     src.w = w;
     src.dir = dir;
+    src.gguf_arch = "";
     if (!strcmp(fmt->name, "GGUF")) { /* the settings are in the file, under its own prefix */
         const char *ga = nmz__weights_meta_str(w, "general.architecture");
         src.gguf = 1;
-        snprintf(src.gguf_arch, sizeof src.gguf_arch, "%s", ga ? ga : "");
+        src.gguf_arch = ga ? ga : "";
     } else {
-        if (!(cfg = read_config(dir, cfg_dir, sizeof cfg_dir))) {
-            char cp[1200];
-            snprintf(cp, sizeof cp, "%.1100s/config.json", dir);
-            nmz__abspath(cp, abs, sizeof abs);
-            s = nmz__fail(NMZ_ERR_IO, "no file %s (the settings of the weights are read from it)", abs);
-            goto done;
-        }
+        if ((s = read_config(dir, &cfg, &cfg_dir)) != NMZ_OK) goto done;
         src.cfg = cfg;
         src.dir = cfg_dir;
     }
     for (i = 0; i < N_ARCHS && !arch; i++)
         if (k_archs[i].probe(&src)) arch = &k_archs[i];
     if (!arch) {
-        char known[600] = "";
-        for (i = 0; i < N_ARCHS; i++)
-            snprintf(known + strlen(known), sizeof known - strlen(known), "%s%s (%s)", i ? "; " : "", k_archs[i].name,
-                     k_archs[i].needs);
-        s = nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: its tensors are not a structure NeuroMZ builds; it builds %s",
-                      nmz__abspath(weights, abs, sizeof abs), known);
+        nmz__sb known = {0};
+        char *abs = nmz__abspath_dup(weights);
+        for (i = 0; i < N_ARCHS; i++) nmz__sb_add(&known, "%s%s (%s)", i ? "; " : "", k_archs[i].name, k_archs[i].needs);
+        s = known.oom ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
+                      : nmz__fail(NMZ_ERR_UNSUPPORTED, "%s: its tensors are not a structure NeuroMZ builds; it builds %s",
+                                  abs ? abs : weights, nmz__sb_str(&known));
+        nmz__sb_free(&known);
+        free(abs);
         goto done;
     }
     say(print, user, "format: ", fmt->name, "");
@@ -413,12 +547,15 @@ nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, voi
     s = arch->build(out, &src, print, user);
     if (s == NMZ_OK && w->dequantised[0]) say(print, user, "weights dequantised to float32 from ", w->dequantised, "");
     if (report) {
-        snprintf(report->format, sizeof report->format, "%s", fmt->name);
-        snprintf(report->architecture, sizeof report->architecture, "%s", arch->name);
+        report->format = fmt->name;
+        report->architecture = arch->name;
         snprintf(report->dequantised, sizeof report->dequantised, "%s", s == NMZ_OK ? w->dequantised : "");
     }
 done:
     free(cfg);
+    free(cfg_dir);
+    free(dir);
+    free(weights);
     nmz__weights_close(w);
     return s;
 }

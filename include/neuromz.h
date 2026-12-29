@@ -374,7 +374,8 @@ nmz_status nmz_loss_parse(const char *s, nmz_loss *out);
  * Outputs are indexed along the last dimension
  * of the net's output (for dense outputs: output i). */
 #define NMZ_HAVE_LOSS_HEADS 1
-#define NMZ_MAX_LOSS_HEADS 64
+/* (NMZ_MAX_LOSS_HEADS, 64, is gone since 2.3.0: a loss has any number of heads; size per-head arrays by
+ * nmz_net_loss_head_count) */
 /* the log-variance s of a gauss output is clamped to this range in the loss
  * and in predictions (σ² from e^-15 ≈ 3.1e-7 to e^15 ≈ 3.3e6) */
 #define NMZ_GAUSS_LOGVAR_MIN (-15.0f)
@@ -404,7 +405,8 @@ typedef struct nmz_loss_head {
  *   mse | cross_entropy | ce | huber[:delta=D] | gauss | gaussian_nll | bce | l1
  *   | HEAD,HEAD,...   HEAD = KIND:N[-M][:w=W][:delta=D], KIND = mse huber bce ce gauss
  * heads (may be NULL) receives up to max_heads heads, *n_heads (may be NULL)
- * their number (0 for mse and cross_entropy). Syntax only: whether the heads
+ * their number (0 for mse and cross_entropy), all of them even past max_heads
+ * (call it with NULL, 0 first to size the array). Syntax only: whether the heads
  * fit a net is checked when they are set on a built net or the net is built. */
 nmz_status nmz_loss_spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *heads, int max_heads, int *n_heads);
 /* Scalar activation and its derivative w.r.t. its input z (not softmax). */
@@ -606,8 +608,9 @@ const nmz_join_branch *nmz_layer_join_branch(const nmz_layer *l, int i);    /* b
 void nmz_layer_free(nmz_layer *l);
 
 const char *nmz_layer_type(const nmz_layer *l);
-/* One-line description, e.g. "dense 2→4 (xavier)". */
-void nmz_layer_describe(const nmz_layer *l, char *buf, size_t n);
+/* One-line description, e.g. "dense 2→4 (xavier)". Returns the length it needs, like snprintf (since 2.3.0;
+ * void before). */
+int nmz_layer_describe(const nmz_layer *l, char *buf, size_t n);
 int nmz_layer_param_count(const nmz_layer *l);
 /* Parameter i: name ("W", "b"), value and gradient tensors. A net holds
  * gradients once it trains: nmz_layer_param_grad is NULL until the net's
@@ -1130,7 +1133,7 @@ typedef struct nmz_gen_opts {
     float top_p;        /* nucleus sampling: only the most likely tokens whose probabilities (after
                            temperature and top_k) add up to top_p; 0 or 1 = off                   */
     const char *const *stops; /* n_stops more stop texts: the output ends where the first of them, or
-                           `stop`, appears (not included); at most NMZ_GEN_MAX_STOPS          */
+                           `stop`, appears (not included); any number of them (2.3.0)       */
     int n_stops;
     float repetition_penalty; /* > 1: a token already in the text (the prime and the output) has its
                            logit divided by it when positive, multiplied when negative (CTRL);
@@ -1147,6 +1150,7 @@ typedef struct nmz_gen_opts {
      * is not part of the output). Since 2.2.0 */
     const float *image;
 } nmz_gen_opts;
+/* No longer a limit (2.3.0: any number of stop texts): kept so that programs written for 2.2 still compile */
 #define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
 /* The window a generation with these options slides past: the context window (opts->context, else the
@@ -1206,14 +1210,15 @@ const char *nmz_net_gen_end(const nmz_net *net);
 nmz_gen_opts nmz_net_gen_opts(const nmz_net *net);
 #define NMZ_HAVE_GEN_SETTINGS 1
 /* A conversation's turn format, stored with a text model: the text before a user's line and the text before the
- * model's answer (NULL or "" = none; at most 4096 bytes each). A chat writes each turn as user prefix + line +
- * newline + agent prefix and lets the model continue. Saved in the .nmz (a "chat" section, only when one is set). */
+ * model's answer (NULL or "" = none; any length since 2.3.0, at most 4096 bytes each before). A chat writes each
+ * turn as user prefix + line + newline + agent prefix and lets the model continue. Saved in the .nmz (a "chat"
+ * section, only when one is set). */
 nmz_status nmz_net_set_chat_user(nmz_net *net, const char *prefix);
 nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix);
 const char *nmz_net_chat_user(const nmz_net *net);
 const char *nmz_net_chat_agent(const nmz_net *net);
 #define NMZ_HAVE_CHAT_FORMAT 1
-/* Since 2.3.0: a program's own text kept with the model (NULL or "" = none; at most 4096 bytes), saved in the .nmz
+/* Since 2.3.0: a program's own text kept with the model (NULL or "" = none; any length), saved in the .nmz
  * (an "app_data" section, only when set; older readers pass over it) and read back with it, even as a structure.
  * The library does not look at it: a server keeps which job wrote a file and where it was, say. */
 nmz_status nmz_net_set_app_data(nmz_net *net, const char *text);
@@ -1403,7 +1408,9 @@ typedef struct nmz_text_opts {
     int image_steps;        /* the positions an image makes before the text
                                (the model's prefix, nmz_net_image_input) */
     /* where an image a CSV row names is (NULL: a path relative to the CSV's
-     * folder, or absolute): 0, or 1 with the reason in err */
+     * folder, or absolute): 0, or 1 with the reason in err. A path (or a
+     * reason) that fills its buffer may have been cut: the library calls
+     * again with twice the room (2.3.0), so nothing is cut */
     int (*image_file)(const char *value, char *path, size_t n, char *err, size_t errn, void *user);
     void *image_user;
 } nmz_text_opts;
@@ -1643,8 +1650,8 @@ nmz_status nmz_table_columns(const nmz_table *t, int header, const char *spec, i
  * and the targets the same way (scale_targets 1), or by the scale only,
  * without the offset (2: for targets that are differences). Every window
  * scaling is x' = (x - off) * mul (+ range_lo for a minmax range); a
- * scale-only column is x * mul, a "diff" target y * mul. */
-#define NMZ_MAX_TARGET_MODES 256
+ * scale-only column is x * mul, a "diff" target y * mul. (NMZ_MAX_TARGET_MODES, 256, is gone since 2.3.0:
+ * a mode per target, for any number of targets.) */
 typedef enum nmz_wscale { NMZ_WSCALE_NONE = 0, NMZ_WSCALE_MINMAX, NMZ_WSCALE_ZSCORE, NMZ_WSCALE_LAST, NMZ_WSCALE_COUNT } nmz_wscale;
 const char *nmz_wscale_name(nmz_wscale s);
 nmz_status nmz_wscale_parse(const char *s, nmz_wscale *out);
@@ -1817,7 +1824,7 @@ int nmz_net_output_accuracy(nmz_net *net, const nmz_dataset *ds, double *acc, in
 int nmz_net_output_auc(nmz_net *net, const nmz_dataset *ds, double *auc, int max);
 
 /* signs that training has collapsed, from one forward
- * pass over the first `rows` samples of ds (at most 256). */
+ * pass over the first `rows` samples of ds (any number since 2.3.0: at most 256 before). */
 typedef struct nmz_health {
     int dead_units;   /* units after a relu that are 0 (z <= 0) for every row */
     int relu_units;   /* the units after relu activations (leaky_relu units are never dead: not counted) */
@@ -2316,10 +2323,13 @@ nmz_status nmz_import_gpt2(nmz_net **out, const char *dir, nmz_line_fn print, vo
  * (names[0..max-1]; they return the count). */
 nmz_status nmz_import(nmz_net **out, const char *path, nmz_line_fn print, void *user);
 /* The same, saying what was found: the format, the architecture's row, and the quantised GGUF
- * types the weights were dequantised from into float32 ("Q4_K, Q6_K"; "" when none). */
+ * types the weights were dequantised from into float32 ("Q4_K, Q6_K"; "" when none). format and
+ * architecture are the library's own texts, whole ("" when the import failed early); since 2.3.0
+ * pointers (they were arrays of 32 that cut the architecture's name). dequantised holds every type
+ * the reader dequantises at once (86 bytes), so it stays an array. */
 typedef struct nmz_import_report {
-    char format[32];
-    char architecture[32];
+    const char *format;
+    const char *architecture;
     char dequantised[96];
 } nmz_import_report;
 nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, void *user, nmz_import_report *report);
@@ -2327,10 +2337,13 @@ nmz_status nmz_import_ex(nmz_net **out, const char *path, nmz_line_fn print, voi
  * them (or in the folder above, for an ONNX export's onnx/ folder) config.json, vocab.json, merges.txt and
  * tokenizer.json when they are there. Each has its path here and a path below one folder (rel, '/' between
  * names); a folder holding the files at those paths, imported at import_rel below it ("." for the folder itself),
- * gives the same model as importing PATH: what a program sends a server. *files is malloc'd (free it). */
+ * gives the same model as importing PATH: what a program sends a server. *files is malloc'd (free it: one
+ * free() gives back the records and their texts). Since 2.3.0 path and rel point to whole texts in that block
+ * (they were arrays of 1200 and 400 that refused longer paths); import_rel must have room for its text (else
+ * NMZ_ERR_ARG says how much it needs). */
 typedef struct nmz_import_file {
-    char path[1200];
-    char rel[400];
+    char *path;
+    char *rel;
 } nmz_import_file;
 nmz_status nmz_import_files(const char *path, nmz_import_file **files, int *n, char *import_rel, size_t irn);
 int nmz_import_formats(const char **names, int max);

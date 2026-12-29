@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "transformer_parts.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,8 @@ static nmz_status ffn_setup(nmz_layer *l, int in_rank, const int *in_shape, int 
     nmz_status s;
     if ((s = need_rank2(in_rank, "ffn")) != NMZ_OK) return s;
     f->D = in_shape[1];
+    if (!f->F_req && f->D > INT_MAX / 4) /* (the default hidden size, 4 x features, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "ffn: 4 x %d features is more than an int counts (give the hidden size)", f->D);
     f->F = f->F_req ? f->F_req : 4 * f->D;
     s2[0] = f->D;
     s2[1] = f->F;
@@ -158,7 +161,7 @@ static nmz_status ffn_load(nmz_layer **out, nmz_reader *r) {
     uint32_t F = 0, act = 0;
     nmz_read_u32(r, &F);
     if (nmz_read_u32(r, &act) != NMZ_OK) return r->err;
-    if (F > 1000000 || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt ffn config");
+    if (F > INT_MAX || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt ffn config");
     *out = nmz_layer_ffn((int)F, (nmz_act)act);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
@@ -229,7 +232,7 @@ const nmz_layer_ops nmz__ffn_ops = {"ffn",           ffn_setup, ffn_init, ffn_fo
 nmz_layer *nmz_layer_ffn(int hidden, nmz_act act) {
     ffn_layer *f;
     nmz_layer *l;
-    if (hidden < 0 || hidden > 1000000 || (int)act < 0 || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX) {
+    if (hidden < 0 || (int)act < 0 || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX) {
         nmz__fail(NMZ_ERR_ARG, "ffn needs a hidden size >= 0 (0 = 4 x features) and an element-wise activation");
         return NULL;
     }

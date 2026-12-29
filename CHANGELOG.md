@@ -76,9 +76,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   index tensors, the copy's allocator rounding, and the 64 MiB the allocator
   keeps free (which the check did not subtract, so a run it passed could
   still fail at its first allocations).
+- No fixed limits in the library. Sizes that were capped for no reason are
+  now bounded only by memory (`NMZ_ERR_NOMEM`) and by what an int counts
+  (a clean error, never an overflow): layer sizes (units, filters, kernels,
+  strides, padding, heads, head sizes, hidden sizes, context lengths, patch
+  and unpatch sizes), the model grammar's numbers, the training options
+  (`--seq-len`, `--accumulate`, `--warmup`, `--patience`, `--batch`,
+  `--epochs`, `--step-size`, `--length`, lr steps' epochs), loss heads, the
+  branches of a join and the parts of a res( ), generation's stop texts, a
+  tokenizer's special tokens, CSV classes and target modes, the files and
+  entries of an import, the backends, and the counts in model, dataset,
+  safetensors, GGUF, ONNX and PyTorch files (a corrupt count ends at the end
+  of the file instead of a huge allocation). A vocabulary has up to 2^24
+  entries (token ids are floats); `--bpe` takes 257 .. 2^24. Error messages,
+  summaries, explanations and paths are kept whole. Kept, with their reasons
+  in the code: format and ABI sizes (magic numbers, header fields,
+  `NMZ_MAX_RANK`, `NMZ_MAX_LR_STEPS` in `nmz_train_opts`, the trace limits),
+  value ranges (rates, weights, temperature) and a res( ) nesting of 256 (each
+  level is a recursion of every pass).
+- Public API: `NMZ_MAX_LOSS_HEADS` and `NMZ_MAX_TARGET_MODES` are gone (size
+  per-head arrays by `nmz_net_loss_head_count`); `nmz_layer_describe` returns
+  the length it needs, like snprintf; `nmz_import_report`'s `format` and
+  `architecture` are pointers, and `nmz_import_file`'s `path` and `rel` are
+  allocated with it (one free); `NMZ_GEN_MAX_STOPS` stays defined but is no
+  longer a limit.
 
 ### Fixed
 
+- A tensor too large to make says its shape and the most a tensor holds
+  ("tensor too large: 100000000 x 100000000 values, more than a tensor
+  holds (2147483648)"), so a layer that is too wide shows which it is.
 - A run resumed inside an epoch drew a new order of mini-batches for the rest
   of that epoch (and new dropout masks), because the file kept the generator
   as it was at the checkpoint, after the epoch's shuffle. With
@@ -101,6 +128,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (the model file's limit of layers is gone): the memory the new blocks take
   (and their Adam state, when the model keeps it) is checked before they are
   made, `NMZ_ERR_NOMEM` saying what they need.
+- Limits that lost data without saying so: a summary or text line of more
+  than 64 layers dropped the rest ("x1002" and "out" were lost); a gradient
+  check of more than 64 running statistics left the rest changed; a refused
+  loss change set back a spec cut at 255 characters; options of a patch layer
+  past 200 characters, a layer word's parts past 16, group names past 63
+  characters, a tokenizer's specials past 16 and long ONNX names were dropped
+  or cut; the model writer cut long texts. A data race: `new`'s explanation of
+  an untied output wrote into a static buffer.
 
 ## 2.2.0 — 2026-12-21
 

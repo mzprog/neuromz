@@ -12,7 +12,9 @@
  * Positions that fall into the zero padding contribute nothing. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,11 +49,19 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         c->pad = c->kh / 2;
         if (c->kw / 2 != c->pad) return nmz__fail(NMZ_ERR_ARG, "pad=same needs a square kernel");
     }
+    if (c->pad > (INT_MAX - (c->H > c->W ? c->H : c->W)) / 2) /* (the padded input, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "conv2d: the input %dx%d padded by %d is more than an int counts", c->H, c->W,
+                         c->pad);
+    if ((long long)c->kh * c->kw > INT_MAX / c->C) /* (the values a filter reads, C x kh x kw, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "conv2d: %d channels x a %dx%d kernel is more than an int counts", c->C, c->kh,
+                         c->kw);
     if (c->H + 2 * c->pad < c->kh || c->W + 2 * c->pad < c->kw)
         return nmz__fail(NMZ_ERR_SHAPE, "conv2d kernel %dx%d is larger than the padded input %dx%d", c->kh, c->kw,
                          c->H + 2 * c->pad, c->W + 2 * c->pad);
     c->OH = (c->H + 2 * c->pad - c->kh) / c->stride + 1;
     c->OW = (c->W + 2 * c->pad - c->kw) / c->stride + 1;
+    if ((long long)c->OH * c->OW > INT_MAX) /* (the positions of a map, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "conv2d: an output map of %dx%d is more than an int counts", c->OH, c->OW);
     ws[0] = c->filters;
     ws[1] = c->C;
     ws[2] = c->kh;
@@ -68,6 +78,8 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int *in_shape, int
         size_t P = (size_t)((c->H + 2 * c->pad - c->kh) / c->stride + 1) * (size_t)((c->W + 2 * c->pad - c->kw) / c->stride + 1);
         free(c->col);
         free(c->dcol);
+        c->col = c->dcol = NULL;
+        if (P && K > SIZE_MAX / sizeof *c->col / P) return nmz__fail(NMZ_ERR_NOMEM, "out of memory (conv2d's columns)");
         c->col = malloc(K * P * sizeof *c->col);
         c->dcol = malloc(K * P * sizeof *c->dcol);
         if (!c->col || !c->dcol) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -470,8 +482,8 @@ static nmz_status conv_load(nmz_layer **out, nmz_reader *r) {
     int i;
     for (i = 0; i < 8; i++) nmz_read_u32(r, &v[i]);
     if (r->err) return r->err;
-    if (v[0] == 0 || v[0] > 100000 || v[1] == 0 || v[1] > 1000 || v[2] == 0 || v[2] > 1000 || v[3] == 0 ||
-        v[3] > 1000 || v[4] > 1000 || v[5] > 1 || v[6] >= NMZ_INIT_COUNT || v[7] >= NMZ_INIT_COUNT)
+    if (v[0] == 0 || v[0] > INT_MAX || v[1] == 0 || v[1] > INT_MAX || v[2] == 0 || v[2] > INT_MAX || v[3] == 0 ||
+        v[3] > INT_MAX || v[4] > INT_MAX || v[5] > 1 || v[6] >= NMZ_INIT_COUNT || v[7] >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt conv2d layer config");
     *out = nmz_layer_conv2d((int)v[0], (int)v[1], (int)v[2], (int)v[3], v[5] ? NMZ_PAD_SAME : (int)v[4],
                             (nmz_init)v[6]);
@@ -571,8 +583,7 @@ int nmz__conv2d_init_used(const nmz_layer *l) { return (int)((const conv_layer *
 nmz_layer *nmz_layer_conv2d(int filters, int kh, int kw, int stride, int pad, nmz_init init) {
     conv_layer *c;
     nmz_layer *l;
-    if (filters <= 0 || filters > 100000 || kh <= 0 || kw <= 0 || kh > 1000 || kw > 1000 || stride <= 0 ||
-        stride > 1000 || pad > 1000 || (pad < 0 && pad != NMZ_PAD_SAME)) {
+    if (filters <= 0 || kh <= 0 || kw <= 0 || stride <= 0 || (pad < 0 && pad != NMZ_PAD_SAME)) {
         nmz__fail(NMZ_ERR_ARG, "conv2d needs filters > 0, kernel > 0, stride > 0 and pad >= 0 (or same)");
         return NULL;
     }

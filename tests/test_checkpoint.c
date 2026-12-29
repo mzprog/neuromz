@@ -260,7 +260,12 @@ static void test_app_data(void) {
     back = NULL;
     memset(big, 'x', sizeof big - 1);
     big[sizeof big - 1] = '\0';
-    CHECK_STATUS(nmz_net_set_app_data(net, big), NMZ_ERR_ARG); /* at most 4096 bytes */
+    CHECK_OK(nmz_net_set_app_data(net, big)); /* any length (it was at most 4096 bytes) */
+    CHECK_OK(nmz_net_save(net, p));
+    CHECK_OK(nmz_net_load(&back, p));
+    CHECK(back && nmz_net_app_data(back) && !strcmp(nmz_net_app_data(back), big));
+    nmz_net_free(back);
+    back = NULL;
     CHECK_OK(nmz_net_set_app_data(net, ""));
     CHECK(nmz_net_app_data(net) == NULL);
     CHECK_OK(nmz_net_save(net, p));

@@ -11,6 +11,7 @@
  * then col2im), so the layer runs on every backend. */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,9 @@ static nmz_status p_setup(nmz_layer *l, int in_rank, const int *in_shape, int *o
     t->W = in_shape[2];
     if (t->H % t->k || t->W % t->k)
         return nmz__fail(NMZ_ERR_SHAPE, "patch k=%d: the image is %dx%d, not a multiple of %d", t->k, t->H, t->W, t->k);
+    if ((long long)t->k * t->k > INT_MAX / t->C) /* (a square's values, C x k x k, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "patch k=%d: a square of %d channel(s) is more values than an int counts", t->k,
+                         t->C);
     t->P = (t->H / t->k) * (t->W / t->k);
     t->F = t->C * t->k * t->k;
     *out_rank = 2;
@@ -138,7 +142,7 @@ static nmz_status p_load(nmz_layer **out, nmz_reader *r) {
     uint32_t k = 0;
     nmz_read_u32(r, &k);
     if (r->err) return r->err;
-    if (k == 0 || k > 4096) return nmz__fail(NMZ_ERR_FORMAT, "corrupt patches layer config");
+    if (k == 0 || k > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt patches layer config");
     *out = nmz_layer_patches((int)k);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
 }
@@ -192,8 +196,8 @@ const nmz_layer_ops nmz__patches_ops = {"patches", p_setup,  no_init,    p_forwa
 nmz_layer *nmz_layer_patches(int k) {
     patches_layer *t;
     nmz_layer *l;
-    if (k < 1 || k > 4096) {
-        nmz__fail(NMZ_ERR_ARG, "patch k=%d: the squares' side is 1..4096", k);
+    if (k < 1) {
+        nmz__fail(NMZ_ERR_ARG, "patch k=%d: the squares' side is 1 or more", k);
         return NULL;
     }
     if (!(t = calloc(1, sizeof *t))) {

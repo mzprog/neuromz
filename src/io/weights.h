@@ -10,14 +10,16 @@
 
 enum { W_F32, W_F16, W_BF16, W_F64, W_OTHER, W_QUANT }; /* W_QUANT: a GGUF block type read through dequant.c */
 enum { META_NUM, META_STR, META_STRS, META_NUMS };
-#define W_MAX_FILES 4
+/* the dimensions a tensor's shape is given with (nmz__weights_info, like nmz_safetensors_info): more than any
+ * NeuroMZ parameter has (NMZ_MAX_RANK); a tensor of more is read, and refused by its name when it is used */
+#define W_RANK 8
 
 typedef struct nmz__wtensor {
     char *name;
     int rank;
-    int64_t shape[8];    /* outermost first */
+    int64_t shape[W_RANK]; /* outermost first (the first W_RANK of rank) */
     int dtype;           /* W_* */
-    char dtype_name[24]; /* as the file names it (F16, Q4_K, BF16, torch.HalfStorage ...) */
+    const char *dtype_name; /* as the file names it (F16, Q4_K, BF16 ...): the readers' static names */
     int quantised;       /* a GGUF block type */
     uint32_t ggml;       /* W_QUANT: its ggml type */
     int transposed;      /* ONNX: stored [in, out] (a folded MatMul constant), given as [out, in] */
@@ -43,11 +45,16 @@ typedef struct nmz__weights {
     int n, cap;
     nmz__meta *meta;     /* GGUF's metadata */
     int n_meta, cap_meta;
-    FILE *files[W_MAX_FILES];
-    char file_names[W_MAX_FILES][512]; /* files[1..]: their names beside the weights (ONNX external data) */
+    FILE *file;          /* the weights file (tensors of file 0) */
+    char **file_names;   /* [1, n_files): the data files beside the weights, by the names the file gives (ONNX
+                          * external data); [0] is NULL */
+    char **file_paths;   /* their paths: each is opened while a tensor of it is read */
+    int n_files, cap_files;
     unsigned char *blob; /* the whole file, when a reader keeps it in memory */
     size_t blob_n;
-    char dequantised[96]; /* GGUF: the quantised types its tensors are read from ("Q4_K, Q6_K"), "" if none */
+    /* GGUF: the quantised types its tensors are read from ("Q4_K, Q6_K"), "" if none. Not a cap: the 14 types
+     * dequant.c reads, all of them, are 86 bytes with their separators (nmz_import_report's array is the same) */
+    char dequantised[96];
 } nmz__weights;
 
 nmz_status nmz__weights_open(nmz__weights **out, const char *path, const char *format);
@@ -55,7 +62,7 @@ void nmz__weights_close(nmz__weights *w);
 int nmz__weights_count(const nmz__weights *w);
 const char *nmz__weights_name(const nmz__weights *w, int i);
 int nmz__weights_find(const nmz__weights *w, const char *name);
-nmz_status nmz__weights_info(const nmz__weights *w, int i, int *rank, int64_t shape[8], const char **dtype);
+nmz_status nmz__weights_info(const nmz__weights *w, int i, int *rank, int64_t shape[W_RANK], const char **dtype);
 nmz_status nmz__weights_read_f32(const nmz__weights *w, int i, float *out, size_t count);
 /* GGUF metadata: a number, a string, an array of strings or of numbers (count, -1 when absent) */
 int nmz__weights_meta_num(const nmz__weights *w, const char *key, double *v);
@@ -69,8 +76,15 @@ typedef struct nmz__import_src {
     const nmz__weights *w;
     const char *cfg;    /* config.json's text; NULL for GGUF (its metadata says) */
     int gguf;
-    char gguf_arch[32]; /* GGUF's general.architecture: the prefix of its settings */
+    const char *gguf_arch; /* GGUF's general.architecture: the prefix of its settings ("" when none) */
 } nmz__import_src;
+/* config.json (import.c): where the value of "key" starts (NULL: no such key); a number; a string, malloc'd into
+ * *out as it is written (1, 0 when absent or not a string, -1 out of memory); a number as an int of at least lo
+ * (0: not one) */
+const char *nmz__json_value(const char *js, const char *key);
+int nmz__json_number(const char *js, const char *key, double *v);
+int nmz__json_string(const char *js, const char *key, char **out);
+int nmz__json_int(double v, int lo, int *out);
 void nmz__import_digits(const char *dir, nmz_bpe *b, nmz_line_fn print, void *user); /* import.c */
 int nmz__probe_gpt2(const nmz__import_src *src);  /* the weights hold its tensors */
 int nmz__probe_llama(const nmz__import_src *src);
@@ -79,6 +93,8 @@ nmz_status nmz__import_llama(nmz_net **out, const nmz__import_src *src, nmz_line
 
 /* for the readers */
 nmz__wtensor *nmz__weights_add(nmz__weights *w, const char *name, size_t name_len);
+/* a data file beside the weights (its name as the weights give it, its path): its index (>= 1), -1 out of memory */
+int nmz__weights_add_file(nmz__weights *w, const char *name, const char *path);
 nmz_status nmz__torch_open(nmz__weights *w, const char *path); /* pytorch_zip.c */
 nmz_status nmz__onnx_open(nmz__weights *w, const char *path);  /* onnx.c */
 /* dequant.c: a ggml block type's values and bytes per block (0 = not read); n_blocks of it */

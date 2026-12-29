@@ -21,6 +21,7 @@
 #include "internal.h"
 #include "transformer_parts.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -265,7 +266,7 @@ static nmz_status block_load(nmz_layer **out, nmz_reader *r) {
     nmz_read_u32(r, &F);
     nmz_read_u32(r, &act);
     if (nmz_read_f32(r, &rate) != NMZ_OK || nmz__read_attn_mode(r, &mode) != NMZ_OK) return r->err;
-    if (heads == 0 || heads > 1024 || hd > 100000 || F > 1000000 || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX ||
+    if (heads == 0 || heads > INT_MAX || hd > INT_MAX || F > INT_MAX || act >= NMZ_ACT_COUNT || act == NMZ_ACT_SOFTMAX ||
         !(rate >= 0.0f && rate < 1.0f))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt block config");
     *out = nmz_layer_block((int)heads, (int)hd, (int)F, (nmz_act)act, rate);

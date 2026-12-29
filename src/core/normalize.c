@@ -7,6 +7,8 @@
  * Groups: one per channel for [C,H,W] samples, one per feature otherwise. */
 #include "internal.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,25 +99,37 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
     while (*p) {
         const char *e = strchr(p, ','), *x;
         size_t len = e ? (size_t)(e - p) : strlen(p);
-        char item[64], *end;
+        char *item, *end;
         double lr;
         long ep = 0;
-        if (len == 0 || len >= sizeof item) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: an empty or too long item in '%s'", s);
+        if (len == 0) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: an empty item in '%s'", s);
+        /* (NMZ_MAX_LR_STEPS: the arrays of nmz_train_opts, a public struct passed by value) */
+        if (n == NMZ_MAX_LR_STEPS) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: at most %d steps", NMZ_MAX_LR_STEPS);
+        if (!(item = malloc(len + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         memcpy(item, p, len);
         item[len] = '\0';
         x = strrchr(item, 'x');
         if (x) {
+            errno = 0;
             ep = strtol(x + 1, &end, 10);
-            if (end == x + 1 || *end || ep < 1 || ep > 1000000)
-                return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s': the epochs after x must be a whole number >= 1", item);
+            if (end == x + 1 || *end || errno || ep < 1 || ep > INT_MAX) {
+                nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s': the epochs after x must be a whole number >= 1", item);
+                free(item);
+                return NMZ_ERR_ARG;
+            }
             item[x - item] = '\0';
         } else if (e) {
-            return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' needs xEPOCHS (only the last item may leave it out)", item);
+            nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' needs xEPOCHS (only the last item may leave it out)", item);
+            free(item);
+            return NMZ_ERR_ARG;
         }
         lr = strtod(item, &end);
-        if (end == item || *end || !(lr > 0.0) || !isfinite(lr) || lr > 1e6)
-            return nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' is not a learning rate > 0", item);
-        if (n == NMZ_MAX_LR_STEPS) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: at most %d steps", NMZ_MAX_LR_STEPS);
+        if (end == item || *end || !(lr > 0.0) || !isfinite(lr) || lr > 1e6) {
+            nmz__fail(NMZ_ERR_ARG, "--lr-steps: '%s' is not a learning rate > 0", item);
+            free(item);
+            return NMZ_ERR_ARG;
+        }
+        free(item);
         o->lr_steps[n] = (float)lr;
         o->lr_step_epochs[n] = (int)ep;
         n++;

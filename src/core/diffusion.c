@@ -38,7 +38,7 @@ nmz_diffuse_opts nmz_diffuse_defaults(void) {
 }
 
 static nmz_status check_settings(const nmz_diffusion *d) {
-    if (d->timesteps < 2 || d->timesteps > 100000) return nmz__fail(NMZ_ERR_ARG, "a diffusion model has 2..100000 timesteps");
+    if (d->timesteps < 2) return nmz__fail(NMZ_ERR_ARG, "a diffusion model has at least 2 timesteps");
     if ((int)d->schedule < 0 || d->schedule >= NMZ_NOISE_SCHEDULE_COUNT) return nmz__fail(NMZ_ERR_ARG, "unknown noise schedule");
     if (d->predicts != 0) return nmz__fail(NMZ_ERR_ARG, "a diffusion model predicts the noise");
     if (!(d->text_drop >= 0.0f && d->text_drop < 1.0f)) return nmz__fail(NMZ_ERR_ARG, "the text's drop share is 0 to below 1");
@@ -288,7 +288,7 @@ nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int count, const nmz_
     int guided, n, c0, W, i, k, step, shape[2], carry = net ? net->carry : 0;
     size_t e;
     nmz_status s;
-    if (!net || !out || count < 1 || count > 1024) return nmz__fail(NMZ_ERR_ARG, "nmz_net_diffuse: a net, 1..1024 images and room for them");
+    if (!net || !out || count < 1) return nmz__fail(NMZ_ERR_ARG, "nmz_net_diffuse: a net, at least one image and room for them");
     if (!nmz_net_diffusion(net, NULL)) return nmz__fail(NMZ_ERR_STATE, "the model is not a diffusion model");
     if ((s = nmz_net_build(net)) != NMZ_OK || (s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
     if (o.steps < 1 || o.steps > net->diff.timesteps)

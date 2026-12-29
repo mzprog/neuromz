@@ -21,6 +21,7 @@
  * The direct path is the GRU's gradient highway: only multiplied by z. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -435,7 +436,7 @@ static nmz_status gru_load(nmz_layer **out, nmz_reader *rd) {
     nmz_read_u32(rd, &units);
     nmz_read_u32(rd, &init);
     if (nmz_read_u32(rd, &resolved) != NMZ_OK) return rd->err;
-    if (units == 0 || units > 100000 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
+    if (units == 0 || units > INT_MAX / 3 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt gru config");
     *out = nmz_layer_gru((int)units, (nmz_init)init);
     if (!*out) return NMZ_ERR_NOMEM;
@@ -570,8 +571,9 @@ const nmz_layer_ops nmz__gru_ops = {"gru",          gru_setup, gru_init, gru_for
 nmz_layer *nmz_layer_gru(int units, nmz_init init) {
     gru_layer *g;
     nmz_layer *l;
-    if (units < 1 || units > 100000 || (int)init < 0 || init >= NMZ_INIT_COUNT) {
-        nmz__fail(NMZ_ERR_ARG, "gru needs a positive number of units");
+    if (units < 1 || units > INT_MAX / 3 || (int)init < 0 || init >= NMZ_INIT_COUNT) { /* (its 3 gates: 3 x units) */
+        nmz__fail(NMZ_ERR_ARG, "gru needs a positive number of units, its 3 gates within an int (at most %d)",
+                  INT_MAX / 3);
         return NULL;
     }
     g = calloc(1, sizeof *g);

@@ -59,9 +59,11 @@ static void add(nmz__ex_view *v, const char *s, size_t n) {
 }
 
 nmz_status nmz__ex_end(nmz__ex_view *v) {
-    int oom = v->oom;
+    int oom = v->oom, i;
     if (v->len) flush_line(v);
     free(v->line);
+    for (i = 0; i < NMZ__EX_RING; i++) free(v->ring[i]);
+    free(v->focus);
     t_view = NULL;
     return oom ? nmz__fail(NMZ_ERR_NOMEM, "out of memory writing the view") : NMZ_OK;
 }
@@ -75,7 +77,11 @@ void nmz__ex_printf(const char *fmt, ...) {
     n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
     if (n < 0) return;
-    if ((size_t)n >= sizeof small && (big = malloc((size_t)n + 1)) != NULL) {
+    if ((size_t)n >= sizeof small) { /* longer than the small buffer: whole, or the view says it ran out */
+        if (!(big = malloc((size_t)n + 1))) {
+            t_view->oom = 1;
+            return;
+        }
         va_start(ap, fmt);
         vsnprintf(big, (size_t)n + 1, fmt, ap);
         va_end(ap);
@@ -104,6 +110,33 @@ const char *nmz__ex_char_label(uint32_t cp, char *buf, size_t n) { return nmz__c
 /* a unit of a text model as a view shows it (a character's label, a token's text) */
 const char *nmz__ex_unit_label(const nmz__units *u, int id, char *buf, size_t n) {
     return nmz__unit_label(u, id, print_is_ascii(), buf, n);
+}
+
+char *nmz__ex_ring(size_t n) {
+    nmz__ex_view *v = t_view;
+    int k;
+    if (!v) return NULL;
+    k = v->ring_k;
+    v->ring_k = (k + 1) % NMZ__EX_RING;
+    if (v->ring_cap[k] < n) {
+        char *p = realloc(v->ring[k], n);
+        if (!p) {
+            v->oom = 1;
+            return NULL;
+        }
+        v->ring[k] = p;
+        v->ring_cap[k] = n;
+    }
+    return v->ring[k];
+}
+
+const char *nmz__ex_label(const nmz__units *u, int id) {
+    size_t len = 0, n;
+    char *b;
+    if (u->bpe && nmz_bpe_token(u->bpe, id, &len)) n = 4 * len + 16; /* a byte shown at most as \xNN */
+    else n = 32;                                                     /* a character's label, or "#id" */
+    if (!(b = nmz__ex_ring(n))) return "?";
+    return nmz__unit_label(u, id, print_is_ascii(), b, n);
 }
 
 int nmz__ex_cols(const char *s) {

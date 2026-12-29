@@ -15,6 +15,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -273,7 +274,7 @@ static nmz_status png_chunks(const unsigned char *d, size_t n, png_info *pi, uns
             pi->interlace = body[12];
             ihdr = 1;
         } else if (!memcmp(type, "PLTE", 4)) {
-            pi->n_plte = (int)(len / 3 > 256 ? 256 : len / 3);
+            pi->n_plte = (int)(len / 3 > 256 ? 256 : len / 3); /* (a palette has at most 256 entries: PNG's) */
             memcpy(pi->plte, body, (size_t)pi->n_plte * 3);
         } else if (!memcmp(type, "IDAT", 4)) {
             unsigned char *z2 = realloc(z, total + len + 1);
@@ -289,7 +290,7 @@ static nmz_status png_chunks(const unsigned char *d, size_t n, png_info *pi, uns
         }
         at += (size_t)len + 12;
     }
-    if (!ihdr || !total || !pi->w || !pi->h || pi->w > 100000 || pi->h > 100000) {
+    if (!ihdr || !total || !pi->w || !pi->h || pi->w > 0x7fffffffu || pi->h > 0x7fffffffu) { /* (PNG's 2^31 - 1) */
         free(z);
         return nmz__fail(NMZ_ERR_FORMAT, "a damaged PNG (%s)", !ihdr ? "no header" : !total ? "no image data" : "its size");
     }
@@ -365,18 +366,26 @@ nmz_status nmz_image_decode(const void *data, size_t n, int C, int H, int W, int
         return nmz__fail(NMZ_ERR_FORMAT, "the image is %ux%u (width x height), the model reads %dx%d (--resize fits it)",
                          pi.w, pi.h, W, H);
     }
-    if ((double)pi.w * pi.h > 64e6) {
-        free(z);
-        return nmz__fail(NMZ_ERR_FORMAT, "the image is %ux%u: at most 64 million pixels", pi.w, pi.h);
-    }
     bpp = ((size_t)pi.ns * (size_t)pi.depth + 7) / 8;
     passes = pi.interlace ? 7 : 1;
-    for (pass = 0; pass < passes; pass++) { /* the filtered bytes of every (sub-)image */
+    for (pass = 0; pass < passes; pass++) { /* the filtered bytes of every (sub-)image (saturating: too large) */
         size_t pw = pi.interlace ? (pi.w - (uint32_t)adam7[pass][0] + (uint32_t)adam7[pass][2] - 1) / (uint32_t)adam7[pass][2] : pi.w;
         size_t ph = pi.interlace ? (pi.h - (uint32_t)adam7[pass][1] + (uint32_t)adam7[pass][3] - 1) / (uint32_t)adam7[pass][3] : pi.h;
-        if (pw && ph) size += ph * ((pw * (size_t)pi.ns * (size_t)pi.depth + 7) / 8 + 1);
+        if (pw && ph)
+            size = nmz__add_sat(size, nmz__mul_sat(ph, nmz__add_sat(nmz__mul_sat(pw, (size_t)pi.ns * (size_t)pi.depth), 7) / 8 + 1));
     }
-    plane = (size_t)pi.h * pi.w;
+    plane = nmz__mul_sat((size_t)pi.h, (size_t)pi.w);
+    { /* no fixed count of pixels: what the memory holds */
+        size_t need = nmz__add_sat(size, nmz__mul_sat(nmz__mul_sat((size_t)C, plane), sizeof *img));
+        char *what = nmz__aprintf("a PNG image of %u x %u pixels", pi.w, pi.h);
+        s = need == SIZE_MAX ? nmz__fail(NMZ_ERR_NOMEM, "%s is too large to read", what ? what : "a PNG image")
+                             : nmz__host_memory_check(need, what ? what : "a PNG image");
+        free(what);
+        if (s != NMZ_OK) {
+            free(z);
+            return s;
+        }
+    }
     if (!(px = malloc(size ? size : 1)) || !(img = malloc((size_t)C * plane * sizeof *img))) {
         free(z);
         free(px);
@@ -422,13 +431,13 @@ nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, flo
     FILE *f;
     unsigned char *b = NULL;
     size_t n = 0, cap = 0, got;
-    char abs[1100], msg[600];
+    char *abs;
     nmz_status s;
     if (!path || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (!(f = nmz__fopen(path, "rb"))) return nmz__open_fail(path, errno);
     do {
         if (n == cap) {
-            unsigned char *b2 = realloc(b, cap = cap ? 2 * cap : 65536);
+            unsigned char *b2 = cap > SIZE_MAX / 2 ? NULL : realloc(b, cap = cap ? 2 * cap : 65536);
             if (!b2) {
                 free(b);
                 fclose(f);
@@ -442,8 +451,10 @@ nmz_status nmz_image_load(const char *path, int C, int H, int W, int resize, flo
     s = nmz_image_decode(b, n, C, H, W, resize, out);
     free(b);
     if (s == NMZ_OK) return s;
-    snprintf(msg, sizeof msg, "%s", nmz_last_error());
-    return nmz__fail(s, "%s: %s", nmz__abspath(path, abs, sizeof abs), msg);
+    abs = nmz__abspath_dup(path); /* (nmz__fail formats its arguments before the old text goes) */
+    s = nmz__fail(s, "%s: %s", abs ? abs : path, nmz_last_error());
+    free(abs);
+    return s;
 }
 
 /* ------------------------------------------------------------- writing
@@ -457,6 +468,10 @@ static void put32(unsigned char *p, uint32_t v) {
     p[3] = (unsigned char)v;
 }
 
+/* the zlib stream goes in IDAT chunks of at most this many bytes (a chunk holds less than 2^31; libpng writes 8 KiB
+ * ones): a larger image takes several, any reader joins them */
+#define IDAT_MAX ((size_t)1 << 20)
+
 /* a chunk at p: length, type, data (already at p + 8), CRC; returns its whole size */
 static size_t chunk(unsigned char *p, const char *type, size_t len) {
     put32(p, (uint32_t)len);
@@ -466,21 +481,23 @@ static size_t chunk(unsigned char *p, const char *type, size_t len) {
 }
 
 nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char **png, size_t *n) {
-    size_t stride, raw_n, blocks, z_n, total, at = 8, i, r;
+    size_t stride, raw_n, blocks, z_n, n_idat, total, at = 8, i, r, k;
     unsigned char *b, *z, *raw;
     uint32_t a1 = 1, a2 = 0;
     int x, y, c;
     if (!px || !png || !n) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     *png = NULL;
     *n = 0;
-    if ((C != 1 && C != 3) || H < 1 || W < 1 || H > 65535 || W > 65535)
-        return nmz__fail(NMZ_ERR_ARG, "a PNG is written from 1 or 3 channels, at most 65535 x 65535 (got %dx%dx%d)", C, H,
-                         W);
-    stride = (size_t)W * C + 1;
-    raw_n = stride * H;
-    blocks = raw_n / 65535 + 1;
-    z_n = 2 + raw_n + blocks * 5 + 4;
-    total = 8 + (12 + 13) + (12 + z_n) + 12;
+    if ((C != 1 && C != 3) || H < 1 || W < 1) /* (any int size: PNG's sides go to 2^31 - 1) */
+        return nmz__fail(NMZ_ERR_ARG, "a PNG is written from 1 or 3 channels (got %dx%dx%d)", C, H, W);
+    stride = nmz__add_sat(nmz__mul_sat((size_t)W, (size_t)C), 1);
+    raw_n = nmz__mul_sat(stride, (size_t)H);
+    blocks = raw_n / 65535 + 1; /* (a stored block holds at most 65535 bytes: deflate's) */
+    z_n = nmz__add_sat(nmz__add_sat(raw_n, nmz__mul_sat(blocks, 5)), 6); /* (its head, the blocks, the Adler-32) */
+    n_idat = z_n / IDAT_MAX + 1;
+    total = nmz__add_sat(nmz__add_sat(8 + (12 + 13) + 12, z_n), nmz__mul_sat(n_idat, 12));
+    if (nmz__add_sat(total, raw_n) == SIZE_MAX)
+        return nmz__fail(NMZ_ERR_NOMEM, "an image of %d x %d x %d is too large to write", C, H, W);
     if (!(b = malloc(total + raw_n))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     raw = b + total;
     for (y = 0; y < H; y++) { /* the rows, each after its filter byte 0; values clipped to 0..1 and rounded */
@@ -520,7 +537,15 @@ nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char 
         a2 = (a2 + a1) % 65521;
     }
     put32(z + r, a2 << 16 | a1);
-    at += chunk(b + at, "IDAT", r + 4);
+    r += 4;
+    /* the stream in chunks of IDAT_MAX bytes: chunk k's bytes moved 12 k on (from the last), its head and CRC in
+     * the gaps */
+    n_idat = (r + IDAT_MAX - 1) / IDAT_MAX;
+    for (k = n_idat; k-- > 1;) {
+        size_t len = r - k * IDAT_MAX < IDAT_MAX ? r - k * IDAT_MAX : IDAT_MAX;
+        memmove(z + k * IDAT_MAX + 12 * k, z + k * IDAT_MAX, len);
+    }
+    for (k = 0; k < n_idat; k++) at += chunk(b + at, "IDAT", r - k * IDAT_MAX < IDAT_MAX ? r - k * IDAT_MAX : IDAT_MAX);
     at += chunk(b + at, "IEND", 0);
     *png = b;
     *n = at;
@@ -530,7 +555,7 @@ nmz_status nmz_image_encode(const float *px, int C, int H, int W, unsigned char 
 nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W) {
     unsigned char *png;
     size_t n;
-    char abs[1100];
+    char *abs;
     FILE *f;
     nmz_status s;
     int ok;
@@ -543,5 +568,9 @@ nmz_status nmz_image_save(const char *path, const float *px, int C, int H, int W
     ok = fwrite(png, 1, n, f) == n;
     ok &= fclose(f) == 0;
     free(png);
-    return ok ? NMZ_OK : nmz__fail(NMZ_ERR_IO, "%s: could not write the image", nmz__abspath(path, abs, sizeof abs));
+    if (ok) return NMZ_OK;
+    abs = nmz__abspath_dup(path);
+    s = nmz__fail(NMZ_ERR_IO, "%s: could not write the image", abs ? abs : path);
+    free(abs);
+    return s;
 }

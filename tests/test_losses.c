@@ -730,15 +730,15 @@ static void test_file_loss_ids(void) {
 static void test_errors(void) {
     nmz_net *net = NULL;
     nmz_loss kind;
-    nmz_loss_head h[NMZ_MAX_LOSS_HEADS];
+    nmz_loss_head h[64];
     int n = -1, in = 2, k;
     static const char *const bad[] = {"", "foo", "mse:", "mse:3-1", "mse:0-", "mse:x", "bce:0:w=0", "bce:0:w=-1",
                                       "mse:0:delta=1", "huber:0:delta=0", "huber:w=2", "mse:0,bce", "mse:0,,bce:1",
                                       "ce:0-1:foo=2", "gauss:w=2"};
     char buf[128];
     for (k = 0; k < (int)(sizeof bad / sizeof bad[0]); k++)
-        CHECK_MSG(nmz_loss_spec_parse(bad[k], &kind, h, NMZ_MAX_LOSS_HEADS, &n) == NMZ_ERR_ARG, "'%s' parsed", bad[k]);
-    CHECK_OK(nmz_loss_spec_parse(MIXED, &kind, h, NMZ_MAX_LOSS_HEADS, &n));
+        CHECK_MSG(nmz_loss_spec_parse(bad[k], &kind, h, 64, &n) == NMZ_ERR_ARG, "'%s' parsed", bad[k]);
+    CHECK_OK(nmz_loss_spec_parse(MIXED, &kind, h, 64, &n));
     CHECK(kind == NMZ_LOSS_HEADS && n == 5 && h[1].kind == NMZ_HEAD_BCE && h[1].weight == 0.5f && h[3].delta == 0.3f &&
           h[4].first == 9 && h[4].count == 2);
     CHECK_OK(nmz_loss_spec_parse("ce", &kind, NULL, 0, &n));

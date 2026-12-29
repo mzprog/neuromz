@@ -279,10 +279,10 @@ int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsign
 
 /* ------------------------------------------------------- stop texts and streaming */
 
-/* the stop texts: opts->stop and opts->stops[0..n_stops) (empty ones ignored) */
+/* the stop texts: opts->stop and opts->stops[0..n_stops) (empty ones ignored), as many as there are */
 typedef struct stops {
-    const char *s[NMZ_GEN_MAX_STOPS + 1];
-    size_t len[NMZ_GEN_MAX_STOPS + 1];
+    const char **s;
+    size_t *len;
     int n;
 } stops;
 
@@ -464,10 +464,10 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     gen_pair *pairs = NULL;
     unsigned char *seen = NULL; /* the repetition penalty: the tokens in each row's text (row r at seen + r·VS) */
     gen_row *rows = NULL;
-    stops st;
+    stops st = {NULL, NULL, 0};
     nmz_status s;
     if (!net || !outs) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    if (count < 1 || count > 100000) return nmz__fail(NMZ_ERR_ARG, "count must be 1..100000");
+    if (count < 1) return nmz__fail(NMZ_ERR_ARG, "count must be >= 1");
     for (r = 0; r < count; r++) outs[r] = NULL;
     if (n_chars)
         for (r = 0; r < count; r++) n_chars[r] = 0;
@@ -476,20 +476,14 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     bp = net->bpe;
     if ((s = nmz_net_generate_check(net)) != NMZ_OK) return s;
     VS = bp ? nmz_bpe_size(bp) : v->size;
-    if (o.length < 0 || o.length > 10000000) return nmz__fail(NMZ_ERR_ARG, "length must be 0..10000000");
+    if (o.length < 0) return nmz__fail(NMZ_ERR_ARG, "length must be >= 0");
     if (!(o.temperature > 0.0f) || !isfinite(o.temperature)) return nmz__fail(NMZ_ERR_ARG, "temperature must be > 0");
     if (o.top_k < 0) return nmz__fail(NMZ_ERR_ARG, "top-k must be >= 0");
     if (!(o.top_p >= 0.0f && o.top_p <= 1.0f)) return nmz__fail(NMZ_ERR_ARG, "top-p must be in 0..1 (0 or 1: off)");
     if (!(o.repetition_penalty == 0.0f || (o.repetition_penalty >= 1.0f && o.repetition_penalty <= 100.0f)))
         return nmz__fail(NMZ_ERR_ARG, "the repetition penalty must be 1..100 (1: off)");
-    if (o.n_stops < 0 || o.n_stops > NMZ_GEN_MAX_STOPS || (o.n_stops && !o.stops))
-        return nmz__fail(NMZ_ERR_ARG, "at most %d stop texts", NMZ_GEN_MAX_STOPS);
+    if (o.n_stops < 0 || (o.n_stops && !o.stops)) return nmz__fail(NMZ_ERR_ARG, "n_stops must be >= 0, with stops set");
     if (o.on_text && count != 1) return nmz__fail(NMZ_ERR_ARG, "streaming (on_text) is for one text at a time");
-    st.n = 0;
-    if (o.stop && *o.stop) st.s[st.n++] = o.stop;
-    for (k = 0; k < o.n_stops; k++)
-        if (o.stops[k] && *o.stops[k]) st.s[st.n++] = o.stops[k];
-    for (k = 0; k < st.n; k++) st.len[k] = strlen(st.s[k]);
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     if (nmz_net_image_input(net, &ic, &ih, &iw, NULL) != !!o.image)
         return nmz__fail(NMZ_ERR_ARG, o.image ? "the model reads no image (it is not a join( image ... + text ... ))"
@@ -525,7 +519,7 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
             nt++;
         }
         np = nt;
-        ids = malloc(np * (size_t)count * sizeof *ids);
+        ids = np <= SIZE_MAX / sizeof *ids / (size_t)count ? malloc(np * (size_t)count * sizeof *ids) : NULL;
         if (!ids) {
             free(pt);
             return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -562,15 +556,23 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
         pcp[0] = end_id >= 0 ? '\n' : v->codepoints[best];
         np = 1;
     }
-    ids = malloc(np * (size_t)count * sizeof *ids);
+    ids = np <= SIZE_MAX / sizeof *ids / (size_t)count ? malloc(np * (size_t)count * sizeof *ids) : NULL;
 primed:
+    st.s = malloc(((size_t)o.n_stops + 1) * sizeof *st.s);
+    st.len = malloc(((size_t)o.n_stops + 1) * sizeof *st.len);
+    if (st.s && st.len) {
+        if (o.stop && *o.stop) st.s[st.n++] = o.stop;
+        for (k = 0; k < o.n_stops; k++)
+            if (o.stops[k] && *o.stops[k]) st.s[st.n++] = o.stops[k];
+        for (k = 0; k < st.n; k++) st.len[k] = strlen(st.s[k]);
+    }
     probs = malloc((size_t)VS * sizeof *probs);
     pairs = malloc((size_t)VS * sizeof *pairs);
     rows = calloc((size_t)count, sizeof *rows);
     act = malloc((size_t)count * sizeof *act);
     keep = malloc((size_t)count * sizeof *keep);
     if (o.repetition_penalty > 1.0f) seen = calloc((size_t)count * (size_t)VS, 1);
-    if (!ids || !probs || !pairs || !rows || !act || !keep || (o.repetition_penalty > 1.0f && !seen)) {
+    if (!ids || !st.s || !st.len || !probs || !pairs || !rows || !act || !keep || (o.repetition_penalty > 1.0f && !seen)) {
         s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
         goto done;
     }
@@ -596,13 +598,13 @@ primed:
         if ((size_t)o.length > L - np) o.length = (int)(L - np);
     }
     if (attn) {
-        if (L == 0) L = (int)(np + (size_t)o.length < 100000000u ? np + (size_t)o.length : 100000000u); /* no limit */
+        /* no window of its own: the whole text (at most an int's positions, the type's bound; past it the text
+         * slides) */
+        if (L == 0) L = np + (size_t)o.length < (size_t)INT_MAX ? (int)(np + (size_t)o.length) : INT_MAX - 1;
         K = L / 2 > 0 ? L / 2 : 1;
-        if ((double)count * (L + 1) > 2e8) {
-            s = nmz__fail(NMZ_ERR_ARG, "count x context is too large");
-            goto done;
-        }
-        win = malloc((size_t)count * (size_t)(L + 1) * sizeof *win);
+        win = (size_t)L + 1 <= SIZE_MAX / sizeof *win / (size_t)count
+                  ? malloc((size_t)count * ((size_t)L + 1) * sizeof *win)
+                  : NULL;
         if (!win) {
             s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto done;
@@ -762,6 +764,8 @@ done:
     free(probs);
     free(pairs);
     free(seen);
+    free(st.s);
+    free(st.len);
     if (rows) {
         for (r = 0; r < count; r++) {
             if (s == NMZ_OK) {

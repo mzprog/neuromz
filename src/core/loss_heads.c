@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,13 +131,24 @@ static int parse_number(const char *s, double *out) {
 }
 
 /* one head "KIND[:N[-M]][:w=W][:delta=D]" (text[0..len)); *ranged: a range was given */
+static nmz_status parse_fields(char *buf, int no, nmz_loss_head *h, int *ranged);
+
 static nmz_status parse_head(const char *text, size_t len, int no, nmz_loss_head *h, int *ranged) {
-    char buf[160], *tok, *next;
-    int field = 0, have_w = 0, have_d = 0;
+    char *buf;
+    nmz_status s;
     if (len == 0) return nmz__fail(NMZ_ERR_ARG, "head %d is empty (two commas, or a comma at the end?)", no);
-    if (len >= sizeof buf) return nmz__fail(NMZ_ERR_ARG, "head %d is too long", no);
+    if (!(buf = malloc(len + 1))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     memcpy(buf, text, len);
     buf[len] = '\0';
+    s = parse_fields(buf, no, h, ranged);
+    free(buf);
+    return s;
+}
+
+/* the head's fields, buf written over */
+static nmz_status parse_fields(char *buf, int no, nmz_loss_head *h, int *ranged) {
+    char *tok, *next;
+    int field = 0, have_w = 0, have_d = 0;
     memset(h, 0, sizeof *h);
     h->weight = 1.0f;
     *ranged = 0;
@@ -187,13 +199,30 @@ static nmz_status parse_head(const char *text, size_t len, int no, nmz_loss_head
     return NMZ_OK;
 }
 
+static nmz_status spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *heads, int max_heads, int *n_heads,
+                             nmz_loss_head *local);
+
 nmz_status nmz_loss_spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *heads, int max_heads, int *n_heads) {
-    nmz_loss_head local[NMZ_MAX_LOSS_HEADS];
+    nmz_loss_head *local;
+    size_t commas = 0;
+    const char *p;
+    nmz_status s;
+    if (!spec || !kind) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    for (p = spec; *p; p++) commas += *p == ',';
+    if (commas >= (size_t)INT_MAX || commas + 1 > SIZE_MAX / sizeof *local) /* (a head per comma, and one) */
+        return nmz__fail(NMZ_ERR_ARG, "too many heads");
+    if (!(local = malloc((commas + 1) * sizeof *local))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    s = spec_parse(spec, kind, heads, max_heads, n_heads, local);
+    free(local);
+    return s;
+}
+
+static nmz_status spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *heads, int max_heads, int *n_heads,
+                             nmz_loss_head *local) {
     const char *p;
     int n = 0, ranged = 0, any_unranged = 0, i;
     nmz_loss k;
     nmz_status s;
-    if (!spec || !kind) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     if (n_heads) *n_heads = 0;
     if (!*spec) return nmz__fail(NMZ_ERR_ARG, "empty loss");
     /* the losses of one word: mse, cross_entropy (fused with a softmax layer) */
@@ -227,8 +256,6 @@ nmz_status nmz_loss_spec_parse(const char *spec, nmz_loss *kind, nmz_loss_head *
         size_t len = c ? (size_t)(c - p) : strlen(p);
         int r = 0;
         while (len && *p == ' ') p++, len--;
-        if (n == NMZ_MAX_LOSS_HEADS)
-            return nmz__fail(NMZ_ERR_ARG, "at most %d heads", NMZ_MAX_LOSS_HEADS);
         if ((s = parse_head(p, len, n + 1, &local[n], &r)) != NMZ_OK) return s;
         ranged += r;
         any_unranged |= !r;
@@ -275,8 +302,8 @@ static nmz_status set_heads(nmz_net *net, nmz_loss kind, int n, const nmz_loss_h
     nmz_loss old_kind = net->loss;
     int i, old_n = net->n_heads;
     nmz_status s;
-    if (n < 1 || n > NMZ_MAX_LOSS_HEADS || !heads)
-        return nmz__fail(NMZ_ERR_ARG, "a loss has 1 to %d heads", NMZ_MAX_LOSS_HEADS);
+    if (n < 1 || !heads) return nmz__fail(NMZ_ERR_ARG, "a loss has at least one head");
+    if ((size_t)n > SIZE_MAX / sizeof *copy) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     if (!(copy = malloc((size_t)n * sizeof *copy))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
     for (i = 0; i < n; i++) {
         copy[i] = heads[i];
@@ -324,14 +351,17 @@ nmz_status nmz_net_set_loss_heads(nmz_net *net, int n, const nmz_loss_head *head
 }
 
 nmz_status nmz_net_set_loss_spec(nmz_net *net, const char *spec) {
-    nmz_loss_head heads[NMZ_MAX_LOSS_HEADS];
+    nmz_loss_head *heads;
     nmz_loss kind;
     int n = 0;
     nmz_status s;
     if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
-    if ((s = nmz_loss_spec_parse(spec, &kind, heads, NMZ_MAX_LOSS_HEADS, &n)) != NMZ_OK) return s;
+    if ((s = nmz_loss_spec_parse(spec, &kind, NULL, 0, &n)) != NMZ_OK) return s; /* how many heads */
     if (!NMZ__HOST_LOSS(kind)) return nmz_net_set_loss(net, kind);
-    return set_heads(net, kind, n, heads);
+    if (!(heads = malloc((size_t)(n > 0 ? n : 1) * sizeof *heads))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    if ((s = nmz_loss_spec_parse(spec, &kind, heads, n, &n)) == NMZ_OK) s = set_heads(net, kind, n, heads);
+    free(heads);
+    return s;
 }
 
 /* ------------------------------------------------------------------ check */
@@ -623,7 +653,7 @@ static double auc_of(auc_pt *p, size_t n) {
 
 int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int *first, const int *count, int n,
                            int chunk, double *auc, double *acc, int max) {
-    int cols, tcols, h, k, i, nb = 0, *col = NULL;
+    int cols, tcols, h, k, i, nb = 0, *col = NULL, *tcol; /* bce output j: its column and its target's */
     size_t rows = 0, at = 0;
     auc_pt *pts = NULL;
     float *x = NULL, *y = NULL;
@@ -632,7 +662,10 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
     cols = nmz__net_out_cols(net);
     tcols = nmz__net_target_cols(net);
     for (h = 0; h < net->n_heads; h++)
-        if (net->heads[h].kind == NMZ_HEAD_BCE) nb += net->heads[h].count;
+        if (net->heads[h].kind == NMZ_HEAD_BCE) {
+            if (net->heads[h].count > INT_MAX / 2 - nb) return 0;
+            nb += net->heads[h].count;
+        }
     if (!nb) return 0;
     for (i = 0; i < n; i++) {
         if (!ds[i] || ds[i]->time_steps > 0 || ds[i]->y_index || ds[i]->n_outputs != tcols ||
@@ -642,15 +675,19 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
     }
     if (!rows) return 0;
     if (chunk < 1 || chunk > 256) chunk = 256;
-    col = malloc((size_t)nb * sizeof *col);
-    pts = malloc((size_t)nb * rows * sizeof *pts); /* output j's rows at pts + j * rows */
+    col = malloc((size_t)nb * 2 * sizeof *col);
+    tcol = col + nb;
+    pts = malloc(nmz__mul_sat(nmz__mul_sat((size_t)nb, rows), sizeof *pts)); /* output j's rows at pts + j * rows */
     x = malloc((size_t)chunk * nmz_net_input_size(net) * sizeof *x);
     y = malloc((size_t)chunk * cols * sizeof *y);
     if (!col || !pts || !x || !y) goto out;
     for (h = 0, k = 0; h < net->n_heads; h++) { /* output j of the bce outputs: its column and its target's */
         int o;
         if (net->heads[h].kind != NMZ_HEAD_BCE) continue;
-        for (o = 0; o < net->heads[h].count; o++) col[k++] = h << 16 | o;
+        for (o = 0; o < net->heads[h].count; o++, k++) {
+            col[k] = net->heads[h].first + o;
+            tcol[k] = net->heads[h].target_first + o;
+        }
     }
     for (i = 0; i < n && s == NMZ_OK; i++) {
         int f;
@@ -660,10 +697,8 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
                 break;
             for (r = 0; r < b; r++, at++)
                 for (j = 0; j < nb; j++) {
-                    const nmz_loss_head *hd = &net->heads[col[j] >> 16];
-                    int o = col[j] & 0xffff;
-                    pts[(size_t)j * rows + at].s = y[(size_t)r * cols + hd->first + o];
-                    pts[(size_t)j * rows + at].pos = ds[i]->y[(size_t)(f + r) * tcols + hd->target_first + o] >= 0.5f;
+                    pts[(size_t)j * rows + at].s = y[(size_t)r * cols + col[j]];
+                    pts[(size_t)j * rows + at].pos = ds[i]->y[(size_t)(f + r) * tcols + tcol[j]] >= 0.5f;
                 }
         }
     }
@@ -674,8 +709,7 @@ int nmz__output_auc_ranges(nmz_net *net, const nmz_dataset *const *ds, const int
             if (acc) acc[k] = NAN;
         }
         for (j = 0; j < nb; j++) {
-            const nmz_loss_head *hd = &net->heads[col[j] >> 16];
-            int c = hd->first + (col[j] & 0xffff);
+            int c = col[j];
             auc_pt *p = pts + (size_t)j * rows;
             size_t r, right = 0;
             for (r = 0; r < rows; r++) right += (p[r].s >= 0.5f) == p[r].pos; /* (predict's p, not the logit) */
@@ -701,7 +735,6 @@ nmz_status nmz_net_health(nmz_net *net, const nmz_dataset *ds, int rows, nmz_hea
     h->dead_layer = h->preact_layer = -1;
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;
     n = rows < ds->n_samples ? rows : ds->n_samples;
-    if (n > 256) n = 256;
     if (n < 1 || ds->n_inputs != nmz_net_input_size(net)) return nmz__fail(NMZ_ERR_ARG, "no rows that fit the net");
     cols = nmz_net_output_size(net);
     x = malloc((size_t)n * ds->n_inputs * sizeof *x);
@@ -901,13 +934,23 @@ nmz_status nmz__loss_section_write(const nmz_net *net, nmz_writer *w) {
 }
 
 nmz_status nmz__loss_section_read(nmz_net *net, nmz_reader *r) {
-    uint32_t n = 0, i, kind = 0, first = 0, count = 0;
-    nmz_loss_head *h;
+    uint32_t n = 0, i, kind = 0, first = 0, count = 0, cap = 0;
+    nmz_loss_head *h = NULL;
     nmz_status s;
     if ((s = nmz_read_u32(r, &n)) != NMZ_OK) return s;
-    if (n < 1 || n > NMZ_MAX_LOSS_HEADS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section (%u heads)", n);
-    if (!(h = calloc(n, sizeof *h))) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    if (n < 1 || n > INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section (%u heads)", n);
     for (i = 0; i < n; i++) {
+        if (i == cap) { /* grown as the heads are read: a corrupt count ends with the file, not in a huge allocation */
+            uint32_t more = cap ? (cap > n - cap ? n - cap : cap) : (n < 64 ? n : 64);
+            nmz_loss_head *g = (size_t)cap + more > SIZE_MAX / sizeof *h ? NULL : realloc(h, ((size_t)cap + more) * sizeof *h);
+            if (!g) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                break;
+            }
+            memset(g + cap, 0, (size_t)more * sizeof *g);
+            h = g;
+            cap += more;
+        }
         nmz_read_u32(r, &kind);
         nmz_read_u32(r, &first);
         nmz_read_u32(r, &count);
@@ -949,10 +992,6 @@ nmz_status nmz__loss_after_load(nmz_net *net, uint32_t kind) {
                                                                             : NMZ_HEAD_GAUSS)))
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section for the loss %s", nmz_loss_name((nmz_loss)kind));
     net->loss = (nmz_loss)kind;
-    if ((s = nmz__loss_check(net)) != NMZ_OK) {
-        char why[300];
-        snprintf(why, sizeof why, "%s", nmz_last_error());
-        return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section: %s", why);
-    }
+    if ((s = nmz__loss_check(net)) != NMZ_OK) return nmz__fail(NMZ_ERR_FORMAT, "corrupt loss section: %s", nmz_last_error());
     return NMZ_OK;
 }

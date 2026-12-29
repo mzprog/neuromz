@@ -17,9 +17,10 @@ typedef char nmz_static_assert_double[(sizeof(double) == 8 && DBL_MANT_DIG == 53
 
 #define NMZ_FORMAT_VERSION 3u  /* written; 2 and 3 are read */
 #define NMZ__FILE_STRUCTURE 1u /* header flag: the parameters have names and shapes, no values */
-#define NMZ_MAX_SECTIONS 64u
-#define NMZ_MAX_STRING 4096u
-#define NMZ_MAX_CLASSES 100000u
+/* No fixed counts since 2.3.0: a string's length, the classes, the sections and the settings below are bounded by
+ * their fields' types and the file's own bytes (before, at most 4096 bytes a string, 100000 classes and 64
+ * sections were read; an older reader refuses a file past those, whole). A section's length is a u32 of the
+ * format: a section of 4 GiB or more is refused when saving, never cut. */
 /* the "optimizer" section's head: the optimizer (u32), Adam's t (u64), the parameters' count (u32) */
 #define OPT_HEAD 16u
 
@@ -166,7 +167,9 @@ nmz_status nmz_write_f64(nmz_writer *w, double v) {
 
 static nmz_status write_str(nmz_writer *w, const char *s) {
     size_t n = strlen(s);
-    if (n > NMZ_MAX_STRING) return w->err = nmz__fail(NMZ_ERR_ARG, "string too long to save");
+    if (w->err != NMZ_OK) return w->err;
+    if (n > UINT32_MAX) /* (its length is a u32 of the format) */
+        return w->err = nmz__fail(NMZ_ERR_UNSUPPORTED, "a text of %zu bytes: a model file's texts have less than 4 GiB", n);
     nmz_write_u32(w, (uint32_t)n);
     return put_bytes(w, s, n);
 }
@@ -267,13 +270,28 @@ static nmz_status read_str(nmz_reader *r, char **out) {
     uint32_t n = 0;
     char *s;
     *out = NULL;
+    size_t cap, got = 0;
     if (nmz_read_u32(r, &n) != NMZ_OK) return r->err;
-    if (n > NMZ_MAX_STRING) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt string length %u", n);
-    s = malloc((size_t)n + 1);
-    if (!s) return r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    if (get_bytes(r, s, n) != NMZ_OK) {
-        free(s);
-        return r->err;
+    /* read as its bytes come (a corrupt length ends at the end of the file, not in a huge allocation) */
+    cap = n < 65536u ? (size_t)n : 65536u;
+    if (!(s = malloc(cap + 1))) return r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    while (got < n) {
+        size_t chunk = (size_t)n - got < 65536u ? (size_t)n - got : 65536u;
+        if (got + chunk > cap) {
+            size_t nc = cap * 2 < (size_t)n ? cap * 2 : (size_t)n;
+            char *q = realloc(s, nc + 1);
+            if (!q) {
+                free(s);
+                return r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory (a text of %u bytes)", n);
+            }
+            s = q;
+            cap = nc;
+        }
+        if (get_bytes(r, s + got, chunk) != NMZ_OK) {
+            free(s);
+            return r->err;
+        }
+        got += chunk;
     }
     s[n] = '\0';
     *out = s;
@@ -575,6 +593,13 @@ static void write_section(nmz_net *net, nmz_writer *w, const char *tag, void (*f
     writer_ext counter;
     memset(&counter, 0, sizeof counter);
     fn(net, &counter.w); /* measure */
+    if (counter.count > UINT32_MAX) { /* the format's u32: refused, never cut */
+        if (w->err == NMZ_OK)
+            w->err = nmz__fail(NMZ_ERR_UNSUPPORTED, "the model's '%s' section is %zu bytes: a model file's sections hold "
+                                                    "less than 4 GiB", tag, counter.count);
+        return;
+    }
+    if (counter.w.err != NMZ_OK && w->err == NMZ_OK) w->err = counter.w.err; /* (a text it cannot hold) */
     write_str(w, tag);
     nmz_write_u32(w, (uint32_t)counter.count);
     fn(net, w);
@@ -927,7 +952,7 @@ static nmz_status read_train_ext(nmz_reader *r, nmz_net *net) {
     nmz_read_u32(r, &carry);
     nmz_read_u32(r, &seq);
     if (nmz_read_u32(r, &pat) != NMZ_OK) return r->err;
-    if (!(vf >= 0.0f && vf < 1.0f) || !(clip >= 0.0f) || carry > 1 || seq > 100000 || pat > 100000)
+    if (!(vf >= 0.0f && vf < 1.0f) || !(clip >= 0.0f) || carry > 1 || seq > (uint32_t)INT_MAX || pat > (uint32_t)INT_MAX)
         return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt train_ext section");
     net->train.val_fraction = vf;
     net->train.clip_norm = clip;
@@ -945,7 +970,7 @@ static void read_data_source(nmz_reader *r, nmz_net *net, uint32_t len) {
         free(path);
         return;
     }
-    if ((uint64_t)n * 8u > len || n > 10000000u) {
+    if ((uint64_t)n * 8u > len) { /* (n hashes of 8 bytes in the section) */
         free(path);
         r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt data_source section");
         return;
@@ -975,8 +1000,7 @@ static void read_data_source(nmz_reader *r, nmz_net *net, uint32_t len) {
 
 static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
     uint32_t n = 0, i, len = 0;
-    if (nmz_read_u32(r, &n) != NMZ_OK) return r->err;
-    if (n > NMZ_MAX_SECTIONS) return r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt section count %u", n);
+    if (nmz_read_u32(r, &n) != NMZ_OK) return r->err; /* (a corrupt count ends at the end of the file) */
     for (i = 0; i < n; i++) {
         char *tag = NULL;
         size_t before;
@@ -1017,7 +1041,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             nmz_read_f32(r, &wd);
             nmz_read_u32(r, &all);
             if (nmz_read_u32(r, &warm) == NMZ_OK) {
-                if (!(wd >= 0.0f && wd < 10.0f) || all > 1 || warm > 100000000u)
+                if (!(wd >= 0.0f && wd < 10.0f) || all > 1 || warm > (uint32_t)INT_MAX)
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt train_ext2 section");
                 net->train.weight_decay = wd;
                 net->train.decay_all = (int)all;
@@ -1052,7 +1076,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             for (k = 0; k < ns && r->err == NMZ_OK; k++) {
                 nmz_read_f32(r, &lr);
                 if (nmz_read_u32(r, &ep) != NMZ_OK) break;
-                if (!(lr > 0.0f) || !isfinite(lr) || ep > 1000000u) {
+                if (!(lr > 0.0f) || !isfinite(lr) || ep > (uint32_t)INT_MAX) {
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt lr_steps section");
                     break;
                 }
@@ -1078,7 +1102,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             nmz_read_u32(r, &gl);
             nmz_read_f32(r, &gt);
             if (r->err == NMZ_OK && read_str(r, &ge) == NMZ_OK) {
-                if (gl > 100000000u || !(gt >= 0.0f) || !isfinite(gt))
+                if (gl > (uint32_t)INT_MAX || !(gt >= 0.0f) || !isfinite(gt))
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt generate section");
                 else {
                     net->gen_length = (int)gl;
@@ -1129,7 +1153,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             nmz_read_f64(r, &c.right);
             nmz_read_f64(r, &c.rows);
             if (nmz_read_u32(r, &clip) == NMZ_OK) {
-                if (ver != 1 || ep < 1 || ep > 100000000u || b < 1 || b > 0x7fffffffu || part > 0x7fffffffu)
+                if (ver != 1 || ep < 1 || ep > 0x7fffffffu || b < 1 || b > 0x7fffffffu || part > 0x7fffffffu)
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt resume section");
                 c.epoch = (int)ep;
                 c.batch = (long)b;
@@ -1147,7 +1171,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             nmz_read_u32(r, &sc);
             nmz_read_u32(r, &pr);
             if (nmz_read_f32(r, &drop) == NMZ_OK) {
-                if (t < 2 || t > 100000 || sc >= NMZ_NOISE_SCHEDULE_COUNT || pr != 0 || !(drop >= 0.0f && drop < 1.0f))
+                if (t < 2 || t > (uint32_t)INT_MAX || sc >= NMZ_NOISE_SCHEDULE_COUNT || pr != 0 || !(drop >= 0.0f && drop < 1.0f))
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt diffusion section");
                 net->diff.timesteps = (int)t;
                 net->diff.schedule = (nmz_noise_schedule)sc;
@@ -1257,11 +1281,8 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         o.lr_steps[0] = o.learning_rate;
         o.lr_step_epochs[0] = 0;
     }
-    if (nmz__train_opts_validate(&o) != NMZ_OK) {
-        char why[256];
-        snprintf(why, sizeof why, "%s", nmz_last_error()); /* never format the buffer into itself */
-        return nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: %s", why);
-    }
+    if (nmz__train_opts_validate(&o) != NMZ_OK) /* (nmz__fail formats its arguments before the old text goes) */
+        return nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: %s", nmz_last_error());
     if (o.schedule == NMZ_SCHED_STEPS) o.n_lr_steps = 0; /* until its section is read */
 
     if ((s = nmz_net_create(&net, (int)in_rank, in_shape, 0)) != NMZ_OK) return s;
@@ -1274,17 +1295,29 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     net->loss = NMZ__HOST_LOSS(loss) ? NMZ_LOSS_MSE : (nmz_loss)loss;
 
     if (nmz_read_u32(r, &n_classes) != NMZ_OK) goto fail;
-    if (n_classes > NMZ_MAX_CLASSES) {
+    if (n_classes > (uint32_t)INT_MAX) {
         nmz__fail(NMZ_ERR_FORMAT, "corrupt class count");
         goto fail;
     }
-    if (n_classes > 0) {
-        net->class_names = calloc(n_classes, sizeof *net->class_names);
+    if (n_classes > 0) { /* the names grow as they are read (a corrupt count ends at the end of the file) */
+        uint32_t cap = n_classes < 1024u ? n_classes : 1024u;
+        net->class_names = calloc(cap, sizeof *net->class_names);
         if (!net->class_names) {
             nmz__fail(NMZ_ERR_NOMEM, "out of memory");
             goto fail;
         }
         for (i = 0; i < n_classes; i++) {
+            if (i == cap) {
+                uint32_t nc = cap > n_classes / 2 ? n_classes : cap * 2;
+                char **q = realloc(net->class_names, (size_t)nc * sizeof *q);
+                if (!q) {
+                    nmz__fail(NMZ_ERR_NOMEM, "out of memory (%u class names)", n_classes);
+                    goto fail;
+                }
+                memset(q + cap, 0, (size_t)(nc - cap) * sizeof *q);
+                net->class_names = q;
+                cap = nc;
+            }
             if (read_str(r, &net->class_names[i]) != NMZ_OK) goto fail;
             net->n_classes = (int)i + 1;
         }
@@ -1490,7 +1523,7 @@ static uint32_t count_sections(FILE *f, uint32_t n, const char *tag) {
     uint32_t i, found = 0;
     for (i = 0; i < n; i++) {
         unsigned char b[4];
-        char t[16] = "";
+        char t[16] = ""; /* the tags looked for are short: a longer one is no match, passed over */
         uint32_t tl, len;
         if (fread(b, 1, 4, f) != 4) break;
         tl = le_u32(b);
@@ -1530,7 +1563,7 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
      * format 3: the optimizer, beta1, beta2, epsilon, the schedule, its step, gamma, min_lr */
     if (pass_bytes(r, w, 56 + (version >= 3 ? 32 : 0), 1) != NMZ_OK) return r->err != NMZ_OK ? r->err : w->err;
     if (copy_u32(r, w, &n) != NMZ_OK) return r->err;
-    if (n > NMZ_MAX_CLASSES) return nmz__fail(NMZ_ERR_FORMAT, "corrupt class count");
+    if (n > (uint32_t)INT_MAX) return nmz__fail(NMZ_ERR_FORMAT, "corrupt class count");
     for (i = 0; i < n; i++)
         if (copy_str(r, w, NULL) != NMZ_OK) return r->err;
     if (copy_u32(r, w, &n) != NMZ_OK) return r->err;
@@ -1539,7 +1572,6 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
         if (copy_str(r, w, NULL) != NMZ_OK || copy_u32(r, w, &u) != NMZ_OK || pass_bytes(r, w, u, 1) != NMZ_OK ||
             copy_u32(r, w, &np) != NMZ_OK)
             return r->err != NMZ_OK ? r->err : w->err;
-        if (np > 64) return nmz__fail(NMZ_ERR_FORMAT, "layer %u: corrupt parameter count", i);
         for (j = 0; j < np; j++) {
             uint64_t size = 1;
             if (copy_str(r, w, NULL) != NMZ_OK || copy_u32(r, w, &rank) != NMZ_OK) return r->err;
@@ -1558,7 +1590,6 @@ static nmz_status copy_body(nmz_reader *r, nmz_writer *w, unsigned keep) {
                           * step) */
         uint32_t drop = 0;
         if (nmz_read_u32(r, &n_sec) != NMZ_OK) return r->err;
-        if (n_sec > NMZ_MAX_SECTIONS) return nmz__fail(NMZ_ERR_FORMAT, "corrupt section count %u", n_sec);
         if (slim)
             drop = count_sections(r->f, n_sec, "opt_crc") + (structure ? 0u : count_sections(r->f, n_sec, "optimizer"));
         nmz_write_u32(w, n_sec - drop);

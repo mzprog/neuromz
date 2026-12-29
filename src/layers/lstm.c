@@ -22,6 +22,7 @@
  * highway"). The carried state (truncated BPTT) is [B, 2H]: h | c. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -449,7 +450,7 @@ static nmz_status lstm_load(nmz_layer **out, nmz_reader *rd) {
     nmz_read_u32(rd, &init);
     nmz_read_u32(rd, &resolved);
     if (nmz_read_f32(rd, &fb) != NMZ_OK) return rd->err;
-    if (units == 0 || units > 100000 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT || !isfinite(fb) ||
+    if (units == 0 || units > INT_MAX / 4 || init >= NMZ_INIT_COUNT || resolved >= NMZ_INIT_COUNT || !isfinite(fb) ||
         fabsf(fb) > 100.0f)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt lstm config");
     *out = nmz_layer_lstm((int)units, (nmz_init)init, fb);
@@ -593,8 +594,9 @@ const nmz_layer_ops nmz__lstm_ops = {"lstm",          lstm_setup,  lstm_init,  l
 nmz_layer *nmz_layer_lstm(int units, nmz_init init, float forget_bias) {
     lstm_layer *m;
     nmz_layer *l;
-    if (units < 1 || units > 100000 || (int)init < 0 || init >= NMZ_INIT_COUNT) {
-        nmz__fail(NMZ_ERR_ARG, "lstm needs a positive number of units");
+    if (units < 1 || units > INT_MAX / 4 || (int)init < 0 || init >= NMZ_INIT_COUNT) { /* (its 4 gates: 4 x units) */
+        nmz__fail(NMZ_ERR_ARG, "lstm needs a positive number of units, its 4 gates within an int (at most %d)",
+                  INT_MAX / 4);
         return NULL;
     }
     if (!isfinite(forget_bias) || fabsf(forget_bias) > 100.0f) {

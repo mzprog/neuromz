@@ -49,23 +49,43 @@ static int scalar_i(const nmz_trace_event *ev, const char *name, int dflt) {
 /* The focus position of a layer: --at (clamped), else the position of the
  * largest value of channel 1 in the forward output ("where the filter fires").
  * Remembered per layer, so the backward pass shows the same position. */
-#define MAX_FOCUS 512
-static NMZ_THREAD_LOCAL int g_focus_known[MAX_FOCUS], g_focus[MAX_FOCUS][3];
+void pr_focus_reset(void) {
+    nmz__ex_view *v = nmz__ex();
+    if (v && v->focus) memset(v->focus, 0, v->focus_n * 4 * sizeof *v->focus);
+}
 
-void pr_focus_reset(void) { memset(g_focus_known, 0, sizeof g_focus_known); }
+/* layer's entry in the view's focus (known, c, y, x), grown to hold it: NULL without memory (then nothing is
+ * remembered, and the view reports NMZ_ERR_NOMEM) */
+static int *focus_of(int layer) {
+    nmz__ex_view *v = nmz__ex();
+    if (!v || layer < 0) return NULL;
+    if ((size_t)layer >= v->focus_n) {
+        size_t n = (size_t)layer + 1 > 2 * v->focus_n ? (size_t)layer + 1 : 2 * v->focus_n;
+        int *f = n <= SIZE_MAX / (4 * sizeof *f) ? realloc(v->focus, n * 4 * sizeof *f) : NULL;
+        if (!f) {
+            v->oom = 1;
+            return NULL;
+        }
+        memset(f + v->focus_n * 4, 0, (n - v->focus_n) * 4 * sizeof *f);
+        v->focus = f;
+        v->focus_n = n;
+    }
+    return v->focus + (size_t)layer * 4;
+}
 
 static void focus_layer(int layer, const print_opts *o, const nmz_tensor *t, int *c, int *y, int *x) {
-    int C = t->shape[1], H = t->shape[2], W = t->shape[3], i, best = 0;
+    int C = t->shape[1], H = t->shape[2], W = t->shape[3], i, best = 0, *f;
     if (o->at_set) {
         *c = o->at_c < C ? o->at_c : C - 1;
         *y = o->at_y < H ? o->at_y : H - 1;
         *x = o->at_x < W ? o->at_x : W - 1;
         return;
     }
-    if (layer >= 0 && layer < MAX_FOCUS && g_focus_known[layer]) {
-        *c = g_focus[layer][0];
-        *y = g_focus[layer][1];
-        *x = g_focus[layer][2];
+    f = focus_of(layer);
+    if (f && f[0]) {
+        *c = f[1];
+        *y = f[2];
+        *x = f[3];
         return;
     }
     for (i = 1; i < H * W; i++)
@@ -73,11 +93,11 @@ static void focus_layer(int layer, const print_opts *o, const nmz_tensor *t, int
     *c = 0;
     *y = best / W;
     *x = best % W;
-    if (layer >= 0 && layer < MAX_FOCUS) {
-        g_focus_known[layer] = 1;
-        g_focus[layer][0] = *c;
-        g_focus[layer][1] = *y;
-        g_focus[layer][2] = *x;
+    if (f) {
+        f[0] = 1;
+        f[1] = *c;
+        f[2] = *y;
+        f[3] = *x;
     }
 }
 

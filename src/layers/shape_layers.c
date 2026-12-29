@@ -58,6 +58,8 @@ static nmz_status pool_setup(nmz_layer *l, int in_rank, const int *in_shape, int
     p->W = in_shape[2];
     if (p->H < p->size || p->W < p->size)
         return nmz__fail(NMZ_ERR_SHAPE, "maxpool2d window %d is larger than the input %dx%d", p->size, p->H, p->W);
+    if ((long long)p->size * p->size > INT_MAX) /* (a window's values, an int) */
+        return nmz__fail(NMZ_ERR_ARG, "maxpool2d: a %dx%d window is more than an int counts", p->size, p->size);
     p->OH = (p->H - p->size) / p->stride + 1;
     p->OW = (p->W - p->size) / p->stride + 1;
     *out_rank = 3;
@@ -170,7 +172,7 @@ static nmz_status pool_load(nmz_layer **out, nmz_reader *r) {
     uint32_t size = 0, stride = 0;
     nmz_read_u32(r, &size);
     if (nmz_read_u32(r, &stride) != NMZ_OK) return r->err;
-    if (size == 0 || size > 1000 || stride == 0 || stride > 1000)
+    if (size == 0 || size > INT_MAX || stride == 0 || stride > INT_MAX)
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt maxpool2d config");
     *out = nmz_layer_maxpool2d((int)size, (int)stride);
     return *out ? NMZ_OK : NMZ_ERR_NOMEM;
@@ -221,7 +223,7 @@ nmz_layer *nmz_layer_maxpool2d(int size, int stride) {
     pool_layer *p;
     nmz_layer *l;
     if (stride == 0) stride = size;
-    if (size <= 0 || size > 1000 || stride <= 0 || stride > 1000) {
+    if (size <= 0 || stride <= 0) {
         nmz__fail(NMZ_ERR_ARG, "maxpool2d needs a positive window size and stride");
         return NULL;
     }

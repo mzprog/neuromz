@@ -3,6 +3,7 @@
  * into the module only (neuromz_cuda.dll, libneuromz_cuda.so), never into the library. */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "module.h"
 
@@ -28,12 +29,21 @@ void *nmz__cuda_lib_symbol(void *lib, const char *name);
 nmz_status nmz__op_failed(void) { return g_host->op_failed(); }
 
 nmz_status nmz_backend_error(nmz_status s, const char *fmt, ...) {
-    char message[512];
+    char small[512], *message = small; /* the text whole: a larger one malloc'd */
     va_list ap;
+    int n;
     va_start(ap, fmt);
-    vsnprintf(message, sizeof message, fmt, ap);
+    n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
-    return g_host->backend_error(s, message);
+    if (n >= (int)sizeof small && (message = malloc((size_t)n + 1)) != NULL) {
+        va_start(ap, fmt);
+        vsnprintf(message, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
+    if (!message) message = small; /* (no memory: the text's start) */
+    s = g_host->backend_error(s, message);
+    if (message != small) free(message);
+    return s;
 }
 
 uint32_t nmz_rng_u32(nmz_rng *r) { return g_host->rng_u32(r); }

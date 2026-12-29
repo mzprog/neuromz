@@ -18,6 +18,7 @@
  * is counted at the kink too. */
 #include "internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,7 +186,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
     nmz_rng rng0;
     sigbuf sb = {NULL, NULL, 0, NULL, NULL, 0, 0, NULL};
     nmz_tensor *states = NULL;
-    nmz_tensor *stats[64], saved_stats[64]; /* batchnorm running statistics */
+    nmz_tensor **stats = NULL, *saved_stats = NULL; /* batchnorm running statistics, n_stats of them */
     int n_stats = 0;
     int li;
     int k;
@@ -228,10 +229,29 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
             goto out;
     }
     sb.states = states;
-    memset(saved_stats, 0, sizeof saved_stats);
-    for (li = 0; li < net->n_layers; li++)
-        n_stats += nmz__running_stats(net->layers[li], stats + (n_stats < 64 ? n_stats : 64), n_stats < 64 ? 64 - n_stats : 0);
-    if (n_stats > 64) n_stats = 64;
+    {
+        nmz_tensor *none[1];
+        int n_all = 0, m;
+        for (li = 0; li < net->n_layers; li++) { /* how many */
+            m = nmz__running_stats(net->layers[li], none, 0);
+            if (m > INT_MAX - n_all) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto out;
+            }
+            n_all += m;
+        }
+        if (n_all > 0) {
+            stats = (size_t)n_all <= SIZE_MAX / sizeof *stats ? malloc((size_t)n_all * sizeof *stats) : NULL;
+            saved_stats = calloc((size_t)n_all, sizeof *saved_stats);
+            if (!stats || !saved_stats) {
+                s = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                goto out;
+            }
+            for (li = 0, m = 0; li < net->n_layers && m < n_all; li++)
+                m += nmz__running_stats(net->layers[li], stats + m, n_all - m);
+            n_stats = m < n_all ? m : n_all;
+        }
+    }
     for (k = 0; k < n_stats; k++)
         if ((s = nmz_tensor_copy(&saved_stats[k], stats[k])) != NMZ_OK) goto out;
     net->rng = rng0;
@@ -324,6 +344,8 @@ out:
             memcpy(nmz__hw(stats[k]), saved_stats[k].data, saved_stats[k].size * sizeof(float));
         nmz_tensor_free(&saved_stats[k]);
     }
+    free(stats);
+    free(saved_stats);
     nmz_tensor_free(&xp);
     nmz_tensor_free(&grads);
     free(sb.base);

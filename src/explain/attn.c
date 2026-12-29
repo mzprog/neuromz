@@ -117,26 +117,23 @@ void attn_line_start(void) {
 
 /* a unit whole: a character in its column (Arabic kept LTR-safe), a token's text */
 static void put_unit(const nmz__units *un, int id) {
-    char b[160];
     if (!un->bpe) attn_put_char(un, id);
-    else ex_fputs(unit_label(un, id, b, sizeof b));
+    else ex_fputs(nmz__ex_label(un, id));
 }
 
 /* a unit in a cell of w columns, padded: a token longer than that is cut, its last column an ellipsis */
 static void put_cell(const nmz__units *un, int id, int w) {
-    char b[160], cut[160];
     const char *s;
     int c = 1;
     size_t i = 0;
     if (!un->bpe) {
         attn_put_char(un, id);
-    } else if ((c = ex_cols(s = unit_label(un, id, b, sizeof b))) <= w) {
+    } else if ((c = ex_cols(s = nmz__ex_label(un, id))) <= w) {
         ex_fputs(s);
     } else {
         for (c = 0; s[i] && c < w - 1; c++) /* the first w - 1 characters, then the ellipsis */
             for (i++; ((unsigned char)s[i] & 0xC0) == 0x80; i++) {}
-        snprintf(cut, sizeof cut, "%.*s%s", (int)i, s, sym("…", "~"));
-        ex_fputs(cut);
+        ex_printf("%.*s%s", (int)i, s, sym("…", "~"));
         c = w;
     }
     for (; c < w; c++) ex_putchar(' ');
@@ -558,9 +555,8 @@ void print_attn_trace(const nmz_trace_recorder *rec, const nmz__units *un, const
         attn_line_start();
         ex_printf(k ? "target:" : "input :");
         for (t = 0; t < T; t++) {
-            char a[160], b[160];
-            int wi = un->bpe ? ex_cols(unit_label(un, ids[t], a, sizeof a)) : 1, /* (a character: one column) */
-                wt = tgt[t] < 0 ? 0 : un->bpe ? ex_cols(unit_label(un, tgt[t], b, sizeof b)) : 1,
+            int wi = un->bpe ? ex_cols(nmz__ex_label(un, ids[t])) : 1, /* (a character: one column) */
+                wt = tgt[t] < 0 ? 0 : un->bpe ? ex_cols(nmz__ex_label(un, tgt[t])) : 1,
                 pad = (wi > wt ? wi : wt) - (k ? wt : wi);
             ex_putchar(' ');
             if (k == 0) put_unit(un, ids[t]);

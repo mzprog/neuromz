@@ -67,6 +67,8 @@ static int g_threads;
 #endif
 
 nmz_status nmz_threads_set(int n) {
+    /* (kept in 2.3.0: nothing is sized by it, but OpenMP's runtime aborts the process when it cannot start the
+     * threads a parallel region asks for, so a mistyped count is refused here instead) */
     if (n < 0 || n > 4096) return nmz__fail(NMZ_ERR_ARG, "threads: %d is not 0..4096", n);
 #ifdef _OPENMP
     nmz__lock();

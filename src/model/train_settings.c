@@ -92,16 +92,10 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     return NMZ_OK;
 }
 
-/* the names, for a message: "optimizer, lr, ..." */
-static void names_text(char *buf, size_t n) {
-    size_t w = 0;
+/* the names, for a message: "optimizer lr ..." (in b: its oom set when there is no memory) */
+static void names_text(nmz__sb *b) {
     int i;
-    buf[0] = '\0';
-    for (i = 0; i < N_SETTINGS && w < n; i++) {
-        int m = snprintf(buf + w, n - w, "%s%s", i ? " " : "", k_settings[i].name);
-        if (m < 0) break;
-        w += (size_t)m;
-    }
+    for (i = 0; i < N_SETTINGS; i++) nmz__sb_add(b, "%s%s", i ? " " : "", k_settings[i].name);
 }
 
 nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char *value) {
@@ -110,9 +104,13 @@ nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char 
     unsigned mask = 0;
     if (!net || !value) return nmz__fail(NMZ_ERR_ARG, "nmz_net_set_train_setting: net or value is NULL");
     if (i < 0) {
-        char names[400];
-        names_text(names, sizeof names);
-        return nmz__fail(NMZ_ERR_ARG, "'%s' is not a training setting (they are: %s)", name ? name : "", names);
+        nmz__sb names = {NULL, 0, 0, 0};
+        nmz_status s;
+        names_text(&names);
+        s = nmz__fail(NMZ_ERR_ARG, "'%s' is not a training setting (they are: %s)", name ? name : "",
+                      names.oom ? "see nmz_train_setting_name" : nmz__sb_str(&names));
+        nmz__sb_free(&names);
+        return s;
     }
     o = net->train;
     if (k_settings[i].kind == V_ONOFF) {
@@ -122,17 +120,22 @@ nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char 
         else if (!strcmp(name, "carry")) o.carry_state = on;
         else o.decay_all = on;
     } else if (k_settings[i].kind == V_LOSS) {
-        char old[256];
+        int k = nmz_net_loss_spec(net, NULL, 0);
+        char *old = k >= 0 ? malloc((size_t)k + 1) : NULL, *msg; /* the spec as it was, whole: it is set back */
         nmz_status s;
-        nmz_net_loss_spec(net, old, sizeof old);
-        if ((s = nmz_net_set_loss_spec(net, value)) != NMZ_OK) return s;
-        if ((s = nmz__loss_check_links(net)) != NMZ_OK) {
-            char msg[600];
-            snprintf(msg, sizeof msg, "%s", nmz_last_error());
-            nmz_net_set_loss_spec(net, old); /* as it was */
-            return nmz__fail(s, "%s", msg);
+        if (!old) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        nmz_net_loss_spec(net, old, (size_t)k + 1);
+        if ((s = nmz_net_set_loss_spec(net, value)) != NMZ_OK || (s = nmz__loss_check_links(net)) == NMZ_OK) {
+            free(old);
+            return s;
         }
-        return NMZ_OK;
+        msg = nmz__strdup(nmz_last_error()); /* (setting the old spec back may say something of its own) */
+        nmz_net_set_loss_spec(net, old); /* as it was */
+        free(old);
+        if (!msg) return nmz__fail(s, "out of memory (the loss was refused and set back)");
+        nmz__fail(s, "%s", msg);
+        free(msg);
+        return s;
     } else {
         char opt[32];
         char *argv[2];
@@ -141,12 +144,10 @@ nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char 
         argv[0] = opt;
         argv[1] = (char *)value;
         r = nmz_train_option(2, argv, &at, &o, &mask);
-        if (r < 0) {
-            char msg[600]; /* the option's message, said with the setting's name */
+        if (r < 0) { /* the option's message, said with the setting's name (formatted before it is replaced) */
             const char *m = nmz_last_error();
-            snprintf(msg, sizeof msg, "%s%s", !strncmp(m, opt, strlen(opt)) ? name : "",
-                     !strncmp(m, opt, strlen(opt)) ? m + strlen(opt) : m);
-            return nmz__fail(NMZ_ERR_ARG, "%s", msg);
+            return nmz__fail(NMZ_ERR_ARG, "%s%s", !strncmp(m, opt, strlen(opt)) ? name : "",
+                             !strncmp(m, opt, strlen(opt)) ? m + strlen(opt) : m);
         }
     }
     net->train = o;

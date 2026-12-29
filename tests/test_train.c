@@ -309,6 +309,7 @@ static void test_sizes_without_a_fixed_limit(void) {
     CHECK_OK(nmz__shape_size(2, all, &n));
     CHECK(n == NMZ_MAX_ELEMS);
     CHECK_STATUS(nmz__shape_size(2, over, &n), NMZ_ERR_SHAPE);
+    CHECK_MSG(strstr(nmz_last_error(), "65536 x 32769") != NULL, "%s", nmz_last_error()); /* which one shows */
     CHECK_STATUS(nmz__shape_size(1, none, &n), NMZ_ERR_SHAPE);
     CHECK_STATUS(nmz__shape_size(1, negative, &n), NMZ_ERR_SHAPE);
     CHECK(wide != NULL); /* (its weights are made when a net is built) */
