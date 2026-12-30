@@ -2,8 +2,8 @@
  *
  * MaxPool2D  x [C,H,W] → y [C,OH,OW], OH = (H − K)/S + 1 (no padding)
  *            y = max over the K×K window; the index of the winner is
- *            recorded ("argmax", flat index iy·W+ix in the input plane;
- *            ties go to the first maximum in row-major order).
+ *            recorded ("argmax", flat index iy·W+ix in the input plane, an
+ *            int64_t; ties go to the first maximum in row-major order).
  *            backward: the whole gradient goes to the winner, 0 elsewhere.
  * Flatten    x [d1,d2,...] → y [d1·d2·...]; data is already contiguous,
  *            so forward and backward are plain copies.
@@ -47,7 +47,8 @@ static void shape_str(char *buf, size_t n, int rank, const int64_t *shape) {
 typedef struct pool_layer {
     int64_t size, stride;
     int64_t C, H, W, OH, OW;
-    nmz_tensor argmax; /* [B, C, OH, OW], flat index in the input plane */
+    nmz_tensor argmax; /* [B, C, OH, OW] positions (nmz__pos_reshape): the flat index in the input plane */
+    nmz_tensor view;   /* traced: the argmax as floats, the event's item */
 } pool_layer;
 
 static nmz_status pool_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, int *out_rank, int64_t *out_shape) {
@@ -79,13 +80,14 @@ static void pool_emit(const nmz_ctx *ctx, const pool_layer *p, nmz_trace_phase p
 
 /* The CPU kernels (the reference loops). */
 nmz_status nmz__cpu_maxpool_forward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size,
-                                    int64_t stride, int64_t OH, int64_t OW, const float *x, float *y, float *argmax) {
+                                    int64_t stride, int64_t OH, int64_t OW, const float *x, float *y, int64_t *argmax) {
     int64_t bc, oy, ox, ky, kx;
     size_t in_plane = (size_t)H * (size_t)W, out_plane = (size_t)OH * (size_t)OW;
     (void)be;
     for (bc = 0; bc < planes; bc++) {
         const float *xp = x + (size_t)bc * in_plane;
-        float *yp = y + (size_t)bc * out_plane, *ap = argmax + (size_t)bc * out_plane;
+        float *yp = y + (size_t)bc * out_plane;
+        int64_t *ap = argmax + (size_t)bc * out_plane;
         for (oy = 0; oy < OH; oy++)
             for (ox = 0; ox < OW; ox++) {
                 int64_t best = (oy * stride) * W + ox * stride;
@@ -95,14 +97,14 @@ nmz_status nmz__cpu_maxpool_forward(const nmz_backend *be, int64_t planes, int64
                         if (xp[idx] > xp[best]) best = idx;
                     }
                 yp[oy * OW + ox] = xp[best];
-                ap[oy * OW + ox] = (float)best;
+                ap[oy * OW + ox] = best;
             }
     }
     return NMZ_OK;
 }
 
 nmz_status nmz__cpu_maxpool_backward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size,
-                                     int64_t stride, int64_t OH, int64_t OW, const float *dy, const float *argmax,
+                                     int64_t stride, int64_t OH, int64_t OW, const float *dy, const int64_t *argmax,
                                      float *dx) {
     int64_t bc;
     size_t in_plane = (size_t)H * (size_t)W, out_plane = (size_t)OH * (size_t)OW, o;
@@ -111,7 +113,8 @@ nmz_status nmz__cpu_maxpool_backward(const nmz_backend *be, int64_t planes, int6
     (void)stride; /* the winners are recorded: a scatter needs no window */
     memset(dx, 0, (size_t)planes * in_plane * sizeof(float));
     for (bc = 0; bc < planes; bc++) {
-        const float *gp = dy + (size_t)bc * out_plane, *ap = argmax + (size_t)bc * out_plane;
+        const float *gp = dy + (size_t)bc * out_plane;
+        const int64_t *ap = argmax + (size_t)bc * out_plane;
         float *dp = dx + (size_t)bc * in_plane;
         for (o = 0; o < out_plane; o++) dp[(size_t)ap[o]] += gp[o]; /* overlapping windows add up */
     }
@@ -123,17 +126,18 @@ static nmz_status pool_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     const nmz_backend *be = ctx->backend;
     const float *px;
     float *py, *pa;
-    nmz_status s = nmz_tensor_reshape(&p->argmax, y->rank, y->shape);
+    nmz_status s = nmz__pos_reshape(&p->argmax, y->rank, y->shape);
     if (s != NMZ_OK) return s;
     px = nmz__r(be, x);
     py = nmz__w(be, y);
     pa = nmz__w(be, &p->argmax);
     if (!px || !py || !pa) return nmz__op_failed();
-    if ((s = be->maxpool_forward(be, x->shape[0] * p->C, p->H, p->W, p->size, p->stride, p->OH, p->OW, px, py, pa)) !=
-        NMZ_OK)
+    if ((s = be->maxpool_forward(be, x->shape[0] * p->C, p->H, p->W, p->size, p->stride, p->OH, p->OW, px, py,
+                                 NMZ__POS(pa))) != NMZ_OK)
         return s;
     if (NMZ_TRACING(ctx)) {
-        nmz_trace_item it[3] = {{"x", x}, {"y", y}, {"argmax", &p->argmax}};
+        nmz_trace_item it[3] = {{"x", x}, {"y", y}, {"argmax", &p->view}};
+        if ((s = nmz__pos_view(&p->argmax, &p->view, y->rank, y->shape)) != NMZ_OK) return s;
         pool_emit(ctx, p, NMZ_TRACE_FORWARD, 3, it);
     }
     return NMZ_OK;
@@ -152,11 +156,12 @@ static nmz_status pool_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     pa = nmz__r(be, &p->argmax);
     pdx = nmz__w(be, dx);
     if (!pdy || !pa || !pdx) return nmz__op_failed();
-    if ((s = be->maxpool_backward(be, x->shape[0] * p->C, p->H, p->W, p->size, p->stride, p->OH, p->OW, pdy, pa, pdx)) !=
-        NMZ_OK)
+    if ((s = be->maxpool_backward(be, x->shape[0] * p->C, p->H, p->W, p->size, p->stride, p->OH, p->OW, pdy,
+                                  NMZ__CPOS(pa), pdx)) != NMZ_OK)
         return s;
     if (NMZ_TRACING(ctx)) {
-        nmz_trace_item it[3] = {{"dL/dy", dy}, {"argmax", &p->argmax}, {"dL/dx", dx}};
+        nmz_trace_item it[3] = {{"dL/dy", dy}, {"argmax", &p->view}, {"dL/dx", dx}};
+        if ((s = nmz__pos_view(&p->argmax, &p->view, dy->rank, dy->shape)) != NMZ_OK) return s;
         pool_emit(ctx, p, NMZ_TRACE_BACKWARD, 3, it);
     }
     return NMZ_OK;
@@ -187,29 +192,35 @@ static void pool_describe(const nmz_layer *l, char *buf, size_t n) {
 
 static void pool_destroy(nmz_layer *l) {
     pool_layer *p = l->self;
-    if (p) nmz_tensor_free(&p->argmax);
+    if (p) {
+        nmz_tensor_free(&p->argmax);
+        nmz_tensor_free(&p->view);
+    }
     free(p);
 }
 
 static int pool_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     pool_layer *p = l->self;
-    nmz_tensor *all[] = {&p->argmax};
+    nmz_tensor *all[] = {&p->argmax, &p->view};
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
-/* the argmax; traced, the events */
+/* the argmax (two floats a position); traced, its floats on the host and the events */
 static void pool_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_memory_plan *p) {
     pool_layer *q = l->self;
+    const size_t n = nmz__plan_floats(rows, l->out_rank, l->out_shape, T);
     nmz__plan_item it[3];
-    nmz__plan_batch(p, &q->argmax, rows, l->out_rank, l->out_shape, T);
+    nmz__plan_floats_of(p, &q->argmax, nmz__mul_sat(2, n));
     if (!nmz__plan_traced(p)) return;
+    nmz__plan_host(p, &q->argmax, nmz__mul_sat(2, n));
+    nmz__plan_host(p, &q->view, n);
     it[0] = nmz__plan_io(p, "x", NMZ__IO_X);
     it[1] = nmz__plan_io(p, "y", NMZ__IO_Y);
-    it[2] = nmz__plan_it("argmax", &q->argmax, it[1].n);
+    it[2] = nmz__plan_it("argmax", &q->view, n);
     nmz__plan_event(p, NMZ_TRACE_FORWARD, "maxpool2d", "", 0, 3, it);
     if (!training || !nmz__plan_has_dx(p)) return;
     it[0] = nmz__plan_io(p, "dL/dy", NMZ__IO_DY);
-    it[1] = nmz__plan_it("argmax", &q->argmax, it[2].n);
+    it[1] = nmz__plan_it("argmax", &q->view, n);
     it[2] = nmz__plan_io(p, "dL/dx", NMZ__IO_DX);
     nmz__plan_event(p, NMZ_TRACE_BACKWARD, "maxpool2d", "", 0, 3, it);
 }

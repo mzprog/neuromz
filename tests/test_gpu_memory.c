@@ -207,7 +207,7 @@ static void test_need_is_what_it_allocates(void) {
         nmz_train_opts o = class_opts(epochs);
         nmz_train_memory m;
         nmz_train_result r;
-        size_t before, data = (200 + 48) * (4 + 3 + 1) * sizeof(float); /* inputs, targets and order, resident */
+        size_t before, data = (200 + 48) * ((4 + 3) * sizeof(float) + sizeof(int64_t)); /* inputs, targets, order */
         CHECK(train && val && net && net2);
         if (!train || !val || !net || !net2 || !use_gpu()) {
             CHECK_MSG(0, "the fake GPU");

@@ -17,7 +17,7 @@
 
 /* the module's ABI: the backend table's (NMZ_BACKEND_ABI) and this file's host table together; a module
  * built for another one is refused at load, with both numbers */
-#define NMZ_CUDA_MODULE_HOST_VERSION 1
+#define NMZ_CUDA_MODULE_HOST_VERSION 2 /* 2: cudnn_path gives the directory's whole length */
 #define NMZ_CUDA_MODULE_ABI (NMZ_BACKEND_ABI * 100 + NMZ_CUDA_MODULE_HOST_VERSION)
 
 #if defined(_WIN32)
@@ -39,7 +39,7 @@ typedef struct nmz_cuda_host {
     int (*gpu_driver)(void); /* this thread's GPU driver */
     nmz_gpu_driver (*gpu_driver_get)(void);
     const char *(*gpu_driver_name)(nmz_gpu_driver d);
-    const char *(*cudnn_path)(char *buf, size_t n);
+    size_t (*cudnn_path)(char *buf, size_t n); /* the directory into buf (cut to n), its whole length */
     const char *(*cuda_lib_file)(const char *stem, int major, char *out, size_t n);
     void *(*cuda_lib_open)(const char *file);
     void *(*cuda_lib_open_in)(const char *dir, const char *file);

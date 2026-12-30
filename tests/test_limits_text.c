@@ -4,6 +4,7 @@
 #include "internal.h"
 #include "explain/explain.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -402,6 +403,109 @@ static void test_view_long_label(void) {
     free(big);
 }
 
+/* a token's label in nmz_net_unit_label is whole in a buffer of nmz_net_unit_label_size bytes, however long (2.2 and
+ * the server cut it at 63 bytes); a smaller buffer cuts it at a whole piece */
+static void test_unit_label_whole(void) {
+    char *big = malloc(3001), *want = malloc(9001), *buf;
+    const char *sp[1];
+    nmz_bpe *b = NULL;
+    nmz_net *net = NULL;
+    int64_t in = NMZ_ANY_LENGTH;
+    size_t i, w = 0, need;
+    if (!big || !want) {
+        free(big);
+        free(want);
+        return;
+    }
+    for (i = 0; i < 3000; i++) big[i] = i % 3 == 0 ? ' ' : i % 3 == 1 ? 'q' : '\n'; /* a space, a letter, a line end */
+    big[3000] = '\0';
+    for (i = 0; i < 3000; i++) w += (size_t)sprintf(want + w, "%s", i % 3 == 0 ? "\xe2\x90\xa3" : i % 3 == 1 ? "q" : "\xe2\x8f\x8e");
+    sp[0] = big;
+    CHECK_OK(nmz_bpe_train(&b, k_text, sizeof k_text - 1, 300, sp, 1));
+    if (b && nmz_net_create(&net, 1, &in, 2) == NMZ_OK) {
+        int id = nmz_bpe_special_id(b, 0);
+        nmz_net_add(net, nmz_layer_embedding(nmz_bpe_size(b), 2, NMZ_INIT_AUTO));
+        nmz_net_add(net, nmz_layer_rnn(2, NMZ_INIT_AUTO));
+        nmz_net_add_dense(net, nmz_bpe_size(b), NMZ_ACT_SOFTMAX, NMZ_INIT_AUTO);
+        nmz_net_set_loss(net, NMZ_LOSS_CROSS_ENTROPY);
+        CHECK_OK(nmz_net_build(net));
+        CHECK_OK(nmz_net_set_tokenizer(net, b));
+        need = nmz_net_unit_label_size(net, id, 0);
+        CHECK_MSG(need == w + 1, "%zu bytes, %zu wanted", need, w + 1);
+        if ((buf = malloc(need)) != NULL) {
+            CHECK(!strcmp(nmz_net_unit_label(net, id, 0, buf, need), want));
+            nmz_net_unit_label(net, id, 0, buf, need - 1); /* one byte short: cut before the last piece */
+            CHECK(strlen(buf) == w - 3 && !strncmp(buf, want, w - 3));
+            free(buf);
+        }
+        need = nmz_net_unit_label_size(net, id, 1); /* ASCII: '_', a letter, "\n" */
+        CHECK(need == 1000 * 4 + 1);
+        CHECK(nmz_net_unit_label_size(net, 'a', 0) == 2 && nmz_net_unit_label_size(net, 999999, 0) == 8); /* "#999999" */
+    }
+    nmz_net_free(net);
+    nmz_bpe_free(b);
+    free(big);
+    free(want);
+}
+
+/* the test for quotes reads a field's own bytes, all of them and no more (2.3 before: strcspn, which reads on past
+ * the field to the next comma or NUL; the document's text ends in a NUL, so nothing showed here, but the scan was
+ * not the field's): a NUL and then a comma inside a field is still quoted when a column is replaced */
+static void test_csv_field_nul(void) {
+    static const char in[] = "text,image\n\"a\0,b\",one.png\n";
+    static const char want[] = "text,image\n\"a\0,b\",x\n";
+    const char *repl[1] = {"x"}, *csv = test_path("limits_text_nul.csv");
+    char *out = NULL;
+    size_t len = 0;
+    FILE *f = fopen(csv, "wb");
+    if (!f) return;
+    fwrite(in, 1, sizeof in - 1, f);
+    fclose(f);
+    CHECK_OK(nmz_csv_replace_column(csv, "image", repl, &out, &len));
+    CHECK_MSG(out && len == sizeof want - 1 && !memcmp(out, want, len), "%zu bytes", len);
+    free(out);
+    remove(csv);
+}
+
+/* top-k sampling without the memory for it fails with a message: before, it sampled from every token instead */
+typedef struct topk_case {
+    const float *z;
+    double *probs;
+    int V;
+} topk_case;
+
+static int topk_refused(void *arg) {
+    const topk_case *t = arg;
+    nmz_rng r;
+    int k;
+    nmz_rng_seed(&r, 3, 0);
+    k = nmz__sample_next(t->z, t->V, 1.0, 2, &r, t->probs);
+    return k == -1 && strstr(nmz_last_error(), "out of memory for top-k sampling") != NULL;
+}
+
+static void test_topk_no_memory(void) {
+    topk_case t;
+    float *z;
+    int k, r;
+    t.V = 1 << 23; /* the selection's copy: 64 MiB, more than the child's room (and past glibc's largest mmap
+                    * threshold, so it is never taken from memory the heap already holds) */
+    z = malloc((size_t)t.V * sizeof *z);
+    t.probs = malloc((size_t)t.V * sizeof *t.probs);
+    if (!z || !t.probs) {
+        free(z);
+        free(t.probs);
+        return;
+    }
+    for (k = 0; k < t.V; k++) z[k] = (float)(k % 7);
+    t.z = z;
+    memset(t.probs, 0, (size_t)t.V * sizeof *t.probs); /* (its pages made, before the limit) */
+    r = test_limited((size_t)4 << 20, topk_refused, &t);
+    if (r >= 0) CHECK_MSG(r == 1, "top-k sampled without its memory, or failed without saying why");
+    else test_note("skipped: no address-space limit here (a sanitizer build, or not Linux)");
+    free(z);
+    free(t.probs);
+}
+
 const test_case limits_text_tests[] = {
     {"limits_text/gen_17_stops", test_gen_17_stops},
     {"limits_text/gen_count_length", test_gen_count_length},
@@ -413,4 +517,7 @@ const test_case limits_text_tests[] = {
     {"limits_text/bpe_long_token", test_bpe_long_token},
     {"limits_text/bpe_vocab_bound", test_bpe_vocab_bound},
     {"limits_text/view_long_label", test_view_long_label},
+    {"limits_text/unit_label_whole", test_unit_label_whole},
+    {"limits_text/csv_field_nul", test_csv_field_nul},
+    {"limits_text/topk_no_memory", test_topk_no_memory},
     {NULL, NULL}};

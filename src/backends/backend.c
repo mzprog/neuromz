@@ -100,9 +100,7 @@ void nmz__reference_end(void) {
  * nmz__gpu_driver() per call. Tracing and gradient checks do not change it: they check the GPU's own code */
 static int g_gpu_driver = NMZ_GPU_NATIVE;
 static NMZ_THREAD_LOCAL int t_gpu_driver = -1;
-/* the CUDA module reads the directory into 1024 bytes (backend_cuda.cu's dnn_load, through the module's host table):
- * a longer one is refused when set, never cut */
-static char g_cudnn_path[1024];
+static char *g_cudnn_path; /* nmz_cudnn_path_set's (malloc'd, any length; NULL: none) */
 
 const char *nmz_gpu_driver_name(nmz_gpu_driver d) { return d == NMZ_GPU_CUDNN ? "cudnn" : "native"; }
 
@@ -151,23 +149,22 @@ int nmz_cuda_graphs_get(void) {
 /* set once before cuDNN's first use (it is loaded once per process). Not under the registry's lock: the
  * device's info, which may load cuDNN, is asked for with that lock held */
 nmz_status nmz_cudnn_path_set(const char *dir) {
-    if (dir && strlen(dir) >= sizeof g_cudnn_path)
-        return nmz__fail(NMZ_ERR_ARG, "the cuDNN directory's name is %zu bytes: the CUDA module takes at most %zu",
-                         strlen(dir), sizeof g_cudnn_path - 1);
-    snprintf(g_cudnn_path, sizeof g_cudnn_path, "%s", dir ? dir : "");
+    char *p = dir && *dir ? nmz__strdup(dir) : NULL;
+    if (dir && *dir && !p) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+    free(g_cudnn_path);
+    g_cudnn_path = p;
     return NMZ_OK;
 }
 
-/* the directory to load cuDNN from: nmz_cudnn_path_set's, else NMZ_CUDNN_PATH, else "" (the system's search) */
-const char *nmz__cudnn_path(char *buf, size_t n) {
-    snprintf(buf, n, "%s", g_cudnn_path);
-    if (!buf[0]) {
-        char *e = nmz__env_dup("NMZ_CUDNN_PATH");
-        /* (the module's buffer, n: a longer variable is a folder that cannot be named, so the system's search) */
-        if (e && strlen(e) < n) snprintf(buf, n, "%s", e);
-        free(e);
-    }
-    return buf;
+/* the directory to load cuDNN from: nmz_cudnn_path_set's, else NMZ_CUDNN_PATH, else "" (the system's search), into
+ * buf (n bytes; NULL, 0: none): its whole length, which the CUDA module asks for first (any length) */
+size_t nmz__cudnn_path(char *buf, size_t n) {
+    char *e = g_cudnn_path ? NULL : nmz__env_dup("NMZ_CUDNN_PATH");
+    const char *d = g_cudnn_path ? g_cudnn_path : e ? e : "";
+    size_t k = strlen(d);
+    if (buf && n) snprintf(buf, n, "%s", d);
+    free(e);
+    return k;
 }
 
 /* everything below that touches g_* runs with the lock held */

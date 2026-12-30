@@ -481,10 +481,8 @@ size_t nmz__layer_kinks(const nmz_layer *l, const nmz_tensor *in, float *out) {
     }
     if (l->ops == &nmz__maxpool2d_ops) am = nmz__maxpool_argmax(l);
     if (l->ops == &nmz__pool2d_ops) am = nmz__pool2d_argmax(l);
-    if (am) {
-        const float *a = out ? nmz__hr(am) : NULL;
-        for (e = 0; e < am->size; e++)
-            if (out) out[e] = a[e];
+    if (am) { /* (its positions' bytes, as they are) */
+        if (out && am->size) memcpy(out, nmz__hr(am), (size_t)am->size * sizeof(float));
         return (size_t)am->size;
     }
     if (l->ops == &nmz__join_ops) return nmz__join_kinks(l, out);

@@ -82,7 +82,7 @@ static void say(const nmz_model_env *env, const char *fmt, ...) {
 /* a seed of its own for every new model without --seed: the clock, the time, an address and a counter,
  * mixed (splitmix64); printed by `new --explain`, so a model can be made again */
 uint64_t nmz_random_seed(void) {
-    static unsigned long calls;
+    static uint64_t calls; /* (a counter: 64 bits everywhere) */
     int local = 0;
     uint64_t z = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ull ^ (uint64_t)clock() << 20 ^ (uint64_t)(size_t)&local ^
                  (uint64_t)++calls * 0xD1B54A32D192ED03ull;
@@ -1307,6 +1307,9 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.gamma = user.gamma;
         o.min_lr = user.min_lr;
         o.min_lr_fraction = user.min_lr_fraction;
+        o.n_lr_steps = user.n_lr_steps; /* --lr-steps: its steps too */
+        memcpy(o.lr_steps, user.lr_steps, sizeof o.lr_steps);
+        memcpy(o.lr_step_epochs, user.lr_step_epochs, sizeof o.lr_step_epochs);
     }
     if (mask & NMZ_SET_DECAY) {
         o.weight_decay = user.weight_decay;

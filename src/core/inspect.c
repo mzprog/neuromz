@@ -84,6 +84,21 @@ const char *nmz__char_label(uint32_t cp, int ascii, char *buf, size_t n) {
     return buf;
 }
 
+/* the piece of a token's label for its bytes at i (one character, or a byte that is no whole character) into piece;
+ * how many bytes it takes */
+static size_t token_piece(const unsigned char *b, size_t len, size_t i, int ascii, char piece[8]) {
+    uint32_t cp = 0;
+    size_t k = nmz__utf8_one(b + i, len - i, &cp);
+    if (!k) snprintf(piece, 8, "\\x%02X", (unsigned)b[i]), k = 1;
+    else if (cp == ' ') snprintf(piece, 8, "%s", ascii ? "_" : "\xe2\x90\xa3");
+    else if (cp == '\n') snprintf(piece, 8, "%s", ascii ? "\\n" : "\xe2\x8f\x8e");
+    else if (cp == '\t') snprintf(piece, 8, "\\t");
+    else if (cp < 0x20 || cp == 0x7f) snprintf(piece, 8, "\\x%02X", (unsigned)cp);
+    else if (cp >= 0x80 && ascii) snprintf(piece, 8, ".");
+    else memcpy(piece, b + i, k), piece[k] = '\0';
+    return k;
+}
+
 const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, size_t n) {
     const unsigned char *b = NULL;
     size_t len = 0, i = 0, w = 0;
@@ -97,21 +112,27 @@ const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, s
     }
     while (i < len) {
         char piece[8];
-        uint32_t cp = 0;
-        size_t k = nmz__utf8_one(b + i, len - i, &cp), m;
-        if (!k) snprintf(piece, sizeof piece, "\\x%02X", (unsigned)b[i]), k = 1;
-        else if (cp == ' ') snprintf(piece, sizeof piece, "%s", ascii ? "_" : "\xe2\x90\xa3");
-        else if (cp == '\n') snprintf(piece, sizeof piece, "%s", ascii ? "\\n" : "\xe2\x8f\x8e");
-        else if (cp == '\t') snprintf(piece, sizeof piece, "\\t");
-        else if (cp < 0x20 || cp == 0x7f) snprintf(piece, sizeof piece, "\\x%02X", (unsigned)cp);
-        else if (cp >= 0x80 && ascii) snprintf(piece, sizeof piece, ".");
-        else memcpy(piece, b + i, k), piece[k] = '\0';
-        i += k;
+        size_t m;
+        i += token_piece(b, len, i, ascii, piece);
         if (w + (m = strlen(piece)) >= n) break; /* the buffer is full: cut there */
         memcpy(buf + w, piece, m + 1);
         w += m;
     }
     return buf;
+}
+
+size_t nmz__unit_label_size(const nmz__units *u, int id, int ascii) {
+    const unsigned char *b = NULL;
+    size_t len = 0, i = 0, w = 1;
+    char piece[16];
+    if (u->v && id >= 0 && id < u->v->size) return strlen(nmz__char_label(u->v->codepoints[id], ascii, piece, sizeof piece)) + 1;
+    if (u->bpe) b = nmz_bpe_token(u->bpe, id, &len);
+    if (!b) return (size_t)snprintf(piece, sizeof piece, "#%d", id) + 1; /* (an int: at most 12 bytes) */
+    while (i < len) {
+        i += token_piece(b, len, i, ascii, piece);
+        w += strlen(piece);
+    }
+    return w;
 }
 
 /* a separator: white space, ASCII punctuation (an apostrophe is part of a word), Arabic punctuation, guillemets */
@@ -165,6 +186,11 @@ nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **
 const char *nmz_net_unit_label(const nmz_net *net, int id, int ascii, char *buf, size_t n) {
     nmz__units u = nmz__net_units(net);
     return buf && n ? nmz__unit_label(&u, id, ascii, buf, n) : buf;
+}
+
+size_t nmz_net_unit_label_size(const nmz_net *net, int id, int ascii) {
+    nmz__units u = nmz__net_units(net);
+    return nmz__unit_label_size(&u, id, ascii);
 }
 
 const char *nmz_net_unit_name(const nmz_net *net, int plural) {

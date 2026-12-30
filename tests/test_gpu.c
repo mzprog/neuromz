@@ -368,18 +368,19 @@ static void test_ops_conv_pool(void) {
         int P = pools[i][0], H = pools[i][1], W = pools[i][2], k = pools[i][3], st = pools[i][4];
         int OH = (H - k) / st + 1, OW = (W - k) / st + 1;
         size_t nx = (size_t)P * H * W, ny = (size_t)P * OH * OW;
-        float *x = hrand(nx, &r, -1, 1), *y = malloc(ny * 4), *am = malloc(ny * 4), *dy = hrand(ny, &r, -1, 1),
-              *dx = malloc(nx * 4);
-        float *dxx = dup_to_gpu(x, nx), *dyy = dup_to_gpu(NULL, ny), *dam = dup_to_gpu(NULL, ny),
-              *ddy = dup_to_gpu(dy, ny), *ddx = dup_to_gpu(NULL, nx);
+        float *x = hrand(nx, &r, -1, 1), *y = malloc(ny * 4), *dy = hrand(ny, &r, -1, 1), *dx = malloc(nx * 4);
+        int64_t *am = malloc(ny * 8), *gam = malloc(ny * 8), *dam = gpu->alloc(gpu, ny * 8); /* the winners' positions */
+        float *dxx = dup_to_gpu(x, nx), *dyy = dup_to_gpu(NULL, ny), *ddy = dup_to_gpu(dy, ny),
+              *ddx = dup_to_gpu(NULL, nx);
         CHECK_OK(cpu->maxpool_forward(cpu, P, H, W, k, st, OH, OW, x, y, am));
         CHECK_OK(gpu->maxpool_forward(gpu, P, H, W, k, st, OH, OW, dxx, dyy, dam));
         SAME("maxpool", y, dyy, ny, 0, 0);
-        SAME("maxpool winners", am, dam, ny, 0, 0);
+        gpu->download(gpu, gam, dam, ny * 8);
+        CHECK_MSG(!memcmp(am, gam, ny * 8), "maxpool winners: other positions");
         CHECK_OK(cpu->maxpool_backward(cpu, P, H, W, k, st, OH, OW, dy, am, dx));
         CHECK_OK(gpu->maxpool_backward(gpu, P, H, W, k, st, OH, OW, ddy, dam, ddx));
         SAME("maxpool backward", dx, ddx, nx, 2e-6, 3);
-        free(x), free(y), free(am), free(dy), free(dx);
+        free(x), free(y), free(am), free(gam), free(dy), free(dx);
         gpu->release(gpu, dxx), gpu->release(gpu, dyy), gpu->release(gpu, dam), gpu->release(gpu, ddy);
         gpu->release(gpu, ddx);
     }
@@ -709,20 +710,22 @@ static void test_ops_optim_loop(void) {
     { /* gathers and one-hot targets */
         const int rows = 37, V = 11;
         const size_t width = 13, ns = 50;
-        pair src = mk(ns * width, &r, -1, 1), idx = mk((size_t)rows, &r, 0, 0), dst = mk((size_t)rows * width, &r, 0, 0);
+        pair src = mk(ns * width, &r, -1, 1), dst = mk((size_t)rows * width, &r, 0, 0);
         pair ids = mk(ns, &r, 0, 0), oh = mk(ns * V, &r, 0, 0);
+        int64_t idx[37], *didx = gpu->alloc(gpu, sizeof idx); /* the rows, as integers (backend ABI 17) */
         int i;
-        for (i = 0; i < rows; i++) idx.h[i] = (float)nmz_rng_below(&r, (uint32_t)ns);
+        for (i = 0; i < rows; i++) idx[i] = (int64_t)nmz_rng_below(&r, (uint32_t)ns);
         for (i = 0; i < (int)ns; i++) ids.h[i] = (float)nmz_rng_below(&r, (uint32_t)V);
-        gpu->upload(gpu, idx.d, idx.h, rows * 4u);
+        gpu->upload(gpu, didx, idx, sizeof idx);
         gpu->upload(gpu, ids.d, ids.h, ns * 4);
-        CHECK_OK(cpu->gather_rows(cpu, rows, width, idx.h, src.h, dst.h));
-        CHECK_OK(gpu->gather_rows(gpu, rows, width, idx.d, src.d, dst.d));
+        CHECK_OK(cpu->gather_rows(cpu, rows, width, idx, src.h, dst.h));
+        CHECK_OK(gpu->gather_rows(gpu, rows, width, didx, src.d, dst.d));
         SAME("gather_rows", dst.h, dst.d, dst.n, 0, 0);
         CHECK_OK(cpu->onehot(cpu, ns, V, ids.h, oh.h));
         CHECK_OK(gpu->onehot(gpu, ns, V, ids.d, oh.d));
         SAME("onehot", oh.h, oh.d, oh.n, 0, 0);
-        drop(&src), drop(&idx), drop(&dst), drop(&ids), drop(&oh);
+        drop(&src), drop(&dst), drop(&ids), drop(&oh);
+        gpu->release(gpu, didx);
     }
     report_worst();
 }

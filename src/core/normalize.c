@@ -94,7 +94,8 @@ float nmz_schedule_lr(const nmz_train_opts *o, int epoch) {
 
 nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
     const char *p = s;
-    int n = 0;
+    float rates[NMZ_MAX_LR_STEPS]; /* (o changes only when the whole text is read: a refused one leaves it as it was) */
+    int epochs[NMZ_MAX_LR_STEPS], n = 0, i;
     if (!s || !o) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
     while (*p) {
         const char *e = strchr(p, ','), *x;
@@ -130,12 +131,16 @@ nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o) {
             return NMZ_ERR_ARG;
         }
         free(item);
-        o->lr_steps[n] = (float)lr;
-        o->lr_step_epochs[n] = (int)ep;
+        rates[n] = (float)lr;
+        epochs[n] = (int)ep;
         n++;
         p = e ? e + 1 : p + len;
     }
     if (n < 1) return nmz__fail(NMZ_ERR_ARG, "--lr-steps: no steps in '%s'", s);
+    for (i = 0; i < n; i++) {
+        o->lr_steps[i] = rates[i];
+        o->lr_step_epochs[i] = epochs[i];
+    }
     o->n_lr_steps = n;
     o->schedule = NMZ_SCHED_STEPS;
     o->learning_rate = o->lr_steps[0];

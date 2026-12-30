@@ -56,12 +56,12 @@ static nmz_status fake_move(const nmz_backend *be, void *dst, const void *src, s
 }
 
 /* a lazy dataset's windows cut "on the device" (backend ABI 5): the op as the CUDA kernel does it */
-static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const float *idx,
+static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const int64_t *idx,
                                    int64_t first, float *out) {
     int64_t i, r, j;
     (void)be;
     for (i = 0; i < rows; i++) {
-        int64_t k = idx ? (int64_t)idx[i] : first + i;
+        int64_t k = idx ? idx[i] : first + i;
         for (r = 0; r < w->window; r++)
             for (j = 0; j < w->inputs; j++) {
                 int64_t p = (int64_t)w->starts[k] + r, c = w->in[j];
@@ -1126,6 +1126,68 @@ static void test_cuda_reasons(void) {
           !nmz__cuda_no_gpu_here("cuBLAS (x) is neither ...") && !nmz__cuda_no_gpu_here(NULL));
 }
 
+/* a data set of more than 2^24 rows lives on the device for the run, its rows gathered there by integer indices
+ * (2.3 before: the indices were floats, so such a set stayed on the host, each batch copied) */
+typedef struct resident_seen {
+    size_t need, most;
+    int batches;
+} resident_seen;
+
+static int resident_batch(const nmz_batch_info *info, void *user) {
+    resident_seen *r = user;
+    (void)info;
+    if (g_fake_used > r->most) r->most = g_fake_used;
+    r->batches++;
+    return 0;
+}
+
+static void test_fake_device_rows_2p24(void) {
+    const int64_t n = ((int64_t)1 << 24) + 3;
+    float *x = malloc((size_t)n * sizeof *x), *y = malloc((size_t)n * sizeof *y);
+    nmz_dataset *d = NULL;
+    nmz_net *net = NULL;
+    int64_t one = 1, i;
+    resident_seen seen = {0, 0, 0};
+    if (!x || !y) {
+        free(x);
+        free(y);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        x[i] = (float)(i % 13) / 13.0f;
+        y[i] = 0.5f * x[i];
+    }
+    CHECK_OK(nmz_dataset_create(&d, n, 1, 1, x, y));
+    free(x);
+    free(y);
+    if (!d || !use_fake()) {
+        nmz_dataset_free(d);
+        nmz_backend_select("cpu");
+        return;
+    }
+    if (nmz_net_create(&net, 1, &one, 3) == NMZ_OK) {
+        nmz_train_opts *o;
+        nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO);
+        nmz_net_set_loss(net, NMZ_LOSS_MSE);
+        o = nmz_net_train_config(net);
+        o->max_epochs = 1;
+        o->batch_size = (int64_t)1 << 22;
+        o->shuffle = 1;
+        o->target_loss = 0.0;
+        o->val_fraction = 0.0f;
+        o->on_batch = resident_batch;
+        o->user = &seen;
+        seen.need = (size_t)n * (sizeof(float) + sizeof(float) + sizeof(int64_t)); /* inputs, targets, the order */
+        CHECK_OK(nmz_net_train(net, d, o, NULL));
+        CHECK_MSG(seen.batches == 5 && seen.most >= seen.need, "%d batches, %zu bytes on the device at most, %zu for the set",
+                  seen.batches, seen.most, seen.need);
+        nmz_net_release_device(net);
+    }
+    nmz_net_free(net);
+    nmz_dataset_free(d);
+    nmz_backend_select("cpu");
+}
+
 const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/cuda_module", test_cuda_module},
                                    {"backend/cuda_reasons", test_cuda_reasons},
@@ -1142,4 +1204,5 @@ const test_case backend_tests[] = {{"backend/select_and_info", test_select},
                                    {"backend/host_layer_on_device", test_host_layer_on_device},
                                    {"backend/fake_device_oom", test_fake_device_oom},
                                    {"backend/fake_device_decoder", test_fake_device_decoder},
+                                   {"backend/fake_device_rows_2p24", test_fake_device_rows_2p24},
                                    {NULL, NULL}};

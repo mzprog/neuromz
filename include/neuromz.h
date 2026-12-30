@@ -665,7 +665,7 @@ typedef struct nmz_epoch_info {
     float learning_rate; /* η used in this epoch (after the schedule) */
     double val_loss;     /* loss on the validation split (NaN without one) */
     double val_accuracy;
-    int clipped_batches; /* batches whose gradients were clipped this epoch */
+    int64_t clipped_batches; /* batches whose gradients were clipped this epoch (an int64_t since 2.3.0) */
     int improved;        /* 1 if this is the best validation loss so far */
     /* with nmz_train_opts.output_metrics and a validation split, the ROC AUC of each
      * output of the bce heads on it (NaN for another head's output, and for an output whose validation
@@ -2048,11 +2048,15 @@ nmz_status nmz_net_encode(const nmz_net *net, const char *text, size_t n, int **
  * character itself, a space as "␣", a line break as "⏎", a tab as "\t",
  * other control characters as U+XXXX; a token's text, its spaces, line
  * breaks and tabs shown the same way, its other control bytes and the bytes
- * that are no whole character as \xNN (cut when buf is full). ascii: in
+ * that are no whole character as \xNN (cut when buf is full: a buffer of nmz_net_unit_label_size bytes takes
+ * it whole). ascii: in
  * ASCII ("' '", "\n" for a character's space and line break; '_' and "\n"
  * in a token; '.' or U+XXXX for any other non-ASCII character). An id out
  * of range: "#id". */
 const char *nmz_net_unit_label(const nmz_net *net, int id, int ascii, char *buf, size_t n);
+/* Since 2.3.0: the bytes a buffer needs for unit `id`'s whole label (nmz_net_unit_label, the same ascii), its
+ * terminating NUL included: a buffer of this size is never cut, however long the token. */
+size_t nmz_net_unit_label_size(const nmz_net *net, int id, int ascii);
 /* "character" or "token" (plural: "characters", "tokens"); "" when the net
  * is not a text model. */
 const char *nmz_net_unit_name(const nmz_net *net, int plural);

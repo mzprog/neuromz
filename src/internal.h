@@ -218,6 +218,14 @@ nmz_status nmz__zero_on(const nmz_backend *be, nmz_tensor *t);
 #define nmz__hr(t) nmz__r(&nmz__cpu_backend, (t))
 #define nmz__hw(t) nmz__w(&nmz__cpu_backend, (t))
 #define nmz__hu(t) nmz__u(&nmz__cpu_backend, (t))
+/* Positions (int64_t: the max-pool's winners, a position counter) kept in a tensor's storage, two floats each, so
+ * that they move between the host and a device as any tensor; read and written as int64_t only (NMZ__POS), never as
+ * floats. nmz__pos_reshape: room for the positions of `shape` (its last dimension doubled). nmz__pos_view: the
+ * positions as floats, shaped `shape`, into view (a trace's item, which is floats: exact below 2^24). */
+nmz_status nmz__pos_reshape(nmz_tensor *t, int rank, const int64_t *shape);
+nmz_status nmz__pos_view(nmz_tensor *pos, nmz_tensor *view, int rank, const int64_t *shape);
+#define NMZ__POS(p) ((int64_t *)(void *)(p))
+#define NMZ__CPOS(p) ((const int64_t *)(const void *)(p))
 
 /* CPU reference kernels that live next to their layers (the CPU backend's
  * table points at them, backend_cpu.c); signatures as in neuromz_backend.h */
@@ -263,9 +271,9 @@ nmz_status nmz__cpu_embed_forward(const nmz_backend *be, size_t n, int64_t V, in
 nmz_status nmz__cpu_embed_backward(const nmz_backend *be, size_t n, int64_t V, int64_t D, const float *ids, const float *dy,
                                    float *dW);
 nmz_status nmz__cpu_maxpool_forward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride, int64_t OH,
-                                    int64_t OW, const float *x, float *y, float *argmax);
+                                    int64_t OW, const float *x, float *y, int64_t *argmax);
 nmz_status nmz__cpu_maxpool_backward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride, int64_t OH,
-                                     int64_t OW, const float *dy, const float *argmax, float *dx);
+                                     int64_t OW, const float *dy, const int64_t *argmax, float *dx);
 nmz_status nmz__cpu_posenc_forward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off, const float *x,
                                    const float *P, float *y);
 nmz_status nmz__cpu_posenc_backward(const nmz_backend *be, int64_t B, int64_t T, int64_t D, const int64_t *off, const float *dy,
@@ -440,6 +448,8 @@ int nmz__units_count(const nmz__units *u);
 const char *nmz__units_noun(const nmz__units *u, int plural);
 const char *nmz__char_label(uint32_t cp, int ascii, char *buf, size_t n);
 const char *nmz__unit_label(const nmz__units *u, int id, int ascii, char *buf, size_t n);
+/* the bytes nmz__unit_label needs for the whole label, its NUL included */
+size_t nmz__unit_label_size(const nmz__units *u, int id, int ascii);
 int nmz__unit_is_sep(const nmz__units *u, int id);
 int nmz__unit_starts_word(const nmz__units *u, int id);
 nmz_status nmz__attn_stats_add_units(nmz_attn_stats *s, const nmz_trace_event *ev, const int *ids, const nmz__units *u);
@@ -500,7 +510,7 @@ void nmz__lib_free(void *lib);
 /* the GPU driver in force on the calling thread (NMZ_GPU_NATIVE, NMZ_GPU_CUDNN) and where
  * cuDNN is loaded from (nmz_cudnn_path_set, else NMZ_CUDNN_PATH, else "") — for the device backends */
 int nmz__gpu_driver(void);
-const char *nmz__cudnn_path(char *buf, size_t n);
+size_t nmz__cudnn_path(char *buf, size_t n);
 /* the "bpe" section of model files (bpe.c, read and written by io/nmz.c) */
 nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
 nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t));
@@ -582,7 +592,8 @@ typedef struct nmz__csv_row {
 nmz_status nmz__csv_read_all(const char *path, char **out);
 nmz_status nmz__csv_split(char *buf, char delim, nmz__csv_row **out_rows, int64_t *out_n);
 void nmz__csv_free_rows(nmz__csv_row *rows, int64_t n);
-/* the generator's sampler with top-p and the repetition penalty (seen: VS flags, or NULL) */
+/* the generator's sampler with top-p and the repetition penalty (seen: VS flags, or NULL); -1: no memory (the error
+ * says so) */
 int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsigned char *seen, nmz_rng *rng, double *probs);
 int nmz__csv_number(const char *s, float *out);
 int nmz__csv_value(const char *s, float *out); /* a number, or NaN for an empty or nan cell */
@@ -1007,7 +1018,7 @@ void nmz__schedule_shares(nmz_schedule schedule, int is_text, int has_blocks, fl
 int nmz__net_has_blocks(const nmz_net *net); /* a Transformer block among its layers (or inside a res(...)) */
 
 /* generate.c: temperature + top-k sampling from logits z[0..V); probs is
- * scratch for V doubles and receives the final distribution. */
+ * scratch for V doubles and receives the final distribution. -1: no memory for the top-k (the error says so). */
 int nmz__sample_next(const float *z, int V, double temperature, int top_k, nmz_rng *rng, double *probs);
 
 /* normalize.c */

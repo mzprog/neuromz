@@ -323,7 +323,8 @@ static void write_text(const char *p, const char *s) {
 }
 
 typedef struct seen_epoch {
-    int n, clipped;
+    int n;
+    int64_t clipped;
     double val;
 } seen_epoch;
 
@@ -365,7 +366,7 @@ static void test_char_training(void) {
         o.on_epoch = on_epoch;
         o.user = &se;
         CHECK_OK(nmz_net_train(net, ds, &o, &res));
-        test_note("abcde pattern, %s: train loss %.4f, val loss %.4f, val acc %.0f%%, clipped %d batches",
+        test_note("abcde pattern, %s: train loss %.4f, val loss %.4f, val acc %.0f%%, clipped %" PRId64 " batches",
                   mode ? "carry on " : "carry off", res.loss, res.val_loss, 100 * res.val_accuracy, se.clipped);
         CHECK(se.n == 15 && isfinite(se.val) && se.val == res.val_loss);
         CHECK_MSG(res.val_loss < 0.1 && res.val_accuracy > 0.95, "val loss %g acc %g", res.val_loss, res.val_accuracy);

@@ -49,7 +49,7 @@ typedef struct pos_layer {
     nmz_posenc kind;
     int64_t max_len, D;
     nmz_tensor P, dP;  /* learned: the parameter; sinusoidal: the fixed table */
-    nmz_tensor state;  /* [B, 1]: positions already seen per stream (carry)   */
+    nmz_tensor state;  /* [B, 1] positions (nmz__pos_reshape): those already seen per stream (carry) */
     int64_t *off;      /* offsets of the last forward, one per row            */
     int64_t n_off;
     nmz_tensor tmp;

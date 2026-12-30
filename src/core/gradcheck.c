@@ -39,10 +39,9 @@ static size_t signature(const nmz_net *net, float *out) {
             for (e = 0; e < net->acts[i].size; e++, n++)
                 if (out) out[n] = z[e] > 0.0f ? 1.0f : 0.0f;
         } else if (l->ops == &nmz__maxpool2d_ops) {
-            const nmz_tensor *am = nmz__maxpool_argmax(l);
-            const float *a = out ? nmz__hr(am) : NULL;
-            for (e = 0; e < am->size; e++, n++)
-                if (out) out[n] = a[e];
+            const nmz_tensor *am = nmz__maxpool_argmax(l); /* (its positions' bytes, as they are) */
+            if (out && am->size) memcpy(out + n, nmz__hr(am), (size_t)am->size * sizeof(float));
+            n += (size_t)am->size;
         }
         else if (l->ops == &nmz__pool2d_ops || l->ops == &nmz__residual_ops) {
             n += nmz__layer_kinks(l, &net->acts[i], out ? out + n : NULL);

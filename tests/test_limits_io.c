@@ -480,6 +480,28 @@ static void test_backends_ten(void) {
     else CHECK(r == 1);
 }
 
+/* the cuDNN directory at any length (2.3 before: 1,023 bytes, the CUDA module's buffer; a longer one was refused,
+ * and a longer NMZ_CUDNN_PATH ignored): the module asks for its length and reads it whole */
+static void test_cudnn_path_long(void) {
+    char *dir = malloc(5001), *got = malloc(5001), small[8];
+    size_t i;
+    if (!dir || !got) {
+        free(dir);
+        free(got);
+        return;
+    }
+    for (i = 0; i < 5000; i++) dir[i] = i % 100 == 0 ? '/' : (char)('a' + i % 26);
+    dir[5000] = '\0';
+    CHECK_OK(nmz_cudnn_path_set(dir));
+    CHECK(nmz__cudnn_path(NULL, 0) == 5000);
+    CHECK(nmz__cudnn_path(got, 5001) == 5000 && !strcmp(got, dir));
+    CHECK(nmz__cudnn_path(small, sizeof small) == 5000 && strlen(small) == 7); /* cut to the buffer, the length whole */
+    CHECK_OK(nmz_cudnn_path_set(NULL));
+    CHECK(nmz__cudnn_path(got, 5001) == 0 || getenv("NMZ_CUDNN_PATH")); /* (none: the system's search) */
+    free(dir);
+    free(got);
+}
+
 const test_case limits_io_tests[] = {
     {"limits_io/table_classes", test_table_classes},
     {"limits_io/target_modes", test_target_modes},
@@ -492,4 +514,5 @@ const test_case limits_io_tests[] = {
     {"limits_io/safetensors_rank9", test_safetensors_rank9},
     {"limits_io/import_files_long_path", test_import_files_long_path},
     {"limits_io/backends_ten", test_backends_ten},
+    {"limits_io/cudnn_path_long", test_cudnn_path_long},
     {NULL, NULL}};

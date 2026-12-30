@@ -661,6 +661,88 @@ static void test_resume(void) {
     nmz_dataset_free(a);
 }
 
+/* a refused --lr-steps leaves the options as they were: before, the steps read up to the bad one were written */
+static void test_lr_steps_refused(void) {
+    nmz_train_opts o = nmz_train_defaults(), before;
+    CHECK_OK(nmz_lr_steps_parse("0.3x4,0.2", &o));
+    before = o;
+    CHECK_STATUS(nmz_lr_steps_parse("0.1x2,0.05x3,bad", &o), NMZ_ERR_ARG);
+    CHECK(!memcmp(&o, &before, sizeof o));
+    CHECK_STATUS(nmz_lr_steps_parse("0.1x2,0.05,0.01", &o), NMZ_ERR_ARG); /* only the last may leave out xN */
+    CHECK(strstr(nmz_last_error(), "only the last item may leave it out") && !memcmp(&o, &before, sizeof o));
+    CHECK_STATUS(nmz_lr_steps_parse("0.1x2,0.05x0", &o), NMZ_ERR_ARG);
+    CHECK(!memcmp(&o, &before, sizeof o));
+}
+
+static void quiet_line(const char *text, void *user) {
+    (void)text;
+    (void)user;
+}
+
+/* `new ... --lr-steps 0.05x1,0.01` (the last step to the end, as documented) makes a model that trains with them:
+ * before, `new` kept the schedule but not its steps, and training refused "the steps schedule needs 1..16 steps" */
+static void test_lr_steps_new(void) {
+    char a0[] = "2", a1[] = "4:relu", a2[] = "1:linear", a3[] = "--lr-steps", a4[] = "0.05x1,0.01", a5[] = "--seed", a6[] = "3";
+    char *argv[7];
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmz_dataset *d = make_ds(16, 5, 0.0f);
+    argv[0] = a0, argv[1] = a1, argv[2] = a2, argv[3] = a3, argv[4] = a4, argv[5] = a5, argv[6] = a6;
+    memset(&env, 0, sizeof env);
+    env.print = quiet_line;
+    CHECK_OK(nmz_model_new(7, argv, &env, &net));
+    if (net && d) {
+        nmz_train_opts o = *nmz_net_train_config(net);
+        nmz_train_result r;
+        CHECK(o.schedule == NMZ_SCHED_STEPS && o.n_lr_steps == 2 && o.lr_steps[0] == 0.05f && o.lr_steps[1] == 0.01f &&
+              o.lr_step_epochs[0] == 1 && o.lr_step_epochs[1] == 0);
+        o.max_epochs = 2;
+        o.target_loss = 0;
+        CHECK_OK(nmz_net_train(net, d, &o, &r));
+    }
+    nmz_net_free(net);
+    nmz_dataset_free(d);
+}
+
+static int epoch_lr(const nmz_epoch_info *info, void *user) {
+    float *lr = user;
+    if (info->epoch >= 1 && info->epoch <= 3) lr[info->epoch - 1] = info->learning_rate;
+    return 0;
+}
+
+/* a run that is a tiny share of a plan (its epochs over the share past an int): the plan's cosine barely moves in
+ * the run's epochs. Before, (int)lround(max_epochs / span) wrapped (3e9 epochs: negative), so the plan had 3 epochs
+ * and the rate fell to the end in them */
+static void test_schedule_tiny_share(void) {
+    nmz_dataset *a = make_ds(16, 5, 0.0f);
+    nmz_net *n = make_net();
+    nmz_train_opts o = sgd_opts();
+    nmz_train_result r;
+    float lr[3] = {0, 0, 0};
+    o.batch_size = 16;
+    o.max_epochs = 3;
+    o.schedule = NMZ_SCHED_COSINE;
+    o.min_lr = 0.0f;
+    o.schedule_from = 0.0f;
+    o.schedule_span = 1e-9f;
+    o.on_epoch = epoch_lr;
+    o.user = lr;
+    if (n && a) {
+        CHECK_OK(nmz_net_train(n, a, &o, &r));
+        CHECK_MSG(lr[0] > 0.0499f && lr[2] > 0.0499f, "rates %g %g %g", (double)lr[0], (double)lr[1], (double)lr[2]);
+    }
+    nmz_net_free(n);
+    nmz_dataset_free(a);
+}
+
+/* clipped_batches counts in 64 bits, like every count (an int before 2.3.0) */
+static void test_clipped_batches_64(void) {
+    nmz_epoch_info e;
+    CHECK(sizeof e.clipped_batches == sizeof(int64_t));
+    e.clipped_batches = (int64_t)INT32_MAX + 2;
+    CHECK(e.clipped_batches > INT32_MAX);
+}
+
 const test_case parts_tests[] = {
     {"accumulate", test_accumulate},
     {"schedule_share", test_schedule_share},
@@ -674,6 +756,10 @@ const test_case parts_tests[] = {
     {"parts_shuffle_and_stop", test_parts_shuffle_and_stop},
     {"parts_shuffle_from", test_parts_shuffle_from},
     {"lr_steps", test_lr_steps},
+    {"lr_steps_refused", test_lr_steps_refused},
+    {"lr_steps_new", test_lr_steps_new},
+    {"schedule_tiny_share", test_schedule_tiny_share},
+    {"clipped_batches_64", test_clipped_batches_64},
     {"norm_groups_and_parts", test_norm_groups_and_parts},
     {NULL, NULL},
 };

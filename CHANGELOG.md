@@ -39,8 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `carry_state` starts its recurrent state again at the position, and with a
   validation set a run of several epochs picks its best epoch among those
   after the resume.
-- `nmz_net_set_app_data` / `nmz_net_app_data`: a program's own text (up to
-  4096 bytes), saved with the weights in one file (the `app_data` section).
+- `nmz_net_set_app_data` / `nmz_net_app_data`: a program's own text (any
+  length), saved with the weights in one file (the `app_data` section).
   NeuroMZ Server keeps its job's position there, so the weights and the place
   they were saved at are written in one atomic write.
 - `nmz_memory_thread_used`, `nmz_memory_thread_peak` and
@@ -51,6 +51,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `nmz_net_param_bytes`: the bytes that a net's parameter values take (also
   of a structure-only net: what they would take), so a program does not work
   it out from the count.
+
+- `nmz_net_unit_label_size`: the bytes a buffer needs for a unit's whole
+  label (`nmz_net_unit_label`, which still cuts its text to the buffer it is
+  given), so a program can show a long token whole.
 
 ### Changed
 
@@ -121,9 +125,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `architecture` are pointers, and `nmz_import_file`'s `path` and `rel` are
   allocated with it (one free); `NMZ_GEN_MAX_STOPS` stays defined but is no
   longer a limit.
+- Positions are `int64_t` where they were floats (exact only to 2^24): a
+  max-pool's winners (`maxpool2d`, `pool2d`), the position `posenc` carries
+  between calls, and the rows a data set on the device is read by. A plane of
+  more than 2^24 values pools exactly, a carried sequence goes past 2^24
+  positions, and a data set of more than 2^24 rows stays on the device for
+  the run (before, it was copied batch by batch). Backend ABI 17
+  (`maxpool_forward`, `maxpool_backward`, `pool2d_forward`, `pool2d_backward`,
+  `gather_rows` and `window_rows` take `int64_t` positions); the CUDA module's
+  number follows it. The trace's `argmax` item is still floats.
+- `nmz_epoch_info.clipped_batches` is an `int64_t`, like every count.
+- The cuDNN directory (`nmz_cudnn_path_set`, `NMZ_CUDNN_PATH`) has any length
+  (before, 1,023 bytes); the CUDA module asks for its length (host version 2).
+- conv2d's work buffers (the weight sums and a sample's columns and their
+  gradient) are counted in the library's memory and checked against its
+  limit, like every tensor; before, they were allocated past the count.
+- The fast CPU kernels' LayerNorm backward pass works at any width (before,
+  past 1,024 features it used the reference loops); up to 1,024 its numbers
+  are the same as before.
 
 ### Fixed
 
+- Top-k sampling without the memory for its selection fails with "out of
+  memory for top-k sampling"; before, it sampled from every token instead.
+- A refused `--lr-steps` (`nmz_lr_steps_parse`) leaves the options as they
+  were; before, the steps read up to the bad one were written.
+- `new ... --lr-steps 0.05x1,0.01` (the last step lasting to the end, as
+  documented) makes a model that trains with its steps; before, `new` kept the
+  steps schedule but not its steps, and training refused it with "the steps
+  schedule needs 1..16 steps".
+- A run that is a tiny share of a schedule (`schedule_span`, its epochs over
+  the share past an int) no longer wraps the plan's length: the rate keeps to
+  the plan instead of falling to its end within the run.
+- Writing a CSV field (`nmz_csv_replace_column`) reads only the field's own
+  bytes; the test for quotes read on past it.
 - A tensor too large to make says its shape, so a layer that is too wide
   shows which it is: past the memory, "out of memory allocating N floats";
   past what 64 bits count, "tensor too large: 2147483648 x 2147483648 x 4

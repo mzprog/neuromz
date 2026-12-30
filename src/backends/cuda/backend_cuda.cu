@@ -1170,7 +1170,7 @@ template <typename I> __global__ void k_col2im(conv32 s, const float *col, float
 }
 template <typename I>
 __global__ void k_pool_fwd(size_t planes, int H, int W, int size, int stride, int OH, int OW, const float *x, float *y,
-                           float *am) {
+                           int64_t *am) {
     const I n = (I)planes * OH * OW;
     GRID_STRIDE_T(I, i, n) {
         int ox = (int)(i % (I)OW), oy = (int)((i / (I)OW) % (I)OH);
@@ -1182,18 +1182,19 @@ __global__ void k_pool_fwd(size_t planes, int H, int W, int size, int stride, in
                 if (xp[idx] > xp[best]) best = idx;
             }
         y[i] = xp[best];
-        am[i] = (float)best;
+        am[i] = best;
     }
 }
 /* gather: an input pixel adds the gradient of every window it won */
 template <typename I>
 __global__ void k_pool_bwd(size_t planes, int H, int W, int size, int stride, int OH, int OW, const float *dy,
-                           const float *am, float *dx) {
+                           const int64_t *am, float *dx) {
     const I n = (I)planes * H * W;
     GRID_STRIDE_T(I, i, n) {
         int ix = (int)(i % (I)W), iy = (int)((i / (I)W) % (I)H), idx = iy * W + ix;
         I pl = i / ((I)W * H);
-        const float *gp = dy + pl * (I)OH * OW, *ap = am + pl * (I)OH * OW;
+        const float *gp = dy + pl * (I)OH * OW;
+        const int64_t *ap = am + pl * (I)OH * OW;
         int oy0 = iy - size + 1 > 0 ? (iy - size + stride) / stride : 0, oy1 = iy / stride;
         int ox0 = ix - size + 1 > 0 ? (ix - size + stride) / stride : 0, ox1 = ix / stride;
         float sum = 0.0f;
@@ -1201,7 +1202,7 @@ __global__ void k_pool_bwd(size_t planes, int H, int W, int size, int stride, in
         if (ox1 >= OW) ox1 = OW - 1;
         for (int oy = oy0; oy <= oy1; oy++)
             for (int ox = ox0; ox <= ox1; ox++)
-                if ((int)ap[oy * OW + ox] == idx) sum += gp[oy * OW + ox];
+                if (ap[oy * OW + ox] == idx) sum += gp[oy * OW + ox];
         dx[i] = sum;
     }
 }
@@ -2070,7 +2071,7 @@ __global__ void k_norm(size_t n, size_t per, size_t div, int groups, const float
         x[i] = grad ? x[i] * sc[gi] : (x[i] - off[gi]) * sc[gi];
     }
 }
-__global__ void k_gather(size_t rows, size_t width, const float *idx, const float *src, float *dst) {
+__global__ void k_gather(size_t rows, size_t width, const int64_t *idx, const float *src, float *dst) {
     GRID_STRIDE(i, rows * width) {
         size_t r = i / width;
         dst[i] = src[(size_t)idx[r] * width + i % width];
@@ -2078,12 +2079,12 @@ __global__ void k_gather(size_t rows, size_t width, const float *idx, const floa
 }
 /* a lazy dataset's windows: each value as nmz__wsrc_fill computes it on the host, in double and
  * with no fused multiply-add (the intrinsics round each step, whatever the flags), so the floats are the same */
-__global__ void k_windows(nmz_window_src w, size_t rows, const float *idx, int64_t first, float *out) {
+__global__ void k_windows(nmz_window_src w, size_t rows, const int64_t *idx, int64_t first, float *out) {
     size_t per = (size_t)w.window * (size_t)w.inputs;
     GRID_STRIDE(e, rows * per) {
         size_t i = e / per, rem = e % per;
         int r = (int)(rem / (size_t)w.inputs), j = (int)(rem % (size_t)w.inputs);
-        int64_t k = idx ? (int64_t)idx[i] : first + (int64_t)i;
+        int64_t k = idx ? idx[i] : first + (int64_t)i;
         int m = w.mode[j];
         int64_t p = (int64_t)w.starts[k] + r, c = w.in[j];
         double x = c >= 0 ? (double)w.f[c + p] : w.d[-1 - c + p];
@@ -2490,7 +2491,7 @@ static nmz_status cu_col2im(const nmz_backend *be, const nmz_conv_shape *s, cons
 }
 
 static nmz_status cu_pool_fwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride,
-                              int64_t OH, int64_t OW, const float *x, float *y, float *am) {
+                              int64_t OH, int64_t OW, const float *x, float *y, int64_t *am) {
     size_t n = (size_t)planes * OH * OW;
     (void)be;
     DIMS("max-pool", H, W, OH, OW, H * W, OH * OW, size, stride);
@@ -2505,7 +2506,7 @@ static nmz_status cu_pool_fwd(const nmz_backend *be, int64_t planes, int64_t H, 
 }
 
 static nmz_status cu_pool_bwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride,
-                              int64_t OH, int64_t OW, const float *dy, const float *am, float *dx) {
+                              int64_t OH, int64_t OW, const float *dy, const int64_t *am, float *dx) {
     size_t n = (size_t)planes * H * W;
     (void)be;
     DIMS("max-pool backward", H, W, OH, OW, H * W, OH * OW, size, stride);
@@ -3210,7 +3211,7 @@ static nmz_status cu_norm_apply(const nmz_backend *be, size_t n, size_t per, siz
     return check("normalization");
 }
 
-static nmz_status cu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const float *idx, const float *src,
+static nmz_status cu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const int64_t *idx, const float *src,
                                  float *dst) {
     (void)be;
     if (rows <= 0 || !width) return NMZ_OK;
@@ -3219,7 +3220,7 @@ static nmz_status cu_gather_rows(const nmz_backend *be, int64_t rows, size_t wid
     return check("gather");
 }
 
-static nmz_status cu_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const float *idx,
+static nmz_status cu_window_rows(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const int64_t *idx,
                                  int64_t first, float *out) {
     (void)be;
     if (rows <= 0 || !w || w->window <= 0 || w->inputs <= 0) return NMZ_OK;
@@ -3304,31 +3305,45 @@ static struct {
 static std::mutex d_mu;
 static std::atomic<unsigned long long> g_dnn_calls(0); /* convolution calls cuDNN computed */
 extern "C" int nmz__gpu_driver(void);
-extern "C" const char *nmz__cudnn_path(char *buf, size_t n);
+extern "C" size_t nmz__cudnn_path(char *buf, size_t n);
 extern "C" void *nmz__cuda_lib_open_in(const char *dir, const char *file);
 
 /* 1 = cuDNN is loaded and usable; else g_dnn.reason says why */
 static int dnn_load(void) {
     std::lock_guard<std::mutex> lock(d_mu);
-    char dir[1024], file[64];
+    char file[64], *dir, *msg;
+    size_t dn;
     if (g_dnn.tried) return g_dnn.ok;
     g_dnn.tried = 1;
-    nmz__cudnn_path(dir, sizeof dir);
+    dn = nmz__cudnn_path(NULL, 0); /* the directory, any length */
+    if (!(dir = (char *)malloc(dn + 1))) {
+        snprintf(g_dnn.reason, sizeof g_dnn.reason, "out of memory");
+        return 0;
+    }
+    nmz__cudnn_path(dir, dn + 1);
     nmz__cuda_lib_file("cudnn", DNN_MAJOR, file, sizeof file);
     if (!(g_dnn.lib = nmz__cuda_lib_open_in(dir, file))) {
         /* written whole, then cut to the reason's size with memcpy: GCC's -Wformat-truncation flags any %s of a
          * buffer longer than the reason, even one cut with a precision */
-        char msg[1400];
+        const char *fmt = "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: NMZ_CUDNN_PATH)";
+        const char *where = dir[0] ? " in " : " on the system's search path";
+        int len = snprintf(NULL, 0, fmt, file, where, dir, DNN_MAJOR, CUBLAS_VER_MAJOR);
         size_t n;
-        snprintf(msg, sizeof msg, "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: "
-                 "NMZ_CUDNN_PATH)", file, dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR,
-                 CUBLAS_VER_MAJOR);
+        if (len < 0 || !(msg = (char *)malloc((size_t)len + 1))) {
+            free(dir);
+            snprintf(g_dnn.reason, sizeof g_dnn.reason, "out of memory");
+            return 0;
+        }
+        snprintf(msg, (size_t)len + 1, fmt, file, where, dir, DNN_MAJOR, CUBLAS_VER_MAJOR);
         n = strlen(msg);
         if (n >= sizeof g_dnn.reason) n = sizeof g_dnn.reason - 1;
         memcpy(g_dnn.reason, msg, n);
         g_dnn.reason[n] = '\0';
+        free(msg);
+        free(dir);
         return 0;
     }
+    free(dir);
 #define SYM(field, type, name) (g_dnn.field = (type)nmz__cuda_lib_symbol(g_dnn.lib, name)) != NULL
     if (!(SYM(create, pd_create, "cudnnCreate") && SYM(destroy, pd_destroy, "cudnnDestroy") &&
           SYM(set_stream, pd_set_stream, "cudnnSetStream") && SYM(err, pd_error, "cudnnGetErrorString") &&
@@ -4097,7 +4112,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
 /* pool2d: one output per thread, the loops of pool2d.c (the same numbers bit for bit) */
 template <typename I>
 __global__ void k_pool2d_fwd(I planes, int H, int W, int kh, int kw, int sh, int sw, int OH, int OW, int avg,
-                             const float *x, float *y, float *arg) {
+                             const float *x, float *y, int64_t *arg) {
     const double inv = 1.0 / ((double)kh * kw);
     GRID_STRIDE_T(I, i, planes * (I)OH * OW) {
         I bc = i / ((I)OH * OW);
@@ -4116,7 +4131,7 @@ __global__ void k_pool2d_fwd(I planes, int H, int W, int kh, int kw, int sh, int
                     if (xp[idx] > xp[best]) best = idx;
                 }
             y[i] = xp[best];
-            arg[i] = (float)best;
+            arg[i] = best;
         }
     }
 }
@@ -4126,20 +4141,21 @@ __global__ void k_pool2d_fwd(I planes, int H, int W, int kh, int kw, int sh, int
  * atomics are needed where windows overlap */
 template <typename I>
 __global__ void k_pool2d_bwd(I planes, int H, int W, int kh, int kw, int sh, int sw, int OH, int OW, int avg,
-                             const float *dy, const float *arg, float *dx) {
+                             const float *dy, const int64_t *arg, float *dx) {
     const float inv = (float)(1.0 / ((double)kh * kw));
     GRID_STRIDE_T(I, i, planes * (I)H * W) {
         I bc = i / ((I)H * W);
         int e = (int)(i - bc * ((I)H * W)), iy = e / W, ix = e - iy * W;
         int oy0 = iy >= kh ? (iy - kh) / sh + 1 : 0, oy1 = iy / sh < OH - 1 ? iy / sh : OH - 1;
         int ox0 = ix >= kw ? (ix - kw) / sw + 1 : 0, ox1 = ix / sw < OW - 1 ? ix / sw : OW - 1;
-        const float *gp = dy + bc * ((I)OH * OW), *ap = avg ? NULL : arg + bc * ((I)OH * OW);
+        const float *gp = dy + bc * ((I)OH * OW);
+        const int64_t *ap = avg ? NULL : arg + bc * ((I)OH * OW);
         float s = 0.0f;
         for (int oy = oy0; oy <= oy1; oy++)
             for (int ox = ox0; ox <= ox1; ox++) {
                 int o = oy * OW + ox;
                 if (avg) s += gp[o] * inv;
-                else if ((int)ap[o] == e) s += gp[o];
+                else if (ap[o] == e) s += gp[o];
             }
         dx[i] = s;
     }
@@ -4147,7 +4163,7 @@ __global__ void k_pool2d_bwd(I planes, int H, int W, int kh, int kw, int sh, int
 
 static nmz_status cu_pool2d_fwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw,
                                 int64_t sh, int64_t sw, int64_t OH, int64_t OW, int avg, const float *x, float *y,
-                                float *arg) {
+                                int64_t *arg) {
     size_t n = (size_t)planes * OH * OW;
     (void)be;
     DIMS_OR_DECLINE(H, W, OH, OW, kh, kw, H * W, OH * OW, kh * kw, sh, sw);
@@ -4164,7 +4180,7 @@ static nmz_status cu_pool2d_fwd(const nmz_backend *be, int64_t planes, int64_t H
 
 static nmz_status cu_pool2d_bwd(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw,
                                 int64_t sh, int64_t sw, int64_t OH, int64_t OW, int avg, const float *dy,
-                                const float *arg, float *dx) {
+                                const int64_t *arg, float *dx) {
     size_t n = (size_t)planes * H * W;
     (void)be;
     DIMS_OR_DECLINE(H, W, OH, OW, kh, kw, H * W, OH * OW, kh * kw, sh, sw);

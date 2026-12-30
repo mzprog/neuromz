@@ -102,9 +102,9 @@ static nmz_status pos_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
         p->n_off = B;
     }
     {
-        const float *st = ctx->carry && p->state.size == B ? nmz__hr(&p->state) : NULL;
+        const int64_t *st = ctx->carry && p->state.size == 2 * B ? NMZ__CPOS(nmz__hr(&p->state)) : NULL;
         for (b = 0; b < B; b++) {
-            p->off[b] = st ? (int64_t)st[b] : 0;
+            p->off[b] = st ? st[b] : 0;
             if (p->off[b] + T > p->max_len)
                 return nmz__fail(NMZ_ERR_SHAPE, "%" PRId64 " positions do not fit the context window of %" PRId64
                                                 " (posenc max_len)", p->off[b] + T, p->max_len);
@@ -116,12 +116,12 @@ static nmz_status pos_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y, 
     if (!px || !pP || !py) return nmz__op_failed();
     if ((s = be->posenc_forward(be, B, T, D, p->off, px, pP, py)) != NMZ_OK) return s;
     if (ctx->carry) {
-        float *st;
+        int64_t *st;
         shape[0] = B;
         shape[1] = 1;
-        if ((s = nmz_tensor_reshape(&p->state, 2, shape)) != NMZ_OK) return s;
-        st = nmz__hw(&p->state);
-        for (b = 0; b < B; b++) st[b] = (float)(p->off[b] + T);
+        if ((s = nmz__pos_reshape(&p->state, 2, shape)) != NMZ_OK) return s;
+        if (!(st = NMZ__POS(nmz__hw(&p->state)))) return nmz__op_failed();
+        for (b = 0; b < B; b++) st[b] = p->off[b] + T;
     }
     if (NMZ_TRACING(ctx)) {
         shape[0] = T;
@@ -221,7 +221,7 @@ static void pos_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz_
     int64_t shape[2];
     int n = 0;
     shape[0] = rows;
-    shape[1] = 1;
+    shape[1] = 2; /* (positions: two floats each) */
     if (nmz__plan_carry(p)) nmz_plan_tensor(p, &q->state, 2, shape);
     if (!nmz__plan_traced(p)) return;
     nmz__plan_host(p, &q->P, (size_t)q->P.size);

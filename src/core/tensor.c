@@ -154,6 +154,30 @@ void nmz__tensor_unstore(nmz_tensor *t) {
     nmz__tensor_shape_only(t, rank, shape);
 }
 
+nmz_status nmz__pos_reshape(nmz_tensor *t, int rank, const int64_t *shape) {
+    int64_t two[NMZ_MAX_RANK];
+    int i;
+    if (rank < 1 || rank > NMZ_MAX_RANK) return nmz__fail(NMZ_ERR_ARG, "positions of rank %d", rank);
+    for (i = 0; i < rank; i++) two[i] = shape[i];
+    if ((two[rank - 1] = nmz__mul64(2, shape[rank - 1])) < 0)
+        return nmz__fail(NMZ_ERR_ARG, "%" PRId64 " positions in a row are too many", shape[rank - 1]);
+    return nmz_tensor_reshape(t, rank, two);
+}
+
+nmz_status nmz__pos_view(nmz_tensor *pos, nmz_tensor *view, int rank, const int64_t *shape) {
+    const int64_t *a;
+    float *v;
+    int64_t i;
+    nmz_status s;
+    if ((s = nmz_tensor_reshape(view, rank, shape)) != NMZ_OK) return s;
+    if (2 * view->size != pos->size) return nmz__fail(NMZ_ERR_STATE, "positions of another shape");
+    a = NMZ__CPOS(nmz__hr(pos));
+    v = nmz__hw(view);
+    if (!a || !v) return nmz__op_failed();
+    for (i = 0; i < view->size; i++) v[i] = (float)a[i];
+    return NMZ_OK;
+}
+
 nmz_status nmz_tensor_copy(nmz_tensor *dst, const nmz_tensor *src) {
     nmz_status s;
     if (!dst || !src) return nmz__fail(NMZ_ERR_ARG, "tensor is NULL");

@@ -20,7 +20,7 @@ const nmz_backend *nmz__cuda_backend(void); /* backend_cuda.cu */
 /* the library's functions, as backend_cuda.cu declares them */
 nmz_status nmz__op_failed(void);
 int nmz__gpu_driver(void);
-const char *nmz__cudnn_path(char *buf, size_t n);
+size_t nmz__cudnn_path(char *buf, size_t n);
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n);
 void *nmz__cuda_lib_open(const char *file);
 void *nmz__cuda_lib_open_in(const char *dir, const char *file);
@@ -50,7 +50,7 @@ uint32_t nmz_rng_u32(nmz_rng *r) { return g_host->rng_u32(r); }
 int nmz__gpu_driver(void) { return g_host->gpu_driver(); }
 nmz_gpu_driver nmz_gpu_driver_get(void) { return g_host->gpu_driver_get(); }
 const char *nmz_gpu_driver_name(nmz_gpu_driver d) { return g_host->gpu_driver_name(d); }
-const char *nmz__cudnn_path(char *buf, size_t n) { return g_host->cudnn_path(buf, n); }
+size_t nmz__cudnn_path(char *buf, size_t n) { return g_host->cudnn_path(buf, n); }
 const char *nmz__cuda_lib_file(const char *stem, int major, char *out, size_t n) {
     return g_host->cuda_lib_file(stem, major, out, n);
 }

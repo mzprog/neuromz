@@ -113,7 +113,9 @@ int nmz__sample_next(const float *z, int V, double temperature, int top_k, nmz_r
         /* threshold = the top_k-th largest probability (ties at it are kept) */
         double *sorted = malloc((size_t)V * sizeof *sorted), thr;
         int i, j;
-        if (sorted) {
+        if (!sorted) /* (never a sample of another kind instead) */
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory for top-k sampling (%d probabilities)", V), -1;
+        {
             memcpy(sorted, probs, (size_t)V * sizeof *sorted);
             for (i = 0; i < top_k; i++) { /* partial selection sort, V is small */
                 int best = i;
@@ -273,7 +275,7 @@ int nmz__sample_token(const float *z, int V, const nmz_gen_opts *o, const unsign
                       double *probs) { /* for tests: the same as the generator's, with its own scratch */
     gen_pair *pairs = malloc((size_t)V * sizeof *pairs);
     int k;
-    if (!pairs) return -1;
+    if (!pairs) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for sampling (%d probabilities)", V), -1;
     k = sample_token(z, V, o, seen, rng, probs, pairs);
     free(pairs);
     return k;
@@ -384,7 +386,7 @@ static int cache_is(nmz_net *net, int64_t n) {
             if (st->rank != 3 || st->shape[0] != 1 || st->shape[1] != n) return 0;
             kv = 1;
         } else if (l->ops == &nmz__posenc_ops) {
-            if (st->size != 1 || (int64_t)nmz__hr(st)[0] != n) return 0;
+            if (st->size != 2 || NMZ__CPOS(nmz__hr(st))[0] != n) return 0; /* (a position: two floats) */
         } else if (st->size) {
             return 0; /* a recurrent layer's state cannot be cut back */
         }
@@ -406,7 +408,7 @@ static void cache_cut(nmz_net *net, int64_t m) {
             shape[2] = st->shape[2];
             nmz_tensor_reshape(st, 3, shape); /* smaller: the first m positions stay where they are */
         } else if (l->ops == &nmz__posenc_ops) {
-            nmz__hu(st)[0] = (float)m;
+            NMZ__POS(nmz__hu(st))[0] = m;
         }
     }
 }
@@ -663,6 +665,10 @@ primed:
                 goto done;
             }
             id = sample_token(z, VS, &o, seen ? seen + (size_t)act[k] * (size_t)VS : NULL, &g->rng, probs, pairs);
+            if (id < 0) { /* (no memory: the error says so) */
+                s = NMZ_ERR_NOMEM;
+                goto done;
+            }
             if (seen) seen[(size_t)act[k] * (size_t)VS + (size_t)id] = 1;
             if (bp) {
                 size_t tl = 0;

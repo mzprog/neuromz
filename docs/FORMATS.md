@@ -142,7 +142,7 @@ new 64x4 32:proj 32 32:heads=4 32:last 16:relu 1:linear
 typedef void (*nmz_trace_fn)(const nmz_trace_event *ev, void *user);
 void nmz_net_set_trace(nmz_net *, nmz_trace_fn fn, void *user);   /* NULL = off */
 typedef struct nmz_trace_event {
-    nmz_trace_phase phase;  long step;      /* FORWARD, LOSS, BACKWARD, UPDATE; pass number */
+    nmz_trace_phase phase;  int64_t step;   /* FORWARD, LOSS, BACKWARD, UPDATE; pass number */
     int layer, time_step;                   /* -1 = loss/normalize/clip; -1 = not per step   */
     const char *layer_type, *detail;        /* detail: activation, loss spec, param, role    */
     int n_scalars; nmz_trace_scalar scalars[8];
@@ -157,8 +157,8 @@ typedef struct nmz_trace_event {
 | loss | `y`, `t`; `L` / `dL/dy`, or fused `dL/dz` (p − t) |
 | normalize (layer −1) | `x`, `offset`, `scale`, `x_norm`; detail minmax / zscore |
 | conv2d | `x`, `W`, `b`, `z`; `stride`, `pad` / `dL/dz`, `x`, `W`, `dL/dW`, `dL/db`, `dL/dx` |
-| maxpool2d | `x`, `y`, `argmax` (flat iy·W + ix); `size`, `stride` / `dL/dy`, `argmax`, `dL/dx` |
-| pool2d | `x`, `y`, `argmax` (max) / `dL/dy`, `dL/dx`, `argmax`; `kh`, `kw`, `stride_h`, `stride_w`; detail max / avg |
+| maxpool2d | `x`, `y`, `argmax` (flat iy·W + ix, as floats: exact below 2^24; the layer keeps them as int64_t since 2.3.0); `size`, `stride` / `dL/dy`, `argmax`, `dL/dx` |
+| pool2d | `x`, `y`, `argmax` (max; as maxpool2d's) / `dL/dy`, `dL/dx`, `argmax`; `kh`, `kw`, `stride_h`, `stride_w`; detail max / avg |
 | flatten | `x`, `y` / `dL/dy`, `dL/dx` |
 | dropout | `x`, `y`, `mask` / `dL/dy`, `dL/dx`, `mask`; `rate`, `training` |
 | batchnorm | `x`, `mean`, `var`, `x_hat`, `gamma`, `beta`, `y`, `running_mean`, `running_var`; `momentum`, `epsilon`, `batch_stats`, `count` / `dL/dy`, `dL/dx_hat`, `dL/dgamma`, `dL/dbeta`, `dL/dx`; detail batch / running |
@@ -186,7 +186,8 @@ gradient is `dL/da` because z is the GRU's update gate.
 ## The .nmz model file
 
 Integers fixed-width little-endian; floats IEEE-754 `f32`/`f64` little-endian; strings
-`u32 length` + bytes (no terminator, ≤ 4096). Nothing is dumped as a C struct, so padding,
+`u32 length` + bytes (no terminator; any length since 2.3.0, a `u64` length in format 4; readers before 2.3.0
+refuse a string of more than 4096 bytes). Nothing is dumped as a C struct, so padding,
 `sizeof(long)` and endianness do not matter.
 
 ```
@@ -229,7 +230,7 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
 | `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
 | `diffusion` | u32 timesteps (2–100000), u32 schedule (0 cosine), u32 what it predicts (0 the noise), f32 the share of training rows with an empty text (0..1) (since 2.2.0) | diffusion models |
-| `app_data` | string (≤ 4096 bytes): the program's own text, kept with the weights (`nmz_net_set_app_data`); the library never reads it (since 2.3.0; the server keeps its job's position or result there as JSON) | when set |
+| `app_data` | string (any length): the program's own text, kept with the weights (`nmz_net_set_app_data`); the library never reads it (since 2.3.0; the server keeps its job's position or result there as JSON) | when set |
 | `resume` | u32 1, u32 epoch (1 = the first), u64 mini-batches of the epoch done, u32 the part in training order (`nmz_net_train_parts`, 0 for one dataset), u64, u64 the PRNG's state and increment before that part's shuffle, u32 measured (1: the epoch's loss is measured as it trains), f64 × 4 the sums so far (loss, weight, right, rows), u32 updates clipped so far (since 2.3.0) | a checkpoint taken inside an epoch (`on_checkpoint`), full files only |
 
 A file with a `resume` section is a checkpoint inside an epoch: `nmz_net_checkpoint_position` gives its epoch and
@@ -277,7 +278,8 @@ since the state's sizes are in the file's format.
 ## The .nmzd table file
 
 Written by `nmz_table_save_nmzd[_f64]`, read by `nmz_table_load` (by magic, whatever the
-name). Little-endian; strings `u32 length` + bytes (≤ 4096, no NUL).
+name). Little-endian; strings `u32 length` + bytes (no NUL; any length since 2.3.0, a `u64` length in version 3;
+readers before 2.3.0 refuse a string of more than 4096 bytes).
 
 ```
 offset field

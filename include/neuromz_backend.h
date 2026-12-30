@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 16 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf; 15: memory_reserve, the info's mem_reserve and mem_uncounted; 16: every dimension, count, index and stride an int64_t, the scratch arguments and the step marks too) */
+#define NMZ_BACKEND_ABI 17 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf; 15: memory_reserve, the info's mem_reserve and mem_uncounted; 16: every dimension, count, index and stride an int64_t, the scratch arguments and the step marks too; 17: the positions the ops store or read, int64_t: the max-pool's winners, the rows gather_rows and window_rows read) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -181,11 +181,11 @@ struct nmz_backend {
     nmz_status (*im2col)(const nmz_backend *be, const nmz_conv_shape *s, const float *x, float *col);
     /* dx = the sum of every column entry back at the input it came from */
     nmz_status (*col2im)(const nmz_backend *be, const nmz_conv_shape *s, const float *col, float *dx);
-    /* planes = B·C; argmax = winner's flat index iy·W + ix (first max wins) */
+    /* planes = B·C; argmax = winner's flat index iy·W + ix (first max wins), in this memory */
     nmz_status (*maxpool_forward)(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride, int64_t OH,
-                                  int64_t OW, const float *x, float *y, float *argmax);
+                                  int64_t OW, const float *x, float *y, int64_t *argmax);
     nmz_status (*maxpool_backward)(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size, int64_t stride, int64_t OH,
-                                   int64_t OW, const float *dy, const float *argmax, float *dx);
+                                   int64_t OW, const float *dy, const int64_t *argmax, float *dx);
 
     /* ---- dropout, embeddings, positions */
     /* mask = 0 with probability rate, else 1/(1−rate); draws from rng (the
@@ -268,8 +268,8 @@ struct nmz_backend {
      * g = ((e mod per) / div) mod groups; offset, scale in this memory */
     nmz_status (*norm_apply)(const nmz_backend *be, size_t n, size_t per, size_t div, int64_t groups,
                              const float *offset, const float *scale, float *x, int grad);
-    /* dst[r] = src[idx[r]] (rows of `width` floats; idx floats in this memory) */
-    nmz_status (*gather_rows)(const nmz_backend *be, int64_t rows, size_t width, const float *idx, const float *src,
+    /* dst[r] = src[idx[r]] (rows of `width` floats; idx in this memory) */
+    nmz_status (*gather_rows)(const nmz_backend *be, int64_t rows, size_t width, const int64_t *idx, const float *src,
                               float *dst);
     /* out [n, V] = one-hot rows of the ids (exact integers < V) */
     nmz_status (*onehot)(const nmz_backend *be, size_t n, int64_t V, const float *ids, float *out);
@@ -327,13 +327,13 @@ struct nmz_backend {
      * there and back). */
     /* pool2d on planes of H×W: kh×kw windows, strides sh×sw,
      * OH×OW out; avg 1 = the mean, 0 = the maximum, with its index in the
-     * plane (ties to the first, row-major) into arg as a float */
+     * plane (ties to the first, row-major) into arg (in this memory; NULL for the mean) */
     nmz_status (*pool2d_forward)(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw, int64_t sh, int64_t sw,
-                                 int64_t OH, int64_t OW, int avg, const float *x, float *y, float *arg);
+                                 int64_t OH, int64_t OW, int avg, const float *x, float *y, int64_t *arg);
     /* dx = ∂L/∂x: the maximum's gradient to its winner, the mean's shared by
      * the window (each input's sum in the order of the outputs) */
     nmz_status (*pool2d_backward)(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t kh, int64_t kw, int64_t sh, int64_t sw,
-                                  int64_t OH, int64_t OW, int avg, const float *dy, const float *arg, float *dx);
+                                  int64_t OH, int64_t OW, int avg, const float *dy, const int64_t *arg, float *dx);
     /* batchnorm of x [outer, F, inner] per feature: batch_stats
      * 1 = the batch's mean and biased variance, rmean/rvar moved by momentum
      * (the unbiased variance); 0 = rmean/rvar used. mean, var, rstd [F], xhat
@@ -382,11 +382,11 @@ struct nmz_backend {
                                  double *out);
 
     /* ---- ABI 5: a lazy dataset's windows cut in this memory. out [rows,
-     * window, inputs] = windows idx[0 … rows) (floats in this memory; NULL: first, first + 1, …) as the host
+     * window, inputs] = windows idx[0 … rows) (in this memory; NULL: first, first + 1, …) as the host
      * cuts them, bit for bit: input j of row r of window k is x = its column's value at row starts[k] + r,
      * in double; then (x − off[k])·mul[k] (+ add when add ≠ 0) for mode 1 when scaled, x·mul[k] for mode 2;
      * rounded to float. NULL: the windows are cut on the host and copied batch by batch. */
-    nmz_status (*window_rows)(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const float *idx, int64_t first,
+    nmz_status (*window_rows)(const nmz_backend *be, const nmz_window_src *w, int64_t rows, const int64_t *idx, int64_t first,
                               float *out);
 
     /* ---- ABI 6: the decoder layers (RMSNorm, rotary attention with shared key/value heads, the gated

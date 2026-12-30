@@ -28,8 +28,46 @@ typedef struct conv_layer {
     double *acc; /* CPU kernel: dW accumulator (one batch), same size as W */
     float *col;  /* CPU kernel: im2col [C·KH·KW, OH·OW] for one sample */
     float *dcol; /* CPU kernel: gradient of col */
+    size_t work; /* their bytes, counted in the library's memory (nmz__mem_take) */
     nmz_tensor gcol, gz, gdcol; /* generic path: [K, B·P], [F, B·P], [K, B·P] */
 } conv_layer;
+
+/* the CPU kernel's buffers (acc, col, dcol) given back */
+static void work_free(conv_layer *c) {
+    free(c->acc);
+    free(c->col);
+    free(c->dcol);
+    c->acc = NULL;
+    c->col = c->dcol = NULL;
+    nmz__mem_give(c->work);
+    c->work = 0;
+}
+
+/* the CPU kernel's buffers for W and one sample's columns, counted as the library's memory: measured when the net is
+ * (the bytes added, nothing allocated), else taken before they are allocated */
+static nmz_status work_alloc(conv_layer *c) {
+    const size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw; /* (W [F, C, kh, kw] fits: so does C·kh·kw) */
+    const size_t P = (size_t)c->OH * (size_t)c->OW;
+    size_t cols = nmz__mul_sat(nmz__mul_sat(K, P), sizeof(float)),
+           all = nmz__add_sat(nmz__mul_sat((size_t)c->Wt.size, sizeof(double)), nmz__mul_sat(2, cols));
+    work_free(c);
+    if (nmz__measuring()) {
+        nmz__measure_add(all);
+        return NMZ_OK;
+    }
+    if (all == SIZE_MAX || nmz__mem_take(all))
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for conv2d's work buffers (%zu bytes: the library's memory limit)",
+                         all);
+    c->work = all;
+    c->acc = malloc((size_t)c->Wt.size * sizeof *c->acc);
+    c->col = malloc(cols);
+    c->dcol = malloc(cols);
+    if (!c->acc || !c->col || !c->dcol) {
+        work_free(c);
+        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for conv2d's work buffers (%zu bytes)", all);
+    }
+    return NMZ_OK;
+}
 
 /* a product of sizes in a memory plan: saturating, so that a plan past int64_t asks for more than any memory */
 static int64_t plan_mul(int64_t a, int64_t b) {
@@ -76,20 +114,7 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int64_t *in_shape,
     if ((s = nmz__tensor_shape_only(&c->dW, 4, ws)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&c->b, 1, &c->filters)) != NMZ_OK) return s;
     if ((s = nmz__tensor_shape_only(&c->db, 1, &c->filters)) != NMZ_OK) return s;
-    free(c->acc);
-    c->acc = malloc((size_t)c->Wt.size * sizeof *c->acc);
-    if (!c->acc) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    {
-        size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw; /* (W [F, C, kh, kw] fits: so does C·kh·kw) */
-        size_t P = (size_t)c->OH * (size_t)c->OW;
-        free(c->col);
-        free(c->dcol);
-        c->col = c->dcol = NULL;
-        if (P && K > SIZE_MAX / sizeof *c->col / P) return nmz__fail(NMZ_ERR_NOMEM, "out of memory (conv2d's columns)");
-        c->col = malloc(K * P * sizeof *c->col);
-        c->dcol = malloc(K * P * sizeof *c->dcol);
-        if (!c->col || !c->dcol) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    }
+    if ((s = work_alloc(c)) != NMZ_OK) return s;
     *out_rank = 3;
     out_shape[0] = c->filters;
     out_shape[1] = c->OH;
@@ -521,9 +546,7 @@ static void conv_destroy(nmz_layer *l) {
     nmz_tensor_free(&c->b);
     nmz_tensor_free(&c->dW);
     nmz_tensor_free(&c->db);
-    free(c->acc);
-    free(c->col);
-    free(c->dcol);
+    work_free(c);
     nmz_tensor_free(&c->gcol);
     nmz_tensor_free(&c->gz);
     nmz_tensor_free(&c->gdcol);

@@ -185,7 +185,7 @@ static double counted_targets(const nmz_dataset *ds, const int64_t *idx, int64_t
 typedef struct resident {
     const nmz_backend *be;
     float *x, *y;   /* every sample's inputs [n, n_inputs], targets [n, n_outputs] (or ids [n, T]) */
-    float *idx;     /* the epoch's order (floats), n                                         */
+    int64_t *idx;   /* the epoch's order, n                                                  */
     nmz_tensor ids; /* target ids of a batch [b, T]                                          */
     nmz_window_src win; /* a lazy dataset (lazy = 1): x holds its series and scales, not windows */
     int lazy;
@@ -207,10 +207,6 @@ static void resident_free(resident *r) {
 }
 
 #define ALIGN8(n) (((n) + 7) & ~(size_t)7)
-
-/* whether the indices 0 … n − 1 are exact as floats (every whole number up to 2^24 is): the device ops that gather
- * rows (gather_rows, window_rows) read their indices as floats, so a set of more rows is gathered on the host */
-static int float_indices_exact(int64_t n) { return n <= (int64_t)1 << 24; }
 
 /* each window's scale into om (offsets, then factors), by the threads: every window's is its own, computed the
  * same whichever thread does it (nmz__wsrc_scale: the same doubles as the host's cut) */
@@ -343,14 +339,13 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     memset(r, 0, sizeof *r);
     *s = NMZ_OK;
     if (be->host_memory || ds->noise || ds->diffusion) return 0; /* (noise: added on the host as the rows are read) */
-    if (!float_indices_exact(ds->n_samples)) return 0; /* the device gathers its rows by float indices */
     if (ds->masked && !nmz__class_ids(net, ds)) return 0;
     if (ds->lazy) { /* the windows cut on the device, or on the host and uploaded per batch */
         if (net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT) return 0; /* ids checked on the host */
         r->be = be;
         r->n = ds->n_samples;
         r->by = ny * sizeof(float);
-        r->bidx = (size_t)ds->n_samples * sizeof(float);
+        r->bidx = (size_t)ds->n_samples * sizeof(int64_t);
         if (!resident_windows(ds, r)) {
             resident_free(r);
             return 0;
@@ -371,7 +366,7 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     r->n = ds->n_samples;
     r->bx = nx * sizeof(float);
     r->by = ny * sizeof(float);
-    r->bidx = (size_t)ds->n_samples * sizeof(float);
+    r->bidx = (size_t)ds->n_samples * sizeof(int64_t);
     r->x = nmz__dev_alloc(be, r->bx);
     r->y = r->x ? nmz__dev_alloc(be, r->by) : NULL;
     r->idx = r->y ? nmz__dev_alloc(be, r->bidx) : NULL;
@@ -383,34 +378,27 @@ static int resident_load(nmz_net *net, const nmz_dataset *ds, resident *r, size_
     return resident_fits(r, reserve);
 }
 
-/* the epoch's order to the device (floats are exact below 2^24 samples: resident_load keeps a larger set on the
- * host) */
+/* the epoch's order to the device */
 static nmz_status resident_order(resident *r, const int64_t *perm, int64_t n) {
-    float *f = malloc((size_t)n * sizeof *f);
     nmz_status s;
-    int64_t i;
-    if (!f) return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
-    for (i = 0; i < n; i++) f[i] = (float)perm[i];
     r->ident = 0;
-    s = r->be->upload(r->be, r->idx, f, (size_t)n * sizeof *f);
-    if (s == NMZ_OK) s = r->be->sync(r->be); /* f is freed below */
-    free(f);
+    s = r->be->upload(r->be, r->idx, perm, (size_t)n * sizeof *perm);
+    if (s == NMZ_OK) s = r->be->sync(r->be); /* (the caller's perm may change after this) */
     return s;
 }
 
 /* the identity order 0 … n − 1 in r->idx, made here when there is none: where the chunk graphs of a pass read
  * their rows. NMZ_OK, or anything else: no chunk graphs (the pass runs op by op) */
 static nmz_status resident_identity(resident *r) {
-    float *f;
+    int64_t *f, i;
     nmz_status s;
-    int64_t i;
     if (r->ident) return NMZ_OK;
     if (!r->idx) {
-        if (!(r->idx = nmz__dev_alloc(r->be, (size_t)r->n * sizeof(float)))) return NMZ_ERR_NOMEM;
-        r->bidx = (size_t)r->n * sizeof(float);
+        if (!(r->idx = nmz__dev_alloc(r->be, (size_t)r->n * sizeof *r->idx))) return NMZ_ERR_NOMEM;
+        r->bidx = (size_t)r->n * sizeof *r->idx;
     }
     if (!(f = malloc((size_t)r->n * sizeof *f + 1))) return NMZ_ERR_NOMEM;
-    for (i = 0; i < r->n; i++) f[i] = (float)i;
+    for (i = 0; i < r->n; i++) f[i] = i;
     s = r->be->upload(r->be, r->idx, f, (size_t)r->n * sizeof *f);
     if (s == NMZ_OK) s = r->be->sync(r->be); /* f is freed below */
     free(f);
@@ -418,9 +406,23 @@ static nmz_status resident_identity(resident *r) {
     return s;
 }
 
+/* the indices of rows start … start + rows − 1 of the order into t (positions), where a recorded gather reads them:
+ * *pidx (the same place every time t keeps its size) */
+static nmz_status rows_copy(const nmz_backend *be, const resident *rd, nmz_tensor *t, int64_t start, int64_t rows,
+                            int64_t **pidx) {
+    float *p;
+    nmz_status s;
+    *pidx = NULL;
+    if ((s = nmz__pos_reshape(t, 1, &rows)) != NMZ_OK) return s;
+    if (!(p = nmz__w(be, t))) return nmz__op_failed();
+    *pidx = NMZ__POS(p);
+    return be->copy(be, 1, 2 * (size_t)rows, (const float *)(const void *)(rd->idx + start), 2 * (size_t)rows, p,
+                    2 * (size_t)rows); /* (the indices' bytes, as they are) */
+}
+
 /* samples idx[start …] (in order) or start … (perm = 0) into xb, tb; idx (not NULL): the b indices to
  * read, wherever they are (a recorded step reads them from one place) */
-static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const float *idx, int ordered,
+static nmz_status resident_gather_idx(const nmz_dataset *ds, resident *r, const int64_t *idx, int ordered,
                                       int64_t start, int64_t b, int ids, nmz_tensor *xb, nmz_tensor *tb) {
     const nmz_backend *be = r->be;
     float *px = nmz__w(be, xb), *pt = nmz__w(be, tb), *py;
@@ -506,7 +508,7 @@ static int accuracy_mode(const nmz_net *net, const nmz_dataset *ds) {
 enum { EVAL_GRAPH = NMZ__EVAL_GRAPH };
 typedef struct chunk_graph {
     void *g;        /* the recorded chunks                                   */
-    nmz_tensor idx; /* their rows' indices, where the recorded gathers read them */
+    nmz_tensor idx; /* their rows' indices, where the recorded gathers read them (positions: nmz__pos_reshape) */
     int on;         /* 0: op by op                                           */
 } chunk_graph;
 
@@ -514,7 +516,7 @@ static int chunk_graphs_ok(const nmz_net *net, const resident *rd) {
     const nmz_backend *be = net->be;
     int i;
     if (!nmz_cuda_graphs_get() || !rd || !rd->x || !be || be->host_memory || !be->graph_begin || !be->graph_end ||
-        !be->graph_run || !be->graph_free || !float_indices_exact(rd->n)) /* indices are floats */
+        !be->graph_run || !be->graph_free)
         return 0;
     for (i = 0; i < net->n_layers; i++)
         if (!(net->layers[i]->ops->flags & NMZ_LAYER_BACKEND)) return 0;
@@ -529,16 +531,13 @@ static void chunk_graph_free(const nmz_backend *be, chunk_graph *cg) {
 
 /* the indices of rows start … start + rows − 1 into the graph's block */
 static nmz_status chunk_rows(const nmz_backend *be, const resident *rd, chunk_graph *cg, int64_t start, int64_t rows,
-                             float **pidx) {
-    nmz_status s;
-    if ((s = nmz_tensor_reshape(&cg->idx, 1, &rows)) != NMZ_OK) return s;
-    if (!(*pidx = nmz__w(be, &cg->idx))) return nmz__op_failed();
-    return be->copy(be, 1, (size_t)rows, rd->idx + start, (size_t)rows, *pidx, (size_t)rows);
+                             int64_t **pidx) {
+    return rows_copy(be, rd, &cg->idx, start, rows, pidx);
 }
 
 /* one chunk of an evaluation on the device (rows start …, b of them; idx: their indices there, or NULL: in order):
  * its count of right answers and its loss queued for q[1], q[0], or kept on the device (kp) */
-static nmz_status eval_chunk(nmz_net *net, const nmz_dataset *ds, resident *rd, const float *idx, int64_t start,
+static nmz_status eval_chunk(nmz_net *net, const nmz_dataset *ds, resident *rd, const int64_t *idx, int64_t start,
                              int64_t b, int ids, int mode, int kp, nmz_tensor *xb, nmz_tensor *tb, double *q) {
     const nmz_backend *be = rd->be;
     const nmz_tensor *z = nmz__net_fused_ce(net) ? &net->acts[net->n_layers - 1] : NULL, *y;
@@ -570,7 +569,7 @@ static nmz_status eval_graph(nmz_net *net, const nmz_dataset *ds, resident *rd, 
                              int64_t start, int64_t chunk, int ids, int mode, nmz_tensor *xb, nmz_tensor *tb,
                              double *q) {
     const nmz_backend *be = net->be;
-    float *pidx;
+    int64_t *pidx = NULL;
     nmz_status s;
     int j;
     if ((s = chunk_rows(be, rd, cg, start, EVAL_GRAPH * chunk, &pidx)) != NMZ_OK) return s;
@@ -886,7 +885,8 @@ static nmz_status predict_graph(nmz_net *net, resident *rd, chunk_graph *cg, int
     const size_t n_in = (size_t)nmz_net_input_size(net), n_out = (size_t)nmz_net_output_size(net);
     int64_t shape[NMZ_MAX_RANK + 1];
     int j, i;
-    float *pidx, *px;
+    int64_t *pidx = NULL;
+    float *px;
     nmz_status s;
     if ((s = chunk_rows(be, rd, cg, at, per * chunk, &pidx)) != NMZ_OK) return s;
     if (!cg->g) {
@@ -899,7 +899,7 @@ static nmz_status predict_graph(nmz_net *net, resident *rd, chunk_graph *cg, int
         for (j = 0, r = NMZ_OK; j < per && r == NMZ_OK; j++) {
             const nmz_tensor *out;
             const float *po;
-            const float *ij = pidx + (size_t)j * (size_t)chunk;
+            const int64_t *ij = pidx + (size_t)j * (size_t)chunk;
             if ((r = rd->lazy ? be->window_rows(be, &rd->win, chunk, ij, 0, px)
                               : be->gather_rows(be, chunk, n_in, ij, rd->x, px)) != NMZ_OK ||
                 (r = nmz__net_forward(net, xb, 0, &out)) != NMZ_OK)
@@ -1145,7 +1145,7 @@ typedef struct part {
  * numbers). */
 typedef struct step_graphs {
     void *fb, *opt; /* the forward + backward pass; the optimizer step */
-    nmz_tensor idx; /* the batch's indices, where the recorded gather reads them */
+    nmz_tensor idx; /* the batch's indices, where the recorded gather reads them (positions: nmz__pos_reshape) */
     int warm;       /* full batches since the graphs were dropped */
     int failed;     /* a recording failed: op by op for the rest of the run */
 } step_graphs;
@@ -1323,11 +1323,10 @@ static nmz_status graph_step(nmz_net *net, const nmz_train_opts *o, float lr, co
     const nmz_backend *be = net->be;
     int64_t step0 = net->step;
     nmz_rng rng0 = net->rng;
-    float sc[3], *gi;
+    float sc[3];
+    int64_t *gi = NULL;
     nmz_status s;
-    if ((s = nmz_tensor_reshape(&g->idx, 1, &b)) != NMZ_OK) return s;
-    if (!(gi = nmz__w(be, &g->idx))) return nmz__op_failed();
-    if ((s = be->copy(be, 1, (size_t)b, rd->idx + start, (size_t)b, gi, (size_t)b)) != NMZ_OK) return s;
+    if ((s = rows_copy(be, rd, &g->idx, start, b, &gi)) != NMZ_OK) return s;
     if (!g->fb) { /* record the pass */
         nmz_status r;
         if (be->graph_begin(be) != NMZ_OK) return NMZ_ERR_UNSUPPORTED;
@@ -1390,10 +1389,10 @@ static nmz_status graph_step_queue(nmz_net *net, const nmz_train_opts *o, float 
                                    int64_t b, step_graphs *g, step_queue *q, int64_t batch, double w) {
     const nmz_backend *be = net->be;
     queued *e = &q->q[q->next % NMZ_STEP_RING];
-    float sc[3], *gi;
+    float sc[3];
+    int64_t *gi = NULL;
     nmz_status s;
-    if (!(gi = nmz__w(be, &g->idx))) return nmz__op_failed();
-    if ((s = be->copy(be, 1, (size_t)b, rd->idx + start, (size_t)b, gi, (size_t)b)) != NMZ_OK) return s;
+    if ((s = rows_copy(be, rd, &g->idx, start, b, &gi)) != NMZ_OK) return s;
     e->batch = batch;
     e->lr = lr;
     e->w = w;
@@ -1699,7 +1698,10 @@ static sched_place schedule_place(const nmz_train_opts *o, int64_t per_epoch) {
         if (p.total < run) p.total = run;
         p.from = round_to_int64((double)o->schedule_from * (double)p.total);
         if (p.from > p.total - run) p.from = p.total - run;
-        p.epochs = (int)lround((double)o->max_epochs / o->schedule_span);
+        { /* (a tiny share: a plan of more epochs than an int holds counts INT_MAX, the most nmz_schedule_lr takes) */
+            int64_t e = round_to_int64((double)o->max_epochs / o->schedule_span);
+            p.epochs = e > INT_MAX ? INT_MAX : (int)e;
+        }
         if (p.epochs < o->max_epochs) p.epochs = o->max_epochs;
     }
     return p;
@@ -2194,7 +2196,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         info.val_accuracy = res.val_accuracy;
         info.psnr = res.psnr;
         info.val_psnr = res.val_psnr;
-        info.clipped_batches = clipped > INT_MAX ? INT_MAX : (int)clipped; /* (the field is an int) */
+        info.clipped_batches = clipped;
         info.measured_in_training = res.measured_in_training;
         info.improved = has_val && res.val_loss < best_val;
         if (info.improved) {

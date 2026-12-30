@@ -159,7 +159,7 @@ void mem_case_free(mem_case *c) {
 size_t mem_case_data(const mem_case *c) { /* as train.c's resident_load copies it */
     const nmz_dataset *d = c->ds;
     size_t yw = d->y_index ? (size_t)(d->time_steps > 0 ? d->time_steps : 1) : (size_t)d->n_outputs;
-    return (size_t)d->n_samples * ((size_t)d->n_inputs + yw + 1) * sizeof(float);
+    return (size_t)d->n_samples * (((size_t)d->n_inputs + yw) * sizeof(float) + sizeof(int64_t)); /* the order: rows */
 }
 
 static size_t device_now(size_t *workspaces) {

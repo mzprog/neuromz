@@ -129,8 +129,11 @@ typedef struct nmz_tensor {
   elements: `nmz__shape_size` refuses only a product past `int64_t` or bytes past `size_t`,
   and the memory check is the only other bound. Products of sizes are made in 64 bits
   (`nmz__mul64`, or `nmz__mul_sat` for bytes that feed a check). Where a value travels as a
-  float (token ids, a device's row indexes) it is exact to 2²⁴, and the code keeps to that
-  (a vocabulary of at most 2²⁴; a dataset of more rows gathers on the host).
+  float (token ids) it is exact to 2²⁴, and the code keeps to that (a vocabulary of at most
+  2²⁴). Positions a layer or the engine keeps (a max-pool's winners, `posenc`'s carried
+  offset, the rows a device reads a dataset by) are `int64_t`, stored two floats each in a
+  tensor's storage (`nmz__pos_reshape`, `NMZ__POS`) so they move and are counted like any
+  tensor; the trace shows them as floats (`nmz__pos_view`).
 - **A net owns** its input shape, layers, one activation per boundary (`acts[0]` the input
   copy, `acts[i+1]` layer i's output) and its gradient (`dacts[i]`), loss and heads, PRNG,
   optimizer state, training settings, class names, normalization, vocabulary or tokenizer,
@@ -269,7 +272,7 @@ typedef struct nmz_tensor {
   default and the naive loops stay** as readable reference (`nmz_layer_conv2d_set_algo`;
   agreement 1e-5; im2col ~2× faster at the default -O3).
 - **Max pooling** has no padding; ties go to the first maximum in row-major order;
-  overlapping windows add gradients. `pool2d` adds any window, stride (0 = window) and
+  overlapping windows add gradients; the winners are `int64_t` positions in the plane. `pool2d` adds any window, stride (0 = window) and
   averaging (divisor kh·kw: windows are full); square max specs still build `maxpool2d`, so
   old files and specs keep their meaning.
 - **Flatten is explicit in the library** (dense after `[C, H, W]` would mix only the W axis);
@@ -985,7 +988,9 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   by index, `NMZ_SCRATCH_HELD` for what the thread holds, -1 for an op the backend declines,
   the GRU's, RNN's and loss's);
   `conv_forward/backward` (cuDNN); 16 changes no op but every signature: each dimension,
-  count, index and stride is an `int64_t` (the scratch arguments and step marks too). An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
+  count, index and stride is an `int64_t` (the scratch arguments and step marks too); 17:
+  the positions the ops store or read (the max-pool's winners, the rows `gather_rows` and
+  `window_rows` read) are `int64_t`, not floats. An op that cannot serve returns `NMZ_ERR_UNSUPPORTED` before touching anything,
   and the layer falls back.
 - **"cpu" is the reference arithmetic**; `cpu-generic` agrees with it to 2.4·10⁻⁷.
 - **Tensors keep host data plus a device copy and a note of which is newer** (Caffe's synced

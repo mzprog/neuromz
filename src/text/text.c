@@ -1213,7 +1213,9 @@ static int room(char **o, size_t n, size_t *cap, size_t more) {
 
 /* a field as CSV writes it: quoted when it holds a comma, a quote or a line end */
 static int put_field(char **o, size_t *n, size_t *cap, const char *t, size_t len) {
-    size_t i, q = strcspn(t, ",\"\r\n") < len;
+    size_t i;
+    int q = 0;
+    for (i = 0; i < len && !q; i++) q = t[i] == ',' || t[i] == '"' || t[i] == '\r' || t[i] == '\n'; /* (its len bytes) */
     if (!room(o, *n, cap, 2 * len + 3)) return 0;
     if (q) (*o)[(*n)++] = '"';
     for (i = 0; i < len; i++) {

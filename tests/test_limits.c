@@ -743,6 +743,206 @@ static void test_importance(void) {
     nmz_dataset_free(ds);
 }
 
+/* ------------------------------------------------------------ round 5c */
+
+/* the fast CPU's LayerNorm backward at any width (2.3 before: the reference loops past 1,024 features): at 1,500
+ * the gradients agree with the reference to float rounding; at 1,024 and below the fast path is as before */
+static void test_layernorm_wide_fast(void) {
+    const int64_t widths[2] = {1024, 1500};
+    int w;
+    for (w = 0; w < 2; w++) {
+        const int64_t D = widths[w];
+        const size_t rows = 3, n = rows * (size_t)D;
+        float *x = malloc(n * sizeof *x), *dy = malloc(n * sizeof *dy), *g = malloc((size_t)D * sizeof *g),
+              *b = calloc((size_t)D, sizeof *b), *y = malloc(n * sizeof *y), *xh = malloc(n * sizeof *xh),
+              *mean = malloc(rows * sizeof *mean), *rstd = malloc(rows * sizeof *rstd), *dx[2], *dg[2], *db[2];
+        const nmz_backend *be[2];
+        double worst = 0.0;
+        size_t i;
+        int k;
+        dx[0] = malloc(n * sizeof(float)), dx[1] = malloc(n * sizeof(float));
+        dg[0] = calloc((size_t)D, sizeof(float)), dg[1] = calloc((size_t)D, sizeof(float));
+        db[0] = calloc((size_t)D, sizeof(float)), db[1] = calloc((size_t)D, sizeof(float));
+        if (!x || !dy || !g || !b || !y || !xh || !mean || !rstd || !dx[0] || !dx[1] || !dg[0] || !dg[1] || !db[0] ||
+            !db[1])
+            goto next;
+        for (i = 0; i < n; i++) {
+            x[i] = (float)((i * 37 % 101) / 50.0 - 1.0);
+            dy[i] = (float)((i * 11 % 53) / 26.0 - 1.0);
+        }
+        for (i = 0; i < (size_t)D; i++) g[i] = (float)(0.5 + (i % 7) / 7.0);
+        CHECK_OK(nmz_backend_select("cpu"));
+        CHECK_OK(nmz_cpu_kernels_set_thread(NMZ_CPU_FAST));
+        be[0] = nmz_backend_current();
+        CHECK_OK(nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE));
+        be[1] = nmz_backend_current();
+        CHECK_OK(nmz_cpu_kernels_set_thread(-1));
+        CHECK(be[0] != be[1]);
+        for (k = 0; k < 2; k++) {
+            CHECK_OK(be[k]->layernorm_forward(be[k], rows, D, 1e-5f, x, g, b, y, xh, mean, rstd));
+            CHECK_OK(be[k]->layernorm_backward(be[k], rows, D, dy, xh, rstd, g, dx[k], dg[k], db[k], NULL));
+        }
+        for (i = 0; i < n; i++) {
+            double e = fabs((double)dx[0][i] - dx[1][i]);
+            if (e > worst) worst = e;
+        }
+        for (i = 0; i < (size_t)D; i++) {
+            double e = fabs((double)dg[0][i] - dg[1][i]) + fabs((double)db[0][i] - db[1][i]);
+            if (e > worst) worst = e;
+        }
+        CHECK_MSG(worst < 1e-4, "width %" PRId64 ": the fast backward is %g from the reference", D, worst);
+        if (D > 1024) { /* the fast loops themselves (not the reference's doubles): their sums in floats */
+            float *ag = calloc(2 * (size_t)D, sizeof *ag), *dxf = malloc(n * sizeof *dxf);
+            if (ag && dxf) {
+                int same = 1;
+                CHECK_OK(be[0]->layernorm_forward(be[0], rows, D, 1e-5f, x, g, b, y, xh, mean, rstd)); /* its own */
+                nmz__fast_ops()->layernorm_backward(rows, D, dy, xh, rstd, g, dxf, ag, ag + D);
+                for (i = 0; i < n && same; i++) same = dxf[i] == dx[0][i];
+                for (i = 0; i < (size_t)D && same; i++) same = ag[i] == dg[0][i] && ag[D + i] == db[0][i];
+                CHECK_MSG(same, "width %" PRId64 ": not the fast loops' numbers", D);
+            }
+            free(ag);
+            free(dxf);
+        }
+    next:
+        free(x), free(dy), free(g), free(b), free(y), free(xh), free(mean), free(rstd);
+        for (k = 0; k < 2; k++) free(dx[k]), free(dg[k]), free(db[k]);
+    }
+}
+
+/* conv2d's work buffers (the CPU kernel's weight sums and a sample's columns and their gradient) are the library's
+ * memory: counted when the net is built, refused past the memory limit (2.3 before: allocated past the count) */
+static void test_conv_work_counted(void) {
+    int64_t in[3] = {3, 64, 64};
+    nmz_layer *l = nmz_layer_conv2d(4, 3, 3, 1, 1, NMZ_INIT_AUTO);
+    nmz_net *net;
+    size_t before = nmz_memory_used(), cols = (size_t)3 * 3 * 3 * 64 * 64 * sizeof(float), weights = 4 * 27 + 4;
+    CHECK(l != NULL);
+    if (!l) return;
+    net = net_of(3, in, &l, 1);
+    CHECK(net != NULL);
+    if (!net) return;
+    /* the weights and their gradient's shape, the sums (doubles) and the two column buffers */
+    CHECK_MSG(nmz_memory_used() - before >= 2 * cols + weights * sizeof(double), "%zu bytes counted",
+              nmz_memory_used() - before);
+    nmz_net_free(net);
+    CHECK(nmz_memory_used() == before);
+    /* a limit above the weights but below the columns: refused for memory, saying what */
+    l = nmz_layer_conv2d(4, 3, 3, 1, 1, NMZ_INIT_AUTO);
+    if (!l) return;
+    nmz_memory_limit(before + cols);
+    net = net_of(3, in, &l, 1);
+    nmz_memory_limit(0);
+    CHECK(net == NULL);
+    CHECK_MSG(strstr(nmz_last_error(), "conv2d's work buffers") != NULL, "%s", nmz_last_error());
+    nmz_net_free(net);
+}
+
+/* a max-pool's winners past 2^24 in one plane (4097 x 4097: an odd position there is no float) are exact positions:
+ * the gradient goes to the winner, not to its neighbour (2.3 before: they were floats) */
+static void pool_past_2p24(nmz_layer *l, int kernels) {
+    const char *backend = nmz_cpu_kernels_name((nmz_cpu_kernels)kernels);
+    int64_t in[3] = {1, 4097, 4097};
+    const int64_t win = (int64_t)4095 * 4097 + 4094; /* 16,781,309: odd, past 2^24, in the last 2 x 2 window */
+    nmz_net *net;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, y = NMZ_TENSOR_EMPTY, dy = NMZ_TENSOR_EMPTY, dx = NMZ_TENSOR_EMPTY;
+    int64_t xs[4] = {1, 1, 4097, 4097}, ys[4] = {1, 1, 2048, 2048}, k;
+    nmz_rng rng;
+    nmz_ctx ctx;
+    CHECK_OK(nmz_backend_select("cpu"));
+    CHECK_OK(nmz_cpu_kernels_set_thread(kernels));
+    if (!l) return;
+    net = net_of(3, in, &l, 1);
+    CHECK(net != NULL);
+    if (!net) return;
+    nmz_rng_seed(&rng, 1, 1);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.training = 1;
+    ctx.rng = &rng;
+    ctx.backend = nmz_backend_current();
+    if (nmz_tensor_init(&x, 4, xs) == NMZ_OK && nmz_tensor_init(&y, 4, ys) == NMZ_OK &&
+        nmz_tensor_init(&dy, 4, ys) == NMZ_OK && nmz_tensor_init(&dx, 4, xs) == NMZ_OK) {
+        nmz_layer *p = net->layers[0];
+        x.data[win] = 1.0f; /* the rest 0: every other window's winner is its first value */
+        for (k = 0; k < dy.size; k++) dy.data[k] = 1.0f;
+        CHECK_OK(p->ops->forward(p, &x, &y, &ctx));
+        CHECK(y.data[y.size - 1] == 1.0f);
+        CHECK_OK(p->ops->backward(p, &x, &y, &dy, &dx, &ctx));
+        CHECK_MSG(dx.data[win] == 1.0f && dx.data[win - 1] == 0.0f && dx.data[win + 1] == 0.0f,
+                  "%s, %s: the winner's gradient %g, its neighbours' %g and %g", p->ops->type, backend,
+                  (double)dx.data[win], (double)dx.data[win - 1], (double)dx.data[win + 1]);
+        CHECK(dx.data[(int64_t)4094 * 4097 + 4092] == 1.0f); /* the window before it (all 0): its first value */
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&y);
+    nmz_tensor_free(&dy);
+    nmz_tensor_free(&dx);
+    nmz_net_free(net);
+    nmz_cpu_kernels_set_thread(-1);
+}
+
+static void test_pool_positions_2p24(void) {
+    pool_past_2p24(nmz_layer_maxpool2d(2, 2), NMZ_CPU_FAST);      /* the fast 2 x 2 loops */
+    pool_past_2p24(nmz_layer_maxpool2d(2, 2), NMZ_CPU_REFERENCE); /* the reference's */
+    pool_past_2p24(nmz_layer_pool2d(NMZ_POOL_MAX, 2, 2, 2, 2), NMZ_CPU_REFERENCE);
+}
+
+/* a position counter carried past 2^24 (posenc's offset) is exact: the next position reads its own row of the table
+ * (2.3 before: the offset was a float, 2^24 + 1 read row 2^24) */
+static void test_posenc_offset_2p24(void) {
+    const int64_t T1 = ((int64_t)1 << 24) + 1, L = T1 + 1;
+    int64_t in[2] = {NMZ_ANY_LENGTH, 1}, s1[3] = {1, T1, 1}, s2[3] = {1, 1, 1};
+    nmz_layer *l = nmz_layer_posenc(NMZ_POS_LEARNED, L);
+    nmz_net *net;
+    nmz_tensor x = NMZ_TENSOR_EMPTY, y = NMZ_TENSOR_EMPTY;
+    nmz_rng rng;
+    nmz_ctx ctx;
+    CHECK(l != NULL);
+    if (!l) return;
+    net = net_of(2, in, &l, 1);
+    CHECK(net != NULL);
+    if (!net) return;
+    nmz_rng_seed(&rng, 1, 1);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.rng = &rng;
+    ctx.carry = 1;
+    ctx.backend = nmz_backend_current();
+    if (nmz_tensor_init(&x, 3, s1) == NMZ_OK && nmz_tensor_init(&y, 3, s1) == NMZ_OK) {
+        nmz_layer *p = net->layers[0];
+        const float *P = nmz_layer_param_value(p, 0)->data;
+        CHECK(P[T1] != P[T1 - 1]); /* (the rows differ: a wrong one shows) */
+        CHECK_OK(p->ops->forward(p, &x, &y, &ctx)); /* positions 0 .. 2^24 */
+        CHECK_OK(nmz_tensor_reshape(&x, 3, s2));
+        CHECK_OK(nmz_tensor_reshape(&y, 3, s2));
+        x.data[0] = 0.0f;
+        CHECK_OK(p->ops->forward(p, &x, &y, &ctx)); /* position 2^24 + 1 */
+        CHECK_MSG(y.data[0] == P[T1], "row %g read, not row %" PRId64, (double)y.data[0], T1);
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&y);
+    nmz_net_free(net);
+}
+
+/* the backends' row gather takes its indices as integers: row 2^24 + 1 (2.3 before: float indices, exact only to
+ * 2^24, so a data set of more rows stayed off the device) */
+static void test_gather_rows_2p24(void) {
+    const int64_t n = ((int64_t)1 << 24) + 2;
+    float *src = malloc((size_t)n * sizeof *src), dst[2] = {0, 0};
+    int64_t idx[2];
+    const nmz_backend *be;
+    int64_t i;
+    if (!src) return;
+    for (i = 0; i < n; i++) src[i] = (float)(i % 1000);
+    idx[0] = n - 1; /* 2^24 + 1 */
+    idx[1] = 3;
+    CHECK_OK(nmz_backend_select("cpu-generic"));
+    be = nmz_backend_current();
+    CHECK_OK(be->gather_rows(be, 2, 1, idx, src, dst));
+    CHECK(dst[0] == (float)((n - 1) % 1000) && dst[1] == 3.0f);
+    nmz_backend_select("cpu");
+    free(src);
+}
+
 const test_case limits_tests[] = {
     {"limits/long_error", test_long_error},
     {"limits/embedding_70000", test_embedding_70000},
@@ -760,4 +960,9 @@ const test_case limits_tests[] = {
     {"limits/train_options", test_train_options},
     {"limits/model_grammar", test_model_grammar},
     {"limits/importance", test_importance},
+    {"limits/layernorm_wide_fast", test_layernorm_wide_fast},
+    {"limits/conv_work_counted", test_conv_work_counted},
+    {"limits/pool_positions_2p24", test_pool_positions_2p24},
+    {"limits/posenc_offset_2p24", test_posenc_offset_2p24},
+    {"limits/gather_rows_2p24", test_gather_rows_2p24},
     {NULL, NULL}};

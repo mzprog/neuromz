@@ -448,7 +448,7 @@ static nmz_status cpu_norm_apply(const nmz_backend *be, size_t n, size_t per, si
     return NMZ_OK;
 }
 
-static nmz_status cpu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const float *idx,
+static nmz_status cpu_gather_rows(const nmz_backend *be, int64_t rows, size_t width, const int64_t *idx,
                                   const float *src, float *dst) {
     int64_t r;
     (void)be;
@@ -743,12 +743,13 @@ static nmz_status fast_im2col(const nmz_backend *be, const nmz_conv_shape *s, co
  * maximum wins), without the generic window loops */
 static nmz_status fast_maxpool_forward(const nmz_backend *be, int64_t planes, int64_t H, int64_t W, int64_t size,
                                        int64_t stride, int64_t OH, int64_t OW, const float *x, float *y,
-                                       float *argmax) {
+                                       int64_t *argmax) {
     int64_t bc, oy, ox;
     if (size != 2 || stride != 2) return nmz__cpu_maxpool_forward(be, planes, H, W, size, stride, OH, OW, x, y, argmax);
     for (bc = 0; bc < planes; bc++) {
         const float *xp = x + (size_t)bc * H * W;
-        float *yp = y + (size_t)bc * OH * OW, *ap = argmax + (size_t)bc * OH * OW;
+        float *yp = y + (size_t)bc * OH * OW;
+        int64_t *ap = argmax + (size_t)bc * OH * OW;
         for (oy = 0; oy < OH; oy++) {
             const float *r0 = xp + (size_t)(2 * oy) * W, *r1 = r0 + W;
             for (ox = 0; ox < OW; ox++) {
@@ -758,7 +759,7 @@ static nmz_status fast_maxpool_forward(const nmz_backend *be, int64_t planes, in
                 if (r1[i0] > m) m = r1[i0], best = W + i0;
                 if (r1[i0 + 1] > m) m = r1[i0 + 1], best = W + i0 + 1;
                 yp[oy * OW + ox] = m;
-                ap[oy * OW + ox] = (float)((2 * oy) * W + best);
+                ap[oy * OW + ox] = (2 * oy) * W + best;
             }
         }
     }
@@ -776,15 +777,26 @@ static nmz_status fast_layernorm_forward(const nmz_backend *be, size_t rows, int
 static nmz_status fast_layernorm_backward(const nmz_backend *be, size_t rows, int64_t D, const float *dy,
                                           const float *xhat, const float *rstd, const float *gain, float *dx, float *dg,
                                           float *db, float *dxhat) {
-    float stack[2048], *acc;
+    float stack[2048], *acc = stack; /* the gain's and the bias's sums: on the stack up to 1,024 features, else taken */
+    const size_t bytes = 2 * (size_t)D * sizeof *acc; /* (D floats are a row of x: they fit) */
     int64_t k;
-    if (dxhat || 2 * D > 2048) return nmz__cpu_layernorm_backward(be, rows, D, dy, xhat, rstd, gain, dx, dg, db, dxhat);
-    acc = stack;
+    if (dxhat) return nmz__cpu_layernorm_backward(be, rows, D, dy, xhat, rstd, gain, dx, dg, db, dxhat);
+    if (2 * D > 2048) {
+        if (nmz__mem_take(bytes)) return nmz__fail(NMZ_ERR_NOMEM, "out of memory for LayerNorm's sums (%" PRId64 " features)", D);
+        if (!(acc = malloc(bytes))) {
+            nmz__mem_give(bytes);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory for LayerNorm's sums (%" PRId64 " features)", D);
+        }
+    }
     for (k = 0; k < 2 * D; k++) acc[k] = 0.0f;
     nmz__fast_ops()->layernorm_backward(rows, D, dy, xhat, rstd, gain, dx, acc, acc + D);
     for (k = 0; k < D; k++) {
         dg[k] += acc[k];
         db[k] += acc[D + k];
+    }
+    if (acc != stack) {
+        free(acc);
+        nmz__mem_give(bytes);
     }
     return NMZ_OK;
 }
