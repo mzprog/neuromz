@@ -44,18 +44,66 @@ static slot *g_list0[4];
 static slot **g_slots = g_list0;
 static int g_n, g_cap = 4, g_builtins;
 static const nmz_backend *g_current; /* NULL: the CPU */
-/* the notes fill nmz_device_info's note[256], a public field the CUDA module fills too (NMZ_BACKEND_ABI): their
- * size is that field's */
-static char g_note[256] = "default (the CPU unless another backend is selected)";
+/* the notes (nmz_device_info's note: kept texts, below; 2.3.0, whole: arrays of 256 bytes before) */
+static const char *g_note = "default (the CPU unless another backend is selected)";
 /* the calling thread's own choice (nmz_backend_select_thread) */
 static NMZ_THREAD_LOCAL int t_selected;
 static NMZ_THREAD_LOCAL const nmz_backend *t_current;
-static NMZ_THREAD_LOCAL char t_note[256];
+static NMZ_THREAD_LOCAL const char *t_note = "";
 /* which CPU kernels "the CPU" means: process-wide, this thread's (-1: the process's), and a
  * count of reference-only sections (tracing, gradcheck) on this thread */
 static int g_cpu_kernels = NMZ_CPU_REFERENCE;
 static NMZ_THREAD_LOCAL int t_cpu_kernels = -1;
 static NMZ_THREAD_LOCAL int t_reference_only;
+
+/* ------------------------------------------------------------- kept texts
+ * nmz_device_info's texts (2.3.0): each kept once, unchanged, to the end of the program, so that an info can be kept
+ * and copied by value; the texts are few (the backends' names, the devices', the notes, the reasons). */
+typedef struct kept_text {
+    struct kept_text *next;
+    char text[]; /* (a flexible member: the text's own length) */
+} kept_text;
+static kept_text *g_texts; /* nmz__lock */
+
+/* s kept; "" for NULL, and when there is no memory for it ("(out of memory)"); the lock held */
+static const char *keep_locked(const char *s) {
+    kept_text *k;
+    size_t n;
+    if (!s || !*s) return "";
+    for (k = g_texts; k; k = k->next)
+        if (k->text == s || !strcmp(k->text, s)) return k->text;
+    n = strlen(s);
+    if (n > SIZE_MAX - sizeof *k - 1 || !(k = malloc(sizeof *k + n + 1))) return "(out of memory)";
+    memcpy(k->text, s, n + 1);
+    k->next = g_texts;
+    g_texts = k;
+    return k->text;
+}
+
+/* the same, without the lock held */
+static const char *keep_text(const char *s) {
+    const char *k;
+    nmz__lock();
+    k = keep_locked(s);
+    nmz__unlock();
+    return k;
+}
+
+/* an info's texts, before its backend fills them */
+static void info_empty(nmz_device_info *out) {
+    memset(out, 0, sizeof *out);
+    out->backend = out->device = out->note = out->gpu_driver = out->cudnn = out->cudnn_reason = "";
+}
+
+/* an info's texts kept (they may be its backend's, which need last only until its info returns); the lock held */
+static void info_keep(nmz_device_info *out) {
+    out->backend = keep_locked(out->backend);
+    out->device = keep_locked(out->device);
+    out->note = keep_locked(out->note);
+    out->gpu_driver = keep_locked(out->gpu_driver);
+    out->cudnn = keep_locked(out->cudnn);
+    out->cudnn_reason = keep_locked(out->cudnn_reason);
+}
 
 /* the table "the CPU" runs on this thread */
 static const nmz_backend *cpu_table(void) {
@@ -259,11 +307,13 @@ static int usable(slot *sl) {
             sl->be = be;
         }
     }
-    if (sl->state == 0) {
-        char why[1024] = ""; /* a backend table's init writes its reason into a buffer it is given (NMZ_BACKEND_ABI) */
-        nmz_status s = sl->be->init ? sl->be->init(sl->be, why, sizeof why) : NMZ_OK;
+    if (sl->state == 0) { /* (the reason: the message init gives with nmz_backend_error, whole; NMZ_BACKEND_ABI 18:
+                           * before, a buffer of 1,024 bytes it wrote into) */
+        nmz_status s;
+        (void)nmz__fail(NMZ_OK, "%s", ""); /* (no reason yet) */
+        s = sl->be->init ? sl->be->init(sl->be) : NMZ_OK;
         sl->state = s == NMZ_OK ? 1 : -1;
-        if (s != NMZ_OK) sl->why = nmz__strdup(why[0] ? why : "initialisation failed");
+        if (s != NMZ_OK) sl->why = nmz__strdup(nmz_last_error()[0] ? nmz_last_error() : "initialisation failed");
     }
     return sl->state == 1;
 }
@@ -280,33 +330,39 @@ const nmz_backend *nmz_backend_current(void) {
     return be ? be : cpu_table();
 }
 
-/* what `name` selects (NULL = the CPU; also on an error) and the note for
- * it, which fits the thread's note (240 bytes) as well; lock held */
-static nmz_status resolve(const char *name, const nmz_backend **out, char *note, size_t n) {
+/* what `name` selects (NULL = the CPU; also on an error) and the note for it, kept (2.3.0: whole; cut to 256 bytes
+ * before, a reason to 180); lock held */
+static nmz_status resolve(const char *name, const nmz_backend **out, const char **note) {
     slot *sl;
     *out = NULL;
     if (strcmp(name, "auto") == 0) {
+        char *t = NULL;
         sl = find("cuda");
         if (!sl) {
-            snprintf(note, n, "auto: this library was built without CUDA, using the CPU");
-        } else if (usable(sl)) {
+            *note = "auto: this library was built without CUDA, using the CPU";
+            return NMZ_OK;
+        }
+        if (usable(sl)) {
             nmz_device_info di;
-            memset(&di, 0, sizeof di);
+            info_empty(&di);
             sl->be->info(sl->be, &di);
             *out = sl->be;
-            snprintf(note, n, "auto: CUDA device found (%s)", di.device);
+            t = nmz__aprintf("auto: CUDA device found (%s)", di.device ? di.device : "");
         } else if (nmz__cuda_cpu_package(why_of(sl))) {
             /* NVIDIA's driver, but no module: the package to download (show device adds where it was looked for) */
-            snprintf(note, n, "auto: ");
-            nmz__cuda_why_cpu_package(note + 6, n - 6, NMZ_VERSION_STRING);
+            char *pkg = nmz__cuda_why_cpu_package(NMZ_VERSION_STRING);
+            t = pkg ? nmz__aprintf("auto: %s", pkg) : NULL;
+            free(pkg);
         } else if (nmz__cuda_no_gpu_here(why_of(sl))) {
             /* no module, no driver or no device: a machine without a GPU to use, where every training prints this
              * line; the slot's note (show device) says which and how to add it */
-            snprintf(note, n, NMZ_CUDA_NOTE_NO_GPU);
+            *note = NMZ_CUDA_NOTE_NO_GPU;
+            return NMZ_OK;
         } else { /* a GPU that cannot be used (too old, an old driver, ...): surprising, so in full */
-            /* (the reason shortened so that the note's end fits the public note[256]; in full: show device) */
-            snprintf(note, n, "auto: no usable CUDA device (%.180s), using the CPU", why_of(sl));
+            t = nmz__aprintf("auto: no usable CUDA device (%s), using the CPU", why_of(sl));
         }
+        *note = t ? keep_locked(t) : "auto (out of memory for the note)";
+        free(t);
         return NMZ_OK;
     }
     sl = find(name);
@@ -318,20 +374,20 @@ static nmz_status resolve(const char *name, const nmz_backend **out, char *note,
     }
     if (!usable(sl)) return nmz__fail(NMZ_ERR_UNSUPPORTED, "the %s backend cannot be used: %s", name, why_of(sl));
     *out = sl->be == &nmz__cpu_backend ? NULL : sl->be;
-    snprintf(note, n, "requested");
+    *note = "requested";
     return NMZ_OK;
 }
 
 nmz_status nmz_backend_select(const char *name) {
     const nmz_backend *be;
-    char note[256];
+    const char *note = NULL;
     nmz_status s;
     if (!name) return nmz__fail(NMZ_ERR_ARG, "backend name is NULL");
     nmz__lock();
-    s = resolve(name, &be, note, sizeof note);
+    s = resolve(name, &be, &note);
     if (s == NMZ_OK) {
         g_current = be;
-        snprintf(g_note, sizeof g_note, "%s", note);
+        g_note = note;
     }
     nmz__unlock();
     return s;
@@ -339,7 +395,7 @@ nmz_status nmz_backend_select(const char *name) {
 
 nmz_status nmz_backend_select_thread(const char *name) {
     const nmz_backend *be;
-    char note[sizeof t_note - 16]; /* room for " (this thread)" */
+    const char *note = NULL;
     nmz_status s;
     if (!name) { /* back to the process-wide selection */
         t_selected = 0;
@@ -347,12 +403,14 @@ nmz_status nmz_backend_select_thread(const char *name) {
         return NMZ_OK;
     }
     nmz__lock();
-    s = resolve(name, &be, note, sizeof note);
+    s = resolve(name, &be, &note);
     nmz__unlock();
     if (s == NMZ_OK) {
+        char *t = nmz__aprintf("%s (this thread)", note);
         t_selected = 1;
         t_current = be;
-        snprintf(t_note, sizeof t_note, "%s (this thread)", note);
+        t_note = t ? keep_text(t) : note;
+        free(t);
     }
     return s;
 }
@@ -394,10 +452,12 @@ nmz_status nmz_backend_sync(void) {
     return be->sync ? be->sync(be) : NMZ_OK;
 }
 
+/* lock held */
 static void fill_info(slot *sl, nmz_device_info *out) {
-    memset(out, 0, sizeof *out);
-    snprintf(out->backend, sizeof out->backend, "%s", sl->be->name);
+    info_empty(out);
+    out->backend = sl->be->name;
     if (sl->be->info) sl->be->info(sl->be, out);
+    out->backend = sl->be->name; /* (the registry's name, whatever info said) */
 }
 
 nmz_status nmz_backend_info(nmz_device_info *out) {
@@ -407,7 +467,8 @@ nmz_status nmz_backend_info(nmz_device_info *out) {
     nmz__lock();
     sl = find(be->name);
     fill_info(sl, out);
-    snprintf(out->note, sizeof out->note, "%s", t_selected ? t_note : g_note);
+    out->note = t_selected ? t_note : g_note;
+    info_keep(out);
     nmz__unlock();
     return NMZ_OK;
 }
@@ -420,20 +481,20 @@ nmz_status nmz_backend_query(const char *name, nmz_device_info *out) {
     nmz__lock();
     sl = find(name);
     if (!sl) {
-        memset(out, 0, sizeof *out);
-        snprintf(out->backend, sizeof out->backend, "%s", name); /* (public backend[16]: the error says it whole) */
-        snprintf(out->note, sizeof out->note, "%s",
-                 strcmp(name, "cuda") == 0 ? "not built in (configure with -DNMZ_CUDA=ON)" : "unknown backend");
+        info_empty(out);
+        out->backend = name; /* (2.3.0: whole, as the note; cut to 16 and 256 bytes before) */
+        out->note = strcmp(name, "cuda") == 0 ? "not built in (configure with -DNMZ_CUDA=ON)" : "unknown backend";
         s = nmz__fail(NMZ_ERR_UNSUPPORTED, "backend '%s': %s", name, out->note);
     } else if (!usable(sl)) {
-        memset(out, 0, sizeof *out);
-        snprintf(out->backend, sizeof out->backend, "%s", sl->be->name);
-        snprintf(out->note, sizeof out->note, "%s", why_of(sl)); /* (public note[256]: the error says it whole) */
+        info_empty(out);
+        out->backend = sl->be->name;
+        out->note = why_of(sl);
         s = nmz__fail(NMZ_ERR_UNSUPPORTED, "the %s backend cannot be used: %s", name, why_of(sl));
     } else {
         fill_info(sl, out);
-        snprintf(out->note, sizeof out->note, "%s", cur == sl->be ? (t_selected ? t_note : g_note) : "available");
+        out->note = cur == sl->be ? (t_selected ? t_note : g_note) : "available";
     }
+    info_keep(out);
     nmz__unlock();
     return s;
 }

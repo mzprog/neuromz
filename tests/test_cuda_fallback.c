@@ -13,6 +13,7 @@
  * hold. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "backends/cuda/reasons.h"
@@ -58,7 +59,7 @@ static int train_xor(const char *backend, double *loss, float *out) {
 }
 
 int main(int argc, char **argv) {
-    char want[512];
+    char *want;
     const char *c;
     nmz_device_info di;
     nmz_status s;
@@ -70,13 +71,17 @@ int main(int argc, char **argv) {
         return 2;
     }
     c = argv[2];
-    if (!strcmp(c, "old_driver")) nmz__cuda_why_driver(want, sizeof want, 12080, 13050);
-    else if (!strcmp(c, "old_gpu")) nmz__cuda_why_old_gpu(want, sizeof want, "Tesla P100-PCIE-16GB", 6, 0, 75);
+    if (!strcmp(c, "old_driver")) want = nmz__cuda_why_driver(12080, 13050);
+    else if (!strcmp(c, "old_gpu")) want = nmz__cuda_why_old_gpu("Tesla P100-PCIE-16GB", 6, 0, 75);
     else if (!strcmp(c, "old_ptx"))
-        nmz__cuda_why_kernels(want, sizeof want, "NVIDIA RTX PRO 6000", 13, 0, 1,
-                              "the provided PTX was compiled with an unsupported toolchain", 13000, 13050);
-    else if (!strcmp(c, "cpu_package")) nmz__cuda_why_cpu_package(want, sizeof want, NMZ_VERSION_STRING);
-    else nmz__cuda_why_driver(want, sizeof want, 0, 13050);
+        want = nmz__cuda_why_kernels("NVIDIA RTX PRO 6000", 13, 0, 1,
+                                     "the provided PTX was compiled with an unsupported toolchain", 13000, 13050);
+    else if (!strcmp(c, "cpu_package")) want = nmz__cuda_why_cpu_package(NMZ_VERSION_STRING);
+    else want = nmz__cuda_why_driver(0, 13050);
+    if (!want) {
+        fprintf(stderr, "out of memory\n");
+        return 2;
+    }
     printf("case %s: %s\n", c, want);
 
     CHECK(nmz_cuda_module_set(argv[1]) == NMZ_OK, "the module's path is set before \"cuda\" is used");
@@ -112,7 +117,7 @@ int main(int argc, char **argv) {
               "a driver but no module: the note names the package to download (%s)", di.note);
     else
         CHECK(strncmp(di.note, "auto: no usable CUDA device (", 29) == 0 && strstr(di.note, ", using the CPU") &&
-                  strncmp(di.note + 29, want, 40) == 0,
+                  strncmp(di.note + 29, want, strlen(want)) == 0, /* (whole: 2.3.0; its first 180 bytes before) */
               "a GPU that cannot be used: the note gives the reason (%s)", di.note);
     k_auto = train_xor("auto", &l_auto, w_auto);
     k_cpu = train_xor("cpu", &l_cpu, w_cpu);
@@ -120,5 +125,6 @@ int main(int argc, char **argv) {
     CHECK(k_cpu == 4 && l_auto == l_cpu && !memcmp(w_auto, w_cpu, sizeof w_cpu),
           "... and gives the same loss and outputs as on \"cpu\"");
     printf("%s: %d failure(s)\n", c, fails);
+    free(want);
     return fails ? 1 : 0;
 }

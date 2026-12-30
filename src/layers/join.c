@@ -454,7 +454,7 @@ static void shape_text(char *b, size_t n, const nmz_join_branch *s) {
 
 static void join_describe(const nmz_layer *l, char *buf, size_t n) {
     const join_layer *j = l->self;
-    char s[48];
+    char s[sizeof "image " + 3 * 21]; /* (three numbers of at most 20 characters: 48 bytes cut large ones) */
     int i, w = snprintf(buf, n, "join(");
     for (i = 0; i < j->n && w >= 0 && (size_t)w < n; i++) {
         shape_text(s, sizeof s, &j->b[i].spec);

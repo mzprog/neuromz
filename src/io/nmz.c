@@ -625,11 +625,17 @@ static void sec_data_source(nmz_net *net, nmz_writer *w) {
  * "normalize", so other models stay byte-identical) */
 static void sec_norm_groups(nmz_net *net, nmz_writer *w) { nmz_write_u32(w, (uint32_t)(net->norm_per_element != 0)); }
 
-/* NMZ_SCHED_STEPS: u32 n, n × (f32 rate, u32 epochs) */
+/* NMZ_SCHED_STEPS: u32 n, n × (f32 rate, u32 epochs). Format 3's readers take at most 16 steps (OLD_LR_STEPS): more
+ * need format 4 (2.3.0), which they refuse by its number; a count is a u32 in both */
+#define OLD_LR_STEPS 16
 static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
-    int i;
+    int64_t i;
+    need_wide(w, net->train.n_lr_steps > OLD_LR_STEPS, "a learning-rate schedule of steps", (uint64_t)net->train.n_lr_steps);
+    if (net->train.n_lr_steps > (int64_t)UINT32_MAX && w->err == NMZ_OK) /* (a count: a u32 in every format) */
+        w->err = nmz__fail(NMZ_ERR_ARG, "%" PRId64 " steps of the learning rate do not fit a model file (at most %" PRIu32 ")",
+                           net->train.n_lr_steps, UINT32_MAX);
     nmz_write_u32(w, (uint32_t)net->train.n_lr_steps);
-    for (i = 0; i < net->train.n_lr_steps && i < NMZ_MAX_LR_STEPS; i++) {
+    for (i = 0; i < net->train.n_lr_steps && w->err == NMZ_OK; i++) {
         nmz_write_f32(w, net->train.lr_steps[i]);
         nmz_write_u32(w, (uint32_t)net->train.lr_step_epochs[i]);
     }
@@ -1187,9 +1193,15 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
         }
         else if (!strcmp(tag, "lr_steps")) {
             uint32_t ns = 0, k, ep = 0;
-            float lr = 0;
-            if (nmz_read_u32(r, &ns) == NMZ_OK && (ns < 1 || ns > NMZ_MAX_LR_STEPS))
+            float lr = 0, *rates = NULL;
+            int *epochs = NULL;
+            /* (any number of steps since 2.3.0, the section's length checked against the file's: 16 at most before;
+             * more than 16 come in format 4) */
+            if (nmz_read_u32(r, &ns) == NMZ_OK && (ns < 1 || (uint64_t)ns * 8u != len - 4u))
                 r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt lr_steps section");
+            if (r->err == NMZ_OK && (!(rates = malloc((size_t)ns * sizeof *rates)) ||
+                                     !(epochs = malloc((size_t)ns * sizeof *epochs))))
+                r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory for %" PRIu32 " steps of the learning rate", ns);
             for (k = 0; k < ns && r->err == NMZ_OK; k++) {
                 nmz_read_f32(r, &lr);
                 if (nmz_read_u32(r, &ep) != NMZ_OK) break;
@@ -1197,10 +1209,19 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
                     r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt lr_steps section");
                     break;
                 }
-                net->train.lr_steps[k] = lr;
-                net->train.lr_step_epochs[k] = (int)ep;
+                rates[k] = lr;
+                epochs[k] = (int)ep;
             }
-            if (r->err == NMZ_OK) net->train.n_lr_steps = (int)ns;
+            if (r->err == NMZ_OK) { /* (the steps the net's own: copied into its list, the options' given back) */
+                nmz_train_opts t = net->train;
+                if (nmz_lr_steps_set(&t, (int64_t)ns, rates, epochs) != NMZ_OK) r->err = nmz__last_status();
+                t.schedule = net->train.schedule; /* (the header's: a steps section of another schedule stays unused) */
+                t.learning_rate = net->train.learning_rate;
+                if (r->err == NMZ_OK && nmz__net_set_train(net, &t) != NMZ_OK) r->err = nmz__last_status();
+                nmz_train_opts_free(&t);
+            }
+            free(rates);
+            free(epochs);
         }
         else if (!strcmp(tag, "bpe")) {
             nmz_bpe *b = NULL;
@@ -1333,6 +1354,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     unsigned char magic[8] = {0};
     uint32_t version = 0, flags = 0, in_rank = 0, loss = 0, n_classes = 0, n_layers = 0, u = 0;
     int rel_seen = 0; /* a train_rel section was read */
+    const int zero_epochs = 0; /* (the header's check of a steps schedule: one step until its section is read) */
     uint64_t st = 0, inc = 0, step = 0, sz = 0;
     int64_t in_shape[NMZ_MAX_RANK];
     nmz_train_opts o;
@@ -1397,12 +1419,15 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt header");
     if (o.schedule == NMZ_SCHED_STEPS) { /* its steps come in the "lr_steps" section, checked after the sections */
         o.n_lr_steps = 1;
-        o.lr_steps[0] = o.learning_rate;
-        o.lr_step_epochs[0] = 0;
+        o.lr_steps = &o.learning_rate;
+        o.lr_step_epochs = &zero_epochs;
     }
     if (nmz__train_opts_validate(&o) != NMZ_OK) /* (nmz__fail formats its arguments before the old text goes) */
         return nmz__fail(NMZ_ERR_FORMAT, "corrupt training configuration: %s", nmz_last_error());
-    if (o.schedule == NMZ_SCHED_STEPS) o.n_lr_steps = 0; /* until its section is read */
+    o.n_lr_steps = 0; /* until its section is read */
+    o.lr_steps = NULL;
+    o.lr_step_epochs = NULL;
+    o.lr_steps_own = NULL;
 
     if ((s = nmz_net_create(&net, (int)in_rank, in_shape, 0)) != NMZ_OK) return s;
     net->rng.state = st;

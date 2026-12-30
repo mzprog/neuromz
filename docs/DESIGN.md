@@ -456,7 +456,9 @@ typedef struct nmz_tensor {
   training resumes exactly (`NMZ_SAVE_NO_OPTIMIZER` drops it).
 - **Schedules**: per epoch constant, step (`η·γ^floor((e−1)/step_size)`), cosine
   (`η_min + ½(η − η_min)(1 + cos(π(e−1)/max_epochs))`), steps (`--lr-steps 1e-3x3,3e-4x3`,
-  1–16 pairs inline, since the options struct is copied and stored); per batch warm-up +
+  any number of pairs: lists the options own, given back by `nmz_train_opts_free`; a net holds one list of its
+  own, replaced when its steps change, so the options struct is still copied by value, a copy sharing the lists,
+  and `nmz_train_opts_copy` makes one with lists of its own); per batch warm-up +
   cosine (`η·s/W`, then cosine to η_min, the last batch one step above). W = 5 % of updates
   (≥ 10), since early Adam steps are noisy and large ones saturate a fresh attention softmax.
 - **Stop rule**: the whole training set's loss after each epoch (evaluation mode)
@@ -1226,8 +1228,8 @@ name); the layout is in [FORMATS.md, The .nmzd table file](FORMATS.md#the-nmzd-t
   `native` im2col + cuBLAS by default, or `cudnn`): loaded at run time (`cudnn64_9.dll` /
   `libcudnn.so.9` from `nmz_cudnn_path_set`, `NMZ_CUDNN_PATH` or the system; first in PATH
   on Windows); missing means native, reported in `gpu_driver`, `cudnn`, `cudnn_reason`,
-  `cudnn_convs`. Per thread a handle, a counted workspace (≤ 256 MiB and a quarter of free
-  memory), up to 24 shapes (LRU); the heuristic's first deterministic algorithm that fits,
+  `cudnn_convs`. Per thread a handle, a counted workspace (≤ `NMZ_CUDNN_WORKSPACE_MB`, 256 MiB by default, and a
+  quarter of free memory), up to 24 shapes (LRU); the heuristic's first deterministic algorithm that fits,
   with `CUDNN_FMA_MATH` (none: native); dW, db accumulate (β = 1). Native stays default: it
   wins below ~5 M multiply-adds per step, most jobs have no convolution, cuDNN weighs 1 GB.
   Pooling stays native (a few % of time; cuDNN's backward needs input and output).

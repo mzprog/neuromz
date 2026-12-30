@@ -480,6 +480,71 @@ static void test_backends_ten(void) {
     else CHECK(r == 1);
 }
 
+/* a table whose info gives texts of its own, longer than the old arrays (device 128 bytes, cudnn 32, cudnn_reason
+ * 192), from a buffer it changes at every call */
+static char g_info_text[3][700];
+static void long_info(const nmz_backend *be, nmz_device_info *out) {
+    static int calls;
+    int k;
+    (void)be;
+    calls++;
+    for (k = 0; k < 3; k++) {
+        memset(g_info_text[k], 'a' + k + calls % 2, sizeof g_info_text[k] - 1); /* (another letter each call) */
+        g_info_text[k][sizeof g_info_text[k] - 1] = '\0';
+    }
+    out->device = g_info_text[0];
+    out->cudnn = g_info_text[1];
+    out->cudnn_reason = g_info_text[2];
+    out->cudnn_convs = (int64_t)1 << 40; /* (an int64_t: an unsigned long long before 2.3.0) */
+}
+
+/* an init that fails with a reason of 3,000 bytes (2.3 before: cut to the 1,024-byte buffer it was given) */
+static nmz_status long_init(const nmz_backend *be) {
+    char why[3001];
+    (void)be;
+    memset(why, 'r', 3000);
+    why[3000] = '\0';
+    memcpy(why + 2990, "the reason", 10);
+    return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "%s", why);
+}
+
+/* nmz_device_info's texts whole (2.3.0: arrays of 16 to 256 bytes that cut them before): a registered table of a
+ * name past 16 bytes and its device's texts past theirs, kept by the library (unchanged when the table's own buffer
+ * changes), and a reason past 1,024 bytes, also in the note (256 before) */
+static int device_texts(void *arg) {
+    static nmz_backend be[2];
+    static const char long_name[] = "a-backend-whose-name-is-longer-than-sixteen-bytes";
+    nmz_device_info a, b;
+    int ok = 1;
+    (void)arg;
+    memset(be, 0, sizeof be);
+    be[0].abi = be[1].abi = NMZ_BACKEND_ABI;
+    be[0].name = long_name;
+    be[0].summary = be[1].summary = "a test's table";
+    be[0].host_memory = 1;
+    be[0].info = long_info;
+    be[1].name = "limits-io-noinit"; /* (a device's table: its init runs when it is first asked for) */
+    be[1].init = long_init;
+    if (nmz_backend_register(&be[0]) != NMZ_OK || nmz_backend_register(&be[1]) != NMZ_OK) return 0;
+    if (nmz_backend_query(long_name, &a) != NMZ_OK) return 0;
+    ok &= !strcmp(a.backend, long_name) && strlen(a.device) == 699 && strlen(a.cudnn) == 699 &&
+          strlen(a.cudnn_reason) == 699 && a.cudnn_convs == (int64_t)1 << 40 && !strcmp(a.note, "available");
+    ok &= nmz_backend_query(long_name, &b) == NMZ_OK && a.device[0] != b.device[0]; /* the second call's */
+    ok &= a.device[0] == 'a' + 1 && strspn(a.device, "b") == 699; /* the first's, kept whole */
+    ok &= nmz_backend_query("limits-io-noinit", &b) == NMZ_ERR_UNSUPPORTED && strlen(b.note) == 3000 &&
+          !strcmp(b.note + 2990, "the reason") && strstr(nmz_last_error(), "the reason") != NULL;
+    ok &= b.device && !b.device[0] && b.cudnn && !b.cudnn[0] && b.gpu_driver && !b.gpu_driver[0]; /* "", never NULL */
+    ok &= nmz_backend_query("a-name-no-backend-has-of-more-than-sixteen-bytes", &b) == NMZ_ERR_UNSUPPORTED &&
+          !strcmp(b.backend, "a-name-no-backend-has-of-more-than-sixteen-bytes") && !strcmp(b.note, "unknown backend");
+    return ok;
+}
+
+static void test_device_texts_whole(void) {
+    int r = test_limited((size_t)256 << 20, device_texts, NULL); /* (in a child: the registry stays as it was) */
+    if (r < 0) test_note("(not run: no child process here)");
+    else CHECK(r == 1);
+}
+
 /* the cuDNN directory at any length (2.3 before: 1,023 bytes, the CUDA module's buffer; a longer one was refused,
  * and a longer NMZ_CUDNN_PATH ignored): the module asks for its length and reads it whole */
 static void test_cudnn_path_long(void) {
@@ -514,5 +579,6 @@ const test_case limits_io_tests[] = {
     {"limits_io/safetensors_rank9", test_safetensors_rank9},
     {"limits_io/import_files_long_path", test_import_files_long_path},
     {"limits_io/backends_ten", test_backends_ten},
+    {"limits_io/device_texts_whole", test_device_texts_whole},
     {"limits_io/cudnn_path_long", test_cudnn_path_long},
     {NULL, NULL}};

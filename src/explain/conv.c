@@ -442,7 +442,7 @@ void pr_adam_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, cons
     ex_printf("  %10s %10s %10s %10s %10s %10s %10s %10s %10s\n", "index", "w old", "grad", "m", "v", "m_hat", "v_hat",
            "delta", "w new");
     for (r = 0; r < rs->k; r++) {
-        char idx[48];
+        char idx[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters) */
         const float we = (float)nmz__ex_row_value(w, rs, r), de = (float)nmz__ex_row_value(dl, rs, r);
         fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->idx[r]);
         ex_printf("  %10s %10s %10s %10s %10s %10s %10s %10s %10s\n", idx, c7(we), c7(nmz__ex_row_value(g, rs, r)),

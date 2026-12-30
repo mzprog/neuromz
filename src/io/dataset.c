@@ -33,7 +33,8 @@ typedef struct nmz__noise {
 
 nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed) {
     nmz__noise *nz;
-    if (!ds || !(sigma >= 0.0 && sigma <= 255.0)) return nmz__fail(NMZ_ERR_ARG, "the noise's sigma is 0..255");
+    if (!ds || !(sigma >= 0.0 && isfinite(sigma))) /* (no top: 2.3.0; 255 before: past it, still more noise) */
+        return nmz__fail(NMZ_ERR_ARG, "the noise's sigma is 0 or more (on the 0..255 scale of the pixels)");
     if (ds->lazy || ds->time_steps > 0) return nmz__fail(NMZ_ERR_ARG, "noise is added to images, not to windows or text");
     free(ds->noise);
     ds->noise = NULL;

@@ -150,9 +150,9 @@ const nmz_backend *nmz__cuda_module_load(char **why) {
     if (!done) {
         const char *d = dir ? dir : "?", *c = conf ? conf : "";
         if (nmz__nvidia_driver_found()) { /* a GPU here: the package to download, then where the module was sought */
-            char pkg[256]; /* (reasons.c's texts are short: a version and a file name) */
-            nmz__cuda_why_cpu_package(pkg, sizeof pkg, NMZ_VERSION_STRING);
-            *why = nmz__aprintf("%s (%s is not next to the program: %s)", pkg, NMZ_CUDA_MODULE_FILE, d);
+            char *pkg = nmz__cuda_why_cpu_package(NMZ_VERSION_STRING);
+            *why = pkg ? nmz__aprintf("%s (%s is not next to the program: %s)", pkg, NMZ_CUDA_MODULE_FILE, d) : NULL;
+            free(pkg);
         } else {
             *why = nmz__aprintf(NMZ_CUDA_WHY_NO_MODULE ": %s is not next to the program (%s)%s%s%s; the NeuroMZ CUDA "
                                 "package has it there (from source: configure with -DNMZ_CUDA=ON)%s",

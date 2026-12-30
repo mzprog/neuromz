@@ -136,7 +136,7 @@ static nmz_status res_setup(nmz_layer *l, int in_rank, const int64_t *in_shape, 
         memcpy(shape, s->out_shape, sizeof(int64_t) * (size_t)rank);
     }
     if (!nmz__shape_equal(in_rank, in_shape, rank, shape)) {
-        char a[64], b[64];
+        char a[NMZ_MAX_RANK * 21], b[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters) */
         shape_text(a, sizeof a, in_rank, in_shape);
         shape_text(b, sizeof b, rank, shape);
         return nmz__fail(NMZ_ERR_SHAPE,
@@ -295,7 +295,7 @@ static nmz_status res_load(nmz_layer **out, nmz_reader *rd) {
 
 static void res_describe(const nmz_layer *l, char *buf, size_t n) {
     const res_layer *r = l->self;
-    char shape[48];
+    char shape[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters: 48 bytes cut a large one) */
     int i, w;
     shape_text(shape, sizeof shape, l->in_rank, l->in_shape);
     w = snprintf(buf, n, "res %s (y = x + f(x), f =", shape);

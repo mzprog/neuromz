@@ -3,7 +3,9 @@
  * and the loss. Each value is written as `set` takes it; the parsing is nmz_train_option's. */
 #include "model_internal.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef enum { V_OPTION, V_ONOFF, V_LOSS } setting_kind;
@@ -39,13 +41,13 @@ int nmz_train_setting_index(const char *name) {
 
 static void lr_steps_text(const nmz_train_opts *o, char *buf, size_t n) {
     size_t w = 0;
-    int k;
+    int64_t k;
     buf[0] = '\0';
-    if (o->schedule != NMZ_SCHED_STEPS || o->n_lr_steps < 1) {
+    if (o->schedule != NMZ_SCHED_STEPS || o->n_lr_steps < 1 || !o->lr_steps || !o->lr_step_epochs) {
         snprintf(buf, n, "none");
         return;
     }
-    for (k = 0; k < o->n_lr_steps && k < NMZ_MAX_LR_STEPS && w < n; k++) {
+    for (k = 0; k < o->n_lr_steps && w < n; k++) {
         int m = o->lr_step_epochs[k] > 0
                     ? snprintf(buf + w, n - w, "%s%gx%d", k ? "," : "", (double)o->lr_steps[k], o->lr_step_epochs[k])
                     : snprintf(buf + w, n - w, "%s%g", k ? "," : "", (double)o->lr_steps[k]);
@@ -92,6 +94,21 @@ nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n)
     return NMZ_OK;
 }
 
+size_t nmz_net_train_setting_size(const nmz_net *net, int i) {
+    size_t n = 64;
+    if (!net || !nmz_train_setting_name(i)) return 0;
+    for (;;) { /* (written into larger buffers until one holds it with room to spare: whole) */
+        char *b = malloc(n);
+        size_t len;
+        if (!b) return 0;
+        if (nmz_net_train_setting(net, i, b, n) != NMZ_OK) b[0] = '\0';
+        len = strlen(b);
+        free(b);
+        if (len + 1 < n || n > SIZE_MAX / 2) return len + 1;
+        n *= 2;
+    }
+}
+
 /* the names, for a message: "optimizer lr ..." (in b: its oom set when there is no memory) */
 static void names_text(nmz__sb *b) {
     int i;
@@ -113,6 +130,8 @@ nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char 
         return s;
     }
     o = net->train;
+    if (!nmz__steps_of(&o, net))
+        o.lr_steps_own = NULL; /* (a program's lists written into the configuration: theirs, never given back here) */
     if (k_settings[i].kind == V_ONOFF) {
         int on = !strcmp(value, "on");
         if (!on && strcmp(value, "off")) return nmz__fail(NMZ_ERR_ARG, "%s is on or off, got '%s'", name, value);
@@ -146,10 +165,14 @@ nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char 
         r = nmz_train_option(2, argv, &at, &o, &mask);
         if (r < 0) { /* the option's message, said with the setting's name (formatted before it is replaced) */
             const char *m = nmz_last_error();
+            nmz_train_opts_free(&o); /* (a refusal allocated nothing; o's lists are still the net's) */
             return nmz__fail(NMZ_ERR_ARG, "%s%s", !strncmp(m, opt, strlen(opt)) ? name : "",
                              !strncmp(m, opt, strlen(opt)) ? m + strlen(opt) : m);
         }
     }
-    net->train = o;
-    return NMZ_OK;
+    { /* the net's copy of the steps (lr-steps: o's own, given back after; else the net's, left alone) */
+        nmz_status s = nmz__net_set_train(net, &o);
+        nmz_train_opts_free(&o);
+        return s;
+    }
 }

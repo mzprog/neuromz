@@ -348,7 +348,14 @@ static void test_image_dataset_noise(void) {
     }
     for (i = 0; i < 120; i++) same &= r2[i] == r3[i];
     CHECK(same);
-    CHECK(nmz_dataset_set_noise(a, 300, 1) != NMZ_OK);
+    CHECK(nmz_dataset_set_noise(a, -1, 1) != NMZ_OK && nmz_dataset_set_noise(a, INFINITY, 1) != NMZ_OK);
+    CHECK_OK(nmz_dataset_set_noise(a, 1000, 1)); /* past 2.2's 255 (2.3.0): more noise, every value still 0..1 */
+    CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r1));
+    {
+        int in01 = 1, changed = 0;
+        for (i = 0; i < 120; i++) in01 &= r1[i] >= 0.0f && r1[i] <= 1.0f, changed += r1[i] != a->x[i];
+        CHECK_MSG(in01 && changed > 60, "sigma 1000: %d of 120 values changed", changed);
+    }
     CHECK_OK(nmz_dataset_set_noise(a, 0, 1)); /* none again */
     CHECK_OK(nmz_dataset_inputs(a, NULL, 0, 2, r1));
     CHECK(!memcmp(r1, a->x, sizeof r1));

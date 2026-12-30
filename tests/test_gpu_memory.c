@@ -61,7 +61,7 @@ static nmz_status gpu_move(const nmz_backend *be, void *dst, const void *src, si
 
 static void gpu_info(const nmz_backend *be, nmz_device_info *out) {
     (void)be;
-    snprintf(out->device, sizeof out->device, "fake GPU");
+    out->device = "fake GPU";
     out->mem_total = (size_t)8 << 30;
     out->mem_free = g_free > g_used ? g_free - g_used : 0;
     out->mem_used = g_used;

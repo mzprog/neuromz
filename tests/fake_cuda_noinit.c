@@ -15,17 +15,24 @@
 #define NMZ_FAKE_EXPORT __attribute__((visibility("default")))
 #endif
 
-static nmz_status fake_init(const nmz_backend *be, char *why, size_t n) {
+static const nmz_cuda_host *g_host;
+
+/* its reason through the host's nmz_backend_error, as the real module's (NMZ_BACKEND_ABI 18) */
+static nmz_status fake_init(const nmz_backend *be) {
     const char *c = getenv("NMZ_FAKE_CUDA_CASE");
+    char *why;
+    nmz_status s;
     (void)be;
     if (!c) c = "no_driver";
-    if (!strcmp(c, "old_driver")) nmz__cuda_why_driver(why, n, 12080, 13050);
-    else if (!strcmp(c, "old_gpu")) nmz__cuda_why_old_gpu(why, n, "Tesla P100-PCIE-16GB", 6, 0, 75);
+    if (!strcmp(c, "old_driver")) why = nmz__cuda_why_driver(12080, 13050);
+    else if (!strcmp(c, "old_gpu")) why = nmz__cuda_why_old_gpu("Tesla P100-PCIE-16GB", 6, 0, 75);
     else if (!strcmp(c, "old_ptx"))
-        nmz__cuda_why_kernels(why, n, "NVIDIA RTX PRO 6000", 13, 0, 1, "the provided PTX was compiled with an "
-                              "unsupported toolchain", 13000, 13050);
-    else nmz__cuda_why_driver(why, n, 0, 13050);
-    return NMZ_ERR_UNSUPPORTED;
+        why = nmz__cuda_why_kernels("NVIDIA RTX PRO 6000", 13, 0, 1, "the provided PTX was compiled with an "
+                                    "unsupported toolchain", 13000, 13050);
+    else why = nmz__cuda_why_driver(0, 13050);
+    s = g_host->backend_error(NMZ_ERR_UNSUPPORTED, why ? why : "out of memory");
+    free(why);
+    return s;
 }
 
 static const nmz_backend k_fake = {.abi = NMZ_BACKEND_ABI, .name = "cuda", .summary = "a GPU that cannot be used",
@@ -37,6 +44,7 @@ NMZ_FAKE_EXPORT const nmz_backend *nmz_cuda_module_backend(const nmz_cuda_host *
 NMZ_FAKE_EXPORT int nmz_cuda_module_abi(void) { return NMZ_CUDA_MODULE_ABI; }
 
 NMZ_FAKE_EXPORT const nmz_backend *nmz_cuda_module_backend(const nmz_cuda_host *host) {
-    (void)host;
+    if (!host || host->size < sizeof *host) return NULL;
+    g_host = host;
     return &k_fake;
 }

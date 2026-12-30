@@ -31,21 +31,24 @@ int nmz__cuda_no_gpu_here(const char *why);
  * package with the module to download (version: the program's, as 2.2.0), and "auto" notes it (nmz__cuda_cpu_package
  * matches it). */
 #define NMZ_CUDA_WHY_CPU_PACKAGE "NVIDIA driver found, but this package is CPU-only"
-void nmz__cuda_why_cpu_package(char *why, size_t n, const char *version);
+char *nmz__cuda_why_cpu_package(const char *version);
 int nmz__cuda_cpu_package(const char *why);
+
+/* Each text whole (2.3.0; written into a buffer it was given before), malloc'd: the caller frees it; NULL when there
+ * is no memory for it. */
 
 /* cudaGetDeviceCount failed with cudaErrorInsufficientDriver: driver = cudaDriverGetVersion's (0 = none),
  * runtime = cudaRuntimeGetVersion's (13050 = 13.5) */
-void nmz__cuda_why_driver(char *why, size_t n, int driver, int runtime);
+char *nmz__cuda_why_driver(int driver, int runtime);
 
 /* device 0's compute capability is below the lowest the module has code for (min_cc = 75 for 7.5) */
-void nmz__cuda_why_old_gpu(char *why, size_t n, const char *name, int major, int minor, int min_cc);
+char *nmz__cuda_why_old_gpu(const char *name, int major, int minor, int min_cc);
 
 /* the probe kernel did not run. kind: 0 = no code for this GPU (cudaErrorNoKernelImageForDevice,
  * cudaErrorInvalidDeviceFunction), 1 = the driver cannot compile the PTX (cudaErrorUnsupportedPtxVersion:
  * the driver is older than the CUDA that compiled it), 2 = anything else; err = cudaGetErrorString's text */
-void nmz__cuda_why_kernels(char *why, size_t n, const char *name, int major, int minor, int kind, const char *err,
-                           int driver, int runtime);
+char *nmz__cuda_why_kernels(const char *name, int major, int minor, int kind, const char *err, int driver,
+                            int runtime);
 
 #ifdef __cplusplus
 }

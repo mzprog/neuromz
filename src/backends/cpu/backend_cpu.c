@@ -28,16 +28,18 @@
 
 /* ------------------------------------------------------------- lifecycle */
 
-static nmz_status cpu_init(const nmz_backend *be, char *why, size_t n) {
+static nmz_status cpu_init(const nmz_backend *be) {
     (void)be;
-    if (why && n) why[0] = '\0';
     return NMZ_OK;
 }
 
 static void cpu_info(const nmz_backend *be, nmz_device_info *out) {
+    /* the device's text until the library keeps it (an int's digits: it always fits) */
+    static NMZ_THREAD_LOCAL char text[sizeof "host CPU (-2147483648 threads, generic kernels)"];
     out->threads = nmz_threads();
-    snprintf(out->device, sizeof out->device, "host CPU (%d thread%s%s)", out->threads, out->threads == 1 ? "" : "s",
+    snprintf(text, sizeof text, "host CPU (%d thread%s%s)", out->threads, out->threads == 1 ? "" : "s",
              be == &nmz__cpu_generic_backend ? ", generic kernels" : "");
+    out->device = text;
 }
 
 static nmz_status cpu_sync(const nmz_backend *be) {

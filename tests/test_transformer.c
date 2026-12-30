@@ -1364,6 +1364,21 @@ static void test_gen_penalty_effect(void) {
         }
     printf("(characters new to their text: %d of 600 -> %d with penalty 5) ", fresh[0], fresh[1]);
     CHECK(fresh[1] > fresh[0]);
+    { /* the penalty's range (2.3.0): past 2.2's 100 taken; below 1 (but 0), or not finite, refused */
+        nmz_gen_opts g = nmz_gen_defaults();
+        char *out = NULL;
+        g.prime = "a";
+        g.length = 4;
+        g.repetition_penalty = 1000.0f;
+        CHECK_OK(nmz_net_generate(net, &g, &out, NULL));
+        free(out);
+        out = NULL;
+        g.repetition_penalty = 0.5f;
+        CHECK(nmz_net_generate(net, &g, &out, NULL) != NMZ_OK && strstr(nmz_last_error(), "1 or more"));
+        g.repetition_penalty = INFINITY;
+        CHECK(nmz_net_generate(net, &g, &out, NULL) != NMZ_OK);
+        free(out);
+    }
     nmz_net_free(net);
     nmz_vocab_free(v);
 }

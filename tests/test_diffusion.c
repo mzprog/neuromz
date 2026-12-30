@@ -573,6 +573,10 @@ static void test_ddim(void) {
     o.steps = 10;
     o.guidance = -1;
     CHECK(nmz_net_diffuse(net, "left", 1, &o, c) != NMZ_OK && strstr(nmz_last_error(), "guidance"));
+    o.guidance = INFINITY;
+    CHECK(nmz_net_diffuse(net, "left", 1, &o, c) != NMZ_OK && strstr(nmz_last_error(), "guidance"));
+    o.guidance = 250.0; /* past 2.2's 100 (2.3.0): taken */
+    CHECK_OK(nmz_net_diffuse(net, "left", 1, &o, c));
     nmz_net_free(net);
 }
 

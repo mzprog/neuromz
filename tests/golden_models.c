@@ -140,6 +140,15 @@ static nmz_status save_as(nmz_net *net, const char *dir, const char *name, const
     return s;
 }
 
+/* the net's steps from a text: parsed into a copy of its configuration, stored as the net's own (2.3.0), freed */
+static nmz_status set_steps(nmz_net *net, const char *steps) {
+    nmz_train_opts t = *nmz_net_train_config(net);
+    nmz_status s = nmz_lr_steps_parse(steps, &t);
+    if (s == NMZ_OK) s = nmz_net_set_train_config(net, &t);
+    nmz_train_opts_free(&t);
+    return s;
+}
+
 nmz_status golden_model_write(int i, const char *dir, char *list, size_t ln) {
     nmz_net *net = NULL;
     nmz_dataset *ds = NULL;
@@ -159,7 +168,7 @@ nmz_status golden_model_write(int i, const char *dir, char *list, size_t ln) {
     case 1: /* conv, pool, batchnorm's statistics, SGD's velocity, learning-rate steps, class names */
         net = model("1x6x6 4:conv:k=3:relu 4:pool:k=2 4:bn 3:softmax --optimizer sgd --momentum 0.9 "
                     "--batch 8 --epochs 2 --seed 4");
-        if (!net || nmz_lr_steps_parse("0.05x1,0.01", nmz_net_train_config(net)) != NMZ_OK ||
+        if (!net || set_steps(net, "0.05x1,0.01") != NMZ_OK ||
             nmz_net_set_class_names(net, 3, k_classes) != NMZ_OK || train(net, ds = data(32, 36, 3, 1, 22)) != 0)
             break;
         if ((s = save_as(net, dir, name, "", 0, list, ln)) != NMZ_OK) break;

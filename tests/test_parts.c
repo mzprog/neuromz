@@ -218,6 +218,12 @@ static void test_parts_shuffle_from(void) {
     nmz_net_free(e);
 }
 
+/* on_epoch: each epoch's learning rate, in order (user: float[40]) */
+static int record_lr(const nmz_epoch_info *info, void *user) {
+    if (info->epoch >= 1 && info->epoch <= 40) ((float *)user)[info->epoch - 1] = info->learning_rate;
+    return 0;
+}
+
 static void test_lr_steps(void) {
     nmz_train_opts o = nmz_train_defaults();
     nmz_net *n = make_net(), *m = NULL;
@@ -241,7 +247,7 @@ static void test_lr_steps(void) {
     if (n && a) {
         nmz_train_result r;
         CHECK_OK(nmz_net_train(n, a, &o, &r));
-        *nmz_net_train_config(n) = o;
+        CHECK_OK(nmz_net_set_train_config(n, &o)); /* (the net's copy of the steps) */
         CHECK_OK(nmz_net_save(n, test_path("t_steps.nmz")));
         CHECK_OK(nmz_net_load(&m, test_path("t_steps.nmz")));
         if (m) {
@@ -250,6 +256,25 @@ static void test_lr_steps(void) {
                   c->lr_step_epochs[0] == 2 && c->lr_step_epochs[1] == 0);
         }
     }
+    /* past the old 16 steps (2.3.0): a run of 40 epochs on 20 steps of 2 epochs each takes each one in turn */
+    if (n && a) {
+        char text[400];
+        float seen[40];
+        nmz_train_result r;
+        size_t w = 0;
+        int i, wrong = 0;
+        for (i = 0; i < 20; i++) w += (size_t)snprintf(text + w, sizeof text - w, "%s%gx2", i ? "," : "", 0.001 * (20 - i));
+        CHECK_OK(nmz_lr_steps_parse(text, &o));
+        CHECK(o.n_lr_steps == 20);
+        o.max_epochs = 40;
+        o.on_epoch = record_lr;
+        o.user = seen;
+        memset(seen, 0, sizeof seen);
+        CHECK_OK(nmz_net_train(n, a, &o, &r));
+        for (i = 0; i < 40; i++) wrong += seen[i] != (float)(0.001 * (20 - i / 2));
+        CHECK_MSG(wrong == 0 && r.epochs == 40, "%d epochs at another rate (%d run)", wrong, r.epochs);
+    }
+    nmz_train_opts_free(&o); /* (the steps parsed into o) */
     nmz_net_free(n);
     nmz_net_free(m);
     nmz_dataset_free(a);
@@ -672,6 +697,7 @@ static void test_lr_steps_refused(void) {
     CHECK(strstr(nmz_last_error(), "only the last item may leave it out") && !memcmp(&o, &before, sizeof o));
     CHECK_STATUS(nmz_lr_steps_parse("0.1x2,0.05x0", &o), NMZ_ERR_ARG);
     CHECK(!memcmp(&o, &before, sizeof o));
+    nmz_train_opts_free(&o); /* (o's steps; before shares them) */
 }
 
 static void quiet_line(const char *text, void *user) {

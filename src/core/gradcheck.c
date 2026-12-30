@@ -162,8 +162,7 @@ static void compare(nmz_gradcheck_result *r, double *worst_ratio, double a, doub
     if (r->checked == 1 || ratio > *worst_ratio) {
         *worst_ratio = ratio;
         r->worst_layer = layer;
-        strncpy(r->worst_param, name, sizeof r->worst_param - 1);
-        r->worst_param[sizeof r->worst_param - 1] = '\0';
+        r->worst_param = name ? name : ""; /* (the layer's text, whole) */
         r->worst_index = index;
         r->worst_analytic = a;
         r->worst_numeric = n;
@@ -214,6 +213,7 @@ nmz_status nmz_net_gradcheck_mode(nmz_net *net, const nmz_tensor *x, const nmz_t
         }
     }
     memset(&r, 0, sizeof r);
+    r.worst_param = "";
     saved_fn = net->trace;
     saved_step = net->step;
     rng0 = net->rng;

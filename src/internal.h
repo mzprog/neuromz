@@ -792,7 +792,7 @@ typedef struct nmz__phase {
     nmz_phase_fn fn;
     void *user;
     nmz_phase_info info;
-    long long base; /* the samples of this pass measured before the current range */
+    int64_t base;    /* the samples of this pass measured before the current range */
     int stop;       /* the callback asked to stop */
 } nmz__phase;
 
@@ -898,6 +898,7 @@ struct nmz_net {
     nmz_rng rng;
     int64_t step;
     nmz_train_opts train;
+    struct nmz__steps *lr_list; /* the list of its configuration's steps (nmz__net_set_train): one, freed with it */
 
     int n_classes;
     char **class_names;
@@ -1010,6 +1011,13 @@ nmz_status nmz__pass_check(nmz_net *net, int64_t rows, int64_t steps, int traini
 nmz_status nmz__moments_check(nmz_net *net, int optimizer);
 nmz_status nmz__net_check_dataset(const nmz_net *net, const nmz_dataset *ds);
 nmz_status nmz__train_opts_validate(const nmz_train_opts *o);
+/* net->train = *o, its steps copied into the net's list (its one list, replacing the one before; freed with the net:
+ * nmz__net_lr_free); *o is the caller's still */
+nmz_status nmz__net_set_train(nmz_net *net, const nmz_train_opts *o);
+void nmz__net_lr_free(nmz_net *net);
+/* whether o's steps are lists of net's (nmz__net_set_train), not options' or a program's */
+int nmz__steps_of(const nmz_train_opts *o, const nmz_net *net);
+int64_t nmz__net_lr_lists(const nmz_net *net); /* (tests: how many lists the net holds: 0 or 1) */
 /* the shares of the run a new model of its kind takes for its schedule (0: none): warm-up and cosine end at a tenth
  * of the run's rate in a model with Transformer blocks and warm up over 5% of the run's updates in a text model.
  * `new` gives them; a file without the train_rel section (written before they were stored) takes them on load. */

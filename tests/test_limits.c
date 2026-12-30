@@ -212,9 +212,15 @@ static void test_conv_100001_filters(void) {
      * for memory, nothing of that size allocated */
     l = nmz_layer_conv2d(1, 1, 1, 1, INT_MAX / 2 + 1, NMZ_INIT_AUTO);
     CHECK(l != NULL);
-    if (l) {
-        CHECK(net_of_limited(3, in, l) == NULL);
-        CHECK_MSG(strstr(nmz_last_error(), "memory") != NULL, "%s", nmz_last_error());
+    if (l) { /* built (its weights are one value; 2.3 before 5d: refused, its columns made at the build), its pass
+              * refused */
+        net = net_of_limited(3, in, l);
+        CHECK(net != NULL);
+        if (net) {
+            CHECK(!forward_ok(net, 1));
+            CHECK_MSG(strstr(nmz_last_error(), "too large") != NULL, "%s", nmz_last_error());
+            nmz_net_free(net);
+        }
     }
     /* padding past int64_t: a message, no overflow */
     l = nmz_layer_conv2d(1, 1, 1, 1, INT64_MAX / 2 + 1, NMZ_INIT_AUTO);
@@ -601,6 +607,229 @@ static void test_train_options(void) {
         at = 0;
         CHECK(nmz_train_option(2, argv, &at, &o, &mask) < 0);
     }
+    nmz_train_opts_free(&o); /* (the steps parsed into o) */
+}
+
+/* a schedule of 1,000 steps (2.3.0; at most 16 before): parsed, followed epoch by epoch (a copy of the options
+ * reads the same lists), set from a program's arrays and copied, given back */
+static void test_lr_steps_1000(void) {
+    nmz_train_opts o = nmz_train_defaults(), copy;
+    char *text = malloc(1000 * 24);
+    float rates[1000];
+    int epochs[1000], i;
+    size_t w = 0;
+    const float *kept;
+    if (!text) return;
+    for (i = 0; i < 1000; i++) {
+        rates[i] = (float)(1e-4 * (i + 1));
+        epochs[i] = i % 3 + 1;
+        w += (size_t)sprintf(text + w, "%s%.6gx%d", i ? "," : "", 1e-4 * (i + 1), epochs[i]);
+    }
+    CHECK_OK(nmz_lr_steps_parse(text, &o));
+    CHECK(o.schedule == NMZ_SCHED_STEPS && o.n_lr_steps == 1000 && o.learning_rate == rates[0]);
+    copy = o;
+    kept = o.lr_steps;
+    {
+        int e = 1, wrong = 0;
+        for (i = 0; i < 1000; i++) { /* step i's epochs at its rate */
+            int k;
+            for (k = 0; k < epochs[i]; k++, e++) wrong += nmz_schedule_lr(&copy, e) != rates[i];
+        }
+        CHECK_MSG(wrong == 0, "%d epochs at another rate", wrong);
+        CHECK(nmz_schedule_lr(&copy, e + 100) == rates[999]); /* past them: the last one's */
+    }
+    CHECK_OK(nmz_lr_steps_parse(text, &o)); /* the same steps again: a new list of o's, the old one given back */
+    CHECK(o.n_lr_steps == 1000 && o.lr_steps_own != NULL);
+    kept = o.lr_steps;
+    CHECK_OK(nmz__train_opts_validate(&o)); /* (what training checks) */
+    CHECK_OK(nmz_lr_steps_set(&o, 1000, rates, epochs)); /* the program's arrays, copied */
+    CHECK(o.lr_steps != rates && o.lr_step_epochs[999] == epochs[999]);
+    kept = o.lr_steps;
+    rates[0] = 9.0f;
+    CHECK(o.lr_steps[0] == (float)1e-4);
+    CHECK_STATUS(nmz_lr_steps_set(&o, 0, rates, epochs), NMZ_ERR_ARG);
+    epochs[5] = -1;
+    CHECK_STATUS(nmz_lr_steps_set(&o, 1000, rates, epochs), NMZ_ERR_ARG);
+    CHECK_MSG(strstr(nmz_last_error(), "step 6 ") != NULL, "%s", nmz_last_error());
+    CHECK(o.n_lr_steps == 1000 && o.lr_steps == kept); /* (refused: as it was) */
+    CHECK_STATUS(nmz_lr_steps_parse("0.1x2,,0.01", &o), NMZ_ERR_ARG);
+    CHECK(o.n_lr_steps == 1000 && o.lr_steps == kept);
+    nmz_train_opts_free(&o);
+    CHECK(o.n_lr_steps == 0 && !o.lr_steps && !o.lr_step_epochs && !o.lr_steps_own);
+    nmz_train_opts_free(&o); /* (twice: nothing left) */
+    nmz_train_opts_free(NULL);
+    free(text);
+}
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+static size_t heap_used(void) { return mallinfo2().uordblks; }
+#else
+static size_t heap_used(void) { return 0; }
+#endif
+
+/* who owns the steps' lists (2.3.0; round 5d: owned, given back, not kept to the end of the program): parsing and
+ * freeing again and again holds nothing; a net's copy outlives the options; a net holds one list however many it is
+ * given; an undo's copy (nmz_train_opts_copy) is its own, alive after the net; the sanitizers' leak check sees the
+ * rest */
+static void test_lr_steps_ownership(void) {
+    nmz_train_opts o = nmz_train_defaults(), c;
+    nmz_net *net = NULL;
+    int64_t in[1] = {4};
+    size_t before, after;
+    int i;
+    const float *net_rates;
+    for (i = 0; i < 100; i++) { /* (warm: the allocator's own) */
+        CHECK_OK(nmz_lr_steps_parse("0.1x2,0.05x3,0.01", &o));
+        nmz_train_opts_free(&o);
+    }
+    before = heap_used();
+    for (i = 0; i < 20000; i++) {
+        if (nmz_lr_steps_parse("0.1x2,0.05x3,0.01", &o) != NMZ_OK) break;
+        if (i % 2) nmz_train_opts_free(&o); /* (else the next parse gives the old list back) */
+    }
+    CHECK(i == 20000);
+    nmz_train_opts_free(&o);
+    after = heap_used();
+    CHECK_MSG(after <= before + 4096, "the heap grew by %zu bytes over 20,000 parses", after - before);
+    /* the net's own copy */
+    CHECK_OK(nmz_net_create(&net, 1, in, 1));
+    CHECK_OK(nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_lr_steps_parse("0.1x2,0.05x3,0.01", &o));
+    CHECK_OK(nmz_net_set_train_config(net, &o));
+    CHECK(nmz_net_train_config(net)->lr_steps != o.lr_steps && nmz__net_lr_lists(net) == 1);
+    nmz_train_opts_free(&o);
+    net_rates = nmz_net_train_config(net)->lr_steps;
+    CHECK(nmz_net_train_config(net)->n_lr_steps == 3 && net_rates[1] == 0.05f &&
+          nmz_schedule_lr(nmz_net_train_config(net), 4) == 0.05f); /* (alive after the options were freed) */
+    c = *nmz_net_train_config(net); /* a copy of the net's: freeing it frees nothing of the net's */
+    nmz_train_opts_free(&c);
+    CHECK(nmz_net_train_config(net)->lr_steps == net_rates && net_rates[2] == 0.01f);
+    { /* the undo (round 5d): a copy of its own, the net's steps changed 1,000 times to other lists, restored */
+        nmz_train_opts saved, held = nmz_train_defaults();
+        char text[64];
+        CHECK_OK(nmz_train_opts_copy(&saved, nmz_net_train_config(net)));
+        CHECK(saved.lr_steps != net_rates && saved.n_lr_steps == 3 && saved.lr_steps[1] == 0.05f);
+        for (i = 0; i < 1000; i++) /* the same steps again and again: one list, the same */
+            CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", "0.1x2,0.05x3,0.01"));
+        CHECK(nmz__net_lr_lists(net) == 1 && nmz_net_train_config(net)->lr_steps == net_rates);
+        for (i = 0; i < 50; i++) { /* (warm) */
+            snprintf(text, sizeof text, "0.%dx%d,0.01", i % 9 + 1, i + 1);
+            CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", text));
+        }
+        before = heap_used();
+        for (i = 0; i < 1000; i++) { /* 1,000 different lists, 2 to 4 steps: one list at a time */
+            snprintf(text, sizeof text, i % 3 ? "0.%dx%d,0.01" : "0.%dx%d,0.02x1,0.03x2,0.01", i % 9 + 1, i + 1);
+            if (nmz_net_set_train_setting(net, "lr-steps", text) != NMZ_OK || nmz__net_lr_lists(net) != 1) break;
+            if (i == 500) { /* (and through the options call) */
+                CHECK_OK(nmz_lr_steps_parse("0.3x1,0.2x1,0.1", &held));
+                CHECK_OK(nmz_net_set_train_config(net, &held));
+                CHECK(nmz__net_lr_lists(net) == 1 && nmz_net_train_config(net)->lr_steps != held.lr_steps);
+                nmz_train_opts_free(&held);
+            }
+        }
+        CHECK_MSG(i == 1000, "list %d: %s", i, nmz_last_error());
+        after = heap_used();
+        CHECK_MSG(after <= before + 4096, "the heap grew by %zu bytes over 1,000 lists on one net", after - before);
+        CHECK(nmz_net_train_config(net)->n_lr_steps == 4); /* (the last: 999, of 4 steps) */
+        CHECK(saved.lr_steps[1] == 0.05f && saved.lr_step_epochs[1] == 3); /* (its own: still read) */
+        CHECK_OK(nmz_net_set_train_config(net, &saved)); /* restored: the net's own copy of saved's */
+        nmz_train_opts_free(&saved);
+        CHECK(nmz__net_lr_lists(net) == 1 && nmz_net_train_config(net)->n_lr_steps == 3 &&
+              nmz_net_train_config(net)->lr_steps[1] == 0.05f && nmz_schedule_lr(nmz_net_train_config(net), 6) == 0.01f);
+    }
+    { /* the server's op_set (round 5d): a copy by value of the net's configuration, other options parsed into it (its
+       * lists still the net's own), stored back, freed: the net's list kept (not freed while it is copied), and the
+       * free frees nothing of the net's; then the same with the owner field cleared (a content match) */
+        const float *list = nmz_net_train_config(net)->lr_steps;
+        char *argv[2] = {"--epochs", "7"};
+        int at = 0, round;
+        unsigned mask = 0;
+        for (round = 0; round < 2; round++) {
+            o = *nmz_net_train_config(net);
+            if (round) o.lr_steps_own = NULL; /* (as a program's arrays: the same steps) */
+            at = 0;
+            CHECK(nmz_train_option(2, argv, &at, &o, &mask) == 1 && o.max_epochs == 7);
+            CHECK_OK(nmz_net_set_train_config(net, &o));
+            nmz_train_opts_free(&o);
+            CHECK(nmz__net_lr_lists(net) == 1 && nmz_net_train_config(net)->lr_steps == list);
+            CHECK(nmz_net_train_config(net)->max_epochs == 7 && nmz_net_train_config(net)->n_lr_steps == 3 &&
+                  list[1] == 0.05f && nmz_schedule_lr(nmz_net_train_config(net), 6) == 0.01f);
+        }
+        o = *nmz_net_train_config(net); /* and with new steps parsed into the copy: the new list stored, the old freed */
+        CHECK_OK(nmz_lr_steps_parse("0.4x1,0.04", &o));
+        CHECK_OK(nmz_net_set_train_config(net, &o));
+        nmz_train_opts_free(&o);
+        CHECK(nmz__net_lr_lists(net) == 1 && nmz_net_train_config(net)->n_lr_steps == 2 &&
+              nmz_net_train_config(net)->lr_steps[0] == 0.4f);
+        CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", "0.1x2,0.05x3,0.01")); /* (as before, for the next) */
+    }
+    { /* the copy does not depend on the net: the net freed, the copy still read, then freed */
+        nmz_train_opts kept;
+        CHECK_OK(nmz_train_opts_copy(&kept, nmz_net_train_config(net)));
+        nmz_net_free(net);
+        net = NULL;
+        CHECK(kept.n_lr_steps == 3 && kept.lr_steps[2] == 0.01f && nmz_schedule_lr(&kept, 3) == 0.05f);
+        CHECK_STATUS(nmz_train_opts_copy(&kept, &kept), NMZ_ERR_ARG); /* (refused: kept as it was) */
+        CHECK_STATUS(nmz_train_opts_copy(NULL, &kept), NMZ_ERR_ARG);
+        CHECK(kept.n_lr_steps == 3 && kept.lr_steps[0] == 0.1f);
+        nmz_train_opts_free(&kept);
+        o = nmz_train_defaults(); /* (no steps: a copy without lists) */
+        CHECK_OK(nmz_train_opts_copy(&kept, &o));
+        CHECK(kept.n_lr_steps == 0 && !kept.lr_steps && !kept.lr_steps_own);
+        nmz_train_opts_free(&kept);
+    }
+    nmz_net_free(net); /* (frees its lists: the leak check) */
+}
+
+/* the whole length of the texts a caller's buffer gets (2.3.0): nmz_train_describe returns it (snprintf's way) and
+ * nmz_net_train_setting_size gives the bytes for a setting; a long list of steps cut to a small buffer, whole in
+ * one of that size. And the device info's texts: one copy each, however often the info is asked for */
+static void test_train_texts_length(void) {
+    nmz_train_opts o = nmz_train_defaults();
+    nmz_net *net = NULL;
+    int64_t in[1] = {4};
+    char *text = malloc(1000 * 24), small[32], *whole;
+    size_t w = 0, need, len;
+    int i, k = nmz_train_setting_index("lr-steps");
+    nmz_device_info a, b;
+    if (!text) return;
+    for (i = 0; i < 1000; i++) w += (size_t)sprintf(text + w, "%s%.6gx%d", i ? "," : "", 1e-4 * (i + 1), i % 3 + 1);
+    CHECK_OK(nmz_lr_steps_parse(text, &o));
+    need = nmz_train_describe(&o, NULL, 0); /* (measured) */
+    CHECK(need > 1000 * 8);
+    CHECK(nmz_train_describe(&o, small, sizeof small) == need && strlen(small) == sizeof small - 1);
+    whole = malloc(need + 1);
+    CHECK(whole != NULL);
+    if (whole) {
+        CHECK(nmz_train_describe(&o, whole, need + 1) == need && strlen(whole) == need);
+        CHECK(!strncmp(whole, small, sizeof small - 1) && strstr(whole, ", max epochs ") != NULL);
+        free(whole);
+    }
+    CHECK_OK(nmz_net_create(&net, 1, in, 1));
+    CHECK_OK(nmz_net_add_dense(net, 1, NMZ_ACT_LINEAR, NMZ_INIT_AUTO));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", text));
+    need = nmz_net_train_setting_size(net, k);
+    CHECK(need == strlen(text) + 1); /* (the setting as it was written, NUL included) */
+    whole = malloc(need);
+    if (whole) {
+        CHECK_OK(nmz_net_train_setting(net, k, whole, need));
+        CHECK(!strcmp(whole, text));
+        free(whole);
+    }
+    CHECK_OK(nmz_net_train_setting(net, k, small, sizeof small));
+    CHECK(strlen(small) == sizeof small - 1 && !strncmp(small, text, sizeof small - 1));
+    CHECK(nmz_net_train_setting_size(net, -1) == 0 && nmz_net_train_setting_size(NULL, k) == 0);
+    len = nmz_net_train_setting_size(net, nmz_train_setting_index("epochs"));
+    CHECK(len == strlen("1000") + 1);
+    nmz_net_free(net);
+    nmz_train_opts_free(&o);
+    free(text);
+    CHECK_OK(nmz_backend_info(&a));
+    for (i = 0; i < 1000; i++) CHECK_OK(nmz_backend_info(&b));
+    CHECK(a.device == b.device && a.note == b.note && a.backend == b.backend); /* (the same kept copy) */
 }
 
 /* ------------------------------------------------------------ the model grammar */
@@ -617,6 +846,75 @@ static int long_data_path(const char *name, char *path, size_t n, char *err, siz
     snprintf(path, n, "%s", p);
     free(p);
     return 0;
+}
+
+/* new's lines: whether one holds the text looked for */
+typedef struct {
+    const char *want;
+    int seen;
+} line_seek;
+static void seek_line(const char *line, void *user) {
+    line_seek *k = user;
+    if (strstr(line, k->want)) k->seen = 1;
+}
+
+/* new's texts whole past their old buffers (2.3.0): the input as written in a width's message (64 bytes before,
+ * with "the input "), a --vocab file's path in the vocabulary's line (200 bytes with its words), a percentage of
+ * any length (64 bytes before) */
+static void test_model_texts_whole(void) {
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    char input[120], want[500], path[400];
+    size_t k;
+    line_seek seek;
+    memset(&env, 0, sizeof env);
+    for (k = 0; k < 70; k++) input[k] = '0';
+    snprintf(input + 70, sizeof input - 70, "1x8x8");
+    { /* the input with 70 leading zeros: said as written */
+        char *a[3] = {input, "4:pool:k=2", "3"};
+        CHECK(nmz_model_new(3, a, &env, &net) == NMZ_ERR_ARG && !net);
+        snprintf(want, sizeof want, "4:pool: the layer keeps the channels it receives, 1 (from the input %s); write 1:pool",
+                 input);
+        CHECK_MSG(strstr(nmz_last_error(), want) != NULL, "%s", nmz_last_error());
+    }
+    path[0] = '\0';
+    for (k = 0; k < 150; k++) strcat(path, "./");
+    strcat(path, "examples/names_en.txt"); /* (321 bytes) */
+    {
+        char *a[7] = {"text", "16", "8:embed", "16:lstm", "53:out", "--vocab", path};
+        snprintf(want, sizeof want, "from %s: ", path); /* (whole: the old buffer cut it before its end) */
+        seek.want = want;
+        seek.seen = 0;
+        env.print = seek_line;
+        env.user = &seek;
+        CHECK_OK(nmz_model_new(7, a, &env, &net));
+        CHECK(seek.seen);
+        nmz_net_free(net);
+        net = NULL;
+        memset(&env, 0, sizeof env);
+    }
+    { /* --temperature past 1000 (refused before 2.3.0), as generation takes it; past a float's range refused */
+        char *b[9] = {"text", "16", "8:embed", "16:lstm", "53:out", "--vocab", "examples/names_en.txt", "--temperature", "5000"};
+        CHECK_OK(nmz_model_new(9, b, &env, &net));
+        CHECK(net && nmz_net_gen_temperature(net) == 5000.0f);
+        nmz_net_free(net);
+        net = NULL;
+        b[8] = "1e300";
+        CHECK(nmz_model_new(9, b, &env, &net) == NMZ_ERR_ARG && !net);
+    }
+    { /* --warmup as a percentage of 80 characters */
+        char pc[90], *a[4] = {"4", "1", "--warmup", pc};
+        memset(pc, 0, sizeof pc);
+        pc[0] = '2';
+        pc[1] = '5';
+        pc[2] = '.';
+        for (k = 3; k < 79; k++) pc[k] = '0';
+        pc[79] = '%';
+        CHECK_OK(nmz_model_new(4, a, &env, &net));
+        CHECK(net && fabs(nmz_net_train_config(net)->warmup_fraction - 0.25f) < 1e-7);
+        nmz_net_free(net);
+        net = NULL;
+    }
 }
 
 static void test_model_grammar(void) {
@@ -810,32 +1108,78 @@ static void test_layernorm_wide_fast(void) {
     }
 }
 
-/* conv2d's work buffers (the CPU kernel's weight sums and a sample's columns and their gradient) are the library's
- * memory: counted when the net is built, refused past the memory limit (2.3 before: allocated past the count) */
-static void test_conv_work_counted(void) {
+/* one training step's forward and backward of conv net `net` (input [3, 64, 64], output [4, 64, 64]) on the CPU
+ * with these kernels; the status of the first that fails */
+static nmz_status conv_step(nmz_net *net, int kernels) {
+    int64_t xs[4] = {2, 3, 64, 64}, ts[4] = {2, 4, 64, 64};
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    const nmz_tensor *y = NULL;
+    nmz_status s;
+    int64_t k;
+    nmz_cpu_kernels_set_thread(kernels);
+    if ((s = nmz_tensor_init(&x, 4, xs)) == NMZ_OK && (s = nmz_tensor_init(&t, 4, ts)) == NMZ_OK) {
+        for (k = 0; k < x.size; k++) x.data[k] = (float)((k * 7 % 11) / 11.0 - 0.5);
+        for (k = 0; k < t.size; k++) t.data[k] = (float)((k * 5 % 13) / 13.0 - 0.5);
+        if ((s = nmz_net_forward_mode(net, &x, 1, &y)) == NMZ_OK) s = nmz_net_backward(net, &t, NULL);
+    }
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_cpu_kernels_set_thread(-1);
+    return s;
+}
+
+/* conv2d's work buffers (the reference kernel's weight sums and a sample's columns and their gradient) are the
+ * library's memory, and only the path that runs takes them: none when the net is built, none for the fast kernels'
+ * columns (their own pool) or a device's, the sums alone for the naive loops, the sums, the columns and their
+ * gradient for the reference im2col path (the net computes its input's gradient); refused past the memory limit
+ * (2.3 before 5d: all three allocated and counted at the build, whatever the path) */
+static void test_conv_work_path(void) {
     int64_t in[3] = {3, 64, 64};
     nmz_layer *l = nmz_layer_conv2d(4, 3, 3, 1, 1, NMZ_INIT_AUTO);
     nmz_net *net;
-    size_t before = nmz_memory_used(), cols = (size_t)3 * 3 * 3 * 64 * 64 * sizeof(float), weights = 4 * 27 + 4;
+    const size_t cols = (size_t)3 * 3 * 3 * 64 * 64 * sizeof(float), sums = (size_t)(4 * 27) * sizeof(double);
+    size_t before = nmz_memory_used(), fast, ref;
     CHECK(l != NULL);
     if (!l) return;
     net = net_of(3, in, &l, 1);
     CHECK(net != NULL);
     if (!net) return;
-    /* the weights and their gradient's shape, the sums (doubles) and the two column buffers */
-    CHECK_MSG(nmz_memory_used() - before >= 2 * cols + weights * sizeof(double), "%zu bytes counted",
-              nmz_memory_used() - before);
-    nmz_net_free(net);
-    CHECK(nmz_memory_used() == before);
-    /* a limit above the weights but below the columns: refused for memory, saying what */
-    l = nmz_layer_conv2d(4, 3, 3, 1, 1, NMZ_INIT_AUTO);
-    if (!l) return;
-    nmz_memory_limit(before + cols);
-    net = net_of(3, in, &l, 1);
+    /* built: the weights alone (every byte counted is a tensor of the net's) */
+    CHECK_MSG(nmz_memory_used() - before == nmz_net_host_bytes(net), "%zu bytes counted, the net holds %zu",
+              nmz_memory_used() - before, nmz_net_host_bytes(net));
+    /* planned as the path takes them: the reference's im2col path its columns and their gradient beyond the naive
+     * loops' (both the sums) */
+    nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE);
+    ref = nmz_net_train_memory(net, 2, 0);
+    CHECK_OK(nmz_layer_conv2d_set_algo(net->layers[0], NMZ_CONV_NAIVE));
+    fast = nmz_net_train_memory(net, 2, 0);
+    CHECK_OK(nmz_layer_conv2d_set_algo(net->layers[0], NMZ_CONV_IM2COL));
+    nmz_cpu_kernels_set_thread(-1);
+    CHECK_MSG(ref - fast == 2 * cols, "the im2col path planned %zu bytes more than the naive loops, not %zu", ref - fast,
+              2 * cols);
+    CHECK_OK(conv_step(net, NMZ_CPU_FAST));
+    fast = nmz_net_host_bytes(net);
+    CHECK_OK(conv_step(net, NMZ_CPU_REFERENCE));
+    ref = nmz_net_host_bytes(net);
+    CHECK_MSG(ref - fast == sums + 2 * cols, "the reference path took %zu bytes more, not %zu", ref - fast,
+              sums + 2 * cols);
+    CHECK_OK(conv_step(net, NMZ_CPU_FAST)); /* back on the fast kernels: given back */
+    CHECK_MSG(nmz_net_host_bytes(net) == fast, "%zu bytes held, not %zu", nmz_net_host_bytes(net), fast);
+    CHECK_OK(nmz_layer_conv2d_set_algo(net->layers[0], NMZ_CONV_NAIVE));
+    CHECK_OK(conv_step(net, NMZ_CPU_FAST)); /* the naive loops: the sums */
+    CHECK_MSG(nmz_net_host_bytes(net) - fast == sums, "the naive loops took %zu bytes more, not %zu",
+              nmz_net_host_bytes(net) - fast, sums);
+    CHECK_OK(conv_step(net, NMZ_CPU_REFERENCE)); /* the reference's tensors made, with the naive loops' sums */
+    CHECK_OK(nmz_layer_conv2d_set_algo(net->layers[0], NMZ_CONV_IM2COL));
+    /* the reference im2col path under a limit below its columns: refused for memory, saying what */
+    nmz_memory_limit(nmz_memory_used() + (size_t)(2 * 3 + 2 * 4) * 64 * 64 * sizeof(float) + cols / 2); /* (the step's
+                                                                                   * input and targets, then less) */
+    CHECK_STATUS(conv_step(net, NMZ_CPU_REFERENCE), NMZ_ERR_NOMEM);
     nmz_memory_limit(0);
-    CHECK(net == NULL);
     CHECK_MSG(strstr(nmz_last_error(), "conv2d's work buffers") != NULL, "%s", nmz_last_error());
     nmz_net_free(net);
+    nmz__fast_pool_release(); /* (the fast kernels' pool: the process's, not the net's) */
+    CHECK_MSG(nmz_memory_used() == before, "%zu bytes counted, %zu before", nmz_memory_used(), before);
 }
 
 /* a max-pool's winners past 2^24 in one plane (4097 x 4097: an odd position there is no float) are exact positions:
@@ -943,6 +1287,52 @@ static void test_gather_rows_2p24(void) {
     free(src);
 }
 
+/* a dense layer whose parameters have names past 16 bytes (a program's own layer can name them anything) */
+static const char *const k_long_param[2] = {"a-weight-matrix-whose-name-is-past-sixteen-bytes",
+                                            "a-bias-whose-name-is-past-sixteen-bytes-too"};
+static nmz_layer_ops g_long_ops;
+static nmz_param (*g_dense_param)(nmz_layer *l, int i);
+static nmz_param long_param(nmz_layer *l, int i) {
+    nmz_param p = g_dense_param(l, i);
+    if (i >= 0 && i < 2) p.name = k_long_param[i];
+    return p;
+}
+
+/* nmz_gradcheck_result's worst_param whole (2.3.0: an array of 16 bytes cut a longer name) */
+static void test_gradcheck_long_name(void) {
+    nmz_net *net = NULL;
+    nmz_layer *l = nmz_layer_dense(16, NMZ_INIT_AUTO);
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    int64_t in[1] = {4}, bx[2] = {2, 4}, bt[2] = {2, 16};
+    nmz_gradcheck_result res;
+    int64_t i;
+    CHECK(l != NULL);
+    if (!l) return;
+    g_long_ops = *l->ops;
+    g_dense_param = l->ops->param;
+    g_long_ops.param = long_param;
+    l->ops = &g_long_ops;
+    CHECK_OK(nmz_net_create(&net, 1, in, 1));
+    CHECK_OK(nmz_net_add(net, l));
+    CHECK_OK(nmz_net_set_loss(net, NMZ_LOSS_MSE));
+    CHECK_OK(nmz_net_build(net));
+    CHECK_OK(nmz_tensor_init(&x, 2, bx));
+    CHECK_OK(nmz_tensor_init(&t, 2, bt));
+    /* everything 0 (weights, input, targets): every difference is exactly 0, so the worst is the first value
+     * compared, the layer's first weight */
+    for (i = 0; i < 2; i++) {
+        nmz_tensor *v = nmz_layer_param_value(nmz_net_layer(net, 0), (int)i);
+        CHECK(v != NULL);
+        if (v) memset(v->data, 0, (size_t)v->size * sizeof *v->data);
+    }
+    CHECK_OK(nmz_net_gradcheck(net, &x, &t, 1e-3, 0, 0, &res));
+    CHECK(res.failures == 0 && res.worst_layer == 0 && res.worst_index == 0);
+    CHECK(res.worst_param && !strcmp(res.worst_param, k_long_param[0]));
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
+    nmz_net_free(net);
+}
+
 const test_case limits_tests[] = {
     {"limits/long_error", test_long_error},
     {"limits/embedding_70000", test_embedding_70000},
@@ -958,10 +1348,15 @@ const test_case limits_tests[] = {
     {"limits/buffers_80", test_buffers_80},
     {"limits/loss_70_heads", test_loss_70_heads},
     {"limits/train_options", test_train_options},
+    {"limits/lr_steps_1000", test_lr_steps_1000},
+    {"limits/lr_steps_ownership", test_lr_steps_ownership},
+    {"limits/train_texts_length", test_train_texts_length},
+    {"limits/gradcheck_long_name", test_gradcheck_long_name},
+    {"limits/model_texts_whole", test_model_texts_whole},
     {"limits/model_grammar", test_model_grammar},
     {"limits/importance", test_importance},
     {"limits/layernorm_wide_fast", test_layernorm_wide_fast},
-    {"limits/conv_work_counted", test_conv_work_counted},
+    {"limits/conv_work_path", test_conv_work_path},
     {"limits/pool_positions_2p24", test_pool_positions_2p24},
     {"limits/posenc_offset_2p24", test_posenc_offset_2p24},
     {"limits/gather_rows_2p24", test_gather_rows_2p24},

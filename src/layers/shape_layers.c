@@ -315,7 +315,7 @@ static nmz_status flat_load(nmz_layer **out, nmz_reader *r) {
 }
 
 static void flat_describe(const nmz_layer *l, char *buf, size_t n) {
-    char in[64];
+    char in[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters) */
     shape_str(in, sizeof in, l->in_rank, l->in_shape);
     snprintf(buf, n, "flatten %s->%" PRId64, in, l->out_rank ? l->out_shape[0] : 0);
 }

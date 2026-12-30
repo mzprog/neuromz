@@ -251,6 +251,7 @@ void nmz_net_free(nmz_net *net) {
     free(net->chat_agent);
     free(net->app_data);
     nmz__loss_heads_free(net);
+    nmz__net_lr_free(net); /* (its lists of steps) */
     free(net);
 }
 

@@ -374,6 +374,50 @@ static void test_format4_when_needed(void) {
     remove(p);
 }
 
+/* a schedule of steps (2.3.0: any number; 16 at most before): format 3 up to 16 steps, which its readers take, format
+ * 4 past them (format 3's readers refuse it by its number), the steps read back whole; set back, the old bytes */
+static void test_lr_steps_format(void) {
+    const char *p = test_path("f64_steps.nmz");
+    nmz_net *net = NULL, *back = NULL;
+    nmz_train_opts was;
+    char *text = malloc(1000 * 16);
+    size_t w = 0;
+    int k, counts[2] = {16, 1000};
+    CHECK_OK(nmz_net_load(&net, PRE5B "char_lstm.nmz"));
+    if (!net || !text) {
+        nmz_net_free(net);
+        free(text);
+        return;
+    }
+    CHECK_OK(nmz_train_opts_copy(&was, nmz_net_train_config(net))); /* (the undo: a copy of its own, 2.3.0) */
+    for (k = 0; k < 2; k++) {
+        int i;
+        w = 0;
+        for (i = 0; i < counts[k]; i++) w += (size_t)sprintf(text + w, "%s%gx%d", i ? "," : "", 0.001 * (i + 1), i + 1);
+        CHECK_OK(nmz_net_set_train_setting(net, "lr-steps", text));
+        CHECK(nmz_net_train_config(net)->n_lr_steps == counts[k]);
+        CHECK_OK(nmz_net_save(net, p));
+        CHECK_MSG(file_version(p) == (k ? 4u : 3u), "%d steps: format %u", counts[k], file_version(p));
+        CHECK_OK(nmz_net_load(&back, p));
+        if (back) {
+            const nmz_train_opts *o = nmz_net_train_config(back);
+            int same = o->schedule == NMZ_SCHED_STEPS && o->n_lr_steps == counts[k];
+            for (i = 0; same && i < counts[k]; i++)
+                same = o->lr_steps[i] == (float)(0.001 * (i + 1)) && o->lr_step_epochs[i] == i + 1;
+            CHECK_MSG(same, "%d steps: not read back as they were", counts[k]);
+        }
+        nmz_net_free(back);
+        back = NULL;
+    }
+    CHECK_OK(nmz_net_set_train_config(net, &was));
+    nmz_train_opts_free(&was);
+    CHECK_OK(nmz_net_save(net, p));
+    CHECK(file_version(p) == 3u && same_file(p, PRE5B "char_lstm.nmz"));
+    nmz_net_free(net);
+    free(text);
+    remove(p);
+}
+
 /* a newer format refused by its number */
 static void test_newer_format_refused(void) {
     const char *p = test_path("f64_v5.nmz");
@@ -424,6 +468,7 @@ static void test_nmzd_v3_round_trip(void) {
 }
 
 const test_case formats64_tests[] = {
+    {"formats64/lr_steps_format", test_lr_steps_format},
     {"formats64/shape_size_past_32_bits", test_shape_size_past_32_bits},
     {"formats64/tensor_strides_past_32_bits", test_tensor_strides_past_32_bits},
     {"formats64/memory_plans_past_32_bits", test_memory_plans_past_32_bits},

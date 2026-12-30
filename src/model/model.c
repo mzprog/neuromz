@@ -123,6 +123,27 @@ static void explain(const nmz_model_env *env, const char *what, const char *valu
 
 static const char *tag_of(int set) { return set ? "[yours]" : "[default]"; }
 
+/* "the input " and the input as written, whole, in *from (n bytes; a longer one malloc'd in *big, freed by the caller):
+ * 1, or 0 with the error set (2.3.0: cut at 64 bytes before, as an input written with leading zeros could be) */
+static int input_from(char **from, size_t *n, char **big, const char *input) {
+    size_t need = strlen("the input ") + strlen(input) + 1;
+    if (need > *n) {
+        char *b = malloc(need);
+        if (!b) {
+            nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+            return 0;
+        }
+        free(*big);
+        *big = *from = b;
+        *n = need;
+    }
+    snprintf(*from, *n, "the input %s", input);
+    return 1;
+}
+
+/* a layer's shape as text: at most NMZ_MAX_RANK numbers of 20 digits, an 'x' before each but the first */
+#define SHAPE_TEXT (NMZ_MAX_RANK * 21)
+
 static void shape_str(char *b, size_t n, const nmz_layer *l, int out) {
     int r = out ? l->out_rank : l->in_rank, i, w = 0;
     const int64_t *s = out ? l->out_shape : l->in_shape;
@@ -827,6 +848,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     size_t n_chars = 0, n_bad = 0, n_removed = 0, bpe_bytes = 0;
     unsigned tnorm = 0;
     char *data_file = NULL; /* --data's file (data_file_of) */
+    char *from_big = NULL;  /* where the first width comes from, when the input as written is longer than its buffer */
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
     char **keep = NULL;     /* each res( ... ) made one argument */
     int n_pos = 0, n_keep = 0;
@@ -840,6 +862,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
 
     if (!result) return nmz__fail(NMZ_ERR_ARG, "nmz_model_new: result is NULL");
     *result = NULL;
+    memset(&user, 0, sizeof user); /* (freed at out, whatever happens before it is filled) */
     nmz__fail(NMZ_ERR_ARG, "%s", ""); /* the error of this call, if any, starts empty */
 
     specs = calloc((size_t)argc + 16, sizeof *specs);
@@ -874,7 +897,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 gen_set = 1;
             } else if (!strcmp(a, "--temperature")) {
                 if (!(v = opt_value(argc, argv, &i))) goto out;
-                if (!parse_double(v, &gen_temp) || !(gen_temp > 0) || gen_temp > 1000) {
+                /* (any finite float above 0, as generation takes: 2.3.0; above 1000 was refused before) */
+                if (!parse_double(v, &gen_temp) || !(gen_temp > 0) || !isfinite((float)gen_temp)) {
                     fail1("--temperature must be > 0 (0.7 is the default; < 1 safer, > 1 wilder), got '%s'", v);
                     goto out;
                 }
@@ -965,14 +989,15 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     {
         int64_t w = 0; /* the width reaching the first layer (a text model's: embed's) */
         int map = 0, check = 1;
-        char from[64] = "embed";
+        char from0[64] = "embed", *from = from0; /* (64: the labels written into it, a number and a word) */
+        size_t from_n = sizeof from0;
         if (nmz__model_is_join(input_text)) { /* join( image ... + text LEN D:embed ) LAYER... V:out */
             memmove(pos_args + 1, pos_args, (size_t)n_pos * sizeof *pos_args);
             pos_args[0] = (char *)input_text;
             if (!nmz__model_parse_join(pos_args, n_pos + 1, specs, &n_specs, &tl)) goto out;
             memmove(pos_args, pos_args + 1, (size_t)n_pos * sizeof *pos_args);
             w = specs[0].n; /* every branch's width */
-            snprintf(from, sizeof from, "the join");
+            snprintf(from, from_n, "the join");
             if (tl.image_out && !join_image_out(specs, &tl, diffusion)) goto out;
             img_out = tl.image_out;
         } else if (input_text && !strcmp(input_text, "text")) { /* new text LEN D:embed LAYER... V:out */
@@ -991,7 +1016,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 goto out;
             }
             if (!nmz__model_parse_patches(pos_args, n_pos, sh[0], sh[1], sh[2], specs, &n_specs, 0)) goto out;
-            snprintf(from, sizeof from, "the input %s", input_text);
+            if (!input_from(&from, &from_n, &from_big, input_text)) goto out;
         } else if (input_text && nmz__model_is_series(pos_args, n_pos)) { /* STEPSxFEATURES N:proj ... N:last HEAD */
             int64_t steps = 0, feats = 0;
             if (sscanf(input_text, "%" SCNd64 "x%" SCNd64, &steps, &feats) != 2 || strchr(strchr(input_text, 'x') + 1, 'x')) {
@@ -1001,7 +1026,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             }
             if (!nmz__model_parse_series(pos_args, n_pos, steps, feats, specs, &n_specs, 0)) goto out;
             w = feats;
-            snprintf(from, sizeof from, "the input's features");
+            snprintf(from, from_n, "the input's features");
         } else {
             int r = 0;
             int64_t sh[NMZ_MAX_RANK];
@@ -1016,10 +1041,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             if (check) {
                 w = sh[0]; /* N, or the channels of an image */
                 map = r == 3;
-                snprintf(from, sizeof from, "the input %s", input_text);
+                if (!input_from(&from, &from_n, &from_big, input_text)) goto out;
             }
         }
-        if (check && !nmz__model_check_widths(specs, n_specs, &w, &map, from, sizeof from)) goto out;
+        if (check && !nmz__model_check_widths(specs, n_specs, &w, &map, from, from_n)) goto out;
         if (img_out && !tl.image_out && (!map || w != img_out)) {
             if (!map)
                 nmz__fail(NMZ_ERR_ARG, "'%s': an image output follows image layers (conv, pool, bn, res( ... )), not %s",
@@ -1308,8 +1333,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         o.min_lr = user.min_lr;
         o.min_lr_fraction = user.min_lr_fraction;
         o.n_lr_steps = user.n_lr_steps; /* --lr-steps: its steps too */
-        memcpy(o.lr_steps, user.lr_steps, sizeof o.lr_steps);
-        memcpy(o.lr_step_epochs, user.lr_step_epochs, sizeof o.lr_step_epochs);
+        o.lr_steps = user.lr_steps;
+        o.lr_step_epochs = user.lr_step_epochs;
     }
     if (mask & NMZ_SET_DECAY) {
         o.weight_decay = user.weight_decay;
@@ -1382,7 +1407,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 explain(ev, what, "linear", "[auto]", "unpatch's: every position to the values of one square (C*k*k)");
             }
             if (sp->kind == LS_PATCH) { /* the image's squares first, each one row */
-                char pval[32], pwhy[120];
+                char pval[48], pwhy[160]; /* (numbers in fixed words: they fit) */
                 if (nmz_net_add(net, nmz_layer_patches(sp->kh)) != NMZ_OK) goto libfail;
                 prev = nmz_net_layer(net, nmz_net_layer_count(net) - 1);
                 shape_str(buf, sizeof buf, prev, 0);
@@ -1423,7 +1448,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 nmz_net_add(net, nmz_layer_activation(sp->act, sp->alpha)) != NMZ_OK)
                 goto libfail;
             {
-                char in[48], outs[48], val[64], bwhy[256], uw[200]; /* (numbers in fixed words: they fit) */
+                char in[SHAPE_TEXT], outs[SHAPE_TEXT], val[96], bwhy[256], uw[200]; /* (numbers in fixed words: they fit) */
                 const char *why = NULL;
                 shape_str(in, sizeof in, l, 0);
                 shape_str(outs, sizeof outs, l, 1);
@@ -1579,7 +1604,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         nmz_net_set_normalization(net, norm) != NMZ_OK ||
         nmz_net_build(net) != NMZ_OK)
         goto libfail;
-    *nmz_net_train_config(net) = o;
+    if (nmz__net_set_train(net, &o) != NMZ_OK) goto libfail; /* (the net's copy of the steps: user's are freed at out) */
     if (vocab && nmz_net_set_vocab(net, vocab) != NMZ_OK) goto libfail;
     if (diffusion) {
         nmz_diffusion dd = nmz_diffusion_defaults();
@@ -1733,14 +1758,14 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     if (is_text) {
         if (bpe) {
             snprintf(buf, sizeof buf, "BPE, %d tokens", V);
-            if (tok_path)
-                snprintf(what, sizeof what, "byte-level BPE from %s: 256 bytes + %d merges + %d special; stored in the model",
-                         tok_path, nmz_bpe_merge_count(bpe), nmz_bpe_special_count(bpe));
-            else
-                snprintf(what, sizeof what,
-                         "byte-level BPE learned from %s (%zu bytes): 256 bytes + %d merges + <|endoftext|>; stored in the model",
-                         data, bpe_bytes, nmz_bpe_merge_count(bpe));
-            explain(env, "tokenizer", buf, tok_path ? "[yours]" : "[data]", what);
+            /* (the file's path whole: 2.3.0; cut to 200 bytes with the words before) */
+            char *t = tok_path ? nmz__aprintf("byte-level BPE from %s: 256 bytes + %d merges + %d special; stored in the model",
+                                              tok_path, nmz_bpe_merge_count(bpe), nmz_bpe_special_count(bpe))
+                               : nmz__aprintf("byte-level BPE learned from %s (%zu bytes): 256 bytes + %d merges + "
+                                              "<|endoftext|>; stored in the model",
+                                              data, bpe_bytes, nmz_bpe_merge_count(bpe));
+            explain(env, "tokenizer", buf, tok_path ? "[yours]" : "[data]", t ? t : "(no memory for its description)");
+            free(t);
         } else if (vocab_ascii) {
             snprintf(buf, sizeof buf, "%d chars", V);
             explain(env, "vocabulary", buf, "[yours]",
@@ -1748,9 +1773,10 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     "refused with its position");
         } else {
             snprintf(buf, sizeof buf, "%d chars", V);
-            snprintf(what, sizeof what, "from %s: %zu characters%s; stored in the model, so `generate` needs only the model",
-                     data, n_chars, n_bad ? " (some invalid UTF-8 read as U+FFFD)" : "");
-            explain(env, "vocabulary", buf, "[data]", what);
+            char *t = nmz__aprintf("from %s: %zu characters%s; stored in the model, so `generate` needs only the model", data,
+                                   n_chars, n_bad ? " (some invalid UTF-8 read as U+FFFD)" : ""); /* (the path whole) */
+            explain(env, "vocabulary", buf, "[data]", t ? t : "(no memory for its description)");
+            free(t);
         }
         if (tnorm || n_removed) {
             snprintf(buf, sizeof buf, "%s%s", tnorm & NMZ_TEXT_STRIP_DIACRITICS ? "strip-marks" : "",
@@ -1872,6 +1898,8 @@ out:
     free(dense_sizes);
     free(pos_args);
     free(data_file);
+    free(from_big);
+    nmz_train_opts_free(&user); /* (the steps --lr-steps allocated; o shares them, the net has its copy) */
     for (i = 0; i < n_keep; i++) free(keep[i]);
     free(keep);
     if (rc == 0) return NMZ_OK;

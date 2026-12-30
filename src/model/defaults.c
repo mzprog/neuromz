@@ -102,7 +102,10 @@ nmz_status nmz_net_create_quick(nmz_net **out, int n_sizes, const int64_t *sizes
         nmz_net_free(net);
         return s;
     }
-    *nmz_net_train_config(net) = q.train;
+    if ((s = nmz__net_set_train(net, &q.train)) != NMZ_OK) { /* (presets have no steps: nothing to copy) */
+        nmz_net_free(net);
+        return s;
+    }
     if (quick) *quick = q;
     *out = net;
     return NMZ_OK;

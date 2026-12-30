@@ -225,7 +225,7 @@ end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 | `train_rel` | f32 min_lr_fraction, f32 warmup_fraction (since 2.1.0): the end rate as a fraction of the run's rate and the warm-up as a fraction of its updates, each 0 (absolute) or in (0, 1]; an older reader skips it and uses `min_lr` and `warmup_steps`, which `new` still sets. A file without it takes the shares a new model of its kind gets: with the warm-up-and-cosine schedule, 0.1 for a model with Transformer blocks and 0.05 for a text model | when one is non-zero, or when the model's kind gets a share |
 | `data_source` | string path ("" = none), u32 n, n × u64 item hashes ascending | when known |
 | `bpe` | u32 version (1; 2 = digit rule follows), u32 n tokens (≥ 256), n × (u32 len, bytes), u32 merges, each 3 × u32 (left, right, result), u32 specials, that many × u32 id, [v2: u32 digit rule] | with a tokenizer |
-| `lr_steps` | u32 n (1–16), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
+| `lr_steps` | u32 n (1 or more; more than 16 since 2.3.0, in format 4 only), n × (f32 rate, u32 epochs, 0 = to the end) | schedule 4 only |
 | `loss` | u32 H (1–64), per head u32 kind (0 mse, 1 huber, 2 bce, 3 ce, 4 gauss, 5 l1, 6 an image's mse), u32 first output, u32 count, f32 weight, f32 δ (huber, else 0) | loss kinds 2–6 only |
 | `generate` | u32 output length (0 = none), f32 temperature (0 = none), string end ("" = none) | when one is set |
 | `chat` | string user prefix, string agent prefix ("" = none) | when one is set |
@@ -268,7 +268,8 @@ A layer writes them with `nmz_write_size` / `nmz_write_size_signed` and reads th
 
 `nmz_net_save_ex` measures the file first and writes format 3 whenever every size fits what format 3's readers
 take: INT32_MAX for a size they read into an int (most), UINT32_MAX for a string's, a config's or a section's
-length; a tensor of at most 2^31 values; a step count, Adam's t and a checkpoint's mini-batch within an int. So
+length; a tensor of at most 2^31 values; a step count, Adam's t and a checkpoint's mini-batch within an int; at
+most 16 learning-rate steps (`lr_steps`: their count stays a u32, but a reader before 2.3.0 takes 16). So
 every model that a build before 2.3.0 could hold is written byte for byte as before, and those builds keep
 reading it. Otherwise it writes format 4, which they refuse by its number ("unsupported format version 4 (this
 build reads versions 2 to 3)"), never misreading it. `nmz_file_copy` keeps the source's format. A model read

@@ -301,7 +301,8 @@ nmz_status nmz_net_diffuse(nmz_net *net, const char *text, int64_t count, const 
     if ((s = nmz_net_build(net)) != NMZ_OK || (s = nmz__diffusion_layout(net, &ly)) != NMZ_OK) return s;
     if (o.steps < 1 || o.steps > net->diff.timesteps)
         return nmz__fail(NMZ_ERR_ARG, "steps: 1 to the model's %d timesteps, got %d", net->diff.timesteps, o.steps);
-    if (!(o.guidance >= 0.0 && o.guidance <= 100.0)) return nmz__fail(NMZ_ERR_ARG, "guidance: 0 to 100 (1: none), got %g", o.guidance);
+    if (!(o.guidance >= 0.0 && isfinite(o.guidance))) /* (no top: 2.3.0; 100 before) */
+        return nmz__fail(NMZ_ERR_ARG, "guidance: 0 or more (1: none), got %g", o.guidance);
     guided = o.guidance != 1.0;
     W = ly.text_len + ly.npx + NMZ_TIMESTEP_FEATURES;
     n = count < DIFFUSE_CHUNK ? count : DIFFUSE_CHUNK;

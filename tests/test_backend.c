@@ -76,7 +76,7 @@ static nmz_status fake_window_rows(const nmz_backend *be, const nmz_window_src *
 
 static void fake_info(const nmz_backend *be, nmz_device_info *out) {
     (void)be;
-    snprintf(out->device, sizeof out->device, "fake device");
+    out->device = "fake device";
     out->mem_used = g_fake_used;
 }
 
@@ -1095,33 +1095,53 @@ static void test_cuda_module(void) {
 /* the texts of the module's init when the GPU cannot be used (reasons.c), and which of them are
  * a machine without a GPU ("auto" notes them short) */
 static void test_cuda_reasons(void) {
-    char w[512];
-    nmz__cuda_why_driver(w, sizeof w, 0, 13050);
+    char *w;
+    w = nmz__cuda_why_driver(0, 13050);
+    CHECK(w != NULL);
+    if (!w) return;
     CHECK_MSG(!strncmp(w, NMZ_CUDA_WHY_NO_DRIVER, strlen(NMZ_CUDA_WHY_NO_DRIVER)) && strstr(w, "CUDA 13 or later") &&
                   nmz__cuda_no_gpu_here(w), "%s", w);
     test_note("no driver: %s", w);
-    nmz__cuda_why_driver(w, sizeof w, 12080, 13050); /* a CUDA 12.8 driver, this program's CUDA 13.5 */
-    CHECK_MSG(strstr(w, "supports CUDA 12.8") && strstr(w, "a driver for CUDA 13 or later") &&
-                  strstr(w, "update the driver") && !strstr(w, "13.5") && !nmz__cuda_no_gpu_here(w), "%s", w);
-    test_note("a driver older than CUDA 13: %s", w);
-    nmz__cuda_why_old_gpu(w, sizeof w, "Tesla P100-PCIE-16GB", 6, 0, 75);
-    CHECK_MSG(strstr(w, "Tesla P100") && strstr(w, "6.0") && strstr(w, "7.5 and newer") && strstr(w, "the CPU") &&
-                  !strstr(w, "NMZ_CUDA_ARCHITECTURES") && !nmz__cuda_no_gpu_here(w), "%s", w);
-    test_note("a GPU older than the code: %s", w);
-    nmz__cuda_why_kernels(w, sizeof w, "GPU X", 13, 0, 1, "unsupported toolchain", 13000, 13050);
-    CHECK_MSG(strstr(w, "supports CUDA 13.0") && strstr(w, "13.5") && strstr(w, "update the driver"), "%s", w);
-    test_note("PTX the driver cannot compile: %s", w);
-    nmz__cuda_why_kernels(w, sizeof w, "GPU X", 8, 6, 0, "no kernel image", 13000, 13050);
-    CHECK_MSG(strstr(w, "has no code") && strstr(w, "86"), "%s", w);
-    nmz__cuda_why_kernels(w, sizeof w, "GPU X", 8, 6, 2, "unspecified launch failure", 13000, 13050);
-    CHECK_MSG(strstr(w, "cannot run") && strstr(w, "unspecified launch failure"), "%s", w);
-    nmz__cuda_why_cpu_package(w, sizeof w, "2.2.0");
+    free(w);
+    w = nmz__cuda_why_driver(12080, 13050); /* a CUDA 12.8 driver, this program's CUDA 13.5 */
+    CHECK_MSG(w && strstr(w, "supports CUDA 12.8") && strstr(w, "a driver for CUDA 13 or later") &&
+                  strstr(w, "update the driver") && !strstr(w, "13.5") && !nmz__cuda_no_gpu_here(w), "%s", w ? w : "");
+    test_note("a driver older than CUDA 13: %s", w ? w : "");
+    free(w);
+    w = nmz__cuda_why_old_gpu("Tesla P100-PCIE-16GB", 6, 0, 75);
+    CHECK_MSG(w && strstr(w, "Tesla P100") && strstr(w, "6.0") && strstr(w, "7.5 and newer") && strstr(w, "the CPU") &&
+                  !strstr(w, "NMZ_CUDA_ARCHITECTURES") && !nmz__cuda_no_gpu_here(w), "%s", w ? w : "");
+    test_note("a GPU older than the code: %s", w ? w : "");
+    free(w);
+    w = nmz__cuda_why_kernels("GPU X", 13, 0, 1, "unsupported toolchain", 13000, 13050);
+    CHECK_MSG(w && strstr(w, "supports CUDA 13.0") && strstr(w, "13.5") && strstr(w, "update the driver"), "%s",
+              w ? w : "");
+    test_note("PTX the driver cannot compile: %s", w ? w : "");
+    free(w);
+    w = nmz__cuda_why_kernels("GPU X", 8, 6, 0, "no kernel image", 13000, 13050);
+    CHECK_MSG(w && strstr(w, "has no code") && strstr(w, "86"), "%s", w ? w : "");
+    free(w);
+    w = nmz__cuda_why_kernels("GPU X", 8, 6, 2, "unspecified launch failure", 13000, 13050);
+    CHECK_MSG(w && strstr(w, "cannot run") && strstr(w, "unspecified launch failure"), "%s", w ? w : "");
+    free(w);
+    { /* a GPU's name of any length, whole (2.3.0: the reason was cut at 1,024 bytes, the name at 127) */
+        char name[600];
+        memset(name, 'G', sizeof name - 1);
+        name[sizeof name - 1] = '\0';
+        w = nmz__cuda_why_kernels(name, 8, 6, 1, "a long reason of the driver's", 13000, 13050);
+        CHECK(w && strstr(w, name) && strstr(w, "update the driver"));
+        free(w);
+    }
+    w = nmz__cuda_why_cpu_package("2.2.0");
+    CHECK(w != NULL);
+    if (!w) return;
 #if defined(_WIN32)
     CHECK_MSG(strstr(w, "download neuromz-2.2.0-windows-x64-cuda.zip to use the GPU") != NULL, "%s", w);
 #else
     CHECK_MSG(strstr(w, "download neuromz-2.2.0-linux-x64-cuda.tar.gz to use the GPU") != NULL, "%s", w);
 #endif
     CHECK(nmz__cuda_cpu_package(w) && !nmz__cuda_no_gpu_here(w) && !nmz__cuda_cpu_package(NMZ_CUDA_WHY_NO_MODULE ": x"));
+    free(w);
     CHECK(nmz__cuda_no_gpu_here(NMZ_CUDA_WHY_NO_MODULE ": x") && nmz__cuda_no_gpu_here(NMZ_CUDA_WHY_NO_DEVICE) &&
           !nmz__cuda_no_gpu_here("cuBLAS (x) is neither ...") && !nmz__cuda_no_gpu_here(NULL));
 }

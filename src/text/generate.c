@@ -487,8 +487,8 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     if (!(o.temperature > 0.0f) || !isfinite(o.temperature)) return nmz__fail(NMZ_ERR_ARG, "temperature must be > 0");
     if (o.top_k < 0) return nmz__fail(NMZ_ERR_ARG, "top-k must be >= 0");
     if (!(o.top_p >= 0.0f && o.top_p <= 1.0f)) return nmz__fail(NMZ_ERR_ARG, "top-p must be in 0..1 (0 or 1: off)");
-    if (!(o.repetition_penalty == 0.0f || (o.repetition_penalty >= 1.0f && o.repetition_penalty <= 100.0f)))
-        return nmz__fail(NMZ_ERR_ARG, "the repetition penalty must be 1..100 (1: off)");
+    if (!(o.repetition_penalty == 0.0f || (o.repetition_penalty >= 1.0f && isfinite(o.repetition_penalty))))
+        return nmz__fail(NMZ_ERR_ARG, "the repetition penalty must be 1 or more (1: off)"); /* (no top: 2.3.0; 100 before) */
     if (o.n_stops < 0 || (o.n_stops && !o.stops)) return nmz__fail(NMZ_ERR_ARG, "n_stops must be >= 0, with stops set");
     if (o.on_text && count != 1) return nmz__fail(NMZ_ERR_ARG, "streaming (on_text) is for one text at a time");
     if ((s = nmz_net_build(net)) != NMZ_OK) return s;

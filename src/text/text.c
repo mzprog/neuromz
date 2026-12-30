@@ -958,7 +958,8 @@ static nmz_status load_text_csv(nmz_dataset **out, const char *path, const nmz_t
         nmz__sb cols = {0};
         size_t j;
         for (j = d.rec[0]; j < d.rec[1]; j++) /* every column, whole */
-            nmz__sb_add(&cols, "%s%.*s", j > d.rec[0] ? ", " : "", (int)d.f[j].len, d.text + d.f[j].at);
+            if (nmz__sb_add(&cols, "%s", j > d.rec[0] ? ", " : "") >= 0) /* (the name at any length: no int precision) */
+                nmz__sb_addn(&cols, d.text + d.f[j].at, d.f[j].len);
         s = cols.oom ? nmz__fail(NMZ_ERR_NOMEM, "out of memory")
                      : nmz__fail(NMZ_ERR_FORMAT, "%s: no column '%s' (its columns: %s)%s", abs, ci < 0 ? in_name : out_name,
                                  nmz__sb_str(&cols),

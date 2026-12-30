@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define NMZ_BACKEND_ABI 17 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf; 15: memory_reserve, the info's mem_reserve and mem_uncounted; 16: every dimension, count, index and stride an int64_t, the scratch arguments and the step marks too; 17: the positions the ops store or read, int64_t: the max-pool's winners, the rows gather_rows and window_rows read) */
+#define NMZ_BACKEND_ABI 18 /* bumped when the table below or what its ops compute changes (2: trim; 3: pool2d, batchnorm, steps; 4: graphs, workspace, class ids; 5: window_rows; 6: decoder layers; 7: graphs that do not wait; 8: class ids average over the rows that have a class; 9: the attention ops take nmz_attn_dims, shared key/value heads read in place, kv_heads gone; 10: scratch; 11: scratch's buffers by index, what a thread holds, a declined op, the recurrent layers', the loss's and the attention ops', what an allocation takes; 12: trim_unheld; 13: thread_release; 14: the attention's visible prefix, nmz_attn_dims.Tf; 15: memory_reserve, the info's mem_reserve and mem_uncounted; 16: every dimension, count, index and stride an int64_t, the scratch arguments and the step marks too; 17: the positions the ops store or read, int64_t: the max-pool's winners, the rows gather_rows and window_rows read; 18: init gives its reason with nmz_backend_error, whole (it wrote into a buffer it was given), and info points the texts of nmz_device_info at its own (they were arrays it wrote into); the conv ops get the reference kernel's work buffers only on the host backends' paths that take them) */
 
 typedef struct nmz_backend nmz_backend;
 
@@ -123,8 +123,10 @@ struct nmz_backend {
     void *impl;           /* the backend's own state                            */
 
     /* ---- lifecycle (device backends initialise lazily, on first selection) */
-    /* NMZ_OK when usable; otherwise NMZ_ERR_UNSUPPORTED and why (in why[n]). */
-    nmz_status (*init)(const nmz_backend *be, char *why, size_t n);
+    /* NMZ_OK when usable; otherwise NMZ_ERR_UNSUPPORTED, saying why with nmz_backend_error (any length; ABI 18). */
+    nmz_status (*init)(const nmz_backend *be);
+    /* out comes with its texts "" and its numbers 0; info points the texts it gives at its own, which need last only
+     * until it returns: the library keeps a copy (ABI 18) */
     void (*info)(const nmz_backend *be, nmz_device_info *out);
     /* optional: cap the memory alloc may hand out (0 = the backend's default) */
     nmz_status (*memory_limit)(const nmz_backend *be, size_t bytes);
@@ -286,7 +288,9 @@ struct nmz_backend {
                                 const float *W, const float *b, float *y);
     nmz_status (*dense_backward)(const nmz_backend *be, size_t rows, int64_t n_in, int64_t units, const float *x,
                                  const float *W, const float *dy, float *dW, float *db, float *dx);
-    /* scratch: col and dcol hold C·kh·kw·OH·OW floats, acc F·C·kh·kw doubles */
+    /* scratch: col and dcol hold C·kh·kw·OH·OW floats, acc F·C·kh·kw doubles, host memory: given to a backend of
+     * host memory (the library's own CPU tables only on the paths that use them; NULL otherwise, ABI 18), NULL to a
+     * device's */
     nmz_status (*conv_forward)(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x,
                                const float *W, const float *b, float *y, float *col);
     nmz_status (*conv_backward)(const nmz_backend *be, const nmz_conv_shape *s, int naive, const float *x,

@@ -25,49 +25,68 @@ typedef struct conv_layer {
     nmz_init init, resolved;
     int64_t C, H, W, OH, OW;
     nmz_tensor Wt, b, dW, db;
-    double *acc; /* CPU kernel: dW accumulator (one batch), same size as W */
-    float *col;  /* CPU kernel: im2col [C·KH·KW, OH·OW] for one sample */
-    float *dcol; /* CPU kernel: gradient of col */
-    size_t work; /* their bytes, counted in the library's memory (nmz__mem_take) */
+    /* the reference kernel's work buffers, made when a pass first runs on a path that takes them (work_ready):
+     * acc the dW accumulator (one batch, doubles: two floats each, as many as W), col the im2col of one sample
+     * [C·KH·KW, OH·OW], dcol its gradient */
+    nmz_tensor wacc, wcol, wdcol;
     nmz_tensor gcol, gz, gdcol; /* generic path: [K, B·P], [F, B·P], [K, B·P] */
 } conv_layer;
 
-/* the CPU kernel's buffers (acc, col, dcol) given back */
-static void work_free(conv_layer *c) {
-    free(c->acc);
-    free(c->col);
-    free(c->dcol);
-    c->acc = NULL;
-    c->col = c->dcol = NULL;
-    nmz__mem_give(c->work);
-    c->work = 0;
+typedef char conv_double_floats[sizeof(double) % sizeof(float) == 0 ? 1 : -1]; /* (acc: doubles in floats) */
+#define DOUBLE_FLOATS ((int64_t)(sizeof(double) / sizeof(float)))
+
+enum { WORK_ACC = 1, WORK_COL = 2, WORK_DCOL = 4 };
+
+/* the work buffers the fused op of a pass (backward: with dx or not) takes on be (2.3.0): the reference loops' im2col
+ * path the columns (and backward the sums and, with dx, the columns' gradient), their naive loops backward the sums;
+ * the fast kernels' im2col path none (their own pool), their naive loops the reference's; a device none (they are
+ * host memory); another host backend all that neuromz_backend.h gives the op. None for the generic ops. */
+static unsigned work_needs(const nmz_backend *be, int naive, int backward, int dx) {
+    if (!be || !(backward ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) || !be->host_memory) return 0;
+    if (be == &nmz__cpu_backend || be == &nmz__cpu_fast_backend) {
+        if (naive) return backward ? WORK_ACC : 0;
+        if (be == &nmz__cpu_fast_backend) return 0;
+        return backward ? WORK_ACC | WORK_COL | (dx ? WORK_DCOL : 0) : WORK_COL;
+    }
+    return backward ? WORK_ACC | WORK_COL | WORK_DCOL : WORK_COL;
 }
 
-/* the CPU kernel's buffers for W and one sample's columns, counted as the library's memory: measured when the net is
- * (the bytes added, nothing allocated), else taken before they are allocated */
-static nmz_status work_alloc(conv_layer *c) {
-    const size_t K = (size_t)c->C * (size_t)c->kh * (size_t)c->kw; /* (W [F, C, kh, kw] fits: so does C·kh·kw) */
-    const size_t P = (size_t)c->OH * (size_t)c->OW;
-    size_t cols = nmz__mul_sat(nmz__mul_sat(K, P), sizeof(float)),
-           all = nmz__add_sat(nmz__mul_sat((size_t)c->Wt.size, sizeof(double)), nmz__mul_sat(2, cols));
-    work_free(c);
-    if (nmz__measuring()) {
-        nmz__measure_add(all);
-        return NMZ_OK;
-    }
-    if (all == SIZE_MAX || nmz__mem_take(all))
-        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for conv2d's work buffers (%zu bytes: the library's memory limit)",
-                         all);
-    c->work = all;
-    c->acc = malloc((size_t)c->Wt.size * sizeof *c->acc);
-    c->col = malloc(cols);
-    c->dcol = malloc(cols);
-    if (!c->acc || !c->col || !c->dcol) {
-        work_free(c);
-        return nmz__fail(NMZ_ERR_NOMEM, "out of memory for conv2d's work buffers (%zu bytes)", all);
+/* the work buffers' shapes: acc [F·C·kh·kw doubles], col and dcol [C·kh·kw, OH·OW] */
+static void work_shapes(const conv_layer *c, int64_t *acc, int64_t *cols) {
+    *acc = c->Wt.size * DOUBLE_FLOATS; /* (W's floats fit: so do its doubles' floats, half of an int64_t's) */
+    cols[0] = c->C * c->kh * c->kw;
+    cols[1] = c->OH * c->OW;
+}
+
+/* the work buffers `need` takes, made (counted in the library's memory, refused past its limit); the others the
+ * passes on be take neither forward nor backward given back */
+static nmz_status work_ready(conv_layer *c, const nmz_backend *be, unsigned need) {
+    const int naive = c->algo == NMZ_CONV_NAIVE;
+    const unsigned keep = need | work_needs(be, naive, 0, 0) | work_needs(be, naive, 1, 1);
+    nmz_tensor *t[3];
+    int64_t acc, cols[2];
+    int i;
+    t[0] = &c->wacc, t[1] = &c->wcol, t[2] = &c->wdcol;
+    work_shapes(c, &acc, cols);
+    for (i = 0; i < 3; i++) {
+        const unsigned bit = 1u << i;
+        nmz_status s;
+        if (!(keep & bit)) {
+            if (t[i]->data) nmz_tensor_free(t[i]);
+            continue;
+        }
+        if (!(need & bit) || t[i]->data) continue;
+        s = i ? nmz_tensor_reshape(t[i], 2, cols) : nmz_tensor_reshape(t[i], 1, &acc);
+        if (s != NMZ_OK)
+            return nmz__fail(s, "out of memory for conv2d's work buffers (%s: %s)", i == 0 ? "the weights' sums"
+                                                                                : i == 1 ? "a sample's columns"
+                                                                                         : "their gradient",
+                             nmz_last_error());
     }
     return NMZ_OK;
 }
+
+static double *work_acc(conv_layer *c) { return c->wacc.data ? (double *)(void *)c->wacc.data : NULL; }
 
 /* a product of sizes in a memory plan: saturating, so that a plan past int64_t asks for more than any memory */
 static int64_t plan_mul(int64_t a, int64_t b) {
@@ -114,7 +133,9 @@ static nmz_status conv_setup(nmz_layer *l, int in_rank, const int64_t *in_shape,
     if ((s = nmz__tensor_shape_only(&c->dW, 4, ws)) != NMZ_OK) return s;
     if ((s = nmz_tensor_init(&c->b, 1, &c->filters)) != NMZ_OK) return s;
     if ((s = nmz__tensor_shape_only(&c->db, 1, &c->filters)) != NMZ_OK) return s;
-    if ((s = work_alloc(c)) != NMZ_OK) return s;
+    nmz_tensor_free(&c->wacc); /* (a new shape: made again as a pass needs them) */
+    nmz_tensor_free(&c->wcol);
+    nmz_tensor_free(&c->wdcol);
     *out_rank = 3;
     out_shape[0] = c->filters;
     out_shape[1] = c->OH;
@@ -409,8 +430,9 @@ static nmz_status conv_forward(nmz_layer *l, const nmz_tensor *x, nmz_tensor *y,
     float *py = nmz__w(be, y);
     nmz_status s;
     if (!px || !pW || !pb || !py) return nmz__op_failed();
+    if ((s = work_ready(c, be, work_needs(be, c->algo == NMZ_CONV_NAIVE, 0, 0))) != NMZ_OK) return s;
     /* a device may decline (the CUDA backend without cuDNN as its driver): the generic ops then */
-    s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->col)
+    s = NMZ_FUSED(be, conv_forward) ? be->conv_forward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pb, py, c->wcol.data)
                                     : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {
         int64_t K = c->C * c->kh * c->kw, N = sh.B * c->OH * c->OW, cs[2], zs[2]; /* (y [B, F, OH, OW] fits) */
@@ -449,8 +471,9 @@ static nmz_status conv_backward(nmz_layer *l, const nmz_tensor *x, const nmz_ten
     nmz_status s;
     (void)y;
     if (!px || !pW || !pdy || !pdW || !pdb || (dx && !pdx)) return nmz__op_failed();
+    if ((s = work_ready(c, be, work_needs(be, c->algo == NMZ_CONV_NAIVE, 1, dx != NULL))) != NMZ_OK) return s;
     s = NMZ_FUSED(be, conv_backward) ? be->conv_backward(be, &sh, c->algo == NMZ_CONV_NAIVE, px, pW, pdy, pdW, pdb, pdx,
-                                                         c->acc, c->col, c->dcol)
+                                                         work_acc(c), c->wcol.data, c->wdcol.data)
                                      : NMZ_ERR_UNSUPPORTED;
     if (s == NMZ_ERR_UNSUPPORTED) {
         int64_t K = c->C * c->kh * c->kw, P = c->OH * c->OW, N = sh.B * P, cs[2], zs[2];
@@ -546,7 +569,9 @@ static void conv_destroy(nmz_layer *l) {
     nmz_tensor_free(&c->b);
     nmz_tensor_free(&c->dW);
     nmz_tensor_free(&c->db);
-    work_free(c);
+    nmz_tensor_free(&c->wacc);
+    nmz_tensor_free(&c->wcol);
+    nmz_tensor_free(&c->wdcol);
     nmz_tensor_free(&c->gcol);
     nmz_tensor_free(&c->gz);
     nmz_tensor_free(&c->gdcol);
@@ -555,7 +580,7 @@ static void conv_destroy(nmz_layer *l) {
 
 static int conv_buffers(nmz_layer *l, nmz_tensor **out, int max) {
     conv_layer *c = l->self;
-    nmz_tensor *all[] = {&c->gcol, &c->gz, &c->gdcol};
+    nmz_tensor *all[] = {&c->gcol, &c->gz, &c->gdcol, &c->wacc, &c->wcol, &c->wdcol};
     return nmz__list(out, max, (int)(sizeof all / sizeof all[0]), all);
 }
 
@@ -574,6 +599,14 @@ static void conv_memory(nmz_layer *l, int64_t rows, int64_t T, int training, nmz
     zs[0] = c->filters;
     zs[1] = N;
     for (pass = 0; pass < (training ? 2 : 1); pass++) { /* the forward, then the backward */
+        const unsigned work = work_needs(be, a[11] != 0, pass, nmz__plan_has_dx(p));
+        if (work) { /* the reference kernel's buffers, kept by the layer */
+            int64_t acc, ws[2];
+            work_shapes(c, &acc, ws);
+            if (work & WORK_ACC) nmz_plan_tensor(p, &c->wacc, 1, &acc);
+            if (work & WORK_COL) nmz_plan_tensor(p, &c->wcol, 2, ws);
+            if (work & WORK_DCOL) nmz_plan_tensor(p, &c->wdcol, 2, ws);
+        }
         if ((pass ? NMZ_FUSED(be, conv_backward) : NMZ_FUSED(be, conv_forward)) &&
             nmz__plan_scratch(p, pass ? NMZ_SCRATCH_CONV_BACKWARD : NMZ_SCRATCH_CONV_FORWARD, a))
             continue; /* (a backend may decline it: the generic ops then) */

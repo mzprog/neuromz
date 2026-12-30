@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <limits.h>
+#include <stdarg.h>
 #include <math.h>
 #include <atomic>
 #include <mutex>
@@ -143,7 +144,9 @@ struct dnn_conv {
     unsigned long long used;       /* when it was last used: the least recent is replaced */
 };
 #define DNN_CACHE 24
-#define DNN_WS_MAX ((size_t)256 << 20) /* an algorithm's workspace at most (and at most a quarter of what is free) */
+/* an algorithm's workspace at most by default (and at most a quarter of what is free): NMZ_CUDNN_WORKSPACE_MB sets
+ * it (a setting since 2.3.0: a fixed 256 MiB before) */
+#define DNN_WS_DEFAULT ((size_t)256 << 20)
 
 /* ------------------------------------------------------------------ state */
 
@@ -3282,7 +3285,7 @@ static struct {
     int tried, ok;
     void *lib;
     size_t version;
-    char reason[192];
+    char *reason; /* why it cannot be used, whole (2.3.0; cut at 192 bytes before): malloc'd, or a text of the module's */
     pd_create create;
     pd_destroy destroy;
     pd_set_stream set_stream;
@@ -3303,43 +3306,56 @@ static struct {
     pd_add add;
 } g_dnn;
 static std::mutex d_mu;
-static std::atomic<unsigned long long> g_dnn_calls(0); /* convolution calls cuDNN computed */
+static std::atomic<long long> g_dnn_calls(0); /* convolution calls cuDNN computed (64 bits everywhere) */
 extern "C" int nmz__gpu_driver(void);
 extern "C" size_t nmz__cudnn_path(char *buf, size_t n);
 extern "C" void *nmz__cuda_lib_open_in(const char *dir, const char *file);
 
+static char g_dnn_oom[] = "out of memory";
+
+/* g_dnn.reason = the text, whole (malloc'd; "out of memory" when there is none for it); d_mu held */
+static void dnn_why(const char *fmt, ...) {
+    va_list ap;
+    int len;
+    char *t = NULL;
+    va_start(ap, fmt);
+    len = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (len >= 0 && (t = (char *)malloc((size_t)len + 1)) != NULL) {
+        va_start(ap, fmt);
+        vsnprintf(t, (size_t)len + 1, fmt, ap);
+        va_end(ap);
+    }
+    if (g_dnn.reason != g_dnn_oom) free(g_dnn.reason);
+    g_dnn.reason = t ? t : g_dnn_oom;
+}
+
+/* the most workspace an algorithm may take of fr bytes free: NMZ_CUDNN_WORKSPACE_MB (MiB, 0 or more), else 256 MiB;
+ * at most a quarter of fr (the memory check, the only other bound) */
+static size_t dnn_ws_max(size_t fr) {
+    const char *env = getenv("NMZ_CUDNN_WORKSPACE_MB");
+    double mb = env && env[0] ? atof(env) : -1.0;
+    size_t most = mb >= 0.0 && mb * 1048576.0 < (double)SIZE_MAX ? (size_t)(mb * 1048576.0) : DNN_WS_DEFAULT;
+    return fr / 4 < most ? fr / 4 : most;
+}
+
 /* 1 = cuDNN is loaded and usable; else g_dnn.reason says why */
 static int dnn_load(void) {
     std::lock_guard<std::mutex> lock(d_mu);
-    char file[64], *dir, *msg;
+    char file[64], *dir; /* (file: "cudnn" and a major version's digits, as nmz__cuda_lib_file names it) */
     size_t dn;
     if (g_dnn.tried) return g_dnn.ok;
     g_dnn.tried = 1;
     dn = nmz__cudnn_path(NULL, 0); /* the directory, any length */
     if (!(dir = (char *)malloc(dn + 1))) {
-        snprintf(g_dnn.reason, sizeof g_dnn.reason, "out of memory");
+        dnn_why("out of memory");
         return 0;
     }
     nmz__cudnn_path(dir, dn + 1);
     nmz__cuda_lib_file("cudnn", DNN_MAJOR, file, sizeof file);
     if (!(g_dnn.lib = nmz__cuda_lib_open_in(dir, file))) {
-        /* written whole, then cut to the reason's size with memcpy: GCC's -Wformat-truncation flags any %s of a
-         * buffer longer than the reason, even one cut with a precision */
-        const char *fmt = "%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: NMZ_CUDNN_PATH)";
-        const char *where = dir[0] ? " in " : " on the system's search path";
-        int len = snprintf(NULL, 0, fmt, file, where, dir, DNN_MAJOR, CUBLAS_VER_MAJOR);
-        size_t n;
-        if (len < 0 || !(msg = (char *)malloc((size_t)len + 1))) {
-            free(dir);
-            snprintf(g_dnn.reason, sizeof g_dnn.reason, "out of memory");
-            return 0;
-        }
-        snprintf(msg, (size_t)len + 1, fmt, file, where, dir, DNN_MAJOR, CUBLAS_VER_MAJOR);
-        n = strlen(msg);
-        if (n >= sizeof g_dnn.reason) n = sizeof g_dnn.reason - 1;
-        memcpy(g_dnn.reason, msg, n);
-        g_dnn.reason[n] = '\0';
-        free(msg);
+        dnn_why("%s was not found%s%s (install cuDNN %d for CUDA %d, or name its directory: NMZ_CUDNN_PATH)", file,
+                dir[0] ? " in " : " on the system's search path", dir, DNN_MAJOR, CUBLAS_VER_MAJOR);
         free(dir);
         return 0;
     }
@@ -3361,8 +3377,7 @@ static int dnn_load(void) {
           SYM(fwd, pd_fwd, "cudnnConvolutionForward") && SYM(bwd_data, pd_bwd_data, "cudnnConvolutionBackwardData") &&
           SYM(bwd_filter, pd_bwd_filter, "cudnnConvolutionBackwardFilter") &&
           SYM(bwd_bias, pd_bwd_bias, "cudnnConvolutionBackwardBias") && SYM(add, pd_add, "cudnnAddTensor"))) {
-        snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s lacks the convolution functions of cuDNN %d (another major version?)", file,
-                 DNN_MAJOR);
+        dnn_why("%s lacks the convolution functions of cuDNN %d (another major version?)", file, DNN_MAJOR);
         return 0;
     }
 #undef SYM
@@ -3370,8 +3385,7 @@ static int dnn_load(void) {
         pd_version ver = (pd_version)nmz__cuda_lib_symbol(g_dnn.lib, "cudnnGetVersion");
         g_dnn.version = ver ? ver() : 0;
         if (g_dnn.version / 10000 != DNN_MAJOR) {
-            snprintf(g_dnn.reason, sizeof g_dnn.reason, "%s is cuDNN %zu.%zu, not %d", file, g_dnn.version / 10000,
-                     g_dnn.version % 10000 / 100, DNN_MAJOR);
+            dnn_why("%s is cuDNN %zu.%zu, not %d", file, g_dnn.version / 10000, g_dnn.version % 10000 / 100, DNN_MAJOR);
             return 0;
         }
     }
@@ -3464,7 +3478,7 @@ static dnn_conv *dnn_entry(cu_thread *t, const nmz_conv_shape *s) {
         g_dnn.math(c->c, DNN_FMA_MATH) != DNN_OK)
         return c; /* every algorithm -1: the native code runs this shape */
     cudaMemGetInfo(&fr, &tot);
-    ws_max = fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX;
+    ws_max = dnn_ws_max(fr);
     if (g_dnn.fwd_algos(t->dnn, c->x, c->w, c->c, c->y, 16, &n, p) == DNN_OK) c->fwd = dnn_pick(p, n, ws_max, &c->ws_fwd);
     if (g_dnn.data_algos(t->dnn, c->w, c->y, c->c, c->x, 16, &n, p) == DNN_OK)
         c->bwd_data = dnn_pick(p, n, ws_max, &c->ws_data);
@@ -3594,7 +3608,7 @@ struct cu_graph {
     int n_pending;
     double *pend_dst[MAX_PENDING];
 };
-static std::atomic<unsigned long long> g_graph_runs(0); /* steps run as graphs (the device info's graph_runs) */
+static std::atomic<long long> g_graph_runs(0); /* steps run as graphs (the device info's graph_runs; 64 bits everywhere) */
 
 /* what graph_run and the recorded optimizer ops use: the step numbers' block on the device (zeroed: the stop
  * off) and the ring of host blocks with their events, made the first time. 0 = they could not be made */
@@ -3838,7 +3852,14 @@ static void cu_graph_free(const nmz_backend *be, void *gp) {
     delete cg;
 }
 
-static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
+/* a reason of reasons.c's (malloc'd, NULL: no memory) as init's error (NMZ_BACKEND_ABI 18: whole) */
+static nmz_status init_why(char *why) {
+    nmz_status s = nmz_backend_error(NMZ_ERR_UNSUPPORTED, "%s", why ? why : "out of memory");
+    free(why);
+    return s;
+}
+
+static nmz_status cu_init(const nmz_backend *be) {
     int count = 0, *probe = NULL, got = 0, runtime = 0, driver = 0;
     cudaError_t e;
     pf_get_version get_version;
@@ -3854,23 +3875,17 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     if (e != cudaSuccess || count == 0) {
         (void)cudaGetLastError();
         if (e == cudaErrorInsufficientDriver) /* none, or one older than the runtime's major version */
-            nmz__cuda_why_driver(why, n, driver, runtime);
-        else if (e == cudaErrorNoDevice || count == 0)
-            snprintf(why, n, NMZ_CUDA_WHY_NO_DEVICE);
-        else
-            snprintf(why, n, "%s", cudaGetErrorString(e));
-        return NMZ_ERR_UNSUPPORTED;
+            return init_why(nmz__cuda_why_driver(driver, runtime));
+        if (e == cudaErrorNoDevice || count == 0) return nmz_backend_error(NMZ_ERR_UNSUPPORTED, NMZ_CUDA_WHY_NO_DEVICE);
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "%s", cudaGetErrorString(e));
     }
     g.dev = 0;
     if ((e = cudaSetDevice(g.dev)) != cudaSuccess || (e = cudaGetDeviceProperties(&g.prop, g.dev)) != cudaSuccess) {
         (void)cudaGetLastError();
-        snprintf(why, n, "%s", cudaGetErrorString(e));
-        return NMZ_ERR_UNSUPPORTED;
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "%s", cudaGetErrorString(e));
     }
-    if (g.prop.major * 10 + g.prop.minor < NMZ_CUDA_MIN_CC) { /* before any kernel: no code for it */
-        nmz__cuda_why_old_gpu(why, n, g.prop.name, g.prop.major, g.prop.minor, NMZ_CUDA_MIN_CC);
-        return NMZ_ERR_UNSUPPORTED;
-    }
+    if (g.prop.major * 10 + g.prop.minor < NMZ_CUDA_MIN_CC) /* before any kernel: no code for it */
+        return init_why(nmz__cuda_why_old_gpu(g.prop.name, g.prop.major, g.prop.minor, NMZ_CUDA_MIN_CC));
     /* can this device run the code in this library? */
     if (cudaMalloc((void **)&probe, sizeof(int)) == cudaSuccess) {
         k_probe<<<1, 1>>>(probe);
@@ -3885,16 +3900,14 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
                    : e == cudaErrorNoKernelImageForDevice || e == cudaErrorInvalidDeviceFunction ? 0
                                                                                                  : 2;
         (void)cudaGetLastError();
-        nmz__cuda_why_kernels(why, n, g.prop.name, g.prop.major, g.prop.minor, kind,
-                              e != cudaSuccess ? cudaGetErrorString(e) : "wrong result", driver, runtime);
-        return NMZ_ERR_UNSUPPORTED;
+        return init_why(nmz__cuda_why_kernels(g.prop.name, g.prop.major, g.prop.minor, kind,
+                                              e != cudaSuccess ? cudaGetErrorString(e) : "wrong result", driver, runtime));
     }
     g.lib = load_lib(CUBLAS_LIB);
-    if (!g.lib) {
-        snprintf(why, n, "cuBLAS (%s) is neither next to the CUDA module nor on the search path: the package has "
-                 "it next to the program; or install NVIDIA's CUDA %d runtime", CUBLAS_LIB, runtime / 1000);
-        return NMZ_ERR_UNSUPPORTED;
-    }
+    if (!g.lib)
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED,
+                                 "cuBLAS (%s) is neither next to the CUDA module nor on the search path: the package has "
+                                 "it next to the program; or install NVIDIA's CUDA %d runtime", CUBLAS_LIB, runtime / 1000);
     g.create = (pf_create)symbol(g.lib, "cublasCreate_v2");
     g.destroy = (pf_destroy)symbol(g.lib, "cublasDestroy_v2");
     g.set_stream = (pf_set_stream)symbol(g.lib, "cublasSetStream_v2");
@@ -3905,13 +3918,12 @@ static nmz_status cu_init(const nmz_backend *be, char *why, size_t n) {
     get_version = (pf_get_version)symbol(g.lib, "cublasGetVersion_v2");
     g.set_workspace = (pf_set_workspace)symbol(g.lib, "cublasSetWorkspace_v2");
     if (!g.create || !g.destroy || !g.set_stream || !g.sgemm || !g.sgemm_sb) {
-        snprintf(why, n, "%s lacks cublasCreate_v2/cublasSgemm_v2/cublasSgemmStridedBatched", CUBLAS_LIB);
-        return NMZ_ERR_UNSUPPORTED;
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "%s lacks cublasCreate_v2/cublasSgemm_v2/cublasSgemmStridedBatched",
+                                 CUBLAS_LIB);
     }
     if (g.create(&h) != CUBLAS_STATUS_SUCCESS) {
         (void)cudaGetLastError();
-        snprintf(why, n, "could not start cuBLAS on %s", g.prop.name);
-        return NMZ_ERR_UNSUPPORTED;
+        return nmz_backend_error(NMZ_ERR_UNSUPPORTED, "could not start cuBLAS on %s", g.prop.name);
     }
     if (get_version) get_version(h, &g.blas_version);
     g.destroy(h);
@@ -3989,7 +4001,7 @@ static long long dnn_need(const int64_t *a, int backward) {
     if (seen == (parts[1] ? 2 : 1)) return (long long)most;
     cudaMemGetInfo(&fr, &tot);
     (void)cudaGetLastError();
-    return (long long)(fr / 4 < DNN_WS_MAX ? fr / 4 : DNN_WS_MAX);
+    return (long long)dnn_ws_max(fr);
 }
 
 static int cu_scratch(const nmz_backend *be, int op, const int64_t *a, size_t *blocks, int max) {
@@ -4068,7 +4080,7 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
     size_t fr = 0, tot = 0;
     (void)be;
     if (!g.ready) return;
-    snprintf(out->device, sizeof out->device, "%.127s", g.prop.name); /* prop.name has 256 */
+    out->device = g.prop.name; /* (whole: 2.3.0; its first 127 bytes before) */
     out->cc_major = g.prop.major;
     out->cc_minor = g.prop.minor;
     cudaMemGetInfo(&fr, &tot);
@@ -4089,14 +4101,18 @@ static void cu_info(const nmz_backend *be, nmz_device_info *out) {
         }
     }
     /* the GPU driver of the calling thread, and whether cuDNN is there */
-    snprintf(out->gpu_driver, sizeof out->gpu_driver, "%s", nmz_gpu_driver_name(nmz_gpu_driver_get()));
-    if (dnn_load())
-        snprintf(out->cudnn, sizeof out->cudnn, "%zu.%zu.%zu", g_dnn.version / 10000, g_dnn.version % 10000 / 100,
+    out->gpu_driver = nmz_gpu_driver_name(nmz_gpu_driver_get());
+    if (dnn_load()) {
+        /* the version until the library keeps it: three size_t's digits and two dots, so it always fits */
+        static thread_local char version[3 * 20 + 3];
+        snprintf(version, sizeof version, "%zu.%zu.%zu", g_dnn.version / 10000, g_dnn.version % 10000 / 100,
                  g_dnn.version % 100);
-    else
-        snprintf(out->cudnn_reason, sizeof out->cudnn_reason, "%s", g_dnn.reason);
-    out->cudnn_convs = g_dnn_calls;
-    out->graph_runs = g_graph_runs;
+        out->cudnn = version;
+    } else {
+        out->cudnn_reason = g_dnn.reason ? g_dnn.reason : ""; /* (whole: 2.3.0; cut at 192 bytes before) */
+    }
+    out->cudnn_convs = (int64_t)g_dnn_calls;
+    out->graph_runs = (int64_t)g_graph_runs;
     std::lock_guard<std::mutex> lock(g_mu);
     out->mem_used = g.used;
     out->mem_peak = g.peak;

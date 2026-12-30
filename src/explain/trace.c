@@ -561,7 +561,7 @@ double nmz__ex_row_value(const nmz_tensor *t, const nmz__trace_rows *rs, size_t 
 
 /* the line over a weight's update table: its values, their mean and largest |Δ|, and which rows follow */
 void update_summary(const nmz__trace_rows *rs) {
-    char idx[48];
+    char idx[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters) */
     if (rs->n == 0) return;
     fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->top);
     ex_printf("  %zu value%s: mean |%s| = %s, max |%s| = %s at [%s]", rs->n, rs->n == 1 ? "" : "s", S_UPD,
@@ -591,7 +591,7 @@ void print_sgd_update(const nmz_trace_event *ev, const nmz__trace_rows *kept, co
     rpad("w new", 13);
     ex_printf("\n");
     for (r = 0; r < rs->k; r++) {
-        char idx[48];
+        char idx[NMZ_MAX_RANK * 21]; /* (rank numbers of at most 20 characters) */
         const float we = (float)nmz__ex_row_value(w, rs, r), de = (float)nmz__ex_row_value(dl, rs, r);
         fmt_index_shape(idx, sizeof idx, rs->rank, rs->shape, rs->idx[r]);
         ex_printf("  %10s %12s %12s %12s %12s %12s\n", idx, num(we), num(nmz__ex_row_value(g, rs, r)),

@@ -12,13 +12,16 @@
 /* "P%" (0 < P <= 100) as a fraction: 1, 0 when v is not a percentage, -1 when it is a bad one */
 static int percent(const char *v, float *frac) {
     size_t n = strlen(v);
-    char num[64];
+    char *num; /* (the number at any length: 2.3.0; one of 64 bytes or more was refused before) */
     double d;
+    int ok;
     if (!n || v[n - 1] != '%') return 0;
-    if (n - 1 >= sizeof num) return -1;
+    if (!(num = malloc(n))) return -1;
     memcpy(num, v, n - 1);
     num[n - 1] = '\0';
-    if (!parse_double(num, &d) || !(d > 0.0 && d <= 100.0)) return -1;
+    ok = parse_double(num, &d) && d > 0.0 && d <= 100.0;
+    free(num);
+    if (!ok) return -1;
     *frac = (float)(d / 100.0);
     return 1;
 }
@@ -182,7 +185,7 @@ int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, uns
 }
 
 
-/* append to buf (as printf would print) */
+/* append to buf (as printf would print): what fits, and *w counts the whole text's length (snprintf's way) */
 static void put(char *buf, size_t n, size_t *w, const char *fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 4, 5)))
@@ -191,18 +194,17 @@ static void put(char *buf, size_t n, size_t *w, const char *fmt, ...)
 static void put(char *buf, size_t n, size_t *w, const char *fmt, ...) {
     va_list ap;
     int k;
-    if (*w >= n) return;
     va_start(ap, fmt);
-    k = vsnprintf(buf + *w, n - *w, fmt, ap);
+    k = vsnprintf(*w < n ? buf + *w : NULL, *w < n ? n - *w : 0, fmt, ap); /* (past the buffer: only counted) */
     va_end(ap);
-    if (k > 0) *w = *w + (size_t)k < n ? *w + (size_t)k : n;
+    if (k > 0) *w += (size_t)k;
 }
 
-void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
+size_t nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
     size_t w = 0;
-    if (!buf || !n) return;
-    buf[0] = '\0';
-    if (!o) return;
+    if (!buf) n = 0;
+    if (n) buf[0] = '\0';
+    if (!o) return 0;
     if (o->optimizer == NMZ_OPT_ADAM || o->optimizer == NMZ_OPT_ADAMW)
         put(buf, n, &w, "%s lr %g (beta1 %g, beta2 %g, eps %g)", nmz_optimizer_name(o->optimizer), (double)o->learning_rate,
                (double)o->beta1, (double)o->beta2, (double)o->epsilon);
@@ -217,9 +219,9 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
     else if (o->schedule == NMZ_SCHED_COSINE)
         put(buf, n, &w, ", cosine schedule to %g", (double)o->min_lr);
     else if (o->schedule == NMZ_SCHED_STEPS) {
-        int k2;
+        int64_t k2;
         put(buf, n, &w, ", rate steps");
-        for (k2 = 0; k2 < o->n_lr_steps && k2 < NMZ_MAX_LR_STEPS; k2++)
+        for (k2 = 0; o->lr_steps && o->lr_step_epochs && k2 < o->n_lr_steps; k2++)
             if (o->lr_step_epochs[k2] > 0) put(buf, n, &w, "%s%g x%d", k2 ? ", " : " ", (double)o->lr_steps[k2], o->lr_step_epochs[k2]);
             else put(buf, n, &w, "%s%g", k2 ? ", " : " ", (double)o->lr_steps[k2]);
     }
@@ -239,4 +241,5 @@ void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n) {
     if (o->patience > 0) put(buf, n, &w, ", patience %d", o->patience);
     if (o->clip_norm > 0) put(buf, n, &w, ", clip %g", (double)o->clip_norm);
     if (o->seq_len > 0) put(buf, n, &w, ", seq len %" PRId64 "%s", o->seq_len, o->carry_state ? " (state carried)" : "");
+    return w;
 }

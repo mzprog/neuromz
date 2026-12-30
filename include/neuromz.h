@@ -125,9 +125,13 @@ int64_t nmz_tensor_cols(const nmz_tensor *t);
  * module (built with -DNMZ_CUDA=ON) a program can also compute on an NVIDIA
  * GPU. A net computes on the backend selected when it runs (it moves when
  * the selection changes); model files are the same whatever the device. */
+/* Its texts (since 2.3.0 whole, however long: they were arrays of 16 to 256 bytes that cut them) are never NULL ("" for
+ * none) and stay readable to the end of the program (the library keeps each text it gives once), so an info can be
+ * kept and copied. A backend's info points them at texts of its own, which need last only until it returns (the
+ * library copies them). */
 typedef struct nmz_device_info {
-    char backend[16];        /* "cpu", "cuda"                                  */
-    char device[128];        /* e.g. "NVIDIA GeForce GTX 1660 Ti", "host CPU"   */
+    const char *backend;     /* "cpu", "cuda"                                  */
+    const char *device;      /* e.g. "NVIDIA GeForce GTX 1660 Ti", "host CPU"   */
     int cc_major, cc_minor;  /* CUDA compute capability (0 for the CPU)        */
     size_t mem_total;        /* device memory in bytes (0 for the CPU)         */
     size_t mem_free;         /* of which free now                              */
@@ -135,7 +139,7 @@ typedef struct nmz_device_info {
     size_t mem_peak;         /* ... at most so far                              */
     size_t mem_limit;        /* what it may hold (nmz_backend_memory_limit)     */
     int threads;             /* CPU threads (OpenMP); 0 for a device           */
-    char note[256];          /* how it was chosen, or why it is unavailable    */
+    const char *note;        /* how it was chosen, or why it is unavailable    */
     /* a device's per-thread states (a stream, a cuBLAS handle and buffers
      * each): those made, those a thread holds now, and the
      * device bytes they hold (part of mem_used). 0 for the CPU. */
@@ -145,11 +149,12 @@ typedef struct nmz_device_info {
     /* the GPU driver in force on the calling thread: "native"
      * or "cudnn" ("" for the CPU); cudnn: cuDNN's version when it loaded
      * ("9.28.1"), else "" with the reason in cudnn_reason */
-    char gpu_driver[16];
-    char cudnn[32];
-    char cudnn_reason[192];
-    unsigned long long cudnn_convs; /* convolution calls cuDNN computed in this process (forward or backward) */
-    unsigned long long graph_runs;  /* training steps (forward+backward, or the optimizer) run as graphs */
+    const char *gpu_driver;
+    const char *cudnn;
+    const char *cudnn_reason;
+    int64_t cudnn_convs; /* convolution calls cuDNN computed in this process (forward or backward); an unsigned long
+                            long before 2.3.0 */
+    int64_t graph_runs;  /* training steps (forward+backward, or the optimizer) run as graphs (the same) */
     /* (since 2.3.0) what the device's allocations leave free, whatever the cap (nmz_backend_memory_reserve):
      * an allocation that would leave less is refused, and the library's checks count it as taken */
     size_t mem_reserve;
@@ -731,7 +736,7 @@ typedef enum nmz_train_phase {
 typedef struct nmz_phase_info {
     int epoch;             /* 1-based                                           */
     nmz_train_phase phase;
-    long long done, total; /* samples of this pass measured, and all of them     */
+    int64_t done, total;   /* samples of this pass measured, and all of them (long long before 2.3.0) */
 } nmz_phase_info;
 
 typedef int (*nmz_phase_fn)(const nmz_phase_info *info, void *user);
@@ -758,7 +763,6 @@ typedef enum nmz_schedule {
     NMZ_SCHED_COUNT
 } nmz_schedule;
 
-#define NMZ_MAX_LR_STEPS 16
 typedef struct nmz_train_opts {
     int max_epochs;      /* hard limit                                  */
     int64_t batch_size;  /* 1 = online SGD, >= n = full batch           */
@@ -794,10 +798,27 @@ typedef struct nmz_train_opts {
     int64_t warmup_steps; /* NMZ_SCHED_WARMUP_COSINE: batches of linear
                             warm-up from 0 to the learning rate (see
                             warmup_fraction)                              */
-    int n_lr_steps;      /* NMZ_SCHED_STEPS: the rates and how many epochs
-                            each lasts (1..NMZ_MAX_LR_STEPS of them)     */
-    float lr_steps[NMZ_MAX_LR_STEPS];
-    int lr_step_epochs[NMZ_MAX_LR_STEPS];
+    /* NMZ_SCHED_STEPS: the rates and how many epochs each lasts (0: to the end), n_lr_steps of them (1 or more).
+     * Since 2.3.0 any number (before: at most 16, in arrays of the struct, NMZ_MAX_LR_STEPS), in lists the options
+     * point to. Who owns them:
+     * - nmz_lr_steps_set, nmz_lr_steps_parse, nmz_train_option's --lr-steps and nmz_train_opts_copy allocate
+     *   them into the options, which own them: nmz_train_opts_free gives them back. Setting new steps gives back
+     *   the options' old ones.
+     * - A net holds one list of its own (nmz_net_set_train_config, nmz_net_set_train_setting, a loaded file's,
+     *   new's): replaced (the old one freed) when its steps change, freed with the net. A copy by value of
+     *   *nmz_net_train_config(net) reads the net's list: valid only until the net's steps next change or the
+     *   net is freed (nmz_train_opts_free on it frees nothing of the net's). To keep them longer (an undo), take
+     *   a copy of its own with nmz_train_opts_copy.
+     * - Options written into the net's configuration through nmz_net_train_config stay the program's (the net
+     *   reads their lists and never frees them): use nmz_net_set_train_config, then nmz_train_opts_free, to
+     *   store options with steps.
+     * - A copy by value shares the lists of the options it was copied from: free (or set new steps into) only
+     *   one of them, and use neither after.
+     * - A program may point them at arrays of its own (lr_steps_own NULL): nmz_train_opts_free leaves those. */
+    int64_t n_lr_steps;
+    const float *lr_steps;
+    const int *lr_step_epochs;
+    void *lr_steps_own; /* the library's: who owns the lists above (NULL: nobody, or the program); never set it */
     nmz_epoch_fn on_epoch;
     nmz_batch_fn on_batch;
     void *user;          /* passed to both callbacks                    */
@@ -856,7 +877,9 @@ typedef struct nmz_train_result {
                                  run of one epoch, which also keeps no copy of its weights (they are the best) */
 } nmz_train_result;
 
-/* Library defaults (not tuned for any dataset). */
+/* Library defaults (not tuned for any dataset). Options the steps' calls take (nmz_lr_steps_set and _parse,
+ * nmz_train_option, nmz_train_opts_free) start from these or from a copy of options that did (since 2.3.0 they read
+ * lr_steps_own, which must not be left unset). */
 nmz_train_opts nmz_train_defaults(void);
 /* Learning rate for epoch e (1-based) under o's schedule (for the per-batch
  * NMZ_SCHED_WARMUP_COSINE: the base rate η). */
@@ -883,9 +906,23 @@ const char *nmz_schedule_name(nmz_schedule s);
 nmz_status nmz_optimizer_parse(const char *s, nmz_optimizer *out);
 nmz_status nmz_schedule_parse(const char *s, nmz_schedule *out);
 /* "1e-3x3,3e-4x3,1e-4": RATExEPOCHS items (the last may leave out xEPOCHS:
- * it lasts to the end); sets schedule = NMZ_SCHED_STEPS, the steps, and
- * learning_rate = the first rate */
+ * it lasts to the end), as many as the text has (2.3.0; at most 16 before); sets schedule = NMZ_SCHED_STEPS, the
+ * steps, and learning_rate = the first rate */
 nmz_status nmz_lr_steps_parse(const char *s, nmz_train_opts *o);
+/* The same from n rates (> 0) and their epochs (>= 0; 0: to the end), copied into lists the options own (since
+ * 2.3.0: what writing into the arrays lr_steps and lr_step_epochs did before). Both give back the lists the options
+ * owned before; a refused call leaves the options as they were. */
+nmz_status nmz_lr_steps_set(nmz_train_opts *o, int64_t n, const float *rates, const int *epochs);
+/* Gives back what the options own (the steps' lists, when nmz_lr_steps_set, nmz_lr_steps_parse or nmz_train_option
+ * allocated them into these options) and clears n_lr_steps, lr_steps and lr_step_epochs; a net's lists and a
+ * program's own arrays are left alone. NULL is fine. Since 2.3.0 */
+void nmz_train_opts_free(nmz_train_opts *o);
+/* *dst = *src with lists of its own (since 2.3.0): dst owns copies of src's steps (none if src has none), freed with
+ * nmz_train_opts_free, and does not depend on src or on a net src was read from. dst's earlier contents are not read
+ * (free them first if they own lists); dst and src are different options. On failure dst is left as it was.
+ * An undo of a net's configuration: nmz_train_opts_copy(&saved, nmz_net_train_config(net)); change the net; to
+ * restore, nmz_net_set_train_config(net, &saved); then (restored or not) nmz_train_opts_free(&saved). */
+nmz_status nmz_train_opts_copy(nmz_train_opts *dst, const nmz_train_opts *src);
 
 /* Input normalization, fitted on training data and stored with the model:
  * x' = (x − offset_g) · scale_g, one (offset, scale) per group g: per
@@ -943,8 +980,12 @@ size_t nmz_net_param_bytes(const nmz_net *net);
 int nmz_net_is_built(const nmz_net *net);
 int64_t nmz_net_step(const nmz_net *net); /* number of backward passes so far */
 /* Stored training configuration (saved with the model); never NULL for a
- * valid net. Callbacks in it are not saved. */
+ * valid net. Callbacks in it are not saved. Options written through this pointer are copied by value: their steps'
+ * lists stay the program's, to keep as long as the net reads them; nmz_net_set_train_config copies them instead. */
 nmz_train_opts *nmz_net_train_config(nmz_net *net);
+/* The net's stored configuration set to *o, its steps copied into lists of the net's (freed with the net; since
+ * 2.3.0). The program keeps *o and its lists: it may free them after (nmz_train_opts_free). */
+nmz_status nmz_net_set_train_config(nmz_net *net, const nmz_train_opts *o);
 
 /* Request a normalization; it is fitted by the next nmz_net_train (or
  * explicitly with nmz_net_fit_normalization) and then frozen. Forward and
@@ -1142,7 +1183,8 @@ typedef struct nmz_gen_opts {
     int n_stops;
     float repetition_penalty; /* > 1: a token already in the text (the prime and the output) has its
                            logit divided by it when positive, multiplied when negative (CTRL);
-                           1 (or 0) = off; at most 100                                         */
+                           1 (or 0) = off; any finite value above (since 2.3.0; at most 100
+                           before)                                                         */
     /* streaming (count 1): each piece of the output as soon as it is final (bytes that might begin
      * a stop text wait until they cannot); a non-zero return ends the output there */
     int (*on_text)(void *user, const char *text, size_t n);
@@ -1459,7 +1501,8 @@ nmz_status nmz_image_save(const char *path, const float *px, int64_t C, int64_t 
  * files, read as nmz_dataset_load_text_csv reads an image (opts->image, image_resize, image_file); every row's inputs
  * are the image's C·H·W values, and its targets the same values (nmz_dataset_set_noise makes the inputs noisy) */
 nmz_status nmz_dataset_load_images(nmz_dataset **out, const char *path, const nmz_text_opts *opts);
-/* Since 2.2.0: Gaussian noise of sigma (on the 0..255 scale) added to the inputs every time they are read
+/* Since 2.2.0: Gaussian noise of sigma (on the 0..255 scale; any finite sigma >= 0 since 2.3.0, at most 255 before)
+ * added to the inputs every time they are read
  * (training, validation, evaluation), each value clipped to 0..1; the targets stay clean. Drawn from seed, a row at
  * a time (the same seed and reads: the same noise). sigma 0: none. Not for windows or text. */
 nmz_status nmz_dataset_set_noise(nmz_dataset *ds, double sigma, uint64_t seed);
@@ -1502,7 +1545,8 @@ nmz_status nmz_dataset_load_diffusion(nmz_dataset **out, const char *path, const
                                       const nmz_text_opts *opts, uint64_t seed);
 typedef struct nmz_diffuse_opts {
     int steps;       /* DDIM's steps (50), 1..the model's timesteps */
-    double guidance; /* classifier-free guidance: ε(∅) + g·(ε(text) − ε(∅)); 1 = the text's pass alone (3) */
+    double guidance; /* classifier-free guidance: ε(∅) + g·(ε(text) − ε(∅)); 1 = the text's pass alone (3);
+                        any finite g >= 0 (since 2.3.0; at most 100 before) */
     uint64_t seed;   /* image i's starting noise: from (seed, i) */
 } nmz_diffuse_opts;
 nmz_diffuse_opts nmz_diffuse_defaults(void);
@@ -2136,7 +2180,9 @@ typedef struct nmz_gradcheck_result {
     double max_abs_err;  /* max |analytic − numeric|                   */
     double max_rel_err;  /* max |a − n| / max(|a| + |n|, 1e-8)         */
     int worst_layer;     /* -1 means the input gradient                 */
-    char worst_param[16];/* "W", "b", "x"                               */
+    const char *worst_param; /* "W", "b", "x": the parameter's name, whole (2.3.0: an array of 16 bytes
+                            that cut a longer one): the layer's own text, valid while the net and
+                            its layers are; "" when nothing was compared  */
     size_t worst_index;
     double worst_analytic;
     double worst_numeric;
@@ -2394,20 +2440,26 @@ int nmz_import_architectures(const char **names, int max);
 int nmz_train_option(int argc, char *const *argv, int *i, nmz_train_opts *o, unsigned *mask);
 /* The configuration in one line ("adam lr 0.001 (beta1 0.9, ...), batch 32, ..."); a fraction of the run's rate
  * or updates (min_lr_fraction, warmup_fraction) is written as such ("warm-up 5% of the updates"). --warmup and
- * --min-lr take one as a percentage ("5%", "10%"); a plain number is absolute and clears it. */
-void nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n);
+ * --min-lr take one as a percentage ("5%", "10%"); a plain number is absolute and clears it. What fits in the buffer
+ * is written (cut, NUL-terminated); returns the whole text's length, without the NUL, as snprintf does (since 2.3.0;
+ * void before): a buffer of the result + 1 bytes holds it whole, and buf NULL with n 0 only measures. */
+size_t nmz_train_describe(const nmz_train_opts *o, char *buf, size_t n);
 
 /* A net's training settings by name, as a program's `set NAME VALUE` and `show` write them: the stored
  * training configuration (the one training starts from when a run gives no options of its own) and the loss.
  * Names: optimizer lr schedule batch epochs loss (the main ones), momentum beta1 beta2 eps weight-decay
  * decay-all warmup step-size gamma min-lr lr-steps target-loss shuffle val patience clip seq-len carry.
  * Values are text: numbers, the names nmz_train_option takes, on/off for decay-all, shuffle and carry, a loss
- * spec for loss, `none` for lr-steps when there are none. Since 2.1.0. */
+ * spec for loss, `none` for lr-steps when there are none. Since 2.1.0. nmz_net_train_setting writes what fits in
+ * the buffer (cut, NUL-terminated; lr-steps is as long as its list since 2.3.0); nmz_net_train_setting_size gives
+ * the bytes a buffer needs for it whole, the NUL included (0: no such setting or net), like
+ * nmz_net_unit_label_size. */
 int nmz_train_setting_count(void);
 const char *nmz_train_setting_name(int i);   /* NULL out of range */
 int nmz_train_setting_main(int i);           /* 1: one of the main ones */
 int nmz_train_setting_index(const char *name); /* -1: not a setting */
 nmz_status nmz_net_train_setting(const nmz_net *net, int i, char *buf, size_t n);
+size_t nmz_net_train_setting_size(const nmz_net *net, int i); /* since 2.3.0 */
 /* change one, checked as nmz_train_option (and nmz_net_set_loss_spec) check it; on an error the net is
  * unchanged and the message names the setting */
 nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char *value);

@@ -95,9 +95,61 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   entries (token ids are floats); `--bpe` takes 257 .. 2^24. Error messages,
   summaries, explanations and paths are kept whole. Kept, with their reasons
   in the code: format and ABI sizes (magic numbers, header fields,
-  `NMZ_MAX_RANK`, `NMZ_MAX_LR_STEPS` in `nmz_train_opts`, the trace limits),
-  value ranges (rates, weights, temperature) and a res( ) nesting of 256 (each
-  level is a recursion of every pass).
+  `NMZ_MAX_RANK`, the trace limits), value ranges (rates, weights, the LSTM's
+  forget bias) and a res( ) nesting of 256 (each level is a recursion of every
+  pass). The tops of three ranges are gone: the repetition penalty takes any
+  finite value of 1 or more (at most 100 before), diffusion's guidance any
+  finite value of 0 or more (at most 100), and an image dataset's noise any
+  finite sigma of 0 or more (at most 255; values are still clipped to 0..1).
+  Their messages say so.
+- A learning-rate schedule of steps has any number of steps (before, 1 to 16:
+  `NMZ_MAX_LR_STEPS` is gone). `nmz_train_opts` holds them as
+  `int64_t n_lr_steps` and two pointers, `const float *lr_steps` and
+  `const int *lr_step_epochs` (they were arrays of 16), with an owner field,
+  `lr_steps_own`, that only the library sets. `nmz_lr_steps_parse`,
+  `nmz_lr_steps_set` (a program's arrays, copied) and `nmz_train_option`'s
+  `--lr-steps` allocate the lists into the options, which own them: the new
+  `nmz_train_opts_free` gives them back (setting new steps gives back the old
+  ones), and the new `nmz_train_opts_copy` makes options with lists of their
+  own. A net holds one list of its own, replaced when its steps change and
+  freed with the net: the new `nmz_net_set_train_config` stores options with
+  their steps copied, and a saved model's steps, a setting's
+  (`nmz_net_set_train_setting`) and `new`'s are the net's. A copy of the
+  options by value shares their lists: free only one of them; a copy of a
+  net's configuration is valid only until the net's steps change (an undo
+  takes `nmz_train_opts_copy`, restores with `nmz_net_set_train_config` and
+  frees its copy). Options written through `nmz_net_train_config` stay the
+  program's (the net never frees their lists). Source changes for a program:
+  read the steps through the pointers, set them with `nmz_lr_steps_set` (or
+  point at arrays it keeps alive) instead of writing into the arrays, store
+  them in a net with `nmz_net_set_train_config`, and free options it parsed
+  steps into with `nmz_train_opts_free`. A model of up to 16 steps is saved in format 3 as
+  before; more steps need format 4, which older builds refuse by its version.
+  The texts of a long list (`nmz_train_describe`, the `lr-steps` setting) are
+  as long as the list: `nmz_train_describe` now returns the whole text's
+  length, as `snprintf` does (it was `void`), and the new
+  `nmz_net_train_setting_size` gives the bytes a setting's text needs, the NUL
+  included; both write what fits into a smaller buffer.
+- `nmz_device_info`'s texts are whole: `backend`, `device`, `note`,
+  `gpu_driver`, `cudnn` and `cudnn_reason` are pointers (never NULL) to texts
+  the library keeps until the program ends, so a copy of the info stays valid
+  (before, arrays of 16 to 256 bytes that cut a long device name, reason or
+  note: the cuDNN reason at 192 bytes). `cudnn_convs` and `graph_runs` are
+  `int64_t`, like `nmz_phase_info`'s `done` and `total`. Backend ABI 18: a
+  backend's `init` takes only its table and reports why it cannot be used with
+  `nmz_backend_error` (whole; before, into a buffer of 1,024 bytes), and
+  `info` points the texts at its own (the library copies them); the CUDA
+  module's number follows it. `nmz_gradcheck_result.worst_param` is a pointer
+  to the parameter's name, whole (an array of 16 bytes before).
+- The cuDNN workspace an algorithm may take is a setting,
+  `NMZ_CUDNN_WORKSPACE_MB` (256 MiB by default, as before, and never more than
+  a quarter of the free memory).
+- `new`'s texts are whole: the input as written in a width's message, the
+  tokenizer's or vocabulary's file path in its explanation, the shapes and
+  positions of large layers in descriptions and traces. A percentage of any
+  length is read (`--warmup 5%`, `--min-lr 10%`: 64 characters before), and
+  `--temperature` takes any number above 0, as generation does (above 1000
+  was refused).
 - Every size is 64-bit: dimensions, shapes, element counts, indexes, rows,
   samples, batches, sequence lengths, steps and parameter counts are
   `int64_t` (byte sizes `size_t`), in the library, its CPU and CUDA backends,
@@ -139,7 +191,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (before, 1,023 bytes); the CUDA module asks for its length (host version 2).
 - conv2d's work buffers (the weight sums and a sample's columns and their
   gradient) are counted in the library's memory and checked against its
-  limit, like every tensor; before, they were allocated past the count.
+  limit, like every tensor; before, they were allocated past the count. Only
+  the buffers the path in use needs are allocated and counted: none on the
+  fast CPU kernels, the weight sums alone for the direct loops, the columns
+  and sums for the reference im2col path (and the column gradient only when
+  the input's gradient is computed). Before, the three were taken for every
+  path, so a net on the fast kernels counted (and held) memory it never used.
 - The fast CPU kernels' LayerNorm backward pass works at any width (before,
   past 1,024 features it used the reference loops); up to 1,024 its numbers
   are the same as before.

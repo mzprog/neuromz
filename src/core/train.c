@@ -64,13 +64,13 @@ nmz_status nmz__train_opts_validate(const nmz_train_opts *o) {
     if (o->resume_epoch < 0 || o->resume_epoch > o->max_epochs || o->resume_batch < 0)
         return nmz__fail(NMZ_ERR_ARG, "a run resumes in one of its epochs, after its batches done (>= 0)");
     if (o->schedule == NMZ_SCHED_STEPS) {
-        int i;
-        if (o->n_lr_steps < 1 || o->n_lr_steps > NMZ_MAX_LR_STEPS)
-            return nmz__fail(NMZ_ERR_ARG, "the steps schedule needs 1..%d steps (--lr-steps)", NMZ_MAX_LR_STEPS);
+        int64_t i;
+        if (o->n_lr_steps < 1 || !o->lr_steps || !o->lr_step_epochs) /* (any number: 2.3.0; 1..16 before) */
+            return nmz__fail(NMZ_ERR_ARG, "the steps schedule needs at least one step (--lr-steps)");
         for (i = 0; i < o->n_lr_steps; i++)
             if (!(o->lr_steps[i] > 0.0f) || !isfinite(o->lr_steps[i]) || o->lr_step_epochs[i] < 0)
-                return nmz__fail(NMZ_ERR_ARG, "step %d of the steps schedule: the rate must be > 0 and the epochs >= 0",
-                                 i + 1);
+                return nmz__fail(NMZ_ERR_ARG,
+                                 "step %" PRId64 " of the steps schedule: the rate must be > 0 and the epochs >= 0", i + 1);
     }
     return NMZ_OK;
 }
@@ -596,7 +596,7 @@ static nmz_status eval_graph(nmz_net *net, const nmz_dataset *ds, resident *rd, 
 /* a training run's measuring passes (nmz_train_opts.on_phase): a pass starts (done 0 of total), its samples
  * measured so far (the current range's done, past the earlier ranges'), a range ends. 1 = the callback asked to
  * stop: the pass ends, the run with it */
-static int phase_note(nmz_net *net, long long done) {
+static int phase_note(nmz_net *net, int64_t done) {
     nmz__phase *ph = net->phase;
     if (!ph || ph->stop) return ph ? ph->stop : 0;
     ph->info.done = ph->base + done;
@@ -604,7 +604,7 @@ static int phase_note(nmz_net *net, long long done) {
     return ph->stop;
 }
 
-static int phase_begin(nmz_net *net, int epoch, nmz_train_phase phase, long long total) {
+static int phase_begin(nmz_net *net, int epoch, nmz_train_phase phase, int64_t total) {
     nmz__phase *ph = net->phase;
     if (!ph) return 0;
     ph->info.epoch = epoch;
@@ -614,7 +614,7 @@ static int phase_begin(nmz_net *net, int epoch, nmz_train_phase phase, long long
     return phase_note(net, 0);
 }
 
-static void phase_range_done(nmz_net *net, long long count) {
+static void phase_range_done(nmz_net *net, int64_t count) {
     if (net->phase) net->phase->base += count;
 }
 
