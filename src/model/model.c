@@ -706,7 +706,7 @@ static void explain_seq_settings(const nmz_model_env *env, const nmz_train_opts 
 /* --data NAME's file, whole (*path malloc'd): env->data_path's, or NAME itself. The callback writes into buffers of
  * the sizes it is given (cutting, like snprintf), so it is asked again with twice the room while its path or its
  * message fills its buffer. 0, or 1 with the error set (`what`: what is not available) */
-static int data_file_of(const nmz_model_env *env, const char *name, char **path, const char *what) {
+int nmz__model_data_file(const nmz_model_env *env, const char *name, char **path, const char *what) {
     size_t n = 1024 + strlen(name);
     *path = NULL;
     if (!env || !env->data_path) {
@@ -844,10 +844,16 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     nmz_vocab *vocab = NULL;
     nmz_bpe *bpe = NULL;
     int bpe_size = 0;
+    nmz_bpe_rules bpe_rules = nmz_bpe_rules_defaults(); /* --digits --max-repeat --symbols-apart (round 6a) */
+    int bpe_rules_set = 0, n_require = 0, n_req_file = 0;
+    const char *req_path = NULL;  /* --required FILE */
+    const char **require = NULL;  /* --require TOKEN, each */
+    char **req_file = NULL;       /* the tokens --required FILE lists */
+    char *req_file_path = NULL;
     const char *tok_path = NULL;
     size_t n_chars = 0, n_bad = 0, n_removed = 0, bpe_bytes = 0;
     unsigned tnorm = 0;
-    char *data_file = NULL; /* --data's file (data_file_of) */
+    char *data_file = NULL; /* --data's file (nmz__model_data_file) */
     char *from_big = NULL;  /* where the first width comes from, when the input as written is longer than its buffer */
     char **pos_args = NULL; /* the layers as written (parsed once the input is known) */
     char **keep = NULL;     /* each res( ... ) made one argument */
@@ -869,7 +875,8 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
     dense_sizes = calloc((size_t)argc + 16, sizeof *dense_sizes);
     pos_args = calloc((size_t)argc + 20, sizeof *pos_args);
     keep = calloc((size_t)argc + 1, sizeof *keep);
-    if (!specs || !dense_sizes || !pos_args || !keep) {
+    require = calloc((size_t)argc + 1, sizeof *require);
+    if (!specs || !dense_sizes || !pos_args || !keep || !require) {
         fail1("out of memory%s", NULL);
         goto out;
     }
@@ -928,6 +935,45 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                     goto out;
                 }
                 bpe_size = (int)bs;
+            } else if (!strcmp(a, "--digits")) { /* how a tokenizer --bpe learns cuts numbers */
+                int64_t d = 0;
+                if (!(v = opt_value(argc, argv, &i))) goto out;
+                if (!strcmp(v, "grouped")) bpe_rules.digits = NMZ_BPE_DIGITS_GROUPED;
+                else if (!strcmp(v, "runs")) bpe_rules.digits = NMZ_BPE_DIGITS_RUNS;
+                else if (parse_int(v, 1, NMZ_BPE_DIGITS_RUNS - 1, &d)) bpe_rules.digits = (int)d;
+                else {
+                    nmz__fail(NMZ_ERR_ARG, "--digits takes grouped (a number with the space before it, as GPT-2 cuts it), "
+                              "runs (each run of digits alone) or N, the most digits a token holds (1 to %d; 1: each "
+                              "digit alone), got '%s'", NMZ_BPE_DIGITS_RUNS - 1, v);
+                    goto out;
+                }
+                bpe_rules_set = 1;
+            } else if (!strcmp(a, "--max-repeat")) { /* the longest run of one symbol a token may hold */
+                int64_t m = 0;
+                if (!(v = opt_value(argc, argv, &i))) goto out;
+                if (!parse_int(v, 0, INT_MAX, &m)) {
+                    fail1("--max-repeat N: the longest run of one repeated symbol (such as ..... or -----) a token may "
+                          "hold, 0 for any length, got '%s'", v);
+                    goto out;
+                }
+                bpe_rules.max_repeat = (int)m;
+                bpe_rules_set = 1;
+            } else if (!strcmp(a, "--symbols-apart") || !strcmp(a, "--no-symbols-apart")) {
+                bpe_rules.symbols_apart = a[2] == 's';
+                bpe_rules_set = 1;
+            } else if (!strcmp(a, "--required")) { /* a file of tokens the vocabulary must hold */
+                if (!(req_path = opt_value(argc, argv, &i))) goto out;
+                if (!*req_path) {
+                    fail1("--required needs a FILE: one token per line that the vocabulary must hold%s", "");
+                    goto out;
+                }
+            } else if (!strcmp(a, "--require")) { /* one token the vocabulary must hold, as it is */
+                if (!(v = opt_value(argc, argv, &i))) goto out;
+                if (!*v) {
+                    fail1("--require needs a TOKEN that the vocabulary must hold%s", "");
+                    goto out;
+                }
+                require[n_require++] = v;
             } else if (!strcmp(a, "--tokenizer")) { /* GPT-2's vocab.json + merges.txt (a directory), or a model's */
                 if (!(tok_path = opt_value(argc, argv, &i))) goto out;
             } else if (!strcmp(a, "--strip-diacritics")) {
@@ -1082,6 +1128,11 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
         fail1("--length, --temperature, --end, --chat-user and --chat-agent are a text model's generation settings%s", "");
         goto out;
     }
+    if ((bpe_rules_set || req_path || n_require) && (!is_text || !bpe_size)) {
+        fail1("--digits, --max-repeat, --symbols-apart, --no-symbols-apart, --required and --require are rules for a "
+              "tokenizer that new learns: give --bpe N --vocab FILE with them%s", "");
+        goto out;
+    }
     if (is_text) {
         rank = 1;
         shape[0] = NMZ_ANY_LENGTH;
@@ -1107,8 +1158,30 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
                 if (nmz__load_tokenizer(tok_path, &bpe) != NMZ_OK) goto out;
             } else {
                 static const char *const specials[1] = {"<|endoftext|>"};
-                if (data_file_of(env, data, &data_file, "the data set for the tokenizer is not available")) goto out;
-                if (nmz_bpe_train_file(&bpe, data_file, bpe_size, specials, 1, &bpe_bytes) != NMZ_OK) goto out;
+                nmz_bpe_build_opts bo = nmz_bpe_build_defaults();
+                const char **req_all;
+                int k;
+                if (nmz__model_data_file(env, data, &data_file, "the data set for the tokenizer is not available")) goto out;
+                if (req_path) {
+                    if (nmz__model_data_file(env, req_path, &req_file_path, "the file of required tokens is not available"))
+                        goto out;
+                    if (nmz_bpe_required_read(req_file_path, &req_file, &n_req_file) != NMZ_OK) goto out;
+                }
+                if (!(req_all = malloc(((size_t)n_req_file + (size_t)n_require + 1) * sizeof *req_all))) {
+                    fail1("out of memory%s", "");
+                    goto out;
+                }
+                for (k = 0; k < n_req_file; k++) req_all[k] = req_file[k];
+                for (k = 0; k < n_require; k++) req_all[n_req_file + k] = require[k];
+                bo.vocab_size = bpe_size;
+                bo.rules = bpe_rules;
+                bo.specials = specials;
+                bo.n_specials = 1;
+                bo.required = req_all;
+                bo.n_required = n_req_file + n_require;
+                k = nmz_bpe_build_file(&bpe, data_file, data, &bo, &bpe_bytes) != NMZ_OK;
+                free(req_all);
+                if (k) goto out;
             }
             V = nmz_bpe_size(bpe);
             items_used = 0;
@@ -1129,7 +1202,7 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             V = vocab->size;
             goto text_ready;
         }
-        if (data_file_of(env, data, &data_file, "the data set for the vocabulary is not available")) goto out;
+        if (nmz__model_data_file(env, data, &data_file, "the data set for the vocabulary is not available")) goto out;
         if (text_vocab(data_file, items, tnorm, &vocab, &items_used, &n_chars, &n_bad, &n_removed)) {
             if (!strncmp(data, "data/", 5)) /* the books the program's data-text target downloads */
                 nmz__fail(nmz__last_status(),
@@ -1762,10 +1835,43 @@ nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, 
             char *t = tok_path ? nmz__aprintf("byte-level BPE from %s: 256 bytes + %d merges + %d special; stored in the model",
                                               tok_path, nmz_bpe_merge_count(bpe), nmz_bpe_special_count(bpe))
                                : nmz__aprintf("byte-level BPE learned from %s (%zu bytes): 256 bytes + %d merges + "
-                                              "<|endoftext|>; stored in the model",
-                                              data, bpe_bytes, nmz_bpe_merge_count(bpe));
+                                              "%d special (<|endoftext|> first); stored in the model",
+                                              data, bpe_bytes, nmz_bpe_merge_count(bpe), nmz_bpe_special_count(bpe));
             explain(env, "tokenizer", buf, tok_path ? "[yours]" : "[data]", t ? t : "(no memory for its description)");
             free(t);
+            if (!tok_path) { /* the rules it was learned under (round 6a) */
+                int k, n_req = 0, n_sp = 0;
+                char dg[32];
+                if (bpe_rules.digits == NMZ_BPE_DIGITS_GROUPED) snprintf(dg, sizeof dg, "grouped");
+                else if (bpe_rules.digits == NMZ_BPE_DIGITS_RUNS) snprintf(dg, sizeof dg, "runs");
+                else snprintf(dg, sizeof dg, "%d", bpe_rules.digits);
+                snprintf(buf, sizeof buf, "digits %s", dg);
+                t = nmz__aprintf("numbers %s; a run of one symbol at most %s%s in a token; symbols %s letters and digits "
+                                 "(--digits, --max-repeat, --symbols-apart)",
+                                 bpe_rules.digits == NMZ_BPE_DIGITS_GROUPED ? "cut as GPT-2 cuts them (with the space before)"
+                                 : bpe_rules.digits == NMZ_BPE_DIGITS_RUNS  ? "as whole runs of digits"
+                                 : bpe_rules.digits == 1                    ? "digit by digit"
+                                                                            : "in groups of digits",
+                                 bpe_rules.max_repeat ? "" : "any length",
+                                 bpe_rules.max_repeat ? (snprintf(what, sizeof what, "%d", bpe_rules.max_repeat), what) : "",
+                                 bpe_rules.symbols_apart ? "kept apart from" : "may join");
+                explain(env, "tokenizer rules", buf, tag_of(bpe_rules_set), t ? t : "(no memory for its description)");
+                free(t);
+                for (k = 0; k < nmz_bpe_size(bpe); k++)
+                    if (nmz_bpe_is_required(bpe, k)) {
+                        n_req++;
+                        n_sp += nmz_bpe_is_special(bpe, k);
+                    }
+                if (n_req_file + n_require) {
+                    snprintf(buf, sizeof buf, "%d token%s", n_req, n_req == 1 ? "" : "s");
+                    t = nmz__aprintf("%d given%s%s: %d made by merges, %d special (matched whole: the pre-tokenizer "
+                                     "would cut them); a word also with the space before it",
+                                     n_req_file + n_require, req_path ? " in " : "", req_path ? req_path : "",
+                                     n_req - n_sp, n_sp);
+                    explain(env, "required tokens", buf, "[yours]", t ? t : "(no memory for its description)");
+                    free(t);
+                }
+            }
         } else if (vocab_ascii) {
             snprintf(buf, sizeof buf, "%d chars", V);
             explain(env, "vocabulary", buf, "[yours]",
@@ -1898,6 +2004,9 @@ out:
     free(dense_sizes);
     free(pos_args);
     free(data_file);
+    free(req_file_path);
+    nmz_bpe_required_free(req_file, n_req_file);
+    free(require);
     free(from_big);
     nmz_train_opts_free(&user); /* (the steps --lr-steps allocated; o shares them, the net has its copy) */
     for (i = 0; i < n_keep; i++) free(keep[i]);

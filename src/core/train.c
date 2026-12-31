@@ -833,6 +833,54 @@ static nmz_status evaluate_range(nmz_net *net, const nmz_dataset *ds, resident *
     return evaluate_range_ex(net, ds, rd, first, count, carry, 0, loss, accuracy, NULL, NULL, psnr);
 }
 
+/* a validation set joined from parts (nmz_train_opts.val_part_rows): each part's range evaluated once, in order,
+ * and the whole set's loss, accuracy and PSNR made of theirs, weighted as one pass weighs them (rows, or the counted
+ * targets of a masked set) */
+static nmz_status evaluate_val_parts(nmz_net *net, const nmz_dataset *ds, resident *rd, const int64_t *rows, int np,
+                                     int carry, double *loss, double *accuracy, double *psnr, double *part_loss,
+                                     double *part_acc) {
+    double tl = 0.0, tw = 0.0, ta = 0.0, taw = 0.0, se = 0.0, sen = 0.0, ise = 0.0;
+    int64_t first = 0, outs = nmz_net_output_size(net);
+    int q, acc_nan = 0, psnr_nan = 0, ipsnr_nan = 0;
+    for (q = 0; q < np; q++) {
+        double l = NAN, a = NAN, p[2] = {NAN, NAN}, w, wa;
+        nmz_status s;
+        int64_t count = rows[q];
+        part_loss[q] = part_acc[q] = NAN;
+        if (count <= 0) continue;
+        if ((s = evaluate_range(net, ds, rd, first, count, carry, &l, &a, p)) != NMZ_OK) return s;
+        part_loss[q] = l;
+        part_acc[q] = a;
+        w = ds->masked ? counted_targets(ds, NULL, first, count) : (double)count;
+        wa = w;
+        if (w > 0) {
+            tl += l * w;
+            tw += w;
+        }
+        if (isnan(a)) acc_nan = 1;
+        else if (wa > 0) {
+            ta += a * wa;
+            taw += wa;
+        }
+        { /* an image output's squared errors back from the PSNR: se = n / 10^(psnr / 10) */
+            double n = (double)count * (double)outs;
+            if (isnan(p[0])) psnr_nan = 1;
+            else se += isinf(p[0]) ? 0.0 : n / pow(10.0, p[0] / 10.0);
+            if (isnan(p[1])) ipsnr_nan = 1;
+            else ise += isinf(p[1]) ? 0.0 : n / pow(10.0, p[1] / 10.0);
+            sen += n;
+        }
+        first += count;
+    }
+    if (loss) *loss = tw > 0 ? tl / tw : NAN;
+    if (accuracy) *accuracy = acc_nan || taw <= 0 ? NAN : ta / taw;
+    if (psnr) {
+        psnr[0] = psnr_nan ? NAN : psnr_of(se, sen);
+        psnr[1] = ipsnr_nan ? NAN : psnr_of(ise, sen);
+    }
+    return NMZ_OK;
+}
+
 nmz_status nmz_net_evaluate(nmz_net *net, const nmz_dataset *ds, double *loss, double *accuracy) {
     return nmz_net_evaluate_batch(net, ds, 0, loss, accuracy, NULL, NULL);
 }
@@ -1790,6 +1838,7 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     int64_t *perm = NULL, *counts = NULL, e, max_n = 0, n_val_total = 0, n_total = 0, most = 0, n_batches = 0;
     int *order = NULL, epoch, i, k;
     double *val_auc = NULL, *val_acc = NULL; /* each epoch's AUC and accuracy per output */
+    double *vp_loss = NULL, *vp_acc = NULL;  /* each validation part's loss and accuracy (val_part_rows) */
     int best_epoch = 0, keep_best = 0, has_val, shuffle_parts = po && po->shuffle_parts && n_parts > 1;
     int mid_epoch = 0; /* stopped inside an epoch: the weights are past the last measured epoch's */
     int run_epochs, copy_best; /* the epochs this run trains; the best epoch's weights copied (more than one) */
@@ -1833,6 +1882,26 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
     if (val) { /* a separate validation set: all of every part trains, val_fraction is ignored */
         if ((s = nmz__net_check_dataset(net, val)) != NMZ_OK) return s;
         if (val->n_samples < 1) return nmz__fail(NMZ_ERR_ARG, "the validation data set is empty");
+    }
+    if (o.n_val_parts > 0) { /* (round 6a) a validation set joined from parts: each part's loss too */
+        int64_t sum = 0;
+        if (!val || !o.val_part_rows)
+            return nmz__fail(NMZ_ERR_ARG, "The rows of the validation parts are given, but no validation set to cut "
+                             "into them.");
+        for (i = 0; i < o.n_val_parts; i++) {
+            if (o.val_part_rows[i] < 0) return nmz__fail(NMZ_ERR_ARG, "A validation part has a negative number of rows.");
+            sum += o.val_part_rows[i];
+        }
+        if (sum != val->n_samples)
+            return nmz__fail(NMZ_ERR_ARG, "The validation parts have %" PRId64 " row%s together, but the validation set "
+                             "has %" PRId64 ".", sum, sum == 1 ? "" : "s", val->n_samples);
+        vp_loss = malloc((size_t)o.n_val_parts * sizeof *vp_loss);
+        vp_acc = malloc((size_t)o.n_val_parts * sizeof *vp_acc);
+        if (!vp_loss || !vp_acc) {
+            free(vp_loss);
+            free(vp_acc);
+            return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+        }
     }
     pt = calloc((size_t)n_parts, sizeof *pt);
     order = malloc((size_t)n_parts * sizeof *order);
@@ -2146,8 +2215,10 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         if (has_val && phase_begin(net, epoch, NMZ_PHASE_VALIDATING, res.n_val)) goto stop_measuring;
         if (val) {
             double p[2];
-            if ((s = evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss, &res.val_accuracy,
-                                    p)) != NMZ_OK)
+            if ((s = vp_loss ? evaluate_val_parts(net, val, &rv, o.val_part_rows, o.n_val_parts, o.carry_state,
+                                                  &res.val_loss, &res.val_accuracy, p, vp_loss, vp_acc)
+                             : evaluate_range(net, val, &rv, 0, val->n_samples, o.carry_state, &res.val_loss,
+                                              &res.val_accuracy, p)) != NMZ_OK)
                 goto done;
             res.val_psnr = p[0];
         } else if (n_val_total &&
@@ -2198,6 +2269,9 @@ nmz_status nmz_net_train_parts(nmz_net *net, const nmz_dataset *const *parts, in
         info.val_psnr = res.val_psnr;
         info.clipped_batches = clipped;
         info.measured_in_training = res.measured_in_training;
+        info.val_part_loss = vp_loss;
+        info.val_part_accuracy = vp_acc;
+        info.n_val_parts = vp_loss ? o.n_val_parts : 0;
         info.improved = has_val && res.val_loss < best_val;
         if (info.improved) {
             best_val = res.val_loss;
@@ -2261,6 +2335,8 @@ done:
     free(counts);
     free(best_stats);
     free(val_auc);
+    free(vp_loss);
+    free(vp_acc);
     free(val_acc);
     nmz_tensor_free(&best);
     nmz_tensor_free(&xb);

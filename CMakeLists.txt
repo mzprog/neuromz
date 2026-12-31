@@ -98,7 +98,7 @@ set(NMZ_LIB_SOURCES # by directory
     src/backends/cpu_fast/cpu_fast_ops_c.c src/backends/cpu_fast/cpu_fast_ops_avx2.c
     src/io/nmz.c src/io/dataset.c src/io/table.c src/io/csv.c src/io/nmzd.c src/io/safetensors.c src/io/gpt2.c src/io/import.c src/io/weights.c src/io/pytorch_zip.c src/io/onnx.c src/io/llama.c src/io/dequant.c src/io/png.c
     src/text/text.c src/text/generate.c src/text/bpe.c
-    src/model/defaults.c src/model/model.c src/model/spec.c src/model/spec_old.c src/model/train_opts.c src/model/train_settings.c
+    src/model/defaults.c src/model/model.c src/model/spec.c src/model/spec_old.c src/model/train_opts.c src/model/train_settings.c src/model/review.c
     src/platform/platform.c)
 add_library(neuromz STATIC ${NMZ_LIB_SOURCES})
 # The fast CPU kernels' AVX2 + FMA micro-kernel: only its own
@@ -252,7 +252,7 @@ if(NMZ_BUILD_TESTS)
       tests/test_main.c tests/test_core.c tests/test_math.c tests/test_train.c tests/test_io.c
       tests/test_layers.c tests/test_optim.c tests/test_text.c tests/test_seq.c tests/test_gated.c
       tests/test_transformer.c tests/test_backend.c tests/test_threads.c tests/test_threads_util.c tests/test_model.c
-      tests/test_bpe.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_one_epoch.c tests/test_gpu_memory.c tests/test_checkpoint.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
+      tests/test_bpe.c tests/test_bpe_review.c tests/test_gpt2.c tests/test_table.c tests/test_parts.c tests/test_one_epoch.c tests/test_gpu_memory.c tests/test_checkpoint.c tests/test_predict.c tests/test_losses.c tests/test_ts_layers.c tests/test_cpu_fast.c tests/test_decoder.c tests/test_long_gen.c
       tests/test_memory.c tests/memory_cases.c tests/test_join.c
       tests/test_diffusion.c tests/test_limits.c tests/test_limits_io.c tests/test_limits_text.c
       tests/test_formats64.c tests/golden_models.c)

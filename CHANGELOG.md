@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Rules for a tokenizer `new --bpe N` learns (round 6a): `--digits grouped|runs|N` (how numbers are cut;
+  `grouped`, GPT-2's, stays the default), `--max-repeat N` (the longest run of one repeated symbol in a token,
+  4 by default, 0 for any length) and `--symbols-apart` / `--no-symbols-apart` (no token joins a symbol with a
+  letter or digit; on by default). They are constraints on the merges training learns, so a tokenizer is still only
+  tokens, merges, special tokens and the digit rule, and any reader encodes the same. `nmz_bpe_build` and
+  `nmz_bpe_build_file` (`nmz_bpe_build_opts`, `nmz_bpe_rules`) learn under them; `nmz_bpe_train` is unchanged.
+- Required tokens: `new ... --required FILE` (one token per line, `nmz_bpe_required_parse`) and `--require TOKEN`.
+  A token the pre-tokenizer keeps whole is joined by merges after the learned ones (and with a space before it when
+  it starts with a letter or digit); one it would cut becomes a special token. They count toward N.
+- The review of a tokenizer before training: the tokenizer keeps its recipe (the text's name and SHA-256, the size
+  asked, the rules, the required and removed tokens: the `bpe_recipe` section, skipped by older readers;
+  `nmz_bpe_get_recipe`), and `nmz_net_vocab_remove_check` / `nmz_net_vocab_remove` remove tokens and the ones
+  built on them; every other token keeps its id and bytes, and the freed ids are filled with the next merges learned
+  from the same text after the ones that stay, as many as went. Refused, with a sentence, on a
+  trained model (`nmz_net_trained`). `nmz_bpe_token_parts`, `nmz_bpe_is_special`, `nmz_bpe_is_required` for a full
+  listing.
+- `nmz_net_tokenize` (each unit's id and its bytes in the text, BPE and characters), `nmz_net_unit_find` (a unit
+  from its bytes or its label), `nmz_net_kind_name` (a model's kind in one word).
+- `nmz_train_opts.val_part_rows`: a validation set joined from several gives each part's loss and accuracy
+  (`nmz_epoch_info.val_part_loss`, `val_part_accuracy`) from the one validation pass.
 - `nmz_net_train_check` works out what a training run needs, by part
   (`nmz_train_memory`: the weights still to copy to the device, the
   gradients, the optimizer's state, the batch's tensors, the work space, the

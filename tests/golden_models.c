@@ -3,6 +3,7 @@
  * library writes with those, byte for byte. Written against the API both libraries share (numbers, not arrays of
  * dimensions), so the one file builds with either. */
 #include "golden_models.h"
+#include "internal.h" /* (nmz__bpe_drop_recipe) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,8 +193,10 @@ nmz_status golden_model_write(int i, const char *dir, char *list, size_t ln) {
         s = save_as(net, dir, name, ".structure", NMZ_SAVE_STRUCTURE, list, ln);
         break;
     case 4: /* a byte-level BPE tokenizer, a Transformer block, the chat format */
-        net = model("text 16 16:embed 16:heads=2 300:out --vocab examples/names_en.txt --bpe 300 --chat-user U: "
-                    "--chat-agent A: --optimizer adamw --batch 4 --epochs 1 --seed 7");
+        /* (GPT-2's way, as pre5b learned it: no rules; and no recipe, the "bpe_recipe" section of round 6a) */
+        net = model("text 16 16:embed 16:heads=2 300:out --vocab examples/names_en.txt --bpe 300 --max-repeat 0 "
+                    "--no-symbols-apart --chat-user U: --chat-agent A: --optimizer adamw --batch 4 --epochs 1 --seed 7");
+        if (net) nmz__bpe_drop_recipe((nmz_bpe *)nmz_net_tokenizer(net));
         if (!net || train(net, ds = names(net, 12)) != 0) break;
         s = save_as(net, dir, name, "", 0, list, ln);
         break;

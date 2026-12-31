@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* --data NAME's file, whole (*path malloc'd): env->data_path's, or NAME itself. 0, or 1 with the error set (`what`:
+ * what is not available) (model.c) */
+int nmz__model_data_file(const nmz_model_env *env, const char *name, char **path, const char *what);
+
 /* a whole number lo..hi (int64_t: `long` is 32 bits on Windows) */
 static inline int parse_int(const char *s, int64_t lo, int64_t hi, int64_t *out) {
     char *end;

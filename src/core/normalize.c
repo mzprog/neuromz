@@ -182,6 +182,8 @@ nmz_status nmz__net_set_train(nmz_net *net, const nmz_train_opts *o) {
             return nmz__last_status(); /* (copied before the old is freed, which o may read) */
     }
     steps_point(&c, b);
+    c.val_part_rows = NULL; /* (a run's own, never kept: round 6a) */
+    c.n_val_parts = 0;
     net->train = c;
     net->lr_list = b;
     if (old && old != b) free(old); /* (one list at a time) */

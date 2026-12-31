@@ -688,6 +688,12 @@ typedef struct nmz_epoch_info {
      * of one epoch, unless its loss is computed on the host (huber, gaussian_nll, heads) or it has an image output;
      * the validation is the same either way */
     int measured_in_training;
+    /* Since 2.3.0 (round 6a): with nmz_train_opts.val_part_rows, each validation part's loss and accuracy (NaN as
+     * val_loss and val_accuracy would be for it alone), n_val_parts of them, in the order given; val_loss and
+     * val_accuracy are the whole set's. NULL / 0 otherwise. Valid during the callback. */
+    const double *val_part_loss;
+    const double *val_part_accuracy;
+    int n_val_parts;
 } nmz_epoch_info;
 
 typedef struct nmz_batch_info {
@@ -851,6 +857,13 @@ typedef struct nmz_train_opts {
     int resume_epoch;
     int64_t resume_batch;
     nmz_checkpoint_fn on_checkpoint; /* since 2.3.0: a checkpoint asked for (above), with user; NULL = none */
+    /* Since 2.3.0 (round 6a): a validation set (nmz_net_train_val, nmz_net_train_parts' val) joined from several
+     * (nmz_dataset_concat): the rows of each part, in order, n_val_parts of them adding up to its rows. Each epoch
+     * then reports every part's loss and accuracy (nmz_epoch_info.val_part_loss) from the one validation pass,
+     * which runs part by part (a recurrent state carried through the set starts again at each part). NULL / 0
+     * (the default): one set. Never stored with the net. */
+    const int64_t *val_part_rows;
+    int n_val_parts;
 } nmz_train_opts;
 
 typedef struct nmz_train_result {
@@ -1077,6 +1090,12 @@ int nmz_net_is_sequence(const nmz_net *net);
 /* Context window (positions) of a Transformer: the smallest max_len of its
  * position-encoding layers; 0 if it has none (no limit). */
 int64_t nmz_net_context_length(const nmz_net *net);
+/* Since 2.3.0 (round 6a): the model's kind in one word, for lists: "diffusion" (text to image), "image-text" (a
+ * join model: an image and a text in, text out), "text" (a text model: characters or tokens), "image" (an image
+ * out), "series" (a time series STEPSxFEATURES in), "classifier" (cross-entropy, or a heads loss with a bce or ce
+ * head), "regression" (anything else); "" for NULL. With a text model's context: nmz_net_context_length (0 for a
+ * recurrent one, which reads any length; its training sequence is nmz_net_train_config(net)->seq_len). */
+const char *nmz_net_kind_name(const nmz_net *net);
 /* a join model's image (its first image branch): C, H, W, and the positions before the text (the image's squares).
  * 1, or 0 for a model without one */
 int nmz_net_image_input(const nmz_net *net, int64_t *c, int64_t *h, int64_t *w, int64_t *prefix);
@@ -1375,7 +1394,8 @@ int nmz_bpe_size(const nmz_bpe *b);        /* tokens */
  * it (" 2026"); 1: each digit a piece of its own; N (2..254): runs cut into groups of up to N from the left;
  * NMZ_BPE_DIGITS_RUNS: each run of digits a piece of its own. With any rule but the default, the space before
  * a number is not part of it, and the pattern runs on the text between numbers (Hugging Face's Digits
- * pre-tokenizer). Imports set it from the model's own files; a tokenizer trained here keeps the default. */
+ * pre-tokenizer). Imports set it from the model's own files; nmz_bpe_build (`new --bpe N --digits RULE`) learns
+ * under it; nmz_bpe_train keeps the default. */
 #define NMZ_BPE_DIGITS_GROUPED 0
 #define NMZ_BPE_DIGITS_RUNS 255
 nmz_status nmz_bpe_set_digits(nmz_bpe *b, int rule);
@@ -1391,6 +1411,75 @@ const unsigned char *nmz_bpe_token(const nmz_bpe *b, int id, size_t *len); /* it
 int nmz_bpe_special_count(const nmz_bpe *b);
 int nmz_bpe_special_id(const nmz_bpe *b, int i);
 int nmz_bpe_find(const nmz_bpe *b, const char *token); /* the id of a token's exact bytes, -1 if none */
+#define NMZ_HAVE_BPE_REVIEW 1
+
+/* Since 2.3.0 (round 6a): rules for a tokenizer learned here, tokens it must hold, tokens it must not.
+ * NMZ_HAVE_BPE_REVIEW: these, nmz_net_tokenize, nmz_net_unit_find, nmz_net_trained and nmz_net_vocab_remove*.
+ * Every rule but the digit rule is a constraint on the merges training may learn, so the tokenizer is still only
+ * tokens, merges, special tokens and the digit rule: any reader of the "bpe" section encodes a text the same. */
+typedef struct nmz_bpe_rules {
+    int digits;        /* NMZ_BPE_DIGITS_*: how numbers are cut (default NMZ_BPE_DIGITS_GROUPED, GPT-2's, the
+                          only one GPT-2's own files carry)                                                      */
+    int max_repeat;    /* the longest run of one repeated symbol a token may hold ("....." -> "...." "." with 4);
+                          default 4, 0 = any length                                                             */
+    int symbols_apart; /* 1 (default): no token joins a symbol (a character that is no letter, digit or white space)
+                          with a letter or digit; GPT-2's pattern keeps them in separate pieces already except in
+                          its contractions 's 't 're 've 'm 'll 'd, which become ' and the letters              */
+} nmz_bpe_rules;
+nmz_bpe_rules nmz_bpe_rules_defaults(void); /* grouped, 4, 1 */
+
+typedef struct nmz_bpe_build_opts {
+    int vocab_size;                          /* tokens: 256 bytes + merges + special tokens                    */
+    nmz_bpe_rules rules;
+    const char *const *specials;             /* special tokens; the first is the end of a text ("<|endoftext|>") */
+    int n_specials;
+    /* tokens the vocabulary must hold, as given (nmz_bpe_required_parse reads a file's). One the pre-tokenizer
+     * keeps whole becomes an ordinary token made by merges (joined after the learned ones, so its own text
+     * encodes to it); one it would cut ("<|user|>", "e.g.") a special token, matched whole wherever a text has it.
+     * One that starts with a letter or digit is also required with a space before it (" word"), as running text
+     * has it. Duplicates, single bytes and the special tokens take no place. */
+    const char *const *required;
+    int n_required;
+    const unsigned char *const *removed;     /* tokens never learned (a review's removed ones): bytes and lengths */
+    const size_t *removed_len;
+    int n_removed;
+} nmz_bpe_build_opts;
+nmz_bpe_build_opts nmz_bpe_build_defaults(void); /* vocab_size 0 (to set), the default rules, nothing else */
+/* Learn a tokenizer from UTF-8 text under o (nmz_bpe_train is this with no rules: GPT-2's way, as before). */
+nmz_status nmz_bpe_build(nmz_bpe **out, const char *text, size_t n, const nmz_bpe_build_opts *o);
+/* The same from a file (read as nmz_bpe_train_file reads it), keeping its recipe with the tokenizer: `name` (what
+ * the file is called where it lives, e.g. `new`'s --vocab NAME; NULL: path), the file's SHA-256, the size asked,
+ * the rules, the required and removed tokens. The recipe is saved in the model file's "bpe_recipe" section (older
+ * readers skip it) and lets nmz_net_vocab_remove re-learn the tokenizer. *n_bytes (may be NULL): bytes trained on. */
+nmz_status nmz_bpe_build_file(nmz_bpe **out, const char *path, const char *name, const nmz_bpe_build_opts *o,
+                              size_t *n_bytes);
+/* A required-tokens file's text -> its tokens (*tokens and each one malloc'd; nmz_bpe_required_free): UTF-8, one
+ * token per line (a BOM and CR LF fine), white space at either end of a line removed, empty lines skipped; \s is a
+ * space ("\sthe" is " the"), \t a tab, \n a line break, \\ a backslash; any other backslash is itself. */
+nmz_status nmz_bpe_required_parse(const char *text, size_t n, char ***tokens, int *n_tokens);
+nmz_status nmz_bpe_required_read(const char *path, char ***tokens, int *n_tokens); /* the same from a file */
+void nmz_bpe_required_free(char **tokens, int n_tokens);
+/* How a tokenizer was built (nmz_bpe_build_file): 1 and *out filled when it keeps its recipe, 0 when not (a
+ * tokenizer of an older version, an import, GPT-2's files). Strings stay the tokenizer's. */
+typedef struct nmz_bpe_recipe {
+    const char *data;     /* the text it was learned from, as named when built (a path or a server's dataset)  */
+    char sha256[65];      /* that file's SHA-256, hex                                                          */
+    uint64_t data_bytes;  /* that file's size                                                               */
+    int size;             /* the tokens asked for                                                            */
+    nmz_bpe_rules rules;
+    int n_required;       /* required tokens as given (nmz_bpe_required_token)                               */
+    int n_removed;        /* tokens removed so far, with the ones that went with them (nmz_bpe_removed_token) */
+} nmz_bpe_recipe;
+int nmz_bpe_get_recipe(const nmz_bpe *b, nmz_bpe_recipe *out);
+const unsigned char *nmz_bpe_required_token(const nmz_bpe *b, int i, size_t *len); /* NULL out of range */
+const unsigned char *nmz_bpe_removed_token(const nmz_bpe *b, int i, size_t *len);
+/* 1 when token `id` is there because it is required (a required token or its " word" form) */
+int nmz_bpe_is_required(const nmz_bpe *b, int id);
+/* 1 when `id` is a special token (matched whole in a text, never made by merges) */
+int nmz_bpe_is_special(const nmz_bpe *b, int id);
+/* The two tokens the merge that makes `id` joins (the first such merge by rank): 1 and *left, *right set; 0 for one
+ * of the 256 bytes, a special token, or a token no merge makes (left, right may be NULL). */
+int nmz_bpe_token_parts(const nmz_bpe *b, int id, int *left, int *right);
 
 /* Since 2.3.0 its counts and dimensions are int64_t (int before). */
 typedef struct nmz_dataset {
@@ -2115,6 +2204,28 @@ int nmz_net_unit_count(const nmz_net *net);
  * *ids is malloc'd. */
 nmz_status nmz_vocab_encode(const nmz_vocab *v, const char *text, size_t n, int **ids, int64_t *n_ids, uint32_t *bad);
 
+/* Since 2.3.0 (round 6a): how the model's tokenizer cuts a text (`tokenize "TEXT"`): per unit its id and where
+ * its bytes are in the text given, text[at .. at + len). A BPE model: one span per token; a character model: one
+ * per character (a CR LF is one line-break unit of 2 bytes, a character its vocabulary's normalisation removes
+ * has none, a leading BOM none). Flags: NMZ_TOKENIZE_SPECIAL reads special tokens' text as those tokens (as
+ * training data and a prime are read: what the command should show); NMZ_TOKENIZE_UNKNOWN makes a character
+ * outside a character vocabulary a span of id -1 instead of an error. *spans malloc'd (free()). Not a text
+ * model: NMZ_ERR_ARG. Show a unit with nmz_net_unit_label. */
+typedef struct nmz_unit_span {
+    int id;
+    int64_t at, len;
+} nmz_unit_span;
+#define NMZ_TOKENIZE_SPECIAL 1u
+#define NMZ_TOKENIZE_UNKNOWN 2u
+nmz_status nmz_net_tokenize(const nmz_net *net, const char *text, size_t n, unsigned flags, nmz_unit_span **spans,
+                            int64_t *count);
+/* Since 2.3.0 (round 6a): the id of the unit written as `text`: its own bytes, or as the views label it
+ * (nmz_net_unit_label, Unicode or ASCII: "␣the", "⏎", "\xNN"); -1 when the model has none such. */
+int nmz_net_unit_find(const nmz_net *net, const char *text);
+/* Since 2.3.0 (round 6a): 1 when the net has been trained: a training step taken (nmz_net_step > 0), an
+ * optimizer's state kept (in memory or in its model file), or read from a checkpoint inside an epoch. */
+int nmz_net_trained(const nmz_net *net);
+
 /* Gate activity of every LSTM and GRU layer over ids[0..n): one stream in
  * evaluation mode, the state carried through passes of 256 positions. */
 typedef struct nmz_gate_layer {
@@ -2271,6 +2382,25 @@ typedef struct nmz_model_env {
  * Every choice is explained through env->print, one line each. On success
  * *out is the built net with its training configuration (and vocabulary). */
 nmz_status nmz_model_new(int argc, char *const *argv, const nmz_model_env *env, nmz_net **out);
+/* `new`'s tokenizer options (with --bpe N, round 6a): --digits grouped|runs|N, --max-repeat N, --symbols-apart /
+ * --no-symbols-apart, --required FILE (through env->data_path, as --vocab FILE), --require TOKEN (repeatable).
+ * The tokenizer keeps its recipe (nmz_bpe_build_file, the name --vocab gave). */
+
+/* Since 2.3.0 (round 6a): the review of a tokenizer `new --bpe` built, before the model trains. Removing tokens:
+ * the ones asked for and every token built only on them go (the check lists them all); every other token keeps its
+ * id and its bytes, and the merges that stay keep their order. The places that went are filled, in the same ids,
+ * with the next merges learned from the same text (env->data_path maps the recipe's name to a file, as for `new`;
+ * it must have the same SHA-256) after the merges that stay, under the same rules, every token removed now or before
+ * banned: exactly as many as went. Refused, with a sentence saying why and nothing changed: a trained net
+ * (nmz_net_trained), a tokenizer without a recipe, a byte token, <|endoftext|>, a required or special token, one a
+ * required token is built on, an id out of range, the text gone or changed (refused by the check too), or a text
+ * with too few pairs left to fill the places (the removal only). The check gives the ids that would go (ascending;
+ * *going malloc'd), so a program asks before removing; the removal gives the ids of the new tokens: the same ids,
+ * *n_added == *n_going (*added malloc'd, may be NULL). The net's layers keep their sizes. */
+nmz_status nmz_net_vocab_remove_check(const nmz_net *net, const int *ids, int n, const nmz_model_env *env, int **going,
+                                      int *n_going);
+nmz_status nmz_net_vocab_remove(nmz_net *net, const int *ids, int n, const nmz_model_env *env, int **added,
+                                int *n_added);
 /* One explanation line: "  WHAT  VALUE  [TAG]  WHY" in the columns `new` uses. */
 void nmz_model_format(char *buf, size_t n, const char *what, const char *value, const char *tag, const char *why);
 

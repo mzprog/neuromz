@@ -643,6 +643,7 @@ static void sec_lr_steps(nmz_net *net, nmz_writer *w) {
 
 /* byte-level BPE models: the tokenizer */
 static void sec_bpe(nmz_net *net, nmz_writer *w) { nmz__bpe_write(net->bpe, w, put_bytes); }
+static void sec_bpe_recipe(nmz_net *net, nmz_writer *w) { nmz__bpe_recipe_write(net->bpe, w, put_bytes); }
 
 /* losses for forecasting: huber, gaussian_nll and heads with their
  * parameters (only for those, so other models stay
@@ -768,6 +769,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_rel = has_train_rel(net);
         int with_src = net->data_path != NULL || net->n_item_hash > 0;
         int with_bpe = net->bpe != NULL;
+        int with_recipe = with_bpe && nmz__bpe_has_recipe(net->bpe); /* (round 6a: older readers skip it) */
         int with_groups = with_norm && net->norm_per_element;
         int with_steps = o->schedule == NMZ_SCHED_STEPS;
         int with_loss = NMZ__HOST_LOSS(net->loss);
@@ -778,7 +780,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_app = net->app_data != NULL;
         int with_resume = net->ckpt.valid && !(flags & NMZ_SAVE_STRUCTURE);
         nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
-                                    with_ext2 + with_rel + with_src + with_bpe + with_groups + with_steps + with_loss +
+                                    with_ext2 + with_rel + with_src + with_bpe + with_recipe + with_groups + with_steps + with_loss +
                                     with_gen + with_chat + with_diff + with_app + with_resume));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
@@ -794,6 +796,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_rel) write_section(net, w, "train_rel", sec_train_rel);
         if (with_src) write_section(net, w, "data_source", sec_data_source);
         if (with_bpe) write_section(net, w, "bpe", sec_bpe);
+        if (with_recipe) write_section(net, w, "bpe_recipe", sec_bpe_recipe);
         if (with_steps) write_section(net, w, "lr_steps", sec_lr_steps);
         if (with_loss) write_section(net, w, "loss", sec_loss);
         if (with_gen) write_section(net, w, "generate", sec_generate);
@@ -1228,6 +1231,10 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             if (nmz__bpe_read(&b, r, get_bytes) != NMZ_OK) r->err = nmz__last_status();
             nmz_bpe_free(net->bpe);
             net->bpe = b;
+        }
+        else if (!strcmp(tag, "bpe_recipe")) { /* how `new --bpe` built the tokenizer read before it */
+            if (!net->bpe) r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt file: a bpe_recipe section without a tokenizer");
+            else if (nmz__bpe_recipe_read(net->bpe, r, get_bytes, len) != NMZ_OK) r->err = nmz__last_status();
         }
         else if (!strcmp(tag, "loss")) {
             nmz_status ls = nmz__loss_section_read(net, r); /* checked against the header's loss after the sections */

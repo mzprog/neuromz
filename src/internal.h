@@ -514,6 +514,18 @@ size_t nmz__cudnn_path(char *buf, size_t n);
 /* the "bpe" section of model files (bpe.c, read and written by io/nmz.c) */
 nmz_status nmz__bpe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
 nmz_status nmz__bpe_read(nmz_bpe **out, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t));
+/* round 6a (bpe.c): the "bpe_recipe" section (after "bpe"; len: the section's bytes), and the review of a tokenizer
+ * `new --bpe` built: the ids that go with removing ids[0..n) (refusing what cannot go, in a sentence), its source's
+ * SHA-256 checked against the file at path, and the tokenizer learned again from that file with the going tokens
+ * banned, at the old one's size */
+int nmz__bpe_has_recipe(const nmz_bpe *b);
+nmz_status nmz__bpe_recipe_write(const nmz_bpe *b, nmz_writer *w, nmz_status (*put)(nmz_writer *, const void *, size_t));
+nmz_status nmz__bpe_recipe_read(nmz_bpe *b, nmz_reader *r, nmz_status (*get)(nmz_reader *, void *, size_t), uint64_t len);
+nmz_status nmz__bpe_going(const nmz_bpe *b, const int *ids, int n, int **going, int *n_going);
+nmz_status nmz__bpe_source_check(const nmz_bpe *b, const char *path);
+nmz_status nmz__bpe_refill(const nmz_bpe *old, const char *path, const int *going, int n_going, nmz_bpe **out);
+void nmz__sha256_hex(const void *p, size_t n, char hex[65]); /* tests */
+void nmz__bpe_drop_recipe(nmz_bpe *b); /* tests: a tokenizer as one written before round 6a */
 /* `new ... --tokenizer PATH`: GPT-2's files in a directory, or a model's tokenizer */
 nmz_status nmz__load_tokenizer(const char *path, nmz_bpe **out);
 /* The product of the dimensions (1 for rank 0), checked: every dimension >= 0, and neither the product nor its
