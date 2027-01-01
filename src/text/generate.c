@@ -41,9 +41,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* the prime's bytes: prime_n of them, or its strlen when prime_n is 0 (round 6c: a prime may hold a zero byte) */
+static size_t prime_len(const nmz_gen_opts *o) { return !o->prime ? 0 : o->prime_n ? o->prime_n : strlen(o->prime); }
+
 nmz_gen_opts nmz_gen_defaults(void) {
     nmz_gen_opts o;
     o.prime = NULL;
+    o.prime_n = 0;
     o.length = 200;
     o.temperature = 1.0f;
     o.top_k = 0;
@@ -87,7 +91,7 @@ int64_t nmz_gen_window(const nmz_net *net, const nmz_gen_opts *opts) {
     for (i = 0; i < net->n_layers; i++) attn |= nmz_layer_has_attention(net->layers[i]);
     L = opts->context > 0 ? opts->context : nmz_net_context_length(net);
     if (!attn || L <= 0) return 0;
-    if (opts->prime && *opts->prime && nmz_net_encode(net, opts->prime, strlen(opts->prime), &ids, &np, NULL) != NMZ_OK)
+    if (prime_len(opts) && nmz_net_encode(net, opts->prime, prime_len(opts), &ids, &np, NULL) != NMZ_OK)
         np = 1; /* a prime the model refuses: generation says so */
     free(ids);
     need = nmz__add64(np > 0 ? np : 1, opts->length > 0 ? opts->length : 0); /* (-1: past int64_t) */
@@ -525,7 +529,7 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
         size_t nt = 0;
         int *pt = NULL;
         end_id = nmz_bpe_special_count(bp) > 0 ? nmz_bpe_special_id(bp, 0) : -1;
-        if (o.prime && *o.prime && (s = nmz_bpe_encode(bp, o.prime, strlen(o.prime), 1, &pt, &nt)) != NMZ_OK) return s;
+        if (prime_len(&o) && (s = nmz_bpe_encode(bp, o.prime, prime_len(&o), 1, &pt, &nt)) != NMZ_OK) return s;
         if (nt == 0 || (npx && end_id >= 0 && pt[0] != end_id)) { /* (after an image: a text's start first) */
             int *q = malloc((nt + 1) * sizeof *q);
             if (!q) {
@@ -550,8 +554,8 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     }
     end_id = nmz_vocab_index(v, '\n');
     /* prime → ids (normalised like the training text, e.g. tashkeel stripped) */
-    if (o.prime && *o.prime) {
-        if ((s = nmz_utf8_decode(o.prime, strlen(o.prime), &pcp, &np, &bad)) != NMZ_OK) return s;
+    if (prime_len(&o)) {
+        if ((s = nmz_utf8_decode(o.prime, prime_len(&o), &pcp, &np, &bad)) != NMZ_OK) return s;
         np = nmz_text_normalize(pcp, np, v->normalize);
         if (npx && np && pcp[0] != '\n') { /* after an image: a text's start first */
             uint32_t *q = realloc(pcp, (np + 1) * sizeof *q);

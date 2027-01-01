@@ -230,6 +230,9 @@ typedef struct reader_ext {
     uint64_t opt_len;
     uint32_t opt_crc_before, opt_crc_read, opt_crc;
     size_t cfg_end; /* the count at the end of the layer config being read (0: none) */
+    /* LOAD_OFFSETS: where each parameter's values begin in the file, in the file's order (round 6c) */
+    int64_t *offs;
+    int64_t n_offs, cap_offs;
 } reader_ext;
 
 size_t nmz__config_left(nmz_reader *r) {
@@ -1355,7 +1358,7 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
 /* how load_body reads: every value (LOAD_FULL); measuring, up to the layers and their optimizer state, *out
  * staying NULL (LOAD_MEASURE); or the whole file with nothing allocated for the values, which are passed over:
  * a structure-only net (LOAD_STRUCTURE). The last two run between nmz__measure_begin and nmz__measure_end. */
-enum { LOAD_FULL, LOAD_MEASURE, LOAD_STRUCTURE };
+enum { LOAD_FULL, LOAD_MEASURE, LOAD_STRUCTURE, LOAD_OFFSETS };
 
 static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
     unsigned char magic[8] = {0};
@@ -1533,7 +1536,26 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
                 nmz__fail(NMZ_ERR_FORMAT, "layer %u parameter %u does not match the layer's shape", i, j);
                 goto fail;
             }
-            if (!(flags & NMZ__FILE_STRUCTURE)) { /* a structure file has no values */
+            if (mode == LOAD_OFFSETS) { /* where the values are, passed over unread (the explorer reads slices) */
+                reader_ext *x = (reader_ext *)r;
+                const int64_t bytes = nmz__mul64(v->size, 4);
+                if (x->n_offs == x->cap_offs) {
+                    int64_t nc = x->cap_offs ? 2 * x->cap_offs : 64, *q = NULL;
+                    if ((uint64_t)nc <= SIZE_MAX / sizeof *q) q = realloc(x->offs, (size_t)nc * sizeof *q);
+                    if (!q) {
+                        r->err = nmz__fail(NMZ_ERR_NOMEM, "out of memory");
+                        goto fail;
+                    }
+                    x->offs = q;
+                    x->cap_offs = nc;
+                }
+                x->offs[x->n_offs++] = (int64_t)x->count;
+                if (bytes < 0 || nmz__fseek64(r->f, bytes, SEEK_CUR) != 0) {
+                    r->err = nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file (truncated model?)");
+                    goto fail;
+                }
+                x->count += (size_t)bytes;
+            } else if (!(flags & NMZ__FILE_STRUCTURE)) { /* a structure file has no values */
                 if (read_f32s(r, nmz__hw(v), (size_t)v->size) != NMZ_OK) goto fail;
             }
         }
@@ -1558,7 +1580,17 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
         r->err = s;
         goto fail;
     }
-    {
+    if (mode == LOAD_OFFSETS) { /* the values were passed over: no checksum to compare, only its place */
+        unsigned char b[4];
+        if (fread(b, 1, 4, r->f) != 4) {
+            nmz__fail(NMZ_ERR_FORMAT, "unexpected end of file (missing checksum)");
+            goto fail;
+        }
+        if (fgetc(r->f) != EOF) {
+            nmz__fail(NMZ_ERR_FORMAT, "unexpected data after the end of the model");
+            goto fail;
+        }
+    } else {
         uint32_t expect = 0, stored = 0;
         unsigned char b[4];
         if (file_crc(r, net, &expect) != NMZ_OK) goto fail;
@@ -1576,7 +1608,7 @@ static nmz_status load_body(nmz_reader *r, nmz_net **out, int mode) {
             goto fail;
         }
     }
-    if (mode == LOAD_STRUCTURE) {
+    if (mode == LOAD_STRUCTURE || mode == LOAD_OFFSETS) {
         net->structure_only = 1; /* its tensors are shaped, nothing is allocated */
     } else if (flags & NMZ__FILE_STRUCTURE) { /* no values to compute with: no gradients or optimizer state either */
         if ((s = nmz_net_drop_training_state(net)) != NMZ_OK) {
@@ -1632,6 +1664,38 @@ nmz_status nmz_net_load_structure(nmz_net **out, const char *path) {
     nmz__measure_end();
     fclose(x.r.f);
     return s;
+}
+
+nmz_status nmz__load_offsets(const char *path, nmz_net **out, int64_t **offsets, int64_t *n) {
+    reader_ext x;
+    nmz_status s;
+    unsigned char head[16];
+    *out = NULL;
+    *offsets = NULL;
+    *n = 0;
+    memset(&x, 0, sizeof x);
+    x.r.f = nmz__fopen(path, "rb");
+    if (!x.r.f) return nmz__open_fail(path, errno);
+    /* a structure file has no values to read a slice of: said before anything else is read */
+    if (fread(head, 1, sizeof head, x.r.f) == sizeof head && !memcmp(head, k_magic, sizeof k_magic) &&
+        (le_u32(head + 12) & NMZ__FILE_STRUCTURE)) {
+        fclose(x.r.f);
+        return nmz__fail(NMZ_ERR_STATE, "'%s' is a model's structure without its parameters: it has no weights to "
+                                        "read", path);
+    }
+    rewind(x.r.f);
+    x.path = path; /* (the optimizer's state passed over, as a full read does) */
+    nmz__measure_begin(); /* the values stay in the file: nothing is allocated for them */
+    s = load_body(&x.r, out, LOAD_OFFSETS);
+    nmz__measure_end();
+    fclose(x.r.f);
+    if (s != NMZ_OK) {
+        free(x.offs);
+        return s;
+    }
+    *offsets = x.offs;
+    *n = x.n_offs;
+    return NMZ_OK;
 }
 
 /* ---------------------------------------------------------- copying a file

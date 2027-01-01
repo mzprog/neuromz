@@ -3217,7 +3217,104 @@ static void test_pass_memory_gpu(void) {
     nmz_backend_select("cpu");
 }
 
+/* round 6c: the explorer's values of every stage on the GPU equal the CPU's (a Transformer, recurrent layers, a
+ * convolution), and its weights slices (the same model loaded on each) */
+static float *explore_all(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos, int64_t *total) {
+    const int S = nmz_net_stage_count(net);
+    nmz_stage_ask *asks = calloc((size_t)(S > 0 ? S : 1), sizeof *asks);
+    int64_t sum = 0, at = 0;
+    float *v;
+    int s;
+    nmz_stage st;
+    for (s = 0; s < S; s++)
+        if (nmz_net_stage(net, s, &st) == NMZ_OK) sum += 3 * st.units;
+    v = calloc((size_t)(sum > 0 ? sum : 1), sizeof *v);
+    for (s = 0; s < S && v && asks; s++) {
+        if (nmz_net_stage(net, s, &st) != NMZ_OK) continue;
+        asks[s].stage = s;
+        asks[s].count = st.units;
+        asks[s].input = v + at;
+        asks[s].z = v + at + st.units;
+        asks[s].a = v + at + 2 * st.units;
+        at += 3 * st.units;
+    }
+    if (!v || !asks || nmz_net_stage_values(net, ids, n, x, pos, asks, S) != NMZ_OK) {
+        CHECK_MSG(0, "stage values: %s", nmz_last_error());
+        free(v);
+        v = NULL;
+    }
+    free(asks);
+    *total = sum;
+    return v;
+}
+
+static void explore_case(int argc, char **argv, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos) {
+    nmz_model_env env;
+    nmz_net *a = NULL, *b = NULL;
+    const char *path = test_path("t_gpu_explore.nmz");
+    float *va = NULL, *vb = NULL;
+    int64_t na = 0, nb = 0, k;
+    double worst = 0;
+    memset(&env, 0, sizeof env);
+    env.print = quiet_print;
+    nmz_backend_select("cpu");
+    CHECK_OK(nmz_model_new(argc, argv, &env, &a));
+    if (a) CHECK_OK(nmz_net_save(a, path));
+    CHECK_OK(nmz_backend_select("cuda"));
+    CHECK_OK(nmz_net_load(&b, path));
+    if (a && b) {
+        va = explore_all(a, ids, n, x, pos, &na);
+        vb = explore_all(b, ids, n, x, pos, &nb);
+        CHECK(na == nb && na > 0);
+        for (k = 0; va && vb && k < na; k++) {
+            const double d = fabs((double)va[k] - (double)vb[k]) / (1.0 + fabs((double)va[k]));
+            if (d > worst) worst = d;
+        }
+        CHECK_MSG(va && vb && worst < 1e-3, "%s: the GPU's values differ from the CPU's by %g", argv[1], worst);
+        { /* a weights slice of every stage: the same values */
+            int s, bad = 0;
+            for (s = 0; s < nmz_net_stage_count(a); s++) {
+                nmz_stage st;
+                float w1[64], w2[64], b1[8], b2[8];
+                int64_t c, ic;
+                if (nmz_net_stage(a, s, &st) != NMZ_OK) continue;
+                c = st.units < 8 ? st.units : 8;
+                ic = st.links == NMZ_LINKS_ONE_TO_ONE ? c : st.inputs < 8 / (st.kernel > 1 ? st.kernel : 1) ? st.inputs : 1;
+                CHECK_OK(nmz_net_stage_weights(a, s, 0, c, 0, ic, w1, b1));
+                CHECK_OK(nmz_net_stage_weights(b, s, 0, c, 0, ic, w2, b2));
+                bad += st.links != NMZ_LINKS_NONE && memcmp(w1, w2, (size_t)(st.links == NMZ_LINKS_ONE_TO_ONE ? c : c * ic * st.kernel) * sizeof *w1);
+                bad += memcmp(b1, b2, (size_t)c * sizeof *b1) != 0;
+            }
+            CHECK(bad == 0);
+        }
+    }
+    free(va);
+    free(vb);
+    nmz_net_free(a);
+    nmz_net_free(b);
+    nmz_backend_select("cpu");
+    remove(path);
+}
+
+static void test_explore_gpu(void) {
+    static const int ids[9] = {40, 69, 76, 76, 79, 0, 87, 79, 82};
+    char *t[] = {"text", "8", "16:embed", "16:heads=2", "16:heads=2", "96:out", "--vocab", "ascii", "--seed", "3"};
+    char *r[] = {"text", "8", "6:embed", "5:lstm", "4:gru", "3:rnn", "96:out", "--vocab", "ascii", "--seed", "4"};
+    char *c[] = {"1x8x8", "3:conv:k=3:relu", "3:pool:k=2", "4:softmax", "--seed", "2", "--normalize", "none"};
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    int64_t sh[4] = {1, 1, 8, 8};
+    int j;
+    explore_case(10, t, ids, 9, NULL, 7);
+    explore_case(10, t, ids, 9, NULL, -1);
+    explore_case(11, r, ids, 9, NULL, 4);
+    CHECK_OK(nmz_tensor_init(&x, 4, sh));
+    for (j = 0; j < 64; j++) x.data[j] = (float)((j * 13 % 17) - 8) / 8.0f;
+    explore_case(8, c, NULL, 0, &x, 20);
+    nmz_tensor_free(&x);
+}
+
 const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
+                               {"gpu/explore", test_explore_gpu},
                                {"gpu/ops_gemm", test_ops_gemm},
                                {"gpu/ops_reductions", test_ops_reductions},
                                {"gpu/ops_activations_losses", test_ops_activations},

@@ -151,6 +151,8 @@ static nmz_param ffn_param(nmz_layer *l, int i) {
     }
 }
 
+nmz_act nmz__ffn_act(const nmz_layer *l) { return l && l->ops == &nmz__ffn_ops ? ((const ffn_layer *)l->self)->act : NMZ_ACT_LINEAR; }
+
 static nmz_status ffn_save(const nmz_layer *l, nmz_writer *w) {
     const ffn_layer *f = l->self;
     nmz_write_size(w, f->F_req);

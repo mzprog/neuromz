@@ -684,6 +684,19 @@ size_t nmz__block_measure(const nmz_layer *l); /* the memory one more block like
 int nmz__tied_embedding(const nmz_layer *l);          /* index of the shared embedding, or -1 */
 size_t nmz__kink_signature(const nmz_layer *l, float *out); /* relu sides inside ffn/block (gradcheck) */
 int nmz__gated_init_used(const nmz_layer *l); /* lstm or gru */
+/* the explorer's view of a few layers' settings (explore.c): an ffn's activation, a glu_ffn's (NMZ_ACT_SIGMOID
+ * standing for silu, or NMZ_ACT_GELU_TANH; -1 another layer), an rmsnorm's ε, a tied output's table (the
+ * embedding's W; NULL until the net is built) */
+nmz_act nmz__ffn_act(const nmz_layer *l);
+int nmz__glu_act(const nmz_layer *l);
+double nmz__rmsnorm_eps(const nmz_layer *l);
+const nmz_tensor *nmz__tied_table(const nmz_layer *l);
+/* the net's stages (explore.c), kept with it and freed with it */
+struct nmz__stages;
+void nmz__stages_free(struct nmz__stages *t);
+/* io/nmz.c: a model file's structure read with the file offset of each parameter's values (every parameter of
+ * every layer in the file's order, *n of them, malloc'd), the values passed over and not checked (no checksum) */
+nmz_status nmz__load_offsets(const char *path, nmz_net **out, int64_t **offsets, int64_t *n);
 int nmz__lstm_init_used(const nmz_layer *l);
 float nmz__lstm_forget_bias(const nmz_layer *l);
 /* recurrent.c helpers shared by rnn/lstm/gru */
@@ -945,6 +958,7 @@ struct nmz_net {
 
     int diffusion; /* a diffusion model (diffusion.c), its settings */
     nmz_diffusion diff;
+    struct nmz__stages *stages; /* the explorer's stages (explore.c), made when first asked for */
 };
 /* net.c: store an already sorted, distinct hash set (takes ownership) */
 void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int64_t n);

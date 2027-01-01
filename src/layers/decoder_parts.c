@@ -231,6 +231,8 @@ static nmz_param rms_param(nmz_layer *l, int i) {
     return i == 0 ? mkparam("g", &k->g, &k->dg) : none;
 }
 
+double nmz__rmsnorm_eps(const nmz_layer *l) { return l && l->ops == &nmz__rmsnorm_ops ? ((const rms_layer *)l->self)->eps : 0.0; }
+
 static nmz_status rms_save(const nmz_layer *l, nmz_writer *w) {
     const rms_layer *k = l->self;
     return nmz_write_f64(w, k->eps);
@@ -1136,6 +1138,8 @@ static nmz_param glu_param(nmz_layer *l, int i) {
     default: return none;
     }
 }
+
+int nmz__glu_act(const nmz_layer *l) { return l && l->ops == &nmz__glu_ffn_ops ? (int)((const glu_layer *)l->self)->act : -1; }
 
 static nmz_status glu_save(const nmz_layer *l, nmz_writer *w) {
     const glu_layer *k = l->self;

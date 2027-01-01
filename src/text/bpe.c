@@ -377,13 +377,13 @@ nmz_status nmz_bpe_set_digits(nmz_bpe *b, int rule) {
 }
 int nmz_bpe_special_id(const nmz_bpe *b, int i) { return b && i >= 0 && i < b->n_special ? b->special[i] : -1; }
 
-int nmz_bpe_find(const nmz_bpe *b, const char *s) {
-    size_t n;
+int nmz_bpe_find(const nmz_bpe *b, const char *s) { return s ? nmz_bpe_find_n(b, s, strlen(s)) : -1; }
+
+int nmz_bpe_find_n(const nmz_bpe *b, const void *token, size_t n) { /* its bytes with their length: a zero byte too */
     int i;
-    if (!b || !s) return -1;
-    n = strlen(s);
+    if (!b || (!token && n)) return -1;
     for (i = 0; i < b->n; i++)
-        if ((size_t)b->len[i] == n && !memcmp(b->tok[i], s, n)) return i;
+        if ((size_t)b->len[i] == n && (!n || !memcmp(b->tok[i], token, n))) return i;
     return -1;
 }
 

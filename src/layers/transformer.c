@@ -567,6 +567,10 @@ static nmz_param tied_param(nmz_layer *l, int i) {
     return i == 0 && !t->no_bias ? mkparam("b", &t->b, &t->db) : none;
 }
 
+const nmz_tensor *nmz__tied_table(const nmz_layer *l) {
+    return l && l->ops == &nmz__tied_output_ops ? ((const tied_layer *)l->self)->E : NULL;
+}
+
 /* the vocabulary size; its top bit says "no bias" (files of models with a
  * bias are unchanged) */
 static nmz_status tied_save(const nmz_layer *l, nmz_writer *w) {

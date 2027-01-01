@@ -211,6 +211,13 @@ offset field
 end    u32          CRC-32 (IEEE, reflected 0xEDB88320) of every byte above
 ```
 
+A parameter's values are raw little-endian float32, uncompressed and contiguous, in its dims' order (row after row),
+right after its dims: a reader that has walked the layers (reading only the heads and seeking past the values) knows
+where every parameter's values are, and can read any slice of a tensor at its place without reading the rest. The
+explorer's file reader does so (`nmz_model_file_open`, `nmz_model_file_stage_weights`, since 2.3.0, round 6c): it
+reads a model larger than the memory a slice at a time. Only the CRC cannot be checked that way (it covers every
+byte), so that reader trusts the file as it is; format 4's wide sizes change the heads, not the values.
+
 | section | content | written |
 |---|---|---|
 | `norm_groups` | u32 1 (`NMZ_NORM_GROUPS_FEATURE`) | unfitted net with per-value groups; before `normalize` |

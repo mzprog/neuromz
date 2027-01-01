@@ -39,6 +39,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NMZ_HAVE_GEN_BYTES`): the same as the calls without `_n`, with each text's length in bytes. A byte-level BPE
   model (or a vocabulary holding U+0000) can write a 0x00 byte inside a text, where `strlen` stops; the texts stay
   NUL-terminated and `n_chars` still counts units. The calls without `_n` are unchanged.
+- The network explorer (round 6c, `NMZ_HAVE_EXPLORE`): a net seen as stages, the groups of neurons a view draws as
+  columns, and read a slice at a time whatever its size. `nmz_net_stage_count`, `nmz_net_stage` and
+  `nmz_net_stage_find` list them (`nmz_stage`: its name, layer, source stage, units, source units, how it is linked
+  to its source — `NMZ_LINKS_DENSE`, `ONE_TO_ONE`, `KERNEL`, `TABLE` or `NONE` — its kernel size, bias and
+  activation), for every layer kind: a dense, conv2d or tied output layer with the activation after it folded in, an
+  attention layer as q, k, v, context and output, a feed-forward layer as hidden and output (a gated one as gate,
+  up, hidden and output), a recurrent layer as its gates, its output and its recurrent weights, a Transformer block as
+  its eleven parts (ln1, attention q/k/v/context/output, attention + input, ln2, ffn hidden, ffn output, output),
+  the parts of `res(...)` and of a join's branches with their adds. `nmz_net_stage_weights` reads the weights and
+  biases of a range of units and source units; `nmz_net_stage_values` runs one traced pass of one input (a text's
+  ids or the input values, the model's last window as `next_units` reads it) and keeps only the asked units' Input,
+  Z and A at one position, on the net's device, after the same memory check as every pass. `nmz_model_file_open`,
+  `nmz_model_file_stage_weights`: a model file read a slice at a time (its structure, and each slice's bytes read at
+  their offsets), so a model larger than the memory can be looked through.
+- `nmz_net_set_data_source_n` and `nmz_net_knows_item_n` (`NMZ_HAVE_KNOWS_ITEM_N`): items with their lengths in
+  bytes, so an item holding a 0x00 byte is stored and found whole; `nmz_bpe_find_n`; `nmz_gen_opts.prime_n`
+  (`NMZ_HAVE_PRIME_N`): a prime's length in bytes (0: up to its first 0x00, as before).
 - `nmz_train_opts.val_part_rows`: a validation set joined from several gives each part's loss and accuracy
   (`nmz_epoch_info.val_part_loss`, `val_part_accuracy`) from the one validation pass.
 - `nmz_net_train_check` works out what a training run needs, by part

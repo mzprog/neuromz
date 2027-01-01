@@ -252,6 +252,7 @@ void nmz_net_free(nmz_net *net) {
     free(net->app_data);
     nmz__loss_heads_free(net);
     nmz__net_lr_free(net); /* (its lists of steps) */
+    nmz__stages_free(net->stages);
     free(net);
 }
 
@@ -1535,9 +1536,11 @@ const nmz_bpe *nmz_net_tokenizer(const nmz_net *net) { return net ? net->bpe : N
  * Keeping 8 bytes per item (not the items) keeps model files small and
  * private enough to share; a false "known" needs a 64-bit collision
  * (≈ n²/2⁶⁵, about 10⁻¹¹ for 20 000 names). */
-static uint64_t item_hash(const char *s) {
+static uint64_t item_hash(const void *item, size_t n) { /* every byte, a zero byte too (round 6c) */
+    const unsigned char *s = item;
     uint64_t h = 14695981039346656037ull; /* FNV-1a 64 */
-    for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+    size_t i;
+    for (i = 0; i < n; i++) h = (h ^ s[i]) * 1099511628211ull;
     return h;
 }
 
@@ -1553,6 +1556,11 @@ void nmz__net_set_item_hashes(nmz_net *net, uint64_t *h, int64_t n) {
 }
 
 nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *const *items, int64_t n_items) {
+    return nmz_net_set_data_source_n(net, path, items, NULL, n_items);
+}
+
+nmz_status nmz_net_set_data_source_n(nmz_net *net, const char *path, const char *const *items, const size_t *lens,
+                                     int64_t n_items) {
     char *p = NULL;
     uint64_t *h = NULL;
     int64_t i, n = 0;
@@ -1570,7 +1578,7 @@ nmz_status nmz_net_set_data_source(nmz_net *net, const char *path, const char *c
                 free(h);
                 return nmz__fail(NMZ_ERR_ARG, "item %" PRId64 " is NULL", i);
             }
-            h[i] = item_hash(items[i]);
+            h[i] = item_hash(items[i], lens ? lens[i] : strlen(items[i]));
         }
         qsort(h, (size_t)n_items, sizeof *h, cmp_u64);
         for (i = 0; i < n_items; i++)
@@ -1779,9 +1787,13 @@ nmz_gen_opts nmz_net_gen_opts(const nmz_net *net) {
 }
 
 int nmz_net_knows_item(const nmz_net *net, const char *item) {
+    return item ? nmz_net_knows_item_n(net, item, strlen(item)) : -1;
+}
+
+int nmz_net_knows_item_n(const nmz_net *net, const void *item, size_t len) {
     uint64_t h;
-    if (!net || !net->item_hash || !item) return -1;
-    h = item_hash(item);
+    if (!net || !net->item_hash || (!item && len)) return -1;
+    h = item_hash(item ? item : "", len);
     return bsearch(&h, net->item_hash, (size_t)net->n_item_hash, sizeof h, cmp_u64) != NULL;
 }
 

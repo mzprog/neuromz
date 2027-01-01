@@ -1215,7 +1215,11 @@ typedef struct nmz_gen_opts {
      * written after it, from a text's start (then the prime), and ends at a text's end (stop_at_end; the end
      * is not part of the output). Since 2.2.0 */
     const float *image;
+    /* the prime's length in bytes (since round 6c, NMZ_HAVE_PRIME_N): a prime may hold any byte, a zero byte too;
+     * 0 = strlen(prime), as before */
+    size_t prime_n;
 } nmz_gen_opts;
+#define NMZ_HAVE_PRIME_N 1
 /* No longer a limit (2.3.0: any number of stop texts): kept so that programs written for 2.2 still compile */
 #define NMZ_GEN_MAX_STOPS 16
 nmz_gen_opts nmz_gen_defaults(void);
@@ -2631,6 +2635,110 @@ size_t nmz_net_train_setting_size(const nmz_net *net, int i); /* since 2.3.0 */
 /* change one, checked as nmz_train_option (and nmz_net_set_loss_spec) check it; on an error the net is
  * unchanged and the message names the setting */
 nmz_status nmz_net_set_train_setting(nmz_net *net, const char *name, const char *value);
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The network explorer (since 2.3.0, round 6c; NMZ_HAVE_EXPLORE). A net seen as stages: a stage is a group of
+ * neurons drawn as one column, with the lines (weights) from the stage it reads. A net layer is one stage, except
+ * that a layer with parts is several (a Transformer block: its layernorms, attention q, k, v, context and output, the
+ * two residual adds, its ffn's hidden and output layers), a recurrent layer adds the stage its recurrent weights make,
+ * and a dense, conv2d or tied output layer followed by an activation layer is one stage (Z from the first, A from the
+ * activation: the activation layer has no stage of its own). Names are human ("layer 1 · embedding",
+ * "block 3 · ffn hidden", "layer 5 · dense + relu"), unique in the net, and the same in every program.
+ *
+ * A stage's units are its neurons: per position for a sequence (a Transformer's d_model, not T·d_model), a map's
+ * channels (a conv layer's filters), a vector's values. Its source is the stage it reads (-1: the net's input,
+ * the tokens or the input values; a recurrent stage's source is the layer's output stage: the previous step's h).
+ * Links (the lines from source unit i to unit j):
+ *   NMZ_LINKS_DENSE       unit j reads every source unit i through w[j][i]
+ *   NMZ_LINKS_ONE_TO_ONE  unit j reads source unit j through one weight g[j] (layernorm, rmsnorm, batchnorm)
+ *   NMZ_LINKS_KERNEL      a conv filter j reads input channel i through a kh×kw kernel (kernel = kh·kw numbers)
+ *   NMZ_LINKS_TABLE       an embedding: the source is the vocabulary (inputs = its size), line t→j is table[t][j]
+ *   NMZ_LINKS_NONE        no weights: attention's mixing (the context), pooling, posenc, the residual adds,
+ *                         flatten, dropout, a standalone activation, last_step, time_mean, a join, patches, unpatch,
+ *                         a recurrent layer's output from its gates
+ *
+ * Input, Z and A of a unit at one position (the stage's own positions: a sequence's steps, a map's pixels in
+ * row-major order; a vector has one, which every pos gives):
+ *   a stage with weights (DENSE, KERNEL, TABLE, ONE_TO_ONE): Input = what reaches the neuron before its own bias and
+ *     activation: Σ w·x (Z − bias) for DENSE and KERNEL (a recurrent layer: x_t·W_x alone, the input's part;
+ *     rope attention: x·W before the rotation), the table row for TABLE, the normalised value x̂ (layernorm,
+ *     batchnorm: (x − μ)/σ; rmsnorm: x/rms) for ONE_TO_ONE; Z = after its weight and bias (pre-activation: a
+ *     recurrent layer's x_t·W_x + h_{t−1}·W_h + b, rope attention's rotated q and k); A = after its activation
+ *     (A = Z without one; a dense/conv/tied output followed by an activation layer: that layer's output; a gated
+ *     layer's gates: σ for i f o z r, tanh for g and h~)
+ *   a stage without weights (NONE): Input = the value it reads at that unit (the residual adds: the branch's output,
+ *     before the input is added; posenc: x before P[t]; an LSTM's output: c_{t−1}; a GRU's: h_{t−1}), or its output
+ *     when there is no one such value (pooling, the context, flatten, join, patches, unpatch, last_step,
+ *     time_mean); Z = its output before an activation; A = its output (a standalone activation layer: Input = Z = z,
+ *     A = act(z); an LSTM's output: Z = c_t, A = h_t).
+ *   the recurrent stage: Input = Z = A = what the recurrent weights add at that step (h_{t−1}·W_h; a GRU's h~ part:
+ *     (r ⊙ h_{t−1})·W_h~). */
+#define NMZ_HAVE_EXPLORE 1
+typedef enum nmz_links { NMZ_LINKS_NONE = 0, NMZ_LINKS_DENSE, NMZ_LINKS_ONE_TO_ONE, NMZ_LINKS_KERNEL, NMZ_LINKS_TABLE } nmz_links;
+typedef struct nmz_stage {
+    const char *name;   /* owned by the net, valid while it lives and its layers do not change */
+    int layer;          /* the net layer it belongs to (0-based) */
+    int source;         /* the stage it reads, -1: the net's input */
+    int64_t units;      /* its neurons */
+    int64_t inputs;     /* the source's units (TABLE: the vocabulary size; source -1: the net's input size) */
+    nmz_links links;
+    int64_t kernel;     /* numbers per link: KERNEL kh*kw, DENSE, ONE_TO_ONE and TABLE 1, NONE 0 */
+    int has_bias;
+    int has_values;     /* Input/Z/A can be read for it (nmz_net_stage_values) */
+    int activation;     /* the nmz_act of its A, -1 when A = Z or its activation is none of nmz_act (act_name) */
+    const char *act_name; /* its A's activation by name ("relu", "gelu", "silu", "gates": a gated layer's own
+                           * σ and tanh), NULL when A = Z; static */
+} nmz_stage;
+/* the stages of a net (built or not, a structure-only net too: nmz_net_load_structure, nmz_model_file_net); 0 for
+ * NULL or a net without layers */
+int nmz_net_stage_count(const nmz_net *net);
+nmz_status nmz_net_stage(const nmz_net *net, int s, nmz_stage *out); /* NMZ_ERR_ARG: no such stage (saying so) */
+/* the stage called `name` (as nmz_stage.name), -1 when none is */
+int nmz_net_stage_find(const nmz_net *net, const char *name);
+/* The weights of units [from, from+count) × source units [in_from, in_from+in_count) of stage s:
+ * w[count][in_count][kernel] row-major (NULL: skip), bias[count] (NULL: skip; zeros when the stage has none).
+ * ONE_TO_ONE: in_from, in_count must be from, count (the same units) and w is w[count]. NONE: w is not written.
+ * TABLE: in_* are token ids. Refused in a sentence (NMZ_ERR_ARG): no such stage, a range outside its units or
+ * inputs, count or in_count < 0. Only the slice is read; nothing is allocated for it (the caller's buffers). A
+ * device's weights are read where they are newest. */
+nmz_status nmz_net_stage_weights(nmz_net *net, int s, int64_t from, int64_t count, int64_t in_from, int64_t in_count,
+                                 float *w, float *bias);
+/* One forward pass in evaluation mode (a text model: ids[0..n), x NULL; any other model: x, one sample [1, input...],
+ * ids NULL) and, for every ask, units [from, from+count) of its stage at position pos (the position of the text's
+ * ids, 0-based, -1 the last; another model: of the stage's own positions): input, z, a (each float[count], NULL:
+ * skip). Only the asked values are kept: each stage's values are taken from the pass as its layer computes them, not
+ * every layer's outputs. A text model reads its last context window of the ids (nmz_net_context_length positions, as
+ * nmz_net_next_units does): a position before it is refused, saying so. Refused in a sentence: no such stage, a unit
+ * range outside the stage, a position outside the text (or the stage's positions), an id outside the vocabulary, a
+ * structure-only net (no values to compute with), and (NMZ_ERR_NOMEM) a pass that does not fit in memory. On any
+ * backend (a device's pass, its values brought to the host); the net's carried state is reset before and after, its
+ * trace callback and carry setting put back. */
+typedef struct nmz_stage_ask {
+    int stage;
+    int64_t from, count;
+    float *input, *z, *a;
+} nmz_stage_ask;
+nmz_status nmz_net_stage_values(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos,
+                                nmz_stage_ask *asks, int n_asks);
+/* A model file read a slice at a time: its structure (a structure-only net, nothing allocated for its values) and
+ * where each parameter's values are in the file; nmz_model_file_stage_weights reads only the asked slice's bytes at
+ * their offsets (the same arguments and result as nmz_net_stage_weights on the loaded net). The file's checksum is
+ * not checked (that would read the whole file): a file changed after it was opened gives what it now holds. Refused:
+ * a structure file (it has no values). One thread at a time per nmz_model_file. */
+typedef struct nmz_model_file nmz_model_file;
+nmz_status nmz_model_file_open(const char *path, nmz_model_file **out);
+nmz_net *nmz_model_file_net(const nmz_model_file *f); /* the structure, owned by f */
+nmz_status nmz_model_file_stage_weights(nmz_model_file *f, int s, int64_t from, int64_t count, int64_t in_from,
+                                        int64_t in_count, float *w, float *bias);
+void nmz_model_file_close(nmz_model_file *f);
+/* Training items with their lengths (since round 6c): an item may hold any byte, a zero byte too; the hash of an item
+ * without one is the one nmz_net_set_data_source and nmz_net_knows_item give, so the files written before are read
+ * as they were. lens NULL: each item's strlen. */
+nmz_status nmz_net_set_data_source_n(nmz_net *net, const char *path, const char *const *items, const size_t *lens,
+                                     int64_t n_items);
+int nmz_net_knows_item_n(const nmz_net *net, const void *item, size_t len); /* as nmz_net_knows_item */
+int nmz_bpe_find_n(const nmz_bpe *b, const void *token, size_t len);       /* as nmz_bpe_find, with a length */
+#define NMZ_HAVE_KNOWS_ITEM_N 1 /* these three */
 
 #ifdef __cplusplus
 }
