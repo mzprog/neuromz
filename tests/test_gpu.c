@@ -2958,6 +2958,43 @@ static void test_gen_session_gpu(void) {
     nmz_dataset_free(ds);
 }
 
+/* round 6b: the next units after a sequence (step-by-step generation) on the GPU are the CPU's: a recurrent model
+ * (the state through two feed blocks) and a Transformer (a sequence past its context of 16 positions) */
+static void test_next_units_gpu(void) {
+    nmz_dataset *ds;
+    int kind;
+    if (!backends() || !(ds = names_running(600))) return;
+    for (kind = 0; kind < 3; kind += 2) {
+        nmz_next_unit *u[2] = {NULL, NULL};
+        int64_t m[2] = {0, 0}, n = kind ? 40 : 700, k;
+        int dev, *ids = malloc((size_t)n * sizeof *ids), same = 1;
+        double worst = 0;
+        if (!ids) break;
+        for (k = 0; k < n; k++) ids[k] = (int)((k * 7 + 3) % ds->vocab->size);
+        for (dev = 0; dev < 2; dev++) {
+            nmz_net *net;
+            nmz_backend_select(dev ? "cuda" : "cpu");
+            net = text_net(ds, kind);
+            CHECK_OK(nmz_net_next_units(net, ids, n, 8, &u[dev], &m[dev]));
+            nmz_net_free(net);
+        }
+        nmz_backend_select("cpu");
+        CHECK(m[0] == 8 && m[1] == 8);
+        for (k = 0; u[0] && u[1] && k < m[0] && k < m[1]; k++) {
+            double e = fabs(u[0][k].p - u[1][k].p);
+            if (e > worst) worst = e;
+            same &= u[0][k].id == u[1][k].id || e < 1e-6; /* (two nearly equal ones may change places) */
+        }
+        CHECK_MSG(same && worst < 1e-4, "%s: the GPU's list differs (worst %g)", kind ? "transformer" : "recurrent", worst);
+        test_note("next units, %s over %" PRId64 " positions: worst difference %g", kind ? "transformer" : "recurrent", n,
+                  worst);
+        free(u[0]);
+        free(u[1]);
+        free(ids);
+    }
+    nmz_dataset_free(ds);
+}
+
 /* a KV cache grown a position at a time for 300 steps (generation), in a Transformer block and in a decoder block
  * (RoPE, shared key/value heads): every step's output on the GPU is the CPU's, and the GPU's one forward pass over
  * the whole sequence. Through the cache's growth (room for half as much again whenever it is outgrown) and the
@@ -3216,6 +3253,7 @@ const test_case gpu_tests[] = {{"gpu/ops_elementwise", test_ops_elementwise},
                                {"gpu/predict_rows_on_device", test_predict_rows_gpu},
                                {"gpu/decoder_kv_cache", test_decoder_cache_gpu},
                                {"gpu/gen_session_on_device", test_gen_session_gpu},
+                               {"gpu/next_units", test_next_units_gpu},
                                {"gpu/long_kv_cache", test_long_cache_gpu},
                                {"gpu/long_generation", test_long_generation_gpu},
                                {"gpu/long_prompt", test_long_prompt_gpu},

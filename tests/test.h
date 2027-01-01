@@ -94,6 +94,7 @@ extern const test_case model_tests[];
 extern const test_case memory_tests[];
 extern const test_case bpe_tests[];
 extern const test_case bpe_review_tests[];
+extern const test_case next_units_tests[];
 extern const test_case gpt2_tests[];
 extern const test_case table_tests[];
 extern const test_case cpu_fast_tests[];

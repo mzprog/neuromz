@@ -193,6 +193,28 @@ size_t nmz_net_unit_label_size(const nmz_net *net, int id, int ascii) {
     return nmz__unit_label_size(&u, id, ascii);
 }
 
+size_t nmz_net_unit_bytes(const nmz_net *net, int id, void *buf, size_t n) {
+    nmz__units u = nmz__net_units(net);
+    const unsigned char *b = NULL;
+    char c[5] = {0};
+    size_t len = 0;
+    if (u.v && id >= 0 && id < u.v->size) {
+        len = (size_t)nmz_utf8_encode(u.v->codepoints[id], c);
+        b = (const unsigned char *)c;
+    } else if (u.bpe) {
+        b = nmz_bpe_token(u.bpe, id, &len);
+    }
+    if (!b) return 0;
+    if (buf && n) memcpy(buf, b, len < n ? len : n);
+    return len;
+}
+
+int nmz_net_end_unit(const nmz_net *net) {
+    nmz__units u = nmz__net_units(net);
+    if (u.bpe) return nmz_bpe_special_count(u.bpe) > 0 ? nmz_bpe_special_id(u.bpe, 0) : nmz_bpe_find(u.bpe, "\n");
+    return u.v ? nmz_vocab_index(u.v, '\n') : -1;
+}
+
 const char *nmz_net_unit_name(const nmz_net *net, int plural) {
     nmz__units u = nmz__net_units(net);
     return nmz__units_count(&u) ? nmz__units_noun(&u, plural) : "";

@@ -441,21 +441,32 @@ void nmz_gen_session_free(nmz_gen_session *g) {
 }
 
 static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars,
-                          nmz_gen_session *ss);
+                          size_t *n_bytes, nmz_gen_session *ss);
 
 nmz_status nmz_gen_session_generate(nmz_gen_session *g, const nmz_gen_opts *opts, char **out, size_t *n_chars) {
+    return nmz_gen_session_generate_n(g, opts, out, n_chars, NULL);
+}
+
+nmz_status nmz_gen_session_generate_n(nmz_gen_session *g, const nmz_gen_opts *opts, char **out, size_t *n_chars,
+                                      size_t *n_bytes) {
+    if (n_bytes) *n_bytes = 0;
     if (!g || !out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    return gen_run(g->net, opts, 1, out, n_chars, g);
+    return gen_run(g->net, opts, 1, out, n_chars, n_bytes, g);
 }
 
 /* ---------------------------------------------------------------- the generator */
 
 nmz_status nmz_net_generate_batch(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars) {
-    return gen_run(net, opts, count, outs, n_chars, NULL);
+    return gen_run(net, opts, count, outs, n_chars, NULL, NULL);
+}
+
+nmz_status nmz_net_generate_batch_n(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars,
+                                    size_t *n_bytes) {
+    return gen_run(net, opts, count, outs, n_chars, n_bytes, NULL);
 }
 
 static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars,
-                          nmz_gen_session *ss) {
+                          size_t *n_bytes, nmz_gen_session *ss) {
     nmz_gen_opts o = opts ? *opts : nmz_gen_defaults();
     const nmz_vocab *v;
     const nmz_bpe *bp;
@@ -478,6 +489,8 @@ static nmz_status gen_run(nmz_net *net, const nmz_gen_opts *opts, int count, cha
     for (r = 0; r < count; r++) outs[r] = NULL;
     if (n_chars)
         for (r = 0; r < count; r++) n_chars[r] = 0;
+    if (n_bytes)
+        for (r = 0; r < count; r++) n_bytes[r] = 0;
     if (ss) ss->reused = 0;
     v = net->vocab;
     bp = net->bpe;
@@ -785,6 +798,7 @@ done:
             if (s == NMZ_OK) {
                 outs[r] = rows[r].buf;
                 if (n_chars) n_chars[r] = rows[r].made;
+                if (n_bytes) n_bytes[r] = rows[r].len; /* (round 6b) a byte-level token may be a 0x00 byte */
             } else {
                 free(rows[r].buf);
             }
@@ -795,6 +809,103 @@ done:
 }
 
 nmz_status nmz_net_generate(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars) {
+    return nmz_net_generate_n(net, opts, out, n_chars, NULL);
+}
+
+nmz_status nmz_net_generate_n(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars, size_t *n_bytes) {
+    if (n_bytes) *n_bytes = 0;
     if (!out) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
-    return nmz_net_generate_batch(net, opts, 1, out, n_chars);
+    return nmz_net_generate_batch_n(net, opts, 1, out, n_chars, n_bytes);
+}
+
+/* --------------------------------------------- the next units, one choice at a time (round 6b) */
+
+/* the likeliest first; equal ones: the smaller id first */
+static int next_unit_cmp(const void *a, const void *b) {
+    const nmz_next_unit *x = (const nmz_next_unit *)a, *y = (const nmz_next_unit *)b;
+    if (x->p != y->p) return x->p > y->p ? -1 : 1;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+nmz_status nmz_net_next_units(nmz_net *net, const int *ids, int64_t n, int64_t top, nmz_next_unit **out,
+                              int64_t *n_out) {
+    nmz_tensor x = NMZ_TENSOR_EMPTY;
+    nmz_trace_fn saved;
+    void *saved_user;
+    nmz_next_unit *all = NULL;
+    const float *z;
+    int64_t V, L = 0, from, i, m;
+    int VS, attn = 0, full = 0, saved_carry, k;
+    double mx = -HUGE_VAL, sum = 0.0;
+    nmz_status s;
+    if (out) *out = NULL;
+    if (n_out) *n_out = 0;
+    if (!net || !out || !n_out || (!ids && n > 0)) return nmz__fail(NMZ_ERR_ARG, "NULL argument");
+    if (net->n_layers >= 1 && net->layers[0]->ops == &nmz__join_ops)
+        return nmz__fail(NMZ_ERR_STATE, "the model writes text about an image: its next units need the image");
+    if ((!net->vocab && !net->bpe) || !nmz_net_is_sequence(net) || net->n_layers < 1 ||
+        !(net->layers[0]->ops->flags & NMZ_LAYER_DISCRETE_INPUT))
+        return nmz__fail(NMZ_ERR_STATE, "the next units need a text model (embedding input and a vocabulary or tokenizer)");
+    if (net->diffusion || nmz_net_image_output(net, NULL, NULL, NULL))
+        return nmz__fail(NMZ_ERR_STATE, "the model writes an image (nmz_net_diffuse), not text");
+    VS = net->bpe ? nmz_bpe_size(net->bpe) : net->vocab->size;
+    if (n < 1) return nmz__fail(NMZ_ERR_ARG, "the sequence is empty: the next units follow at least one %s", net->bpe ? "token" : "character");
+    if (top < 1) return nmz__fail(NMZ_ERR_ARG, "top must be 1 or more (got %" PRId64 ")", top);
+    for (i = 0; i < n; i++)
+        if (ids[i] < 0 || ids[i] >= VS)
+            return nmz__fail(NMZ_ERR_ARG, "%s %d (at position %" PRId64 ") is not in the model's %s (ids 0 to %d)",
+                             net->bpe ? "token" : "character", ids[i], i, net->bpe ? "tokenizer" : "vocabulary", VS - 1);
+    if ((s = nmz_net_build(net)) != NMZ_OK) return s;
+    for (k = 0; k < net->n_layers; k++) {
+        attn |= nmz_layer_has_attention(net->layers[k]);
+        full |= nmz_layer_attention_mode(net->layers[k]) == NMZ_ATTN_FULL;
+    }
+    if (attn) L = nmz_net_context_length(net);
+    from = L > 0 && n > L ? n - L : 0; /* the last window the model reads at once, from position 0 */
+    saved = net->trace;
+    saved_user = net->trace_user;
+    saved_carry = net->carry;
+    net->trace = NULL;
+    nmz_net_reset_state(net);
+    /* as generate feeds a prime: blocks carrying the state (the KV cache, a recurrent state); a model whose
+     * positions see the later ones (attn=full) reads its window in one pass */
+    net->carry = !full;
+    s = feed(net, &x, 1, NULL, ids, (size_t)n, from, n, full ? INT64_MAX : GEN_BLOCK, NULL, 0);
+    if (s != NMZ_OK) goto done;
+    z = last_logits(net, 0, &V);
+    if (V != VS) {
+        s = nmz__fail(NMZ_ERR_STATE, "the model has %" PRId64 " outputs but the %s has %d", V,
+                      net->bpe ? "tokenizer" : "vocabulary", VS);
+        goto done;
+    }
+    if (!(all = malloc((size_t)VS * sizeof *all))) {
+        s = nmz__fail(NMZ_ERR_NOMEM, "out of memory for the %d next units", VS);
+        goto done;
+    }
+    /* the probabilities at temperature 1 (generate's softmax), in double */
+    for (k = 0; k < VS; k++)
+        if (z[k] > mx) mx = z[k];
+    for (k = 0; k < VS; k++) sum += all[k].p = exp((double)z[k] - mx);
+    for (k = 0; k < VS; k++) {
+        all[k].p /= sum;
+        all[k].id = k;
+    }
+    qsort(all, (size_t)VS, sizeof *all, next_unit_cmp);
+    m = top < VS ? top : VS;
+    if (m < VS) {
+        nmz_next_unit *q = realloc(all, (size_t)m * sizeof *q);
+        if (q) all = q; /* (a smaller block: kept as it was when realloc fails) */
+    }
+    *out = all;
+    *n_out = m;
+    all = NULL;
+done:
+    free(all);
+    nmz_net_reset_state(net);
+    net->carry = saved_carry;
+    net->trace = saved;
+    net->trace_user = saved_user;
+    net->have_forward = net->have_grads = 0;
+    nmz_tensor_free(&x);
+    return s;
 }

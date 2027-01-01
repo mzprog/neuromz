@@ -26,6 +26,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   listing.
 - `nmz_net_tokenize` (each unit's id and its bytes in the text, BPE and characters), `nmz_net_unit_find` (a unit
   from its bytes or its label), `nmz_net_kind_name` (a model's kind in one word).
+- Step-by-step generation (round 6b, `NMZ_HAVE_NEXT_UNITS`): `nmz_net_next_units` gives the N most likely units
+  to follow a sequence of unit ids (kept as ids, never re-encoded from text), with their probabilities at
+  temperature 1, the likeliest first (equal ones: the smaller id first). N has no bound but the vocabulary. It reads
+  the model's last context window of the ids (a recurrent model: all of them), fed as generation feeds a prime, on
+  the net's device, for character and BPE models; an empty sequence or an id outside the vocabulary is refused in
+  a sentence. A program's own model and a server's give the same list. `nmz_net_unit_bytes` gives a unit's raw
+  bytes (a token's bytes, a character's UTF-8); its visible label stays `nmz_net_unit_label`. `nmz_net_end_unit`
+  gives the end-of-text unit a text with none of its own begins from (a BPE model's first special token, else its
+  line break; a character model's line break), as generate begins from an empty prime.
+- `nmz_net_generate_n`, `nmz_net_generate_batch_n` and `nmz_gen_session_generate_n` (round 6b,
+  `NMZ_HAVE_GEN_BYTES`): the same as the calls without `_n`, with each text's length in bytes. A byte-level BPE
+  model (or a vocabulary holding U+0000) can write a 0x00 byte inside a text, where `strlen` stops; the texts stay
+  NUL-terminated and `n_chars` still counts units. The calls without `_n` are unchanged.
 - `nmz_train_opts.val_part_rows`: a validation set joined from several gives each part's loss and accuracy
   (`nmz_epoch_info.val_part_loss`, `val_part_accuracy`) from the one validation pass.
 - `nmz_net_train_check` works out what a training run needs, by part

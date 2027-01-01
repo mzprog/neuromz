@@ -1256,6 +1256,16 @@ int64_t nmz_gen_session_cached(const nmz_gen_session *s); /* positions the cache
 void nmz_gen_session_reset(nmz_gen_session *s);       /* forget the cache (the net's state is cleared) */
 void nmz_gen_session_free(nmz_gen_session *s);
 #define NMZ_HAVE_GEN_SESSION 1
+/* Since 2.3.0 (round 6b): the same three with each text's length in bytes (n_bytes: one per text, may be NULL).
+ * The texts stay NUL-terminated, but a byte-level BPE model (or a vocabulary holding U+0000) can write a 0x00
+ * byte inside one, where strlen would stop: read a text as out[0 .. n_bytes). n_chars counts units, as before.
+ * NMZ_HAVE_GEN_BYTES. */
+nmz_status nmz_net_generate_n(nmz_net *net, const nmz_gen_opts *opts, char **out, size_t *n_chars, size_t *n_bytes);
+nmz_status nmz_net_generate_batch_n(nmz_net *net, const nmz_gen_opts *opts, int count, char **outs, size_t *n_chars,
+                                    size_t *n_bytes);
+nmz_status nmz_gen_session_generate_n(nmz_gen_session *s, const nmz_gen_opts *opts, char **out, size_t *n_chars,
+                                      size_t *n_bytes);
+#define NMZ_HAVE_GEN_BYTES 1
 
 /* Text models: the character vocabulary, saved with the model (copied). */
 nmz_status nmz_net_set_vocab(nmz_net *net, const nmz_vocab *v);
@@ -2222,6 +2232,34 @@ nmz_status nmz_net_tokenize(const nmz_net *net, const char *text, size_t n, unsi
 /* Since 2.3.0 (round 6a): the id of the unit written as `text`: its own bytes, or as the views label it
  * (nmz_net_unit_label, Unicode or ASCII: "␣the", "⏎", "\xNN"); -1 when the model has none such. */
 int nmz_net_unit_find(const nmz_net *net, const char *text);
+/* Since 2.3.0 (round 6b): step-by-step generation (`generate TEXT --top N`, a server's models.predict with ids).
+ * NMZ_HAVE_NEXT_UNITS: nmz_next_unit, nmz_net_next_units and nmz_net_unit_bytes.
+ * nmz_net_next_units: the `top` most likely units to follow ids[0..n) (unit ids of the model's vocabulary or
+ * tokenizer, kept as ids: never re-encoded), with their probabilities at temperature 1 (generate's softmax of the
+ * last position's logits, before any sampling control), the likeliest first, equal ones the smaller id first. top
+ * has no bound but the vocabulary: *n_out = min(top, nmz_net_unit_count). The model reads its last context window
+ * of the ids (nmz_net_context_length positions, from position 0; a recurrent model, or a Transformer with no
+ * window, all of them), fed as generate feeds a prime, on the net's device; the net's carried state is reset
+ * before and after (as generate's), its trace callback and carry setting put back. *out malloc'd (free()).
+ * Refused (NMZ_ERR_ARG, saying so): an empty sequence (n < 1), top < 1, an id outside 0 .. units - 1; NMZ_ERR_STATE:
+ * not a text model, or one that writes text about an image (it needs the image). The same call on any program
+ * (a command-line program's own model, a server's) gives the same list. */
+typedef struct nmz_next_unit {
+    int id;
+    double p; /* 0..1 */
+} nmz_next_unit;
+nmz_status nmz_net_next_units(nmz_net *net, const int *ids, int64_t n, int64_t top, nmz_next_unit **out,
+                              int64_t *n_out);
+/* Since 2.3.0 (round 6b): unit `id`'s raw bytes (a token's bytes, a special token's text, a character's UTF-8):
+ * up to n of them into buf (no NUL added; buf may be NULL with n 0), returning the unit's whole length; 0 for an
+ * id out of range or a net that is not a text model. Its visible label: nmz_net_unit_label. */
+size_t nmz_net_unit_bytes(const nmz_net *net, int id, void *buf, size_t n);
+/* Since 2.3.0 (round 6b): the model's end-of-text unit, where a text with no unit of its own begins (as generate
+ * begins from an empty prime, and step-by-step generation from an empty text): a BPE model's first special token
+ * (<|endoftext|>), else its line-break token; a character model's line break. -1 when it has none (or the net is
+ * not a text model). */
+int nmz_net_end_unit(const nmz_net *net);
+#define NMZ_HAVE_NEXT_UNITS 1
 /* Since 2.3.0 (round 6a): 1 when the net has been trained: a training step taken (nmz_net_step > 0), an
  * optimizer's state kept (in memory or in its model file), or read from a checkpoint inside an epoch. */
 int nmz_net_trained(const nmz_net *net);
