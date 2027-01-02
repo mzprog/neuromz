@@ -249,6 +249,8 @@ void nmz_net_free(nmz_net *net) {
     free(net->gen_end);
     free(net->chat_user);
     free(net->chat_agent);
+    free(net->ctx_layout);
+    free(net->ctx_item);
     free(net->app_data);
     nmz__loss_heads_free(net);
     nmz__net_lr_free(net); /* (its lists of steps) */
@@ -1770,6 +1772,27 @@ int nmz_net_checkpoint_position(const nmz_net *net, int *epoch, int64_t *batch) 
     if (batch) *batch = net->resumed.batch;
     return 1;
 }
+
+nmz_status nmz_net_set_context_layout(nmz_net *net, const char *layout) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    return set_text(&net->ctx_layout, layout);
+}
+
+nmz_status nmz_net_set_context_item(nmz_net *net, const char *item) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    return set_text(&net->ctx_item, item);
+}
+
+nmz_status nmz_net_set_context_k(nmz_net *net, int64_t k) {
+    if (!net) return nmz__fail(NMZ_ERR_ARG, "net is NULL");
+    if (k < 0) return nmz__fail(NMZ_ERR_ARG, "the context's items are 1 or more (0: unset), not %" PRId64, k);
+    net->ctx_k = k;
+    return NMZ_OK;
+}
+
+const char *nmz_net_context_layout(const nmz_net *net) { return net ? net->ctx_layout : NULL; }
+const char *nmz_net_context_item(const nmz_net *net) { return net ? net->ctx_item : NULL; }
+int64_t nmz_net_context_k(const nmz_net *net) { return net ? net->ctx_k : 0; }
 
 const char *nmz_net_chat_user(const nmz_net *net) { return net ? net->chat_user : NULL; }
 const char *nmz_net_chat_agent(const nmz_net *net) { return net ? net->chat_agent : NULL; }

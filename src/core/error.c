@@ -22,6 +22,7 @@ const char *nmz_status_str(nmz_status s) {
     case NMZ_ERR_FORMAT: return "NMZ_ERR_FORMAT";
     case NMZ_ERR_UNSUPPORTED: return "NMZ_ERR_UNSUPPORTED";
     case NMZ_ERR_NUMERIC: return "NMZ_ERR_NUMERIC";
+    case NMZ_ERR_NOT_FOUND: return "NMZ_ERR_NOT_FOUND";
     }
     return "NMZ_ERR_UNKNOWN";
 }

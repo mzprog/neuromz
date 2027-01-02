@@ -112,6 +112,7 @@ extern const test_case limits_io_tests[];
 extern const test_case limits_text_tests[];
 extern const test_case formats64_tests[];
 extern const test_case explore_tests[];
+extern const test_case collection_tests[];
 
 /* test_limits.c: fn(arg) in a child process whose address space may grow by `extra` bytes past this one's: 1 when it
  * returned non-zero, 0 when it returned 0 or died, -1 when the case cannot run here (AddressSanitizer, not Linux) */

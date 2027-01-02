@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Retrieval (round 6d, `NMZ_HAVE_COLLECTIONS`). Embeddings: `nmz_net_embed`, `nmz_net_embed_text`,
+  `nmz_net_embed_batch`, `nmz_net_embed_texts` (many texts through the tokenizer and batched, a text with no known
+  unit given zeros instead of refused) and `nmz_net_embed_dim` give a text model's final hidden state (the input of its output
+  layer) pooled over a text's tokens (`NMZ_EMBED_MEAN`, or `NMZ_EMBED_LAST`) and scaled to length 1; a text longer
+  than the window is read window by window; batches of texts padded on the right for causal and recurrent models;
+  CPU and GPU. `nmz_net_embed_fingerprint` says which models' vectors compare. Chunks: `nmz_net_chunk_next` and
+  `nmz_net_chunk_text` cut a text into pieces of about N of the model's units with an overlap, at a sentence or line
+  end in a chunk's last quarter, else a word boundary, never inside a UTF-8 character (a file can be read in pieces).
+  Collections (`nmz_coll_*`): texts and their vectors in an append-only file with a CRC per record (the tail of an
+  interrupted write dropped at open), ids never given twice, removal marks and compaction, the model check (another
+  model, another D or fingerprint refused in a sentence), exact search that streams the vectors (a collection larger
+  than memory too), and an HNSW index from `hnsw_min_items` items on (kept up to date, written as `PATH.hnsw`, caught
+  up or rebuilt when it is older or damaged, its memory checked first; linked by the library's threads, each node
+  under its own lock as hnswlib does; a read-only open that builds it saves it for the next). The caller may build
+  it beside its readers and writers (`hnsw_background`, `nmz_coll_index_begin` / `_run` / `_refresh` / `_finish`:
+  the lock only to begin and to swap it in; searches exact meanwhile, the adds meanwhile put in; the old index
+  serves during a rebuild; a compaction keeps the index). Concurrent readers, one writer. Formats in
+  docs/FORMATS.md. A new status, `NMZ_ERR_NOT_FOUND`.
+- The context layout of answers from a collection, kept with a text model (round 6d): `nmz_net_set_context_layout`,
+  `_item`, `_k` and their getters (a "context" section, skipped by older readers).
+- `nmz_net_stage_values_at` (round 6d): the explorer's values and the position each was read at (-1 resolved).
 - Rules for a tokenizer `new --bpe N` learns (round 6a): `--digits grouped|runs|N` (how numbers are cut;
   `grouped`, GPT-2's, stays the default), `--max-repeat N` (the longest run of one repeated symbol in a token,
   4 by default, 0 for any length) and `--symbols-apart` / `--no-symbols-apart` (no token joins a symbol with a
@@ -253,6 +274,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- (round 6d) Windows: a file written whole and renamed over the old one (a
+  model's save, a packed dataset, a copy, a collection's index and its
+  compaction) replaces it in one step (`MoveFileExW`); the old file was
+  removed first, and a crash between the two left none.
 - Top-k sampling without the memory for its selection fails with "out of
   memory for top-k sampling"; before, it sampled from every token instead.
 - A refused `--lr-steps` (`nmz_lr_steps_parse`) leaves the options as they

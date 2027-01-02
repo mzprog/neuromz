@@ -758,6 +758,7 @@ typedef struct vstate {
     int64_t pos;  /* the position in the pass (-1: each stage's last) */
     int text;     /* positions are the text's: a stage of the sequence has them all */
     unsigned char *got; /* per ask: 1 its Input and Z, 2 its A, 3 both */
+    int64_t *at;        /* per ask: the position read (NULL: not asked) */
     nmz_status err;
     char *why;    /* the first failure's sentence */
 } vstate;
@@ -906,6 +907,7 @@ static void values_of(vstate *v, const xstage *x, const nmz_trace_event *ev, nmz
         return;
     }
     if ((p = pos_in(v, x, y)) < 0) return;
+    if (v->at) v->at[a - v->asks] = p; /* (a text's: moved to its own positions after the pass) */
     switch (x->kind) {
     case K_DENSE: case K_QKV: case K_ATTN_OUT: case K_FFN_HIDDEN: case K_FFN_OUT: {
         const float *bd = x->B ? hostv(x->B) : NULL;
@@ -1055,6 +1057,11 @@ static const char VALUES_WHAT[] = "the pass the explorer's values come from (the
 
 nmz_status nmz_net_stage_values(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos,
                                 nmz_stage_ask *asks, int n_asks) {
+    return nmz_net_stage_values_at(net, ids, n, x, pos, asks, n_asks, NULL);
+}
+
+nmz_status nmz_net_stage_values_at(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos,
+                                   nmz_stage_ask *asks, int n_asks, int64_t *at) {
     const struct nmz__stages *t;
     nmz_tensor xt = NMZ_TENSOR_EMPTY;
     const nmz_tensor *in = x;
@@ -1122,6 +1129,7 @@ nmz_status nmz_net_stage_values(nmz_net *net, const int *ids, int64_t n, const n
     v.n = n_asks;
     v.pos = pos;
     v.text = ids != NULL;
+    v.at = at;
     if (n_asks > 0 && !(v.got = calloc((size_t)n_asks, 1))) {
         nmz_tensor_free(&xt);
         return nmz__fail(NMZ_ERR_NOMEM, "out of memory");
@@ -1152,6 +1160,7 @@ nmz_status nmz_net_stage_values(nmz_net *net, const int *ids, int64_t n, const n
     if (s == NMZ_OK && v.err != NMZ_OK) s = v.why ? nmz__fail(v.err, "%s", v.why) : nmz__fail(v.err, "out of memory");
     for (k = 0; s == NMZ_OK && k < n_asks; k++)
         if (v.got[k] != 3) s = nmz__fail(NMZ_ERR_STATE, "the pass gave stage '%s' no values", t->s[asks[k].stage].name);
+        else if (ids && at) at[k] += from; /* the text's position, not the window's */
     free(v.why);
     free(v.got);
     return s;

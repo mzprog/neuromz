@@ -415,6 +415,15 @@ int nmz__remove(const char *path);
 int nmz__rename(const char *from, const char *to);
 void nmz__lock(void);
 void nmz__unlock(void);
+/* (round 6d) a lock of an object's own (NULL: no memory), the file calls a collection needs: its writes on the disk,
+ * its file cut back to a length (an interrupted write); 0 = done */
+typedef struct nmz__mutex nmz__mutex;
+nmz__mutex *nmz__mutex_new(void);
+void nmz__mutex_free(nmz__mutex *m);
+void nmz__mutex_lock(nmz__mutex *m);
+void nmz__mutex_unlock(nmz__mutex *m);
+int nmz__fsync(FILE *f);
+int nmz__ftruncate(FILE *f, int64_t len);
 /* the calling thread's last-error text (NULL: none yet), and a new one in its place (malloc'd; the old one is freed,
  * and so is this one when the thread ends). -1: it could not be kept (then the caller frees it) */
 char *nmz__thread_text(void);
@@ -945,6 +954,8 @@ struct nmz_net {
     char *gen_end;         /* NULL = none                                */
     char *chat_user;       /* chat's turn prefixes (NULL = none)         */
     char *chat_agent;
+    char *ctx_layout, *ctx_item; /* (round 6d) answers from a collection: the prompt's layout, an item's (NULL = none) */
+    int64_t ctx_k;               /* ... the items it takes (0 = unset) */
     char *app_data;        /* the program's own text, kept in its file (2.3.0; NULL = none) */
     /* checkpoints during training (2.3.0): asked for (nmz_train_checkpoint_request), the one being written now
      * (while on_checkpoint runs: its "resume" section), and the one read from the file */

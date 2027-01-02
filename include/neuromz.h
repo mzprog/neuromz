@@ -69,7 +69,8 @@ typedef enum nmz_status {
     NMZ_ERR_IO = -5,          /* file could not be opened/read/written     */
     NMZ_ERR_FORMAT = -6,      /* file or CSV content is malformed          */
     NMZ_ERR_UNSUPPORTED = -7, /* valid request the engine cannot do yet    */
-    NMZ_ERR_NUMERIC = -8      /* NaN/Inf appeared (e.g. learning rate too high) */
+    NMZ_ERR_NUMERIC = -8,     /* NaN/Inf appeared (e.g. learning rate too high) */
+    NMZ_ERR_NOT_FOUND = -9    /* no such item (a collection's, since 2.3.0 round 6d: NMZ_HAVE_COLLECTIONS) */
 } nmz_status;
 
 /* Short constant name of a status, e.g. "NMZ_ERR_SHAPE". */
@@ -1298,6 +1299,17 @@ nmz_status nmz_net_set_chat_agent(nmz_net *net, const char *prefix);
 const char *nmz_net_chat_user(const nmz_net *net);
 const char *nmz_net_chat_agent(const nmz_net *net);
 #define NMZ_HAVE_CHAT_FORMAT 1
+/* Since 2.3.0 (round 6d, NMZ_HAVE_COLLECTIONS): how a program writes a question with the texts a collection gave for it
+ * (`generate --context C`, `chat --context C`), stored with a text model: the prompt's layout (its {context} and
+ * {question} replaced), each item's layout in {context} (its {n}, {text}, {source} and {score} replaced), and how many
+ * items it takes (k). NULL or "" (k: 0) = unset: the program's defaults. Saved in the .nmz (a "context" section, only
+ * when one is set; older readers pass over it) and in a structure file. The library does not use them itself. */
+nmz_status nmz_net_set_context_layout(nmz_net *net, const char *layout);
+nmz_status nmz_net_set_context_item(nmz_net *net, const char *item);
+nmz_status nmz_net_set_context_k(nmz_net *net, int64_t k); /* 0 or more; 0 = unset */
+const char *nmz_net_context_layout(const nmz_net *net);
+const char *nmz_net_context_item(const nmz_net *net);
+int64_t nmz_net_context_k(const nmz_net *net);
 /* Since 2.3.0: a program's own text kept with the model (NULL or "" = none; any length), saved in the .nmz
  * (an "app_data" section, only when set; older readers pass over it) and read back with it, even as a structure.
  * The library does not look at it: a server keeps which job wrote a file and where it was, say. */
@@ -2720,6 +2732,10 @@ typedef struct nmz_stage_ask {
 } nmz_stage_ask;
 nmz_status nmz_net_stage_values(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos,
                                 nmz_stage_ask *asks, int n_asks);
+/* Since round 6d: the same, and at[k] (at may be NULL) the position ask k's values were read at: pos, or -1 resolved
+ * (a text's last position; another model's: the stage's last of its own positions, a vector stage's one: 0). */
+nmz_status nmz_net_stage_values_at(nmz_net *net, const int *ids, int64_t n, const nmz_tensor *x, int64_t pos,
+                                   nmz_stage_ask *asks, int n_asks, int64_t *at);
 /* A model file read a slice at a time: its structure (a structure-only net, nothing allocated for its values) and
  * where each parameter's values are in the file; nmz_model_file_stage_weights reads only the asked slice's bytes at
  * their offsets (the same arguments and result as nmz_net_stage_weights on the loaded net). The file's checksum is
@@ -2739,6 +2755,211 @@ nmz_status nmz_net_set_data_source_n(nmz_net *net, const char *path, const char 
 int nmz_net_knows_item_n(const nmz_net *net, const void *item, size_t len); /* as nmz_net_knows_item */
 int nmz_bpe_find_n(const nmz_bpe *b, const void *token, size_t len);       /* as nmz_bpe_find, with a length */
 #define NMZ_HAVE_KNOWS_ITEM_N 1 /* these three */
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * Embeddings, chunks and collections (since 2.3.0, round 6d; NMZ_HAVE_COLLECTIONS; docs/FORMATS.md for the files).
+ *
+ * The embedding of a text: a text model's final hidden state per token, the input of its output layer (the last
+ * dense or tied output layer; after the final norm when the net has one), D = nmz_net_embed_dim values per token (a
+ * Transformer's d_model, an LSTM's hidden size; the logits are not an embedding), pooled over the text's tokens
+ * (NMZ_EMBED_MEAN, the default: their mean; NMZ_EMBED_LAST: the last token's) and scaled to length 1 (a zero vector
+ * stays zero). A text longer than the model's window (nmz_net_context_length; a Transformer with none: its training
+ * sequence length) is read window by window, the windows side by side, each from a state of its own (every position
+ * read once): the mean is over every token, last the last window's last token; a recurrent model carries its state
+ * through the whole text. Evaluation mode, on the net's device (CPU or GPU); the net's carried state is reset before
+ * and after, its trace callback and carry setting put back; the pass's memory is checked first (NMZ_ERR_NOMEM, saying
+ * what it needs). Refused in a sentence (NMZ_ERR_STATE): not a text model (embedding input and a vocabulary or
+ * tokenizer), an image-text or image-output model, a net with no layer before its output; NMZ_ERR_ARG: an empty text,
+ * an id outside the units. */
+typedef enum nmz_embed_pool { NMZ_EMBED_MEAN = 0, NMZ_EMBED_LAST } nmz_embed_pool;
+const char *nmz_embed_pool_name(nmz_embed_pool p);                   /* "mean", "last" */
+nmz_status nmz_embed_pool_parse(const char *s, nmz_embed_pool *out); /* "mean" | "last", else NMZ_ERR_ARG */
+/* D, or -1 when the net makes no embedding (the reasons above; a structure-only net has a D too) */
+int64_t nmz_net_embed_dim(const nmz_net *net);
+/* ids[0..n) (n >= 1, the model's unit ids) into out[D] */
+nmz_status nmz_net_embed(nmz_net *net, const int *ids, int64_t n, nmz_embed_pool pool, float *out);
+/* text bytes (any byte, a zero byte too) through the model's tokenizer (special tokens' text read as plain text; a
+ * character outside a character vocabulary left out); *tokens (NULL: not asked): the units read */
+nmz_status nmz_net_embed_text(nmz_net *net, const char *text, size_t len, nmz_embed_pool pool, float *out,
+                              int64_t *tokens);
+/* count texts at once into out[count × D]: texts that fit one window go through in batches (padded on the right: a
+ * causal or recurrent model's positions never see what follows them; a model whose positions see the later ones,
+ * attn=full, reads them one at a time), each the same as nmz_net_embed of it alone up to rounding; a batch that does
+ * not fit in memory is halved */
+nmz_status nmz_net_embed_batch(nmz_net *net, const int *const *ids, const int64_t *n, int64_t count,
+                               nmz_embed_pool pool, float *out);
+/* count texts (texts[k], lens[k] bytes) through the tokenizer as nmz_net_embed_text, embedded together as
+ * nmz_net_embed_batch into out[count × D]; tokens[k] (tokens may be NULL): the units read. A text with no unit the
+ * model knows (an empty one too) is not refused here: its tokens[k] is 0 and its vector zeros (the caller skips it) */
+nmz_status nmz_net_embed_texts(nmz_net *net, const char *const *texts, const size_t *lens, int64_t count,
+                               nmz_embed_pool pool, float *out, int64_t *tokens);
+/* what makes two models' vectors comparable, as 16 lowercase hex digits and a NUL into out (n >= 17): its units (the
+ * vocabulary's characters, the tokenizer's tokens), its layers' kinds and sizes, and D. Training leaves it as it is;
+ * growing the model or another tokenizer changes it. */
+nmz_status nmz_net_embed_fingerprint(const nmz_net *net, char *out, size_t n);
+
+/* Chunks: a text cut into pieces of about `chunk` units of the model (its tokens; a character model's characters)
+ * with `overlap` units shared by neighbours (0 <= overlap < chunk; chunk is cut to the model's window). A chunk
+ * starts at a word (white space before it skipped) and ends at the last sentence end (". " "! " "? ", after a closing
+ * quote or bracket too, and 。！？) or line end in its last quarter when there is one, else at the last word boundary
+ * there, else where its units end; never inside a UTF-8 character. nmz_net_chunk_next: the chunk of text[at..len):
+ * out->start (at, past white space), out->end, and out->next (where the next one starts; len after the last). final
+ * 0: the text goes on after len (a file read in pieces): when the chunk needs more of it, out->more = 1 and nothing
+ * else is set (give a longer buffer from the same place). No chunk left (only white space): start = end = next = len.
+ * A model file's structure (nmz_net_load_structure) is enough: only the tokenizer is used. */
+typedef struct nmz_chunk {
+    size_t start, end, next;
+    int more;
+} nmz_chunk;
+nmz_status nmz_net_chunk_next(const nmz_net *net, const char *text, size_t len, size_t at, int64_t chunk,
+                              int64_t overlap, int final, nmz_chunk *out);
+/* every chunk of a whole text: fn(user, start, end, line) with its first line (1-based); non-zero stops (NMZ_OK) */
+typedef int (*nmz_chunk_fn)(void *user, size_t start, size_t end, int64_t line);
+nmz_status nmz_net_chunk_text(const nmz_net *net, const char *text, size_t len, int64_t chunk, int64_t overlap,
+                              nmz_chunk_fn fn, void *user);
+
+/* A collection: texts (items) and their vectors made by one model, in a file PATH (NAME.nmzc by convention) and its
+ * index PATH.hnsw. Items have an id (in order, never used again in that collection), their text (any bytes), where
+ * they came from (a source: the file's name as given, "" for a single text; start and end: byte offsets in it; line:
+ * the first, 1-based) and a vector of D floats. The file is append-only (items, removal marks, each record with its
+ * CRC): an interrupted write loses at most its last record (opening checks the tail; one opened writable is cut back,
+ * nmz_coll_info.repaired says how many bytes). Opening reads no texts and no vectors: per record its place, per id 12
+ * bytes (its place and source) and a bit. Removed items' space comes back by a compaction (the live items written into
+ * a new file, their ids kept, which replaces the old one): remove does it when the removed items pass compact_removed
+ * percent of those in the file (0: never), nmz_coll_compact at any time.
+ *
+ * Search: the k nearest live items by dot product (cosine for length-1 vectors), best first, equal scores the smaller
+ * id first. Below hnsw_min_items live items, or with exact, every vector is read from the file a block at a time (a
+ * collection larger than memory is searched too). From hnsw_min_items on, the collection keeps an HNSW index (Malkov &
+ * Yashunin): built when it gets there (or at the first search or add that needs it), then kept up to date (an add
+ * inserts, a remove marks: a marked node stays as a path and is never returned; rebuilt when the marked pass
+ * hnsw_rebuild_removed percent of its nodes, the old one serving until the new one is there). The index holds its
+ * graph and a copy of the vectors in memory: its memory is checked before it is loaded or built (NMZ_ERR_NOMEM in a
+ * sentence when it does not fit: an exact search still works; adds go on and the index catches up when it fits). A
+ * search through it reads ef = max(hnsw_ef_search, k) candidates. nmz_coll_flush (and close, of a collection opened
+ * writable) writes it to PATH.hnsw; an index file older than the items is caught up when it is loaded, one of another
+ * file (a compaction) or damaged is built again. A build (or a catch-up) writes the index file too, a collection opened
+ * to be read as well when its folder is writable (so the next open loads it; a new file of a name of its own,
+ * PATH.hnsw.HEX.tmp, renamed over the old in one step: a reader and a writer may both write one). hnsw_m and
+ * hnsw_ef_construction apply to an index built from then on. A compaction keeps the index in memory when none of its
+ * nodes is removed (the ids and vectors are the same), else rebuilds it.
+ *
+ * Building: the nodes are linked by the library's threads (nmz_threads, nmz_threads_set: a server's CPU threads
+ * setting), each node by one thread, the links of a node under its own lock (as hnswlib); with one thread (or without
+ * OpenMP) the same items added in the same order give the same graph, with more the graph depends on the threads'
+ * timing (its quality does not). hnsw_background 0 (the default): the call that needs the index builds it (a search,
+ * an add past hnsw_min_items, a remove past hnsw_rebuild_removed). hnsw_background 1: no call builds it; until the
+ * caller's build is done a search is exact (*method "exact"; during a rebuild the old index serves). The caller's
+ * build, in steps (the collection's lock as each says), so that searches and adds go on while it runs:
+ *   nmz_coll_index_wanted (a reader): 1 when an index is wanted (none yet, or a rebuild due) and no build runs;
+ *   nmz_coll_index_begin (a reader): a copy of what is in the collection now (blocks, removed ids; a file of its own);
+ *   nmz_coll_index_run (no lock: the collection may be read and written meanwhile): its file loaded and caught up,
+ *     or the graph built, over the copy; the index file written;
+ *   nmz_coll_index_refresh (a reader): the copy brought up to date, *pending the items added since (run again to put
+ *     them in without the lock; repeat while that shrinks);
+ *   nmz_coll_index_finish (the writer): the rest added since put in, the removed since marked, the index swapped in;
+ *     a compaction a remove left for after the build (a compaction does not run while a build reads the file:
+ *     nmz_coll_compact refuses it, NMZ_ERR_STATE) runs now. A failure (NMZ_ERR_NOMEM in a sentence, the memory check's)
+ *     is said here, and the collection does not try again until something changes;
+ *   nmz_coll_index_cancel (any thread, during run: run stops soon, NMZ_ERR_STATE), nmz_coll_index_abandon (instead of
+ *     finish: the build dropped; c may be NULL once the collection is closed). Finish or abandon every build before
+ *     the collection is closed.
+ *
+ * Models: a collection belongs to the model that makes its vectors (nmz_coll_model: its name, the version that made
+ * them, a fingerprint, D). Adding or checking with another name, another D, or another fingerprint (both given) is
+ * refused (NMZ_ERR_STATE, a sentence naming both); the same model at another version with the same D is not: each
+ * block of items keeps the version that made it (nmz_coll_info.version_oldest, version_newest).
+ *
+ * Threads: nmz_coll_search, _get, _next, _info_get, _sources, _model_of, _check_model, _verify, _index_wanted,
+ * _index_begin and _index_refresh may run at the same time on one collection from several threads (the file is read under its lock; a first search may load the index,
+ * one reader at a time); _add, _remove, _remove_source, _compact, _flush, _set_params and _close need the collection
+ * to themselves (the caller's lock: a reader-writer lock). Different collections: any threads. One process writes a
+ * collection at a time (no lock between processes). Little-endian machines only (NMZ_ERR_UNSUPPORTED otherwise). */
+typedef struct nmz_coll nmz_coll;
+typedef struct nmz_coll_model {
+    const char *name;        /* the model's name: a server's model; locally its name, else its file's name */
+    int64_t version;         /* the version that makes the vectors (0: none known) */
+    const char *fingerprint; /* nmz_net_embed_fingerprint, or NULL / "" (not compared) */
+    int64_t dim;             /* D */
+} nmz_coll_model;
+typedef struct nmz_coll_params {
+    int64_t hnsw_min_items;       /* live items from which the collection keeps an index (20000; 0: always) */
+    int64_t hnsw_m;               /* an index node's links (16, 2 or more; level 0 has twice as many) */
+    int64_t hnsw_ef_construction; /* candidates an insert looks at (200) */
+    int64_t hnsw_ef_search;       /* candidates a search looks at (100; at least k) */
+    int hnsw_rebuild_removed;     /* percent of the index's nodes removed that rebuilds it (20; 1 to 100) */
+    int compact_removed;          /* percent of the file's items removed that compacts it (30; 0 = never) */
+    int hnsw_background;          /* 1: the caller builds the index (nmz_coll_index_*, below); 0 (default): the call that needs it */
+} nmz_coll_params;
+nmz_coll_params nmz_coll_params_defaults(void); /* the numbers above (a program's settings start from these) */
+/* a new collection (path must not exist; an old PATH.hnsw goes), opened writable; p NULL: the defaults */
+nmz_status nmz_coll_create(const char *path, const nmz_coll_model *m, const nmz_coll_params *p, nmz_coll **out);
+nmz_status nmz_coll_open(const char *path, const nmz_coll_params *p, int writable, nmz_coll **out);
+nmz_status nmz_coll_set_params(nmz_coll *c, const nmz_coll_params *p);
+nmz_status nmz_coll_flush(nmz_coll *c); /* the index written when it changed (PATH.hnsw removed below hnsw_min_items) */
+void nmz_coll_close(nmz_coll *c);       /* flushes a writable one (a failure: the next open catches the index up) */
+nmz_status nmz_coll_model_of(const nmz_coll *c, nmz_coll_model *out); /* strings owned by c; version: the newest */
+nmz_status nmz_coll_check_model(const nmz_coll *c, const nmz_coll_model *m);
+typedef struct nmz_coll_new {
+    const char *text;      /* len bytes (any) */
+    size_t len;
+    const char *source;    /* the file as given; "" or NULL: a single text */
+    int64_t start, end, line; /* in that file (0 0 0: none) */
+    const float *vec;      /* D floats, stored as they are (give length-1 vectors) */
+} nmz_coll_new;
+/* n items (m checked first, its version kept with them) as one record: ids *first_id .. *first_id + n - 1 */
+nmz_status nmz_coll_add(nmz_coll *c, const nmz_coll_model *m, const nmz_coll_new *items, int64_t n, int64_t *first_id);
+/* the live ones of ids[0..n) removed (*removed: how many; others passed over) */
+nmz_status nmz_coll_remove(nmz_coll *c, const int64_t *ids, int64_t n, int64_t *removed);
+nmz_status nmz_coll_remove_source(nmz_coll *c, const char *source, int64_t *removed); /* every item of that file */
+nmz_status nmz_coll_compact(nmz_coll *c);
+typedef struct nmz_coll_info {
+    int64_t items, removed;          /* live items; removed ones still in the file */
+    int64_t dim, next_id, sources;   /* D; the next id; files with live items */
+    int64_t bytes, index_bytes;      /* the file's bytes; the index file's (0: none) */
+    int64_t index_nodes, index_removed; /* of the index in memory (0 0: not loaded) */
+    int indexed;                     /* it keeps an index (items >= hnsw_min_items) */
+    int64_t version_oldest, version_newest; /* the model's versions that made the live items' vectors */
+    int64_t created, changed;        /* unix seconds */
+    int64_t repaired;                /* bytes of an interrupted write opening dropped */
+    int index_building;              /* an index is being built (nmz_coll_index_begin .. finish) */
+} nmz_coll_info;
+nmz_status nmz_coll_info_get(nmz_coll *c, nmz_coll_info *out);
+typedef struct nmz_coll_hit {
+    int64_t id;
+    float score;
+    int64_t start, end, line;
+} nmz_coll_hit;
+/* the k (>= 1) nearest of vec (D floats) into hits[k], *n of them (fewer when the collection has fewer); *method:
+ * "exact" or "hnsw" (static) */
+nmz_status nmz_coll_search(nmz_coll *c, const float *vec, int64_t k, int exact, nmz_coll_hit *hits, int64_t *n,
+                           const char **method);
+typedef struct nmz_coll_item {
+    int64_t id;
+    char *text;            /* malloc'd, len bytes and a NUL: free() it */
+    size_t len;
+    const char *source;    /* owned by the collection */
+    int64_t start, end, line;
+    int64_t version;       /* the model's version that made its vector */
+} nmz_coll_item;
+/* item id (NMZ_ERR_NOT_FOUND: none, or removed); vec NULL or D floats */
+nmz_status nmz_coll_get(nmz_coll *c, int64_t id, nmz_coll_item *out, float *vec);
+nmz_status nmz_coll_next(nmz_coll *c, int64_t after, int64_t *id); /* the first live id after `after` (-1: from the
+                                                                      * start); NMZ_ERR_NOT_FOUND: none */
+typedef int (*nmz_coll_source_fn)(void *user, const char *source, int64_t items);
+nmz_status nmz_coll_sources(nmz_coll *c, nmz_coll_source_fn fn, void *user); /* each file with live items, by name;
+                                                                             * non-zero stops */
+nmz_status nmz_coll_verify(nmz_coll *c); /* every record's CRC (the whole file read): NMZ_ERR_FORMAT naming the place */
+/* the index built beside the collection's readers and writers (see Building above) */
+typedef struct nmz_coll_build nmz_coll_build;
+int nmz_coll_index_wanted(nmz_coll *c);
+nmz_status nmz_coll_index_begin(nmz_coll *c, nmz_coll_build **out);
+nmz_status nmz_coll_index_run(nmz_coll_build *b);
+nmz_status nmz_coll_index_refresh(nmz_coll *c, nmz_coll_build *b, int64_t *pending);
+nmz_status nmz_coll_index_finish(nmz_coll *c, nmz_coll_build *b); /* b freed */
+void nmz_coll_index_cancel(nmz_coll_build *b);
+void nmz_coll_index_abandon(nmz_coll *c, nmz_coll_build *b); /* b freed */
+#define NMZ_HAVE_COLLECTIONS 1
 
 #ifdef __cplusplus
 }

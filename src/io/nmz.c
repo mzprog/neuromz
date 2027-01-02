@@ -666,6 +666,13 @@ static void sec_chat(nmz_net *net, nmz_writer *w) {
     write_str(w, net->chat_agent ? net->chat_agent : "");
 }
 
+/* (round 6d) a text model's context layout for answers from a collection (only when one is set) */
+static void sec_context(nmz_net *net, nmz_writer *w) {
+    write_str(w, net->ctx_layout ? net->ctx_layout : "");
+    write_str(w, net->ctx_item ? net->ctx_item : "");
+    nmz_write_size(w, net->ctx_k);
+}
+
 /* the program's own text (nmz_net_set_app_data; only when set) */
 static void sec_app_data(nmz_net *net, nmz_writer *w) { write_str(w, net->app_data ? net->app_data : ""); }
 
@@ -779,12 +786,13 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         int with_opt_state = (flags & NMZ_SAVE_STRUCTURE) && net->opt_kind >= 0; /* a structure file's */
         int with_gen = net->gen_length > 0 || net->gen_temperature > 0.0f || net->gen_end != NULL;
         int with_chat = net->chat_user != NULL || net->chat_agent != NULL;
+        int with_ctx = net->ctx_layout != NULL || net->ctx_item != NULL || net->ctx_k > 0;
         int with_diff = net->diffusion;
         int with_app = net->app_data != NULL;
         int with_resume = net->ckpt.valid && !(flags & NMZ_SAVE_STRUCTURE);
         nmz_write_u32(w, (uint32_t)(with_norm + 2 * with_opt + with_opt_state + with_vocab + with_tnorm + 1 +
                                     with_ext2 + with_rel + with_src + with_bpe + with_recipe + with_groups + with_steps + with_loss +
-                                    with_gen + with_chat + with_diff + with_app + with_resume));
+                                    with_gen + with_chat + with_ctx + with_diff + with_app + with_resume));
         if (with_groups) write_section(net, w, "norm_groups", sec_norm_groups);
         if (with_norm) write_section(net, w, "normalize", sec_normalize);
         if (with_opt) {
@@ -804,6 +812,7 @@ static nmz_status save_body(nmz_net *net, nmz_writer *w, unsigned flags) {
         if (with_loss) write_section(net, w, "loss", sec_loss);
         if (with_gen) write_section(net, w, "generate", sec_generate);
         if (with_chat) write_section(net, w, "chat", sec_chat);
+        if (with_ctx) write_section(net, w, "context", sec_context);
         if (with_diff) write_section(net, w, "diffusion", sec_diffusion);
         if (with_app) write_section(net, w, "app_data", sec_app_data);
         if (with_resume) write_section(net, w, "resume", sec_resume);
@@ -1274,6 +1283,25 @@ static nmz_status read_sections(nmz_reader *r, nmz_net *net, int *rel_seen) {
             }
             free(u);
             free(a);
+        }
+        else if (!strcmp(tag, "context")) { /* (round 6d) the context layout */
+            char *l = NULL, *it = NULL;
+            int64_t k = 0;
+            if (read_str(r, &l) == NMZ_OK && read_str(r, &it) == NMZ_OK) {
+                nmz_read_size(r, &k);
+                if (r->err == NMZ_OK && k < 0) r->err = nmz__fail(NMZ_ERR_FORMAT, "corrupt context section");
+                if (r->err == NMZ_OK) {
+                    free(net->ctx_layout);
+                    free(net->ctx_item);
+                    net->ctx_layout = l && *l ? l : NULL;
+                    net->ctx_item = it && *it ? it : NULL;
+                    net->ctx_k = k;
+                    if (net->ctx_layout) l = NULL;
+                    if (net->ctx_item) it = NULL;
+                }
+            }
+            free(l);
+            free(it);
         }
         else if (!strcmp(tag, "app_data")) { /* the program's own text */
             char *t = NULL;

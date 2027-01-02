@@ -1,7 +1,8 @@
 # NeuroMZ library — formats
 
 The reference material behind [DESIGN.md](DESIGN.md): the layer grammar of `nmz_model_new`, the
-trace events, and the byte layouts of the `.nmz` and `.nmzd` files. DESIGN.md says why each is so.
+trace events, and the byte layouts of the `.nmz`, `.nmzd` and collection (`.nmzc`, `.nmzc.hnsw`) files. DESIGN.md
+says why each is so.
 
 ## Contents
 
@@ -9,6 +10,7 @@ trace events, and the byte layouts of the `.nmz` and `.nmzd` files. DESIGN.md sa
 - [Trace events](#trace-events)
 - [The .nmz model file](#the-nmz-model-file)
 - [The .nmzd table file](#the-nmzd-table-file)
+- [The collection files (.nmzc, .nmzc.hnsw)](#the-collection-files-nmzc-nmzchnsw)
 
 ## The layer grammar
 
@@ -315,3 +317,101 @@ dtypes stay u32. `nmz_table_save_nmzd[_f64]` writes it only when a size needs it
 columns, a line number past INT32_MAX (older readers hold them in an int), or a string or a section of 4 GiB
 or more. Every other table is written as before (version 1 or 2, byte for byte); older readers refuse version 3
 by its number (".nmzd version 3 (this library reads 1 and 2)").
+
+## The collection files (.nmzc, .nmzc.hnsw)
+
+Since 2.3.0 (round 6d, `NMZ_HAVE_COLLECTIONS`). A collection is a file `PATH` (by convention `NAME.nmzc`), written by
+`nmz_coll_create` and `nmz_coll_add` / `_remove`, and its index `PATH.hnsw`. Little-endian; every integer is
+unsigned unless marked `i64` (two's complement); CRC-32 is the one of the `.nmz` file (zlib's).
+
+**The collection** is a header, then records, each appended whole and synced before it counts. A record that does
+not end where the file ends is trusted as it is (opening reads only its head and the ids' part); the last record's
+CRC is checked at every open: a last record cut short, or whose CRC is wrong, is an interrupted write: passed over
+(read-only), or cut off (opened to be written). Bytes that are no record in the middle of the file, with a valid
+record after them, are damage (`NMZ_ERR_FORMAT`, nothing cut). `nmz_coll_verify` checks every record's CRC.
+
+```
+header
+0      "NMZC"
+4      u32    format version 1
+8      u32    H: the header's bytes, its CRC included
+12     u32    0 (flags)
+16     i64    D, the vectors' values
+24     i64    the model's version when it was made (0: none known)
+32     i64    created (unix seconds)
+40     i64    the ids before this one were given (a compaction's file: the next id then; 0 otherwise)
+48     u64    the file's identity (random, new at every compaction: an index of another file is not this one's)
+56     u64    0
+64     u32    model name bytes, the name (UTF-8, no NUL)
+       u32    fingerprint bytes (0..64), the fingerprint (nmz_net_embed_fingerprint; "" none)
+H-4    u32    CRC-32 of bytes 0 .. H-5
+
+record (from H on, one after another)
+0      "NMZR"
+4      u8     type: 1 items, 2 removal marks
+5      3 × 0
+8      u64    P: the payload's bytes
+16     P bytes payload
+16+P   u32    CRC-32 of bytes 4 .. 15 and the payload
+
+items payload
+0      i64    the first id (ids first .. first + n - 1), or -1: the ids are listed (a compaction's block)
+8      u32    n: items
+12     u32    S: sources named in this record
+16     u64    the bytes of the sources' table
+24     i64    the model's version that made these vectors
+32     i64    when (unix seconds)
+40     S ×    u32 bytes + the source's name (the file as given; a single text has none)
+       n ×    i64 id (only when the first id is -1)
+       n ×    u32 source (an index into this record's table; 0xFFFFFFFF: none)
+       0..7   zero bytes to a multiple of 8 from the payload's start
+       n × 40 i64 start, i64 end (byte offsets in the source), i64 line (its first, 1-based), u64 text offset
+              (from the texts' start), u64 text bytes
+       n × D  f32 the vectors
+       ...    the texts, one after another (any bytes)
+
+removal payload
+0      u64    n
+8      i64    when (unix seconds)
+16     n ×    i64 ids removed
+```
+
+An id is never given twice in a collection: the next one is the largest id in the file + 1, or the header's field
+at 40 when that is larger. A compaction (when removed items pass `compact_removed` percent of those in the file, or
+`nmz_coll_compact`) writes the live items into `PATH.compact` (a new identity, the next id kept, blocks of up to 4096
+items with their ids listed), syncs it and renames it over `PATH` (on Windows the old file is removed first, as
+`nmz_net_save` does).
+
+**The index** `PATH.hnsw` (HNSW, Malkov & Yashunin 2018), written by `nmz_coll_flush` and `nmz_coll_close`, and by
+a build or a catch-up (a collection opened to be read too, when its folder is writable): a new file
+`PATH.hnsw.HEX.tmp` (16 hex digits of its own, so that a reader and a writer never write the same one) renamed over
+the old in one step. Level 0 keeps `2M` links per node, the levels above `M`; a node's level is
+`floor(-ln(u) / ln(M))` for `u` in (0, 1] from a hash (SplitMix64) of its item id, at most 60. The live items'
+vectors are not in it: loading reads them from the collection; the removed items' nodes (paths, never returned)
+carry theirs, since a compaction takes them out of the collection. An index whose identity or D is not the
+collection's, whose covered bytes are past the collection's end, whose CRC is wrong, or a node of which has no
+vector is built again; one that covers fewer ids than the collection has is caught up (the newer live items
+inserted, in id order); removed items are marked when it loads. Built by several threads (`nmz_threads`), the links
+depend on the threads' timing; by one, the same items in the same order give the same file.
+
+```
+0      "NMZH"
+4      u32    format version 1
+8      2 × u32 0
+16     i64    D
+24     i64    M
+32     i64    ef_construction it was built with
+40     i64    N: nodes
+48     i64    the entry node (-1: none)
+56     i64    the entry's level (the top level)
+64     i64    the collection's bytes it covers
+72     i64    the ids it covers (the collection's next id then)
+80     u64    the collection's identity
+88     u64    0
+96     N ×    i64 item id, u8 level
+       N ×    (2M + 1) × u32: level 0's link count, then its links (node numbers), the rest 0
+       per node of level L > 0, in node order: L × (M + 1) × u32 (levels 1 .. L: the count, then the links)
+       u64    R: the nodes of removed items
+       R ×    u32 node number, D × f32 its vector
+end    u32    CRC-32 of every byte above
+```

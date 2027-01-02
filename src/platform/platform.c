@@ -20,6 +20,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <wchar.h>
+#include <io.h> /* _commit, _chsize_s */
 #else
 #include <dlfcn.h> /* the CUDA module and the CUDA libraries, loaded at run time */
 #if defined(__APPLE__)
@@ -158,8 +159,11 @@ int nmz__remove(const char *path) {
 
 int nmz__rename(const char *from, const char *to) {
 #if defined(_WIN32)
+    /* (2.3.0's round 6d) over an existing file in one step, as rename() does on POSIX: _wrename refuses it, and the
+     * callers' fallback (remove the old, then rename) left a moment with no file at all */
     wchar_t *a = widen(from), *b = widen(to);
-    int r = a && b ? _wrename(a, b) : -1;
+    int r = a && b && MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+    if (r) errno = EACCES;
     free(a);
     free(b);
     return r;
@@ -197,6 +201,61 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 void nmz__lock(void) { pthread_mutex_lock(&g_lock); }
 void nmz__unlock(void) { pthread_mutex_unlock(&g_lock); }
 #endif
+
+/* ------------------------------------------------ an object's own lock (2.3.0, round 6d: a collection's readers) */
+
+#if defined(_WIN32)
+struct nmz__mutex {
+    SRWLOCK l;
+};
+nmz__mutex *nmz__mutex_new(void) {
+    nmz__mutex *m = malloc(sizeof *m);
+    if (m) InitializeSRWLock(&m->l);
+    return m;
+}
+void nmz__mutex_free(nmz__mutex *m) { free(m); }
+void nmz__mutex_lock(nmz__mutex *m) { AcquireSRWLockExclusive(&m->l); }
+void nmz__mutex_unlock(nmz__mutex *m) { ReleaseSRWLockExclusive(&m->l); }
+#else
+struct nmz__mutex {
+    pthread_mutex_t l;
+};
+nmz__mutex *nmz__mutex_new(void) {
+    nmz__mutex *m = malloc(sizeof *m);
+    if (m && pthread_mutex_init(&m->l, NULL) != 0) {
+        free(m);
+        m = NULL;
+    }
+    return m;
+}
+void nmz__mutex_free(nmz__mutex *m) {
+    if (!m) return;
+    pthread_mutex_destroy(&m->l);
+    free(m);
+}
+void nmz__mutex_lock(nmz__mutex *m) { pthread_mutex_lock(&m->l); }
+void nmz__mutex_unlock(nmz__mutex *m) { pthread_mutex_unlock(&m->l); }
+#endif
+
+/* what f wrote on the disk (its buffer flushed, then the system's): 0 = done */
+int nmz__fsync(FILE *f) {
+    if (fflush(f) != 0) return -1;
+#if defined(_WIN32)
+    return _commit(_fileno(f)) == 0 ? 0 : -1;
+#else
+    return fsync(fileno(f)) == 0 ? 0 : -1;
+#endif
+}
+
+/* f's file cut to len bytes (its buffer flushed first): 0 = done */
+int nmz__ftruncate(FILE *f, int64_t len) {
+    if (fflush(f) != 0) return -1;
+#if defined(_WIN32)
+    return _chsize_s(_fileno(f), len) == 0 ? 0 : -1;
+#else
+    return ftruncate(fileno(f), (off_t)len) == 0 ? 0 : -1;
+#endif
+}
 
 /* ------------------------------------------------- a thread's own text */
 
